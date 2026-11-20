@@ -102,8 +102,61 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		}
 	}
 	mux.HandleFunc("POST /api/agent/v1/enroll", redeemHostEnrollment(enrollment))
+	mux.HandleFunc("POST /api/agent/v1/renew", renewHostAgentCertificate(enrollment))
 	mux.HandleFunc("POST /api/agent/v1/heartbeat", hostAgentHeartbeat(enrollment))
 	return mux
+}
+
+func renewHostAgentCertificate(enrollment HostEnrollment) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if enrollment == nil {
+			writeProblem(w, "host-agent mTLS is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || len(r.TLS.VerifiedChains) == 0 {
+			w.Header().Set("WWW-Authenticate", `Mutual realm="latticeve-host-agent"`)
+			writeProblem(w, "verified host-agent client certificate required", http.StatusUnauthorized)
+			return
+		}
+		certificate := r.TLS.PeerCertificates[0]
+		hostID, err := hostagent.HostIDFromCertificate(certificate)
+		if err != nil {
+			writeProblem(w, "client certificate host identity is invalid", http.StatusUnauthorized)
+			return
+		}
+		var input struct {
+			CSR string `json:"csr_pem"`
+		}
+		if !decodeJSONBody(w, r, &input) {
+			return
+		}
+		if strings.TrimSpace(input.CSR) == "" || len(input.CSR) > 12*1024 || !utf8.ValidString(input.CSR) {
+			writeProblem(w, "csr_pem must contain a valid certificate request", http.StatusBadRequest)
+			return
+		}
+		fingerprint := sha256.Sum256(certificate.Raw)
+		issued, err := enrollment.Renew(r.Context(), hostID, fingerprint[:], []byte(input.CSR))
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "host is disabled or in maintenance", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "certificate renewal request is invalid", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "host certificate could not be renewed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, struct {
+			CertificatePEM string `json:"certificate_pem"`
+		}{string(issued)})
+	}
 }
 
 func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {

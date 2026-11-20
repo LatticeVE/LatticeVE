@@ -162,6 +162,20 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || heartbeatHost.State != "enabled" || heartbeatHost.AgentVersion != "0.1.1" || heartbeatHost.Architecture != "amd64" || !heartbeatHost.KVMAvailable || heartbeatHost.CPUs != 4 || heartbeatHost.MemoryBytes != 8<<30 || heartbeatHost.LastHeartbeatAt == nil {
 		t.Fatalf("record host heartbeat: %#v, %v", heartbeatHost, err)
 	}
+	renewedFingerprint := sha256.Sum256([]byte("renewed-client-certificate"))
+	if err := catalogStore.RegisterRenewedHostCertificate(ctx, host.ID, newFingerprint[:], renewedFingerprint[:], "ghi789", time.Now().Add(90*24*time.Hour)); err != nil {
+		t.Fatalf("register renewed host certificate: %v", err)
+	}
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, newFingerprint[:], validHeartbeat); err != nil {
+		t.Fatalf("old certificate stopped working before replacement confirmation: %v", err)
+	}
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, renewedFingerprint[:], validHeartbeat); err != nil {
+		t.Fatalf("renewed certificate heartbeat: %v", err)
+	}
+	invalidRenewalFingerprint := sha256.Sum256([]byte("invalid-renewal"))
+	if err := catalogStore.RegisterRenewedHostCertificate(ctx, host.ID, fingerprint[:], invalidRenewalFingerprint[:], "jkl012", time.Now().Add(90*24*time.Hour)); err != catalog.ErrNotFound {
+		t.Fatalf("renewal with revoked certificate error=%v, want not found", err)
+	}
 	hosts, err := catalogStore.ListHosts(ctx, zone.ID)
 	if err != nil || len(hosts) != 1 || hosts[0].ID != host.ID {
 		t.Fatalf("list hosts: %#v, %v", hosts, err)

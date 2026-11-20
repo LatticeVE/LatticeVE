@@ -26,7 +26,10 @@ On a registered Linux host, set `LATTICEVE_CONTROLLER_URL`,
 run `go run ./cmd/latticeve-agent enroll`. Enrollment verifies the server and
 issued host certificate and never overwrites existing credentials. After
 enrollment, run `go run ./cmd/latticeve-agent` with
-`LATTICEVE_AGENT_VERSION` set. Heartbeats run every 30 seconds by default;
+`LATTICEVE_AGENT_VERSION` set. The agent renews host certificates when fewer
+than 30 days remain, using the current mTLS identity and installation CA;
+the prior certificate remains valid until expiry. Heartbeats run every 30
+seconds by default;
 `LATTICEVE_AGENT_HEARTBEAT_INTERVAL` accepts durations from 5 seconds to
 1 minute. The controller marks an enabled host unreachable after 3 minutes
 without a heartbeat by default; `LATTICEVE_HOST_UNREACHABLE_AFTER` accepts

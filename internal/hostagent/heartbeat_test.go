@@ -12,6 +12,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -89,6 +91,45 @@ func TestNewHeartbeatClientRequiresHTTPSAndHostCertificate(t *testing.T) {
 	}
 	if _, err := NewHeartbeatClient("https://controller.example", tls.Certificate{}, x509.NewCertPool()); err == nil {
 		t.Fatal("accepted missing client certificate")
+	}
+}
+
+func TestPersistRenewedCertificateChecksIdentityCAAndKeyBeforeReplacing(t *testing.T) {
+	ca, _, _, _ := createTestCA(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostID := "00000000-0000-4000-8000-000000000001"
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "host"}}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := ca.Issue(hostID, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "agent.crt")
+	if err := os.WriteFile(path, []byte("old-certificate"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	certificate, err := persistRenewedCertificate(path, issued.PEM, hostID, key, ca.CertPool())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identity, err := HostIDFromCertificate(certificate.Leaf); err != nil || identity != hostID {
+		t.Fatalf("persisted cert identity=%q err=%v", identity, err)
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil || string(contents) != string(issued.PEM) {
+		t.Fatalf("persisted cert bytes mismatch: err=%v", err)
+	}
+	if _, err := persistRenewedCertificate(path, issued.PEM, "00000000-0000-4000-8000-000000000002", key, ca.CertPool()); err == nil {
+		t.Fatal("accepted certificate for a different host")
+	}
+	contents, err = os.ReadFile(path)
+	if err != nil || string(contents) != string(issued.PEM) {
+		t.Fatalf("invalid renewal changed existing certificate: err=%v", err)
 	}
 }
 

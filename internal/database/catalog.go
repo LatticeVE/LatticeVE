@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -273,6 +274,40 @@ func (c *Catalog) ConsumeHostEnrollment(ctx context.Context, token, hostID strin
 	}
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.host_enrollment_tokens SET consumed_at=clock_timestamp() WHERE token_hash=$1 AND consumed_at IS NULL`, hash[:]); err != nil {
 		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (c *Catalog) RegisterRenewedHostCertificate(ctx context.Context, hostID string, previousFingerprint, fingerprint []byte, serial string, notAfter time.Time) error {
+	if !validUUIDString(hostID) || len(previousFingerprint) != sha256.Size || len(fingerprint) != sha256.Size || subtle.ConstantTimeCompare(previousFingerprint, fingerprint) == 1 || serial == "" || len(serial) > 128 || !notAfter.After(time.Now()) {
+		return catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var state string
+	err = tx.QueryRow(ctx, `SELECT state FROM latticeve.hosts WHERE id=$1 FOR UPDATE`, hostID).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if state != "discovered" && state != "enabled" && state != "unreachable" {
+		return catalog.ErrConflict
+	}
+	var active bool
+	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL AND not_after>clock_timestamp() FROM latticeve.host_agent_certificates WHERE host_id=$1 AND fingerprint=$2 FOR SHARE`, hostID, previousFingerprint).Scan(&active)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !active {
+		return catalog.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint,host_id,serial_number,not_after) VALUES ($1,$2,$3,$4)`, fingerprint, hostID, serial, notAfter); err != nil {
+		return mapConflict(err)
 	}
 	return tx.Commit(ctx)
 }

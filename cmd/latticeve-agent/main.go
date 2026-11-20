@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -76,9 +77,10 @@ func run() error {
 	certificateFile := os.Getenv("LATTICEVE_AGENT_CERT_FILE")
 	keyFile := os.Getenv("LATTICEVE_AGENT_KEY_FILE")
 	caFile := os.Getenv("LATTICEVE_CONTROLLER_CA_FILE")
+	agentCAFile := os.Getenv("LATTICEVE_AGENT_CA_CERT_FILE")
 	version := os.Getenv("LATTICEVE_AGENT_VERSION")
-	if controllerURL == "" || certificateFile == "" || keyFile == "" || caFile == "" || version == "" {
-		return errors.New("LATTICEVE_CONTROLLER_URL, LATTICEVE_AGENT_CERT_FILE, LATTICEVE_AGENT_KEY_FILE, LATTICEVE_CONTROLLER_CA_FILE, and LATTICEVE_AGENT_VERSION are required")
+	if controllerURL == "" || certificateFile == "" || keyFile == "" || caFile == "" || agentCAFile == "" || version == "" {
+		return errors.New("controller URL, controller CA, agent CA, agent certificate/key, and agent version are required")
 	}
 	interval := 30 * time.Second
 	if raw := os.Getenv("LATTICEVE_AGENT_HEARTBEAT_INTERVAL"); raw != "" {
@@ -96,14 +98,33 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load controller CA: %w", err)
 	}
+	agentRoots, err := loadCertificateRoots(agentCAFile)
+	if err != nil {
+		return fmt.Errorf("load agent CA: %w", err)
+	}
 	client, err := hostagent.NewHeartbeatClient(controllerURL, certificate, roots)
 	if err != nil {
 		return err
+	}
+	privateKey, ok := certificate.PrivateKey.(crypto.Signer)
+	if !ok {
+		return errors.New("host-agent private key cannot create certificate requests")
 	}
 	defer client.CloseIdleConnections()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	for {
+		if leaf, err := x509.ParseCertificate(certificate.Certificate[0]); err == nil && time.Until(leaf.NotAfter) <= 30*24*time.Hour {
+			renewCtx, stop := context.WithTimeout(ctx, 12*time.Second)
+			err = client.Renew(renewCtx, certificateFile, privateKey, agentRoots)
+			stop()
+			if err == nil {
+				certificate, err = tls.LoadX509KeyPair(certificateFile, keyFile)
+			}
+			if err != nil && ctx.Err() == nil {
+				log.Printf("host certificate renewal failed: %v", err)
+			}
+		}
 		probeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 		capabilities, probeErr := hostagent.ProbeCapabilities(probeCtx)
 		stop()

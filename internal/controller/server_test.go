@@ -294,8 +294,12 @@ type fakeHostEnrollment struct {
 	issued                int
 	registered            int
 	redeemed              int
+	renewed               int
 	err                   error
 	registeredSpec        catalog.HostSpec
+	renewedHost           string
+	renewedFingerprint    []byte
+	renewedCSR            []byte
 	heartbeatHost         string
 	heartbeatVersion      string
 	heartbeatFingerprint  []byte
@@ -321,6 +325,16 @@ func (s *fakeHostEnrollment) Redeem(_ context.Context, token string, csr []byte)
 		return nil, s.err
 	}
 	return []byte("signed-certificate"), nil
+}
+func (s *fakeHostEnrollment) Renew(_ context.Context, hostID string, fingerprint, csr []byte) ([]byte, error) {
+	s.renewed++
+	s.renewedHost = hostID
+	s.renewedFingerprint = append([]byte(nil), fingerprint...)
+	s.renewedCSR = append([]byte(nil), csr...)
+	if s.err != nil {
+		return nil, s.err
+	}
+	return []byte("renewed-certificate"), nil
 }
 func (s *fakeHostEnrollment) Heartbeat(_ context.Context, hostID string, fingerprint []byte, capabilities catalog.HostHeartbeat) (catalog.Host, error) {
 	s.heartbeatHost, s.heartbeatVersion = hostID, capabilities.AgentVersion
@@ -419,6 +433,30 @@ func TestHostHeartbeatRequiresVerifiedHostBoundCertificate(t *testing.T) {
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("invalid heartbeat %s: status=%d body=%s", invalid, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestHostCertificateRenewalRequiresVerifiedHostCertificate(t *testing.T) {
+	service := &fakeHostEnrollment{}
+	hostID := "00000000-0000-4000-8000-000000000001"
+	identity, _ := url.Parse("spiffe://latticeve/host/" + hostID)
+	leaf := &x509.Certificate{Raw: []byte("verified-certificate"), URIs: []*url.URL{identity}}
+	body := `{"csr_pem":"valid-csr"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/agent/v1/renew", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	w := httptest.NewRecorder()
+	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+	fingerprint := sha256.Sum256(leaf.Raw)
+	if w.Code != http.StatusOK || service.renewed != 1 || service.renewedHost != hostID || string(service.renewedFingerprint) != string(fingerprint[:]) || string(service.renewedCSR) != "valid-csr" || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), `"certificate_pem":"renewed-certificate"`) {
+		t.Fatalf("renew: status=%d body=%s", w.Code, w.Body.String())
+	}
+	request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/renew", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+	if w.Code != http.StatusUnauthorized || service.renewed != 1 {
+		t.Fatalf("renew without mTLS: status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 

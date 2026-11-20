@@ -3,14 +3,19 @@ package hostagent
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -85,6 +90,108 @@ func (c *HeartbeatClient) Send(ctx context.Context, version string, capabilities
 		return errors.New("controller heartbeat response has invalid host identity")
 	}
 	return nil
+}
+
+func (c *HeartbeatClient) Renew(ctx context.Context, certificateFile string, privateKey crypto.Signer, agentRoots *x509.CertPool) error {
+	if c == nil || c.client == nil || certificateFile == "" || privateKey == nil || agentRoots == nil || len(agentRoots.Subjects()) == 0 {
+		return errors.New("invalid host-agent renewal configuration")
+	}
+	transport, ok := c.client.Transport.(*http.Transport)
+	if !ok {
+		return errors.New("host-agent renewal requires the configured TLS transport")
+	}
+	if info, err := os.Lstat(certificateFile); err != nil || !info.Mode().IsRegular() {
+		return errors.New("host-agent certificate path must be an existing regular file")
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "latticeve-host-agent"}}, privateKey)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(struct {
+		CSR string `json:"csr_pem"`
+	}{string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))})
+	if err != nil {
+		return err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(c.endpoint, "/heartbeat")+"/renew", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	response, err := c.client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return fmt.Errorf("controller certificate renewal returned HTTP %d", response.StatusCode)
+	}
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 16*1024+1))
+	if err != nil {
+		return err
+	}
+	if len(responseBody) > 16*1024 {
+		return errors.New("controller certificate renewal response is too large")
+	}
+	var result struct {
+		CertificatePEM string `json:"certificate_pem"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(responseBody))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&result); err != nil || decoder.Decode(new(any)) != io.EOF {
+		return errors.New("controller certificate renewal response is invalid")
+	}
+	issued, err := persistRenewedCertificate(certificateFile, []byte(result.CertificatePEM), c.hostID, privateKey, agentRoots)
+	if err != nil {
+		return err
+	}
+	updated := transport.Clone()
+	tlsConfig := transport.TLSClientConfig.Clone()
+	tlsConfig.Certificates = []tls.Certificate{issued}
+	updated.TLSClientConfig = tlsConfig
+	previousClient := c.client
+	c.client = &http.Client{Transport: updated, Timeout: previousClient.Timeout, CheckRedirect: previousClient.CheckRedirect}
+	previousClient.CloseIdleConnections()
+	return nil
+}
+
+func persistRenewedCertificate(path string, certificatePEM []byte, hostID string, privateKey crypto.Signer, roots *x509.CertPool) (tls.Certificate, error) {
+	block, rest := pem.Decode(certificatePEM)
+	if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
+		return tls.Certificate{}, errors.New("controller returned an invalid host certificate")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return tls.Certificate{}, errors.New("controller returned an invalid host certificate")
+	}
+	identity, err := HostIDFromCertificate(leaf)
+	if err != nil || identity != hostID {
+		return tls.Certificate{}, errors.New("renewed certificate host identity does not match this host")
+	}
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		return tls.Certificate{}, errors.New("renewed certificate is not trusted by the configured agent CA")
+	}
+	issuedPublic, err := x509.MarshalPKIXPublicKey(leaf.PublicKey)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	requestPublic, err := x509.MarshalPKIXPublicKey(privateKey.Public())
+	if err != nil || !bytes.Equal(issuedPublic, requestPublic) {
+		return tls.Certificate{}, errors.New("renewed certificate does not match the host private key")
+	}
+	if _, err := os.Lstat(path); err != nil {
+		return tls.Certificate{}, errors.New("host certificate path is unavailable")
+	}
+	temporary, err := writeTempCredential(path, certificatePEM)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	defer os.Remove(temporary)
+	if err := os.Rename(temporary, path); err != nil {
+		return tls.Certificate{}, fmt.Errorf("replace host certificate: %w", err)
+	}
+	return tls.Certificate{Certificate: [][]byte{leaf.Raw}, PrivateKey: privateKey, Leaf: leaf}, nil
 }
 
 func validHeartbeatText(value string, required bool) bool {

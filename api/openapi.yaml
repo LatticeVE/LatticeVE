@@ -561,6 +561,40 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/agent/v1/renew:
+    post:
+      tags: [Infrastructure]
+      operationId: renewHostAgentCertificate
+      summary: Renew the authenticated host certificate
+      description: Requires the current active host-agent mTLS certificate. The replacement certificate is signed by the same installation CA and the old certificate remains valid until it expires.
+      security: [{ hostAgentMTLS: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [csr_pem]
+              properties:
+                csr_pem: { type: string, minLength: 1, maxLength: 12288 }
+      responses:
+        '200':
+          description: Replacement host certificate issued.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [certificate_pem]
+                properties:
+                  certificate_pem: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/zones/{zoneID}/storage-pools:
     parameters:
       - name: zoneID
