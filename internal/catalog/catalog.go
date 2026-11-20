@@ -9,6 +9,8 @@ import (
 var ErrConflict = errors.New("catalog conflict")
 var ErrNotFound = errors.New("catalog resource not found")
 var ErrForbidden = errors.New("catalog operation forbidden")
+var ErrQuotaExceeded = errors.New("project quota exceeded")
+var ErrOfferingUnavailable = errors.New("template or offering unavailable or incompatible")
 
 type Zone struct {
 	ID          string    `json:"id"`
@@ -65,4 +67,28 @@ type Accounts interface {
 type Projects interface {
 	ListForPrincipal(context.Context, string, string) ([]Project, error)
 	CreateProject(context.Context, string, string, map[string]int64) (Project, error)
+	CreateVM(context.Context, Principal, string, VMCreateSpec) (VM, string, error)
+	ListVMs(context.Context, string) ([]VM, error)
+}
+
+type VMCreateSpec struct {
+	Name           string
+	TemplateID     string
+	OfferingID     string
+	IdempotencyKey string
+}
+
+type VM struct {
+	ID                 string    `json:"id"`
+	ProjectID          string    `json:"project_id"`
+	Name               string    `json:"name"`
+	TemplateID         string    `json:"template_id"`
+	OfferingID         string    `json:"offering_id"`
+	State              string    `json:"state"`
+	CPUs               int       `json:"cpus"`
+	MemoryBytes        int64     `json:"memory_bytes"`
+	RootDiskBytes      int64     `json:"root_disk_bytes"`
+	DesiredGeneration  int64     `json:"desired_generation"`
+	ObservedGeneration int64     `json:"observed_generation"`
+	CreatedAt          time.Time `json:"created_at"`
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/jobs"
 )
 
 type Check func(context.Context) error
@@ -54,6 +55,8 @@ func Handler(ready Check, zones catalog.Zones, projects catalog.Projects, accoun
 	}
 	if projects != nil {
 		mux.Handle("GET /api/v1/projects", requireAuthentication(authenticator, listProjects(projects)))
+		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProject(authenticator, accountAuthorizer, authz.Operate, createVM(projects)))
 		if accounts != nil {
 			mux.Handle("POST /api/v1/accounts", requireSystem(authenticator, authorizer, authz.Admin, createAccount(accounts)))
 			mux.Handle("POST /api/v1/accounts/{accountID}/projects", requireAccount(authenticator, accountAuthorizer, authz.Admin, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { createProject(projects)(w, r) }))
@@ -74,6 +77,72 @@ func Handler(ready Check, zones catalog.Zones, projects catalog.Projects, accoun
 		}
 	}
 	return mux
+}
+
+func listVMs(projects catalog.Projects) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		vms, err := projects.ListVMs(r.Context(), r.PathValue("projectID"))
+		if err != nil {
+			writeProblem(w, "VM catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			VMs []catalog.VM `json:"vms"`
+		}{vms})
+	}
+}
+
+func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
+		var input struct {
+			Name       string `json:"name"`
+			TemplateID string `json:"template_id"`
+			OfferingID string `json:"offering_id"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		name, ok := validName(input.Name)
+		if !ok || !validUUID(input.TemplateID) || !validUUID(input.OfferingID) {
+			writeProblem(w, "name, template_id, or offering_id is invalid", http.StatusBadRequest)
+			return
+		}
+		key := r.Header.Get("Idempotency-Key")
+		if !utf8.ValidString(key) || strings.TrimSpace(key) == "" || strings.ContainsRune(key, '\x00') || len([]rune(key)) > 200 {
+			writeProblem(w, "Idempotency-Key must be 1-200 characters", http.StatusBadRequest)
+			return
+		}
+		vm, jobID, err := projects.CreateVM(r.Context(), catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type},
+			r.PathValue("projectID"), catalog.VMCreateSpec{Name: name, TemplateID: input.TemplateID, OfferingID: input.OfferingID, IdempotencyKey: key})
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "project, template, or offering not found or disabled", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrOfferingUnavailable) {
+			writeProblem(w, "VM offering does not meet template requirements", http.StatusUnprocessableEntity)
+			return
+		}
+		if errors.Is(err, catalog.ErrQuotaExceeded) {
+			writeProblem(w, "project quota would be exceeded", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) || errors.Is(err, jobs.ErrIdempotencyConflict) {
+			writeProblem(w, "VM name or idempotency key conflicts with existing state", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "VM request could not be persisted", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, struct {
+			VM    catalog.VM `json:"vm"`
+			JobID string     `json:"job_id"`
+		}{vm, jobID})
+	}
 }
 
 func requireAccount(authenticator TokenAuthenticator, authorizer AccountAuthorizer, permission authz.Permission, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
@@ -149,7 +218,7 @@ func setMembership(memberships catalog.Memberships, scope string) func(http.Resp
 		if !decodeJSON(w, r, &input) {
 			return
 		}
-		if input.Issuer != actor.Issuer || strings.TrimSpace(input.Subject) == "" || len(input.Subject) > 512 || (input.Type != "user" && input.Type != "service") || !membershipRoleAllowed(scope, input.Role) {
+		if input.Issuer != actor.Issuer || !utf8.ValidString(input.Subject) || strings.TrimSpace(input.Subject) == "" || strings.ContainsRune(input.Subject, '\x00') || len([]rune(input.Subject)) > 512 || (input.Type != "user" && input.Type != "service") || !membershipRoleAllowed(scope, input.Role) {
 			writeProblem(w, "issuer, subject, principal_type, or role is invalid", http.StatusBadRequest)
 			return
 		}

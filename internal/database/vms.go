@@ -1,0 +1,200 @@
+package database
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/jobs"
+)
+
+const vmColumns = `id::text, project_id::text, name, template_id::text, offering_id::text,
+	state, cpus, memory_bytes, root_disk_bytes, desired_generation, observed_generation, created_at`
+
+func scanVMRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
+	var vm catalog.VM
+	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.OfferingID,
+		&vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt)
+	if err != nil {
+		return catalog.VM{}, err
+	}
+	return vm, nil
+}
+
+func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, projectID string, spec catalog.VMCreateSpec) (catalog.VM, string, error) {
+	if !validIdentity(actor) || !validUUIDString(projectID) || !validUUIDString(spec.TemplateID) || !validUUIDString(spec.OfferingID) ||
+		!utf8.ValidString(spec.Name) || strings.ContainsRune(spec.Name, '\x00') || strings.TrimSpace(spec.Name) == "" || len([]rune(spec.Name)) > 128 ||
+		!utf8.ValidString(spec.IdempotencyKey) || strings.ContainsRune(spec.IdempotencyKey, '\x00') || strings.TrimSpace(spec.IdempotencyKey) == "" || len([]rune(spec.IdempotencyKey)) > 200 {
+		return catalog.VM{}, "", errors.New("invalid VM identity, project, template, offering, or name")
+	}
+	request, err := json.Marshal(struct {
+		Name       string `json:"name"`
+		TemplateID string `json:"template_id"`
+		OfferingID string `json:"offering_id"`
+	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID})
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	defer tx.Rollback(ctx)
+	_, err = authorizeVMCreate(ctx, tx, actor, projectID)
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	var priorResourceID, priorJobID, priorAction string
+	var sameRequest bool
+	err = tx.QueryRow(ctx, `SELECT resource_id::text, id::text, action, resource_type='vm' AND request=$3::jsonb
+		FROM latticeve.jobs WHERE project_id=$1 AND idempotency_key=$2`, projectID, spec.IdempotencyKey, string(request)).
+		Scan(&priorResourceID, &priorJobID, &priorAction, &sameRequest)
+	if err == nil {
+		if !sameRequest || priorAction != "create" {
+			return catalog.VM{}, "", jobs.ErrIdempotencyConflict
+		}
+		vm, err := scanVMRow(tx.QueryRow(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE id=$1 AND project_id=$2`, priorResourceID, projectID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.VM{}, "", catalog.ErrConflict
+		}
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return catalog.VM{}, "", err
+		}
+		return vm, priorJobID, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VM{}, "", err
+	}
+	var cpus, minCPUs int
+	var memoryBytes, diskBytes, minMemoryBytes int64
+	err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes
+		FROM latticeve.vm_offerings o CROSS JOIN latticeve.templates t
+		WHERE o.id=$1 AND o.state='enabled' AND t.id=$2 AND t.state='ready' FOR SHARE OF o,t`,
+		spec.OfferingID, spec.TemplateID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VM{}, "", catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	if cpus < minCPUs || memoryBytes < minMemoryBytes {
+		return catalog.VM{}, "", catalog.ErrOfferingUnavailable
+	}
+	var usedInstances, usedCPUs int64
+	var usedMemory, usedDisk int64
+	err = tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(cpus),0), COALESCE(sum(memory_bytes),0), COALESCE(sum(root_disk_bytes),0)
+		FROM latticeve.virtual_machines WHERE project_id=$1 AND state <> 'deleted'`, projectID).
+		Scan(&usedInstances, &usedCPUs, &usedMemory, &usedDisk)
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	var limits map[string]int64 = make(map[string]int64)
+	rows, err := tx.Query(ctx, `SELECT resource, hard_limit FROM latticeve.project_quotas WHERE project_id=$1`, projectID)
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	for rows.Next() {
+		var resource string
+		var limit int64
+		if err := rows.Scan(&resource, &limit); err != nil {
+			rows.Close()
+			return catalog.VM{}, "", err
+		}
+		limits[resource] = limit
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return catalog.VM{}, "", err
+	}
+	rows.Close()
+	if quotaExceeded(limits, "instances", usedInstances, 1) || quotaExceeded(limits, "vcpus", usedCPUs, int64(cpus)) ||
+		quotaExceeded(limits, "memory_bytes", usedMemory, memoryBytes) || quotaExceeded(limits, "storage_bytes", usedDisk, diskBytes) {
+		return catalog.VM{}, "", catalog.ErrQuotaExceeded
+	}
+	vmID, err := newUUID()
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines (id,project_id,name,template_id,offering_id,cpus,memory_bytes,root_disk_bytes)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING `+vmColumns, vmID, projectID, strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, cpus, memoryBytes, diskBytes))
+	if err != nil {
+		return catalog.VM{}, "", mapConflict(err)
+	}
+	job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vm.ID, Action: "create", IdempotencyKey: spec.IdempotencyKey, Request: request})
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.VM{}, "", err
+	}
+	return vm, job.ID, nil
+}
+
+func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, error) {
+	if !validUUIDString(projectID) {
+		return nil, errors.New("project ID must be a UUID")
+	}
+	rows, err := c.pool.Query(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE project_id=$1 ORDER BY name,id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.VM, 0)
+	for rows.Next() {
+		item, err := scanVMRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func authorizeVMCreate(ctx context.Context, tx pgx.Tx, actor catalog.Principal, projectID string) (string, error) {
+	var project string
+	err := tx.QueryRow(ctx, `SELECT p.id::text FROM latticeve.projects p JOIN latticeve.accounts a ON a.id=p.account_id
+		WHERE p.id=$1 AND p.state='enabled' AND a.state='enabled' FOR UPDATE OF p,a`, projectID).Scan(&project)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", catalog.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	var actorID string
+	err = tx.QueryRow(ctx, `SELECT id::text FROM latticeve.principals WHERE issuer=$1 AND subject=$2 AND state='active' FOR SHARE`, actor.Issuer, actor.Subject).Scan(&actorID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", catalog.ErrForbidden
+	}
+	if err != nil {
+		return "", err
+	}
+	var allowed bool
+	err = tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.system_role_bindings WHERE principal_id=$1 AND role='system_admin'
+		UNION ALL SELECT 1 FROM latticeve.projects p JOIN latticeve.account_role_bindings b ON b.account_id=p.account_id
+			WHERE p.id=$2 AND b.principal_id=$1 AND b.role='account_admin'
+		UNION ALL SELECT 1 FROM latticeve.project_role_bindings WHERE project_id=$2 AND principal_id=$1 AND role IN ('project_admin','project_operator')
+	)`, actorID, projectID).Scan(&allowed)
+	if err != nil {
+		return "", err
+	}
+	if !allowed {
+		return "", catalog.ErrForbidden
+	}
+	return actorID, nil
+}
+
+func quotaExceeded(limits map[string]int64, resource string, used, requested int64) bool {
+	limit, constrained := limits[resource]
+	return constrained && (used > limit || requested > limit-used)
+}

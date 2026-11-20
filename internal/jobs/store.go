@@ -89,36 +89,37 @@ func scanJobExtra(row rowScanner, extra ...any) (Job, error) {
 }
 
 func (s *Store) Submit(ctx context.Context, op Operation) (Job, error) {
-	if !validUUID(op.ProjectID) || !validUUID(op.ResourceID) {
-		return Job{}, errors.New("project and resource IDs must be UUIDs")
+	op, err := validateOperation(op)
+	if err != nil {
+		return Job{}, err
 	}
-	if op.Action != "create" && op.Action != "start" && op.Action != "stop" && op.Action != "delete" {
-		return Job{}, errors.New("unsupported VM action")
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Job{}, err
 	}
-	if !utf8.ValidString(op.IdempotencyKey) || strings.TrimSpace(op.IdempotencyKey) == "" || strings.ContainsRune(op.IdempotencyKey, '\x00') || len([]rune(op.IdempotencyKey)) > 200 {
-		return Job{}, errors.New("idempotency key must be 1-200 characters")
+	defer tx.Rollback(context.Background())
+	job, err := SubmitInTx(ctx, tx, op)
+	if err != nil {
+		return Job{}, err
 	}
-	if len(op.Request) == 0 {
-		op.Request = json.RawMessage(`{}`)
+	if err := tx.Commit(ctx); err != nil {
+		return Job{}, err
 	}
-	if len(op.Request) > 64*1024 {
-		return Job{}, errors.New("job request exceeds 64 KiB")
-	}
-	var requestObject map[string]json.RawMessage
-	if err := json.Unmarshal(op.Request, &requestObject); err != nil || requestObject == nil {
-		return Job{}, errors.New("job request must be a JSON object")
-	}
-	if op.MaxAttempts == 0 {
-		op.MaxAttempts = 5
-	}
-	if op.MaxAttempts < 1 || op.MaxAttempts > 20 {
-		return Job{}, errors.New("max attempts must be between 1 and 20")
+	return job, nil
+}
+
+// SubmitInTx creates an idempotent operation inside the caller's transaction.
+// The caller owns commit/rollback so desired state and its job can be atomic.
+func SubmitInTx(ctx context.Context, tx pgx.Tx, op Operation) (Job, error) {
+	op, err := validateOperation(op)
+	if err != nil {
+		return Job{}, err
 	}
 	id, err := newUUID()
 	if err != nil {
 		return Job{}, err
 	}
-	job, err := scanJob(s.pool.QueryRow(ctx, `INSERT INTO latticeve.jobs
+	job, err := scanJob(tx.QueryRow(ctx, `INSERT INTO latticeve.jobs
 		(id, project_id, resource_type, resource_id, action, idempotency_key, request, max_attempts)
 		VALUES ($1, $2, 'vm', $3, $4, $5, $6::jsonb, $7)
 		ON CONFLICT (project_id, idempotency_key) DO NOTHING
@@ -130,7 +131,7 @@ func (s *Store) Submit(ctx context.Context, op Operation) (Job, error) {
 		return Job{}, err
 	}
 	var sameRequest bool
-	job, err = scanJobExtra(s.pool.QueryRow(ctx, `SELECT `+jobColumns+`,
+	job, err = scanJobExtra(tx.QueryRow(ctx, `SELECT `+jobColumns+`,
 		resource_type = 'vm' AND resource_id = $3::uuid AND action = $4 AND request = $5::jsonb AND max_attempts = $6
 		FROM latticeve.jobs WHERE project_id = $1 AND idempotency_key = $2`,
 		op.ProjectID, op.IdempotencyKey, op.ResourceID, op.Action, string(op.Request), op.MaxAttempts), &sameRequest)
@@ -141,6 +142,35 @@ func (s *Store) Submit(ctx context.Context, op Operation) (Job, error) {
 		return Job{}, ErrIdempotencyConflict
 	}
 	return job, nil
+}
+
+func validateOperation(op Operation) (Operation, error) {
+	if !validUUID(op.ProjectID) || !validUUID(op.ResourceID) {
+		return Operation{}, errors.New("project and resource IDs must be UUIDs")
+	}
+	if op.Action != "create" && op.Action != "start" && op.Action != "stop" && op.Action != "delete" {
+		return Operation{}, errors.New("unsupported VM action")
+	}
+	if !utf8.ValidString(op.IdempotencyKey) || strings.TrimSpace(op.IdempotencyKey) == "" || strings.ContainsRune(op.IdempotencyKey, '\x00') || len([]rune(op.IdempotencyKey)) > 200 {
+		return Operation{}, errors.New("idempotency key must be 1-200 characters")
+	}
+	if len(op.Request) == 0 {
+		op.Request = json.RawMessage(`{}`)
+	}
+	if len(op.Request) > 64*1024 {
+		return Operation{}, errors.New("job request exceeds 64 KiB")
+	}
+	var requestObject map[string]json.RawMessage
+	if err := json.Unmarshal(op.Request, &requestObject); err != nil || requestObject == nil {
+		return Operation{}, errors.New("job request must be a JSON object")
+	}
+	if op.MaxAttempts == 0 {
+		op.MaxAttempts = 5
+	}
+	if op.MaxAttempts < 1 || op.MaxAttempts > 20 {
+		return Operation{}, errors.New("max attempts must be between 1 and 20")
+	}
+	return op, nil
 }
 
 func (s *Store) Claim(ctx context.Context, worker string, lease time.Duration) (Job, bool, error) {

@@ -2,7 +2,8 @@
 
 LatticeVE is an early-stage, fresh-install-only private cloud control plane. The
 initial target is a single controller, PostgreSQL, OVN networking and QEMU/KVM
-hosts. This repository does not currently manage VMs, networking or k3s.
+hosts. The controller does not yet execute guest lifecycle, reconcile OVN, or
+manage k3s.
 
 ## Controller foundation
 
@@ -21,7 +22,10 @@ projects, quotas, and durable VM operation jobs. System administrators can
 create accounts; account administrators can create projects with transactional
 quota limits. Jobs support idempotent
 submission, bounded retries, worker leases, and fencing tokens; no worker
-executes host actions yet. Networking catalog tables include network
+executes host actions yet. Project-scoped VM creation validates offerings and
+templates, reserves quotas, and atomically commits queued VM desired state with
+its idempotent create job. There is no host agent to launch guests yet.
+Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.
 Private dual-stack address reservations are transactional; public address
@@ -29,22 +33,21 @@ allocation and OVN reconciliation are not implemented. These are desired-state
 records only. The controller does not provision hosts or adopt any existing
 application schema. The database user must be authorized to create a schema.
 `serve` refuses a missing or unexpected schema version and exposes health and
-readiness endpoints, authenticated project listing, account/project creation,
-and `GET`/`POST` `/api/v1/zones`.
+readiness endpoints, authenticated project listing, account/project and
+membership management, queued VM creation/listing, and zone catalog APIs.
 The project list is filtered in PostgreSQL to the authenticated principal's
 project/account/system roles. Zone creation is an early catalog API, not host
 provisioning. Zone endpoints require OAuth2 token introspection and system
 role bindings; without them they fail closed. The listener remains
 loopback-only until authenticated TLS is implemented.
 
-This is not a production release. There is no controller failover, distributed
-fencing, project-scoped API authorization, host enrollment, OVN reconciler, VM
-or k3s lifecycle.
+This is not a production release. There is no controller failover, host
+enrollment, OVN reconciler, executable VM lifecycle, or k3s lifecycle.
 Do not point this early-stage controller at an existing application database
 or infrastructure installation.
 
 OpenID Connect browser login and full OAuth2 support are still in progress.
-Schema v6 includes issuer/subject principals, scoped role bindings, and an
+Schema v7 includes issuer/subject principals, scoped role bindings, and an
 immutable membership audit log. Account and project administrators can manage
 members through scope-checked APIs; the zone catalog enforces system roles
 using introspected OAuth2 access tokens. See

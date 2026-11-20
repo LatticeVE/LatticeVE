@@ -317,6 +317,68 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vms:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listProjectVMs
+      summary: List project VMs
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: VM desired and observed states.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vms]
+                properties:
+                  vms:
+                    type: array
+                    items: { $ref: '#/components/schemas/VM' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: createProjectVM
+      summary: Persist a VM request and enqueue its create operation
+      description: Requires project_operator or higher within the project. This response reports queued desired state, not a running guest.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 200 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateVMInput' }
+      responses:
+        '202':
+          description: VM desired state and durable job were committed atomically.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMSubmission' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422':
+          description: Offering does not meet the selected template's minimum requirements.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/members/{memberID}:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -458,6 +520,36 @@ components:
         members:
           type: array
           items: { $ref: '#/components/schemas/Member' }
+    CreateVMInput:
+      type: object
+      additionalProperties: false
+      required: [name, template_id, offering_id]
+      properties:
+        name: { $ref: '#/components/schemas/ResourceName' }
+        template_id: { type: string, format: uuid }
+        offering_id: { type: string, format: uuid }
+    VM:
+      type: object
+      required: [id, project_id, name, template_id, offering_id, state, cpus, memory_bytes, root_disk_bytes, desired_generation, observed_generation, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        template_id: { type: string, format: uuid }
+        offering_id: { type: string, format: uuid }
+        state: { type: string, enum: [queued, provisioning, running, stopped, error, deleting, deleted] }
+        cpus: { type: integer, minimum: 1 }
+        memory_bytes: { type: integer, format: int64, minimum: 1 }
+        root_disk_bytes: { type: integer, format: int64, minimum: 1 }
+        desired_generation: { type: integer, format: int64 }
+        observed_generation: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+    VMSubmission:
+      type: object
+      required: [vm, job_id]
+      properties:
+        vm: { $ref: '#/components/schemas/VM' }
+        job_id: { type: string, format: uuid }
     AccountMemberInput:
       type: object
       additionalProperties: false

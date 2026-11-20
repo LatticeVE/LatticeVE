@@ -54,8 +54,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 24 {
-		t.Fatalf("LatticeVE schema table count = %d, want 24: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 25 {
+		t.Fatalf("LatticeVE schema table count = %d, want 25: %v", tableCount, err)
 	}
 	catalogStore := NewCatalog(pool)
 	createdAccount, err := catalogStore.CreateAccount(ctx, "api-test-account")
@@ -241,6 +241,93 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	systemProjects, err := NewCatalog(pool).ListForPrincipal(ctx, issuer, "system-reader")
 	if err != nil || len(systemProjects) != 3 {
 		t.Fatalf("system-scoped project listing: %d projects, want 3 err=%v", len(systemProjects), err)
+	}
+	vmTemplateID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmOfferingID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.templates (id,name,image_ref,os_type,minimum_cpus,minimum_memory_bytes,state)
+		VALUES ($1,'vm-test-template','test-image','linux',1,1073741824,'ready')`, vmTemplateID); err != nil {
+		t.Fatal("create VM template:", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.vm_offerings (id,name,cpus,memory_bytes,root_disk_bytes,state)
+		VALUES ($1,'vm-test-offering',2,2147483648,10737418240,'enabled')`, vmOfferingID); err != nil {
+		t.Fatal("create VM offering:", err)
+	}
+	vmProjectID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.projects (id,account_id,name) VALUES ($1,$2,'vm-quota-test-project')`, vmProjectID, accountID); err != nil {
+		t.Fatal("create VM quota test project:", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.project_quotas (project_id,resource,hard_limit) VALUES
+		($1,'instances',1),($1,'vcpus',2),($1,'memory_bytes',4294967296),($1,'storage_bytes',21474836480)`, vmProjectID); err != nil {
+		t.Fatal("set VM test quotas:", err)
+	}
+	vmCatalog := NewCatalog(pool)
+	createSpecs := []catalog.VMCreateSpec{
+		{Name: "concurrent-vm-a", TemplateID: vmTemplateID, OfferingID: vmOfferingID, IdempotencyKey: "vm-create-a"},
+		{Name: "concurrent-vm-b", TemplateID: vmTemplateID, OfferingID: vmOfferingID, IdempotencyKey: "vm-create-b"},
+	}
+	type vmCreateResult struct {
+		vm   catalog.VM
+		job  string
+		err  error
+		spec catalog.VMCreateSpec
+	}
+	vmResults := make(chan vmCreateResult, len(createSpecs))
+	for _, spec := range createSpecs {
+		spec := spec
+		go func() {
+			vm, job, err := vmCatalog.CreateVM(ctx, adminIdentity, vmProjectID, spec)
+			vmResults <- vmCreateResult{vm: vm, job: job, err: err, spec: spec}
+		}()
+	}
+	var winner vmCreateResult
+	var successes, quotaFailures int
+	for range createSpecs {
+		result := <-vmResults
+		if result.err == nil {
+			winner = result
+			successes++
+		} else if errors.Is(result.err, catalog.ErrQuotaExceeded) {
+			quotaFailures++
+		} else {
+			t.Fatalf("concurrent VM create: %v", result.err)
+		}
+	}
+	if successes != 1 || quotaFailures != 1 {
+		t.Fatalf("quota race: successful=%d exceeded=%d", successes, quotaFailures)
+	}
+	retryVM, retryJob, err := vmCatalog.CreateVM(ctx, adminIdentity, vmProjectID, winner.spec)
+	if err != nil || retryVM.ID != winner.vm.ID || retryJob != winner.job {
+		t.Fatalf("idempotent VM retry returned %#v/%s, want %#v/%s err=%v", retryVM, retryJob, winner.vm, winner.job, err)
+	}
+	conflictingSpec := winner.spec
+	conflictingSpec.Name = "different-name"
+	if _, _, err := vmCatalog.CreateVM(ctx, adminIdentity, vmProjectID, conflictingSpec); !errors.Is(err, jobs.ErrIdempotencyConflict) {
+		t.Fatalf("changed idempotent VM request error=%v, want conflict", err)
+	}
+	vmItems, err := vmCatalog.ListVMs(ctx, vmProjectID)
+	if err != nil || len(vmItems) != 1 || vmItems[0].ID != winner.vm.ID {
+		t.Fatalf("VM catalog after quota race: %#v err=%v", vmItems, err)
+	}
+	var createJobCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.jobs WHERE project_id=$1 AND action='create' AND resource_id=$2`, vmProjectID, winner.vm.ID).Scan(&createJobCount); err != nil || createJobCount != 1 {
+		t.Fatalf("create jobs for reserved VM=%d err=%v", createJobCount, err)
+	}
+	// Complete the isolated VM fixture job so the following lease test exercises only its own job.
+	vmFixtureJob, ok, err := jobs.NewStore(pool).Claim(ctx, "vm-fixture-worker", time.Minute)
+	if err != nil || !ok || vmFixtureJob.ID != winner.job {
+		t.Fatalf("claim VM fixture job: %#v ok=%t err=%v", vmFixtureJob, ok, err)
+	}
+	if err := jobs.NewStore(pool).Complete(ctx, vmFixtureJob.ID, "vm-fixture-worker", vmFixtureJob.FencingToken); err != nil {
+		t.Fatal("complete isolated VM fixture job:", err)
 	}
 	offeringID, err := newUUID()
 	if err != nil {

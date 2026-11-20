@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -322,7 +323,8 @@ func requireMembershipAdmin(ctx context.Context, tx pgx.Tx, actorID, scopeType, 
 }
 
 func validIdentity(p catalog.Principal) bool {
-	return strings.TrimSpace(p.Issuer) != "" && len(p.Issuer) <= 2048 && strings.TrimSpace(p.Subject) != "" && len(p.Subject) <= 512 && (p.Type == "user" || p.Type == "service")
+	return utf8.ValidString(p.Issuer) && utf8.ValidString(p.Subject) && !strings.ContainsRune(p.Issuer, '\x00') && !strings.ContainsRune(p.Subject, '\x00') &&
+		strings.TrimSpace(p.Issuer) != "" && len(p.Issuer) <= 2048 && strings.TrimSpace(p.Subject) != "" && len(p.Subject) <= 512 && (p.Type == "user" || p.Type == "service")
 }
 
 func validUUIDString(value string) bool {

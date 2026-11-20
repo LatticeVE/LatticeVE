@@ -13,6 +13,7 @@ import (
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/jobs"
 )
 
 func TestHealthAndReadiness(t *testing.T) {
@@ -46,6 +47,8 @@ type projectStore struct {
 	subject  string
 	scope    string
 	role     string
+	vmSpec   catalog.VMCreateSpec
+	vmActor  catalog.Principal
 	err      error
 }
 
@@ -56,6 +59,14 @@ func (s *projectStore) ListForPrincipal(_ context.Context, issuer, subject strin
 
 func (s *projectStore) CreateProject(context.Context, string, string, map[string]int64) (catalog.Project, error) {
 	return catalog.Project{}, s.err
+}
+
+func (s *projectStore) CreateVM(_ context.Context, actor catalog.Principal, projectID string, spec catalog.VMCreateSpec) (catalog.VM, string, error) {
+	s.vmActor, s.vmSpec = actor, spec
+	return catalog.VM{ID: "vm-id", ProjectID: projectID, Name: spec.Name, State: "queued"}, "job-id", s.err
+}
+func (s *projectStore) ListVMs(context.Context, string) ([]catalog.VM, error) {
+	return []catalog.VM{}, s.err
 }
 
 func (s *projectStore) SetMembership(_ context.Context, scope, _ string, _, member catalog.Principal, role string) (catalog.Member, error) {
@@ -211,6 +222,42 @@ func TestMembershipMutationEnforcesScopeAndIssuer(t *testing.T) {
 			}
 			if (tc.name == "account member created" || tc.name == "project member created") && (!strings.Contains(w.Body.String(), `"subject":"person"`) || store.role == "") {
 				t.Fatalf("membership not persisted as requested: scope=%q role=%q body=%s", store.scope, store.role, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestVMCreateIsProjectScopedAndDurable(t *testing.T) {
+	const projectID = "00000000-0000-4000-8000-000000000000"
+	for _, tc := range []struct {
+		name, idempotency string
+		allowed           bool
+		err               error
+		want              int
+	}{
+		{"denied", "key-1", false, nil, http.StatusForbidden},
+		{"missing idempotency", "", true, nil, http.StatusBadRequest},
+		{"quota exceeded", "key-1", true, catalog.ErrQuotaExceeded, http.StatusConflict},
+		{"template unavailable", "key-1", true, catalog.ErrNotFound, http.StatusNotFound},
+		{"offering incompatible", "key-1", true, catalog.ErrOfferingUnavailable, http.StatusUnprocessableEntity},
+		{"idempotency conflict", "key-1", true, jobs.ErrIdempotencyConflict, http.StatusConflict},
+		{"accepted", "key-1", true, nil, http.StatusAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &projectStore{err: tc.err}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/vms", strings.NewReader(`{"name":"worker-1","template_id":"00000000-0000-4000-8000-000000000001","offering_id":"00000000-0000-4000-8000-000000000002"}`))
+			req.Header.Set("Authorization", "Bearer good")
+			req.Header.Set("Content-Type", "application/json")
+			if tc.idempotency != "" {
+				req.Header.Set("Idempotency-Key", tc.idempotency)
+			}
+			w := httptest.NewRecorder()
+			Handler(nil, nil, store, nil, nil, fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "operator", Type: "user"}}, nil, accountRoleAuthorizer{tc.allowed}).ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("status=%d want=%d body=%s", w.Code, tc.want, w.Body.String())
+			}
+			if tc.name == "accepted" && (!strings.Contains(w.Body.String(), `"state":"queued"`) || !strings.Contains(w.Body.String(), `"job_id":"job-id"`) || store.vmActor.Subject != "operator" || store.vmSpec.IdempotencyKey != "key-1") {
+				t.Fatalf("VM desired state/job not returned: actor=%#v spec=%#v body=%s", store.vmActor, store.vmSpec, w.Body.String())
 			}
 		})
 	}
