@@ -334,6 +334,134 @@ func (c *Catalog) CreateNetworkOffering(ctx context.Context, spec catalog.Networ
 	return item, nil
 }
 
+func (c *Catalog) ListProviderNetworks(ctx context.Context, zoneID string) ([]catalog.ProviderNetwork, error) {
+	if !validUUIDString(zoneID) {
+		return nil, catalog.ErrNotFound
+	}
+	var exists bool
+	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.zones WHERE id=$1::uuid)`, zoneID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, catalog.ErrNotFound
+	}
+	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, physical_network, vlan_id, mtu, coalesce(ipv4_cidr::text,''), coalesce(host(ipv4_gateway),''), coalesce(host(ipv4_allocation_start),''), coalesce(host(ipv4_allocation_end),''), coalesce(ipv6_prefix::text,''), coalesce(host(ipv6_gateway),''), state, created_at, updated_at FROM latticeve.provider_networks WHERE zone_id=$1::uuid ORDER BY name,id`, zoneID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.ProviderNetwork, 0)
+	for rows.Next() {
+		var item catalog.ProviderNetwork
+		if err := rows.Scan(&item.ID, &item.ZoneID, &item.Name, &item.PhysicalNetwork, &item.VLANID, &item.MTU, &item.IPv4CIDR, &item.IPv4Gateway, &item.IPv4AllocationStart, &item.IPv4AllocationEnd, &item.IPv6Prefix, &item.IPv6Gateway, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (c *Catalog) CreateProviderNetwork(ctx context.Context, spec catalog.ProviderNetworkSpec) (catalog.ProviderNetwork, error) {
+	spec.Name, spec.PhysicalNetwork = strings.TrimSpace(spec.Name), strings.TrimSpace(spec.PhysicalNetwork)
+	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.PhysicalNetwork == "" || len([]rune(spec.PhysicalNetwork)) > 128 || spec.VLANID < 0 || spec.VLANID > 4094 || spec.MTU < 576 || spec.MTU > 9216 {
+		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
+	}
+	v4, err := validateProviderIPv4(spec.IPv4CIDR, spec.IPv4Gateway, spec.IPv4AllocationStart, spec.IPv4AllocationEnd)
+	if err != nil {
+		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
+	}
+	v6, err := validateProviderIPv6(spec.IPv6Prefix, spec.IPv6Gateway)
+	if err != nil || v4 == "" && v6 == "" {
+		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
+	}
+	id, err := newUUID()
+	if err != nil {
+		return catalog.ProviderNetwork{}, err
+	}
+	var item catalog.ProviderNetwork
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.provider_networks (id,zone_id,name,physical_network,vlan_id,mtu,ipv4_cidr,ipv4_gateway,ipv4_allocation_start,ipv4_allocation_end,ipv6_prefix,ipv6_gateway,state)
+		SELECT $1,z.id,$3,$4,$5,$6,$7::cidr,$8::inet,$9::inet,$10::inet,$11::cidr,$12::inet,'disabled' FROM latticeve.zones z WHERE z.id=$2::uuid AND z.state='enabled'
+		RETURNING id::text,zone_id::text,name,physical_network,vlan_id,mtu,coalesce(ipv4_cidr::text,''),coalesce(host(ipv4_gateway),''),coalesce(host(ipv4_allocation_start),''),coalesce(host(ipv4_allocation_end),''),coalesce(ipv6_prefix::text,''),coalesce(host(ipv6_gateway),''),state,created_at,updated_at`,
+		id, spec.ZoneID, spec.Name, spec.PhysicalNetwork, spec.VLANID, spec.MTU, nullableText(v4), nullableText(spec.IPv4Gateway), nullableText(spec.IPv4AllocationStart), nullableText(spec.IPv4AllocationEnd), nullableText(v6), nullableText(spec.IPv6Gateway)).
+		Scan(&item.ID, &item.ZoneID, &item.Name, &item.PhysicalNetwork, &item.VLANID, &item.MTU, &item.IPv4CIDR, &item.IPv4Gateway, &item.IPv4AllocationStart, &item.IPv4AllocationEnd, &item.IPv6Prefix, &item.IPv6Gateway, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.ProviderNetwork{}, catalog.ErrNotFound
+		}
+		return catalog.ProviderNetwork{}, mapConflict(err)
+	}
+	return item, nil
+}
+
+func nullableText(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
+}
+
+func validateProviderIPv4(cidrText, gatewayText, startText, endText string) (string, error) {
+	if cidrText == "" {
+		if gatewayText != "" || startText != "" || endText != "" {
+			return "", errors.New("IPv4 settings require a CIDR")
+		}
+		return "", nil
+	}
+	prefix, err := netip.ParsePrefix(cidrText)
+	if err != nil || !prefix.Addr().Is4() || prefix != prefix.Masked() {
+		return "", errors.New("invalid IPv4 CIDR")
+	}
+	var gateway netip.Addr
+	if gatewayText != "" {
+		gateway, err = netip.ParseAddr(gatewayText)
+		if err != nil || !gateway.Is4() || gateway.IsUnspecified() || gateway.IsMulticast() || !prefix.Contains(gateway) {
+			return "", errors.New("invalid IPv4 gateway")
+		}
+	}
+	if (startText == "") != (endText == "") {
+		return "", errors.New("allocation range needs both bounds")
+	}
+	if startText != "" {
+		start, e1 := netip.ParseAddr(startText)
+		end, e2 := netip.ParseAddr(endText)
+		if e1 != nil || e2 != nil || !start.Is4() || !end.Is4() || start.IsUnspecified() || end.IsUnspecified() || start.IsMulticast() || end.IsMulticast() || !prefix.Contains(start) || !prefix.Contains(end) || prefix.Bits() < 31 && (start == prefix.Addr() || end == lastAddr(prefix)) || start.Compare(end) > 0 || gateway.IsValid() && gateway.Compare(start) >= 0 && gateway.Compare(end) <= 0 {
+			return "", errors.New("invalid IPv4 allocation range")
+		}
+	}
+	return prefix.String(), nil
+}
+
+func validateProviderIPv6(cidrText, gatewayText string) (string, error) {
+	if cidrText == "" {
+		if gatewayText != "" {
+			return "", errors.New("IPv6 gateway requires prefix")
+		}
+		return "", nil
+	}
+	prefix, err := netip.ParsePrefix(cidrText)
+	if err != nil || !prefix.Addr().Is6() || prefix.Addr().Is4In6() || prefix.Bits() != 64 || prefix != prefix.Masked() {
+		return "", errors.New("IPv6 prefix must be canonical /64")
+	}
+	if gatewayText != "" {
+		gateway, err := netip.ParseAddr(gatewayText)
+		if err != nil || !gateway.Is6() || gateway.Is4In6() || gateway.IsUnspecified() || gateway.IsMulticast() || !prefix.Contains(gateway) {
+			return "", errors.New("invalid IPv6 gateway")
+		}
+	}
+	return prefix.String(), nil
+}
+
+func lastAddr(prefix netip.Prefix) netip.Addr {
+	addr := prefix.Addr().As4()
+	for bit := prefix.Bits(); bit < 32; bit++ {
+		addr[bit/8] |= 1 << (7 - bit%8)
+	}
+	return netip.AddrFrom4(addr)
+}
+
 func catalogNetwork(item networking.Network) catalog.Network {
 	return catalog.Network{ID: item.ID, ProjectID: item.ProjectID, ZoneID: item.ZoneID, OfferingID: item.OfferingID, Name: item.Name,
 		IPv4CIDR: item.IPv4CIDR, IPv4Gateway: item.IPv4Gateway, IPv6Prefix: item.IPv6Prefix, IPv6Gateway: item.IPv6Gateway,

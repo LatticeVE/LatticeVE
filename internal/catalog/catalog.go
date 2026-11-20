@@ -11,6 +11,7 @@ var ErrNotFound = errors.New("catalog resource not found")
 var ErrForbidden = errors.New("catalog operation forbidden")
 var ErrQuotaExceeded = errors.New("project quota exceeded")
 var ErrOfferingUnavailable = errors.New("template or offering unavailable or incompatible")
+var ErrInvalidSpecification = errors.New("invalid resource specification")
 
 type Zone struct {
 	ID          string    `json:"id"`
@@ -31,6 +32,37 @@ type Infrastructure interface {
 	StoragePools
 	VMConfigurations
 	NetworkOfferings
+	ProviderNetworks
+}
+
+type ProviderNetwork struct {
+	ID                  string    `json:"id"`
+	ZoneID              string    `json:"zone_id"`
+	Name                string    `json:"name"`
+	PhysicalNetwork     string    `json:"physical_network"`
+	VLANID              int       `json:"vlan_id"`
+	MTU                 int       `json:"mtu"`
+	IPv4CIDR            string    `json:"ipv4_cidr,omitempty"`
+	IPv4Gateway         string    `json:"ipv4_gateway,omitempty"`
+	IPv4AllocationStart string    `json:"ipv4_allocation_start,omitempty"`
+	IPv4AllocationEnd   string    `json:"ipv4_allocation_end,omitempty"`
+	IPv6Prefix          string    `json:"ipv6_prefix,omitempty"`
+	IPv6Gateway         string    `json:"ipv6_gateway,omitempty"`
+	State               string    `json:"state"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+type ProviderNetworkSpec struct {
+	ZoneID, Name, PhysicalNetwork                                 string
+	VLANID, MTU                                                   int
+	IPv4CIDR, IPv4Gateway, IPv4AllocationStart, IPv4AllocationEnd string
+	IPv6Prefix, IPv6Gateway                                       string
+}
+
+type ProviderNetworks interface {
+	ListProviderNetworks(context.Context, string) ([]ProviderNetwork, error)
+	CreateProviderNetwork(context.Context, ProviderNetworkSpec) (ProviderNetwork, error)
 }
 
 type NetworkOffering struct {

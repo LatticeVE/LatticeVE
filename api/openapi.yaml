@@ -296,6 +296,66 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/zones/{zoneID}/provider-networks:
+    parameters:
+      - name: zoneID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Infrastructure]
+      operationId: listZoneProviderNetworks
+      summary: List provider networks in a zone
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Provider networks returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [provider_networks]
+                properties:
+                  provider_networks:
+                    type: array
+                    items: { $ref: '#/components/schemas/ProviderNetwork' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: registerProviderNetwork
+      summary: Register provider network inventory
+      description: Requires system_admin. New mappings remain disabled until host bridge mapping and external connectivity are verified.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateProviderNetworkInput' }
+      responses:
+        '201':
+          description: Provider network registered as disabled.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [provider_network]
+                properties:
+                  provider_network: { $ref: '#/components/schemas/ProviderNetwork' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
     post:
       tags: [Infrastructure]
       operationId: registerZoneHost
@@ -1109,6 +1169,40 @@ components:
         dhcp6_enabled: { type: boolean }
         ra_enabled: { type: boolean }
         state: { type: string, enum: [enabled, disabled] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CreateProviderNetworkInput:
+      type: object
+      additionalProperties: false
+      required: [name, physical_network, vlan_id, mtu]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        physical_network: { type: string, minLength: 1, maxLength: 128 }
+        vlan_id: { type: integer, minimum: 0, maximum: 4094 }
+        mtu: { type: integer, minimum: 576, maximum: 9216 }
+        ipv4_cidr: { type: string, format: ipv4-cidr }
+        ipv4_gateway: { type: string, format: ipv4 }
+        ipv4_allocation_start: { type: string, format: ipv4 }
+        ipv4_allocation_end: { type: string, format: ipv4 }
+        ipv6_prefix: { type: string, description: Canonical IPv6 /64 prefix }
+        ipv6_gateway: { type: string, format: ipv6 }
+    ProviderNetwork:
+      type: object
+      required: [id, zone_id, name, physical_network, vlan_id, mtu, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        name: { type: string }
+        physical_network: { type: string }
+        vlan_id: { type: integer, minimum: 0, maximum: 4094 }
+        mtu: { type: integer, minimum: 576, maximum: 9216 }
+        ipv4_cidr: { type: string, format: ipv4-cidr }
+        ipv4_gateway: { type: string, format: ipv4 }
+        ipv4_allocation_start: { type: string, format: ipv4 }
+        ipv4_allocation_end: { type: string, format: ipv4 }
+        ipv6_prefix: { type: string, description: Canonical IPv6 /64 prefix }
+        ipv6_gateway: { type: string, format: ipv6 }
+        state: { type: string, enum: [enabled, disabled, error] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
   responses:

@@ -57,6 +57,8 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts", requireSystem(authenticator, authorizer, authz.Admin, createHost(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.View, listStoragePools(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.Admin, createStoragePool(zones)))
+		mux.Handle("GET /api/v1/zones/{zoneID}/provider-networks", requireSystem(authenticator, authorizer, authz.View, listProviderNetworks(zones)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/provider-networks", requireSystem(authenticator, authorizer, authz.Admin, createProviderNetwork(zones)))
 		mux.Handle("GET /api/v1/templates", requireSystem(authenticator, authorizer, authz.View, listTemplates(zones)))
 		mux.Handle("POST /api/v1/templates", requireSystem(authenticator, authorizer, authz.Admin, createTemplate(zones)))
 		mux.Handle("GET /api/v1/vm-offerings", requireSystem(authenticator, authorizer, authz.View, listVMOfferings(zones)))
@@ -91,6 +93,80 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		}
 	}
 	return mux
+}
+
+func listProviderNetworks(store catalog.ProviderNetworks) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		zoneID := r.PathValue("zoneID")
+		if !validUUID(zoneID) {
+			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		items, err := store.ListProviderNetworks(r.Context(), zoneID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "zone not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "provider network catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			ProviderNetworks []catalog.ProviderNetwork `json:"provider_networks"`
+		}{items})
+	}
+}
+
+func createProviderNetwork(store catalog.ProviderNetworks) http.HandlerFunc {
+	type request struct {
+		Name                string `json:"name"`
+		PhysicalNetwork     string `json:"physical_network"`
+		VLANID              int    `json:"vlan_id"`
+		MTU                 int    `json:"mtu"`
+		IPv4CIDR            string `json:"ipv4_cidr"`
+		IPv4Gateway         string `json:"ipv4_gateway"`
+		IPv4AllocationStart string `json:"ipv4_allocation_start"`
+		IPv4AllocationEnd   string `json:"ipv4_allocation_end"`
+		IPv6Prefix          string `json:"ipv6_prefix"`
+		IPv6Gateway         string `json:"ipv6_gateway"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		zoneID := r.PathValue("zoneID")
+		if !validUUID(zoneID) {
+			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input request
+		if !decodeJSONBody(w, r, &input) {
+			return
+		}
+		input.Name, input.PhysicalNetwork = strings.TrimSpace(input.Name), strings.TrimSpace(input.PhysicalNetwork)
+		if input.Name == "" || len([]rune(input.Name)) > 128 || input.PhysicalNetwork == "" || len([]rune(input.PhysicalNetwork)) > 128 || input.VLANID < 0 || input.VLANID > 4094 || input.MTU < 576 || input.MTU > 9216 || input.IPv4CIDR == "" && input.IPv6Prefix == "" {
+			writeProblem(w, "name, physical_network, valid VLAN/MTU, and at least one IP prefix are required", http.StatusBadRequest)
+			return
+		}
+		item, err := store.CreateProviderNetwork(r.Context(), catalog.ProviderNetworkSpec{ZoneID: zoneID, Name: input.Name, PhysicalNetwork: input.PhysicalNetwork, VLANID: input.VLANID, MTU: input.MTU, IPv4CIDR: input.IPv4CIDR, IPv4Gateway: input.IPv4Gateway, IPv4AllocationStart: input.IPv4AllocationStart, IPv4AllocationEnd: input.IPv4AllocationEnd, IPv6Prefix: input.IPv6Prefix, IPv6Gateway: input.IPv6Gateway})
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "provider network prefixes, gateways, or allocation range are invalid", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "enabled zone not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "provider network VLAN mapping already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "provider network could not be persisted", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/zones/"+zoneID+"/provider-networks/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			ProviderNetwork catalog.ProviderNetwork `json:"provider_network"`
+		}{item})
+	}
 }
 
 func listNetworkOfferings(store catalog.NetworkOfferings) http.HandlerFunc {

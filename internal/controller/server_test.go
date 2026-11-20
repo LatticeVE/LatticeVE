@@ -48,6 +48,7 @@ type zoneStore struct {
 	offeringSpec     catalog.VMOfferingSpec
 	networkOfferings []catalog.NetworkOffering
 	networkOffering  catalog.NetworkOffering
+	providerNetwork  catalog.ProviderNetwork
 	err              error
 }
 
@@ -201,6 +202,43 @@ func (s *zoneStore) CreateNetworkOffering(_ context.Context, spec catalog.Networ
 	}
 	s.networkOffering = catalog.NetworkOffering{ID: "net-offer-id", Name: spec.Name, Topology: spec.Topology, IPv4Enabled: spec.IPv4Enabled, IPv6Enabled: spec.IPv6Enabled, DHCP4Enabled: spec.DHCP4Enabled, DHCP6Enabled: spec.DHCP6Enabled, RAEnabled: spec.RAEnabled, State: "enabled"}
 	return s.networkOffering, nil
+}
+
+func (s *zoneStore) ListProviderNetworks(context.Context, string) ([]catalog.ProviderNetwork, error) {
+	return []catalog.ProviderNetwork{s.providerNetwork}, s.err
+}
+func (s *zoneStore) CreateProviderNetwork(_ context.Context, spec catalog.ProviderNetworkSpec) (catalog.ProviderNetwork, error) {
+	if s.err != nil {
+		return catalog.ProviderNetwork{}, s.err
+	}
+	if spec.IPv4Gateway != "" && spec.IPv4Gateway == spec.IPv4AllocationStart {
+		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
+	}
+	s.providerNetwork = catalog.ProviderNetwork{ID: "provider-id", ZoneID: spec.ZoneID, Name: spec.Name, PhysicalNetwork: spec.PhysicalNetwork, VLANID: spec.VLANID, MTU: spec.MTU, IPv4CIDR: spec.IPv4CIDR, State: "disabled"}
+	return s.providerNetwork, nil
+}
+
+func TestProviderNetworkRegistrationDefaultsDisabled(t *testing.T) {
+	store := &zoneStore{}
+	zoneID := "00000000-0000-4000-8000-000000000001"
+	body := `{"name":"uplink","physical_network":"uplink0","vlan_id":120,"mtu":1450,"ipv4_cidr":"198.51.100.0/24","ipv4_gateway":"198.51.100.1","ipv4_allocation_start":"198.51.100.10","ipv4_allocation_end":"198.51.100.200"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/provider-networks", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, request)
+	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"state":"disabled"`) {
+		t.Fatalf("create: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/provider-networks", strings.NewReader(`{"name":"bad","physical_network":"uplink0","vlan_id":120,"mtu":1450,"ipv4_cidr":"198.51.100.0/24","ipv4_gateway":"198.51.100.1","ipv4_allocation_start":"198.51.100.1","ipv4_allocation_end":"198.51.100.10"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, request)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid range: status=%d body=%s", w.Code, w.Body.String())
+	}
 }
 
 func TestCreateNetworkOfferingChecksIPFamilyDependencies(t *testing.T) {

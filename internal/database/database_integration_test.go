@@ -95,6 +95,17 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := catalogStore.CreateZone(ctx, "test-zone", "duplicate"); err != catalog.ErrConflict {
 		t.Fatalf("duplicate zone error = %v, want conflict", err)
 	}
+	providerRecord, err := catalogStore.CreateProviderNetwork(ctx, catalog.ProviderNetworkSpec{ZoneID: zone.ID, Name: "api-uplink", PhysicalNetwork: "uplink-api", VLANID: 30, MTU: 1450, IPv4CIDR: "203.0.113.0/24", IPv4Gateway: "203.0.113.1", IPv4AllocationStart: "203.0.113.10", IPv4AllocationEnd: "203.0.113.200"})
+	if err != nil || providerRecord.State != "disabled" {
+		t.Fatalf("create provider network: %#v, %v", providerRecord, err)
+	}
+	providerRecords, err := catalogStore.ListProviderNetworks(ctx, zone.ID)
+	if err != nil || len(providerRecords) != 1 || providerRecords[0].ID != providerRecord.ID {
+		t.Fatalf("list provider networks: %#v, %v", providerRecords, err)
+	}
+	if _, err := catalogStore.CreateProviderNetwork(ctx, catalog.ProviderNetworkSpec{ZoneID: zone.ID, Name: "bad-uplink", PhysicalNetwork: "uplink-api", VLANID: 31, MTU: 1450, IPv4CIDR: "203.0.114.0/24", IPv4Gateway: "203.0.114.1", IPv4AllocationStart: "203.0.114.1", IPv4AllocationEnd: "203.0.114.20"}); err != catalog.ErrInvalidSpecification {
+		t.Fatalf("gateway inside provider allocation range error=%v, want invalid specification", err)
+	}
 	host, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "kvm1", ManagementAddress: "192.0.2.10", CPUs: 8, MemoryBytes: 16 << 30})
 	if err != nil || host.ID == "" || host.State != "discovered" || host.ZoneID != zone.ID {
 		t.Fatalf("register host: %#v, %v", host, err)
