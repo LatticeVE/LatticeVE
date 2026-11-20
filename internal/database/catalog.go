@@ -3,11 +3,14 @@ package database
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -120,6 +123,106 @@ func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalo
 		return catalog.Host{}, mapConflict(err)
 	}
 	return host, nil
+}
+
+func (c *Catalog) IssueHostEnrollment(ctx context.Context, zoneID, hostID string) (string, error) {
+	if !validUUIDString(zoneID) || !validUUIDString(hostID) {
+		return "", catalog.ErrNotFound
+	}
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return "", err
+	}
+	token := base64.RawURLEncoding.EncodeToString(secret[:])
+	hash := sha256.Sum256(secret[:])
+	id, err := newUUID()
+	if err != nil {
+		return "", err
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	var state string
+	err = tx.QueryRow(ctx, `SELECT h.state FROM latticeve.hosts h JOIN latticeve.zones z ON z.id=h.zone_id WHERE h.id=$1 AND h.zone_id=$2 AND z.state='enabled' FOR UPDATE OF h`, hostID, zoneID).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", catalog.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if state != "discovered" {
+		return "", catalog.ErrConflict
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.host_enrollment_tokens SET consumed_at=clock_timestamp() WHERE host_id=$1 AND consumed_at IS NULL`, hostID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.host_agent_certificates SET revoked_at=clock_timestamp() WHERE host_id=$1 AND revoked_at IS NULL`, hostID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_enrollment_tokens (id,host_id,token_hash,expires_at) VALUES ($1,$2,$3,clock_timestamp()+interval '15 minutes')`, id, hostID, hash[:]); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+func (c *Catalog) EnrollmentHost(ctx context.Context, token string) (string, error) {
+	hash, err := enrollmentTokenHash(token)
+	if err != nil {
+		return "", catalog.ErrNotFound
+	}
+	var hostID string
+	err = c.pool.QueryRow(ctx, `SELECT h.id::text FROM latticeve.host_enrollment_tokens t JOIN latticeve.hosts h ON h.id=t.host_id JOIN latticeve.zones z ON z.id=h.zone_id
+		WHERE t.token_hash=$1 AND t.consumed_at IS NULL AND t.expires_at>clock_timestamp() AND h.state='discovered' AND z.state='enabled'`, hash[:]).Scan(&hostID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", catalog.ErrNotFound
+	}
+	return hostID, err
+}
+
+func (c *Catalog) ConsumeHostEnrollment(ctx context.Context, token, hostID string, fingerprint []byte, serial string, notAfter time.Time) error {
+	hash, err := enrollmentTokenHash(token)
+	if err != nil || !validUUIDString(hostID) || len(fingerprint) != sha256.Size || serial == "" || !notAfter.After(time.Now()) {
+		return catalog.ErrNotFound
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var registeredHost string
+	var state string
+	err = tx.QueryRow(ctx, `SELECT h.id::text,h.state FROM latticeve.host_enrollment_tokens t JOIN latticeve.hosts h ON h.id=t.host_id JOIN latticeve.zones z ON z.id=h.zone_id
+		WHERE t.token_hash=$1 AND t.consumed_at IS NULL AND t.expires_at>clock_timestamp() AND z.state='enabled' FOR UPDATE OF t,h,z`, hash[:]).Scan(&registeredHost, &state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if registeredHost != hostID || state != "discovered" {
+		return catalog.ErrConflict
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint,host_id,serial_number,not_after) VALUES ($1,$2,$3,$4)`, fingerprint, hostID, serial, notAfter); err != nil {
+		return mapConflict(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.host_enrollment_tokens SET consumed_at=clock_timestamp() WHERE token_hash=$1 AND consumed_at IS NULL`, hash[:]); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func enrollmentTokenHash(token string) ([32]byte, error) {
+	var zero [32]byte
+	secret, err := base64.RawURLEncoding.DecodeString(token)
+	if err != nil || len(secret) != 32 {
+		return zero, errors.New("invalid enrollment token")
+	}
+	return sha256.Sum256(secret), nil
 }
 
 func (c *Catalog) ListStoragePools(ctx context.Context, zoneID string) ([]catalog.StoragePool, error) {

@@ -120,6 +120,9 @@ type HostSpec struct {
 type Hosts interface {
 	ListHosts(context.Context, string) ([]Host, error)
 	CreateHost(context.Context, HostSpec) (Host, error)
+	IssueHostEnrollment(context.Context, string, string) (string, error)
+	EnrollmentHost(context.Context, string) (string, error)
+	ConsumeHostEnrollment(context.Context, string, string, []byte, string, time.Time) error
 }
 
 type StoragePool struct {

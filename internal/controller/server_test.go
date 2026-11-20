@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net/http"
@@ -177,6 +178,16 @@ func (s *zoneStore) ListHosts(context.Context, string) ([]catalog.Host, error) {
 	return []catalog.Host{s.host}, s.err
 }
 
+func (s *zoneStore) IssueHostEnrollment(context.Context, string, string) (string, error) {
+	return "enrollment-secret", s.err
+}
+func (s *zoneStore) EnrollmentHost(context.Context, string) (string, error) {
+	return "00000000-0000-4000-8000-000000000001", s.err
+}
+func (s *zoneStore) ConsumeHostEnrollment(context.Context, string, string, []byte, string, time.Time) error {
+	return s.err
+}
+
 func (s *zoneStore) CreateHost(_ context.Context, spec catalog.HostSpec) (catalog.Host, error) {
 	s.hostSpec = spec
 	if s.err != nil {
@@ -266,6 +277,53 @@ func TestProviderNetworkRegistrationDefaultsDisabled(t *testing.T) {
 	authorizedHandler(store, nil, true).ServeHTTP(w, request)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("invalid range: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+type fakeHostEnrollment struct {
+	issued   int
+	redeemed int
+	err      error
+}
+
+func (s *fakeHostEnrollment) Issue(context.Context, string, string) (string, error) {
+	s.issued++
+	return "secret-token", s.err
+}
+func (s *fakeHostEnrollment) Redeem(_ context.Context, token string, csr []byte) ([]byte, error) {
+	s.redeemed++
+	if s.err != nil {
+		return nil, s.err
+	}
+	return []byte("signed-certificate"), nil
+}
+
+func TestHostEnrollmentRequiresAdminAndHTTPSForRedemption(t *testing.T) {
+	store, service := &zoneStore{}, &fakeHostEnrollment{}
+	zoneID, hostID := "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/hosts/"+hostID+"/enrollment", nil)
+	request.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	Handler(nil, store, nil, nil, nil, fakeTokenAuthenticator{}, &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.Admin: true}}, nil, service).ServeHTTP(w, request)
+	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"token":"secret-token"`) || service.issued != 1 {
+		t.Fatalf("issue: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/enroll", strings.NewReader(`{"token":"secret-token","csr_pem":"csr"}`))
+	request.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	Handler(nil, store, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+	if w.Code != http.StatusUpgradeRequired || service.redeemed != 0 {
+		t.Fatalf("plain HTTP redemption: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/enroll", strings.NewReader(`{"token":"secret-token","csr_pem":"csr"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.TLS = &tls.ConnectionState{}
+	w = httptest.NewRecorder()
+	Handler(nil, store, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"certificate_pem":"signed-certificate"`) || service.redeemed != 1 {
+		t.Fatalf("HTTPS redemption: status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 

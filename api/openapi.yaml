@@ -325,6 +325,67 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/zones/{zoneID}/hosts/{hostID}/enrollment:
+    parameters:
+      - name: zoneID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: hostID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Infrastructure]
+      operationId: issueHostEnrollment
+      summary: Issue a one-time host enrollment token
+      description: Requires system_admin and a configured HTTPS listener plus host-agent CA. Returns the token once; it expires after 15 minutes and supersedes prior enrollment tokens and certificates for this host.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201':
+          description: Short-lived token issued. Store it securely; it cannot be retrieved again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HostEnrollmentToken' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/agent/v1/enroll:
+    post:
+      tags: [Infrastructure]
+      operationId: enrollHostAgent
+      summary: Redeem a host token and submit a CSR
+      description: HTTPS is mandatory. A short-lived token is consumed once; the issued client certificate identity is generated from the registered host ID, not CSR subject or SAN values.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HostEnrollmentRequest' }
+      responses:
+        '200':
+          description: Host client certificate issued. The host remains discovered until a verified agent heartbeat.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [certificate_pem]
+                properties:
+                  certificate_pem: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '426':
+          description: HTTPS is required.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
     post:
       tags: [Infrastructure]
       operationId: registerProviderNetwork
@@ -1252,6 +1313,19 @@ components:
         state: { type: string, enum: [enabled, disabled, error] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    HostEnrollmentToken:
+      type: object
+      required: [token, expires_in_seconds]
+      properties:
+        token: { type: string, minLength: 43, maxLength: 43 }
+        expires_in_seconds: { type: integer, const: 900 }
+    HostEnrollmentRequest:
+      type: object
+      additionalProperties: false
+      required: [token, csr_pem]
+      properties:
+        token: { type: string, minLength: 43, maxLength: 43 }
+        csr_pem: { type: string, minLength: 1, maxLength: 65536 }
   responses:
     BadRequest:
       description: Invalid JSON, fields, name, or quota.

@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -54,8 +55,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 25 {
-		t.Fatalf("LatticeVE schema table count = %d, want 25: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 27 {
+		t.Fatalf("LatticeVE schema table count = %d, want 27: %v", tableCount, err)
 	}
 	catalogStore := NewCatalog(pool)
 	createdAccount, err := catalogStore.CreateAccount(ctx, "api-test-account")
@@ -109,6 +110,34 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	host, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "kvm1", ManagementAddress: "192.0.2.10", CPUs: 8, MemoryBytes: 16 << 30})
 	if err != nil || host.ID == "" || host.State != "discovered" || host.ZoneID != zone.ID {
 		t.Fatalf("register host: %#v, %v", host, err)
+	}
+	oldEnrollment, err := catalogStore.IssueHostEnrollment(ctx, zone.ID, host.ID)
+	if err != nil {
+		t.Fatal("issue first host enrollment:", err)
+	}
+	enrollmentToken, err := catalogStore.IssueHostEnrollment(ctx, zone.ID, host.ID)
+	if err != nil {
+		t.Fatal("rotate host enrollment:", err)
+	}
+	if _, err := catalogStore.EnrollmentHost(ctx, oldEnrollment); err != catalog.ErrNotFound {
+		t.Fatalf("superseded token error=%v, want not found", err)
+	}
+	if enrolledHost, err := catalogStore.EnrollmentHost(ctx, enrollmentToken); err != nil || enrolledHost != host.ID {
+		t.Fatalf("resolve enrollment host=%q err=%v", enrolledHost, err)
+	}
+	fingerprint := sha256.Sum256([]byte("test-client-certificate"))
+	if err := catalogStore.ConsumeHostEnrollment(ctx, enrollmentToken, host.ID, fingerprint[:], "abc123", time.Now().Add(90*24*time.Hour)); err != nil {
+		t.Fatal("consume host enrollment:", err)
+	}
+	if err := catalogStore.ConsumeHostEnrollment(ctx, enrollmentToken, host.ID, fingerprint[:], "abc123", time.Now().Add(90*24*time.Hour)); err != catalog.ErrNotFound {
+		t.Fatalf("replayed token error=%v, want not found", err)
+	}
+	if _, err := catalogStore.IssueHostEnrollment(ctx, zone.ID, host.ID); err != nil {
+		t.Fatal("issue replacement enrollment:", err)
+	}
+	var revoked bool
+	if err := pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM latticeve.host_agent_certificates WHERE fingerprint=$1`, fingerprint[:]).Scan(&revoked); err != nil || !revoked {
+		t.Fatalf("previous host certificate revoked=%t err=%v", revoked, err)
 	}
 	hosts, err := catalogStore.ListHosts(ctx, zone.ID)
 	if err != nil || len(hosts) != 1 || hosts[0].ID != host.ID {

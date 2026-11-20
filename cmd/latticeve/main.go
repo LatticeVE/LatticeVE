@@ -19,6 +19,7 @@ import (
 	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/controller"
 	"github.com/latticeve/latticeve/internal/database"
+	"github.com/latticeve/latticeve/internal/hostagent"
 )
 
 func main() {
@@ -52,6 +53,23 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	caCertFile, caKeyFile := os.Getenv("LATTICEVE_AGENT_CA_CERT_FILE"), os.Getenv("LATTICEVE_AGENT_CA_KEY_FILE")
+	var enrollment *controller.HostEnrollmentService
+	if caCertFile != "" || caKeyFile != "" {
+		if caCertFile == "" || caKeyFile == "" || !useTLS {
+			return errors.New("host-agent CA requires both CA files and an HTTPS listener")
+		}
+		ca, err := hostagent.LoadCertificateAuthority(caCertFile, caKeyFile)
+		if err != nil {
+			return err
+		}
+		tlsConfig.ClientCAs = ca.CertPool()
+		tlsConfig.ClientAuth = tls.VerifyClientCertIfGiven
+		enrollment, err = controller.NewHostEnrollmentService(database.NewCatalog(pool), ca)
+		if err != nil {
+			return err
+		}
+	}
 	check := func(ctx context.Context) error { return database.Ready(ctx, pool) }
 	startup, stop := context.WithTimeout(ctx, 5*time.Second)
 	err = check(startup)
@@ -68,7 +86,11 @@ func run() error {
 	}
 	catalogStore := database.NewCatalog(pool)
 	policy := authz.New(pool)
-	srv := &http.Server{Addr: address, Handler: controller.Handler(check, catalogStore, catalogStore, catalogStore, catalogStore, authenticator, policy, policy), ReadHeaderTimeout: 5 * time.Second, TLSConfig: tlsConfig}
+	apiHandler := controller.Handler(check, catalogStore, catalogStore, catalogStore, catalogStore, authenticator, policy, policy)
+	if enrollment != nil {
+		apiHandler = controller.Handler(check, catalogStore, catalogStore, catalogStore, catalogStore, authenticator, policy, policy, enrollment)
+	}
+	srv := &http.Server{Addr: address, Handler: apiHandler, ReadHeaderTimeout: 5 * time.Second, TLSConfig: tlsConfig}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)

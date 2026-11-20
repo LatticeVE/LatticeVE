@@ -11,7 +11,8 @@ Set `LATTICEVE_DATABASE_URL` to a PostgreSQL connection URL for a dedicated
 development database and set `LATTICEVE_LISTEN` to a loopback address such as
 `127.0.0.1:8080`. For a remotely reachable listener, also configure OAuth2
 introspection and `LATTICEVE_TLS_CERT_FILE` / `LATTICEVE_TLS_KEY_FILE`; TLS 1.3
-is required. Then run:
+is required. Host enrollment also requires a dedicated CA configured with
+`LATTICEVE_AGENT_CA_CERT_FILE` and `LATTICEVE_AGENT_CA_KEY_FILE`. Then run:
 
 ```sh
 go run ./cmd/latticeve migrate
@@ -19,7 +20,8 @@ go run ./cmd/latticeve serve
 ```
 
 `migrate` creates the `latticeve` schema and advances its versioned catalog
-tables for zones, hosts, storage pools, templates, VM offerings, accounts,
+tables for zones, hosts, one-time enrollment tokens and agent certificate
+identities, storage pools, templates, VM offerings, accounts,
 projects, quotas, and durable VM operation jobs. System administrators can
 create accounts; account administrators can create projects with transactional
 quota limits. Jobs support idempotent
@@ -45,6 +47,10 @@ System administrators can configure network offerings and register provider
 network mappings. Provider mappings remain disabled until their host bridge
 mapping and external path are verified. Project operators can create desired
 networks that remain pending until a networking reconciler is available.
+System administrators can issue short-lived host enrollment tokens. Only token
+hashes are stored, CSRs are signature-checked, and the dedicated host-agent CA
+issues host-bound client certificates. Hosts remain `discovered` until a
+verified mTLS heartbeat, which is not implemented yet.
 The project list is filtered in PostgreSQL to the authenticated principal's
 project/account/system roles. Zone creation and host registration are catalog
 operations, not provisioning: registered hosts remain `discovered` until a
@@ -61,7 +67,8 @@ Do not point this early-stage controller at an existing application database
 or infrastructure installation.
 
 OpenID Connect browser login and full OAuth2 support are still in progress.
-Schema v7 includes issuer/subject principals, scoped role bindings, and an
+Schema v8 includes issuer/subject principals, scoped role bindings, one-time
+host enrollment tokens, and agent certificate identities, plus an
 immutable membership audit log. Account and project administrators can manage
 members through scope-checked APIs; the zone catalog enforces system roles
 using introspected OAuth2 access tokens. See

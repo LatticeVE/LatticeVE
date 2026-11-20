@@ -34,8 +34,12 @@ type AccountAuthorizer interface {
 	ProjectAccess(context.Context, string, string, string, authz.Permission) (bool, error)
 }
 
-func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Projects, accounts catalog.Accounts, memberships catalog.Memberships, authenticator TokenAuthenticator, authorizer SystemAuthorizer, accountAuthorizer AccountAuthorizer) http.Handler {
+func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Projects, accounts catalog.Accounts, memberships catalog.Memberships, authenticator TokenAuthenticator, authorizer SystemAuthorizer, accountAuthorizer AccountAuthorizer, enrollments ...HostEnrollment) http.Handler {
 	mux := http.NewServeMux()
+	var enrollment HostEnrollment
+	if len(enrollments) > 0 {
+		enrollment = enrollments[0]
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
@@ -55,6 +59,7 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		mux.Handle("POST /api/v1/zones", requireSystem(authenticator, authorizer, authz.Admin, createZone(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/hosts", requireSystem(authenticator, authorizer, authz.View, listHosts(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts", requireSystem(authenticator, authorizer, authz.Admin, createHost(zones)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/{hostID}/enrollment", requireSystem(authenticator, authorizer, authz.Admin, issueHostEnrollment(enrollment)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.View, listStoragePools(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.Admin, createStoragePool(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/provider-networks", requireSystem(authenticator, authorizer, authz.View, listProviderNetworks(zones)))
@@ -93,7 +98,97 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 			mux.Handle("DELETE /api/v1/projects/{projectID}/members/{memberID}", requireProject(authenticator, accountAuthorizer, authz.Admin, revokeMembership(memberships, "project")))
 		}
 	}
+	mux.HandleFunc("POST /api/agent/v1/enroll", redeemHostEnrollment(enrollment))
 	return mux
+}
+
+func issueHostEnrollment(enrollment HostEnrollment) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if enrollment == nil {
+			writeProblem(w, "host enrollment is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		zoneID, hostID := r.PathValue("zoneID"), r.PathValue("hostID")
+		if !validUUID(zoneID) || !validUUID(hostID) {
+			writeProblem(w, "zoneID and hostID must be UUIDs", http.StatusBadRequest)
+			return
+		}
+		token, err := enrollment.Issue(r.Context(), zoneID, hostID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "host or enabled zone not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "host is not eligible for enrollment", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "host enrollment could not be issued", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusCreated, struct {
+			Token            string `json:"token"`
+			ExpiresInSeconds int    `json:"expires_in_seconds"`
+		}{token, 900})
+	}
+}
+
+func redeemHostEnrollment(enrollment HostEnrollment) http.HandlerFunc {
+	type request struct {
+		Token string `json:"token"`
+		CSR   string `json:"csr_pem"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if enrollment == nil {
+			writeProblem(w, "host enrollment is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		if r.TLS == nil {
+			writeProblem(w, "host enrollment requires HTTPS", http.StatusUpgradeRequired)
+			return
+		}
+		body := http.MaxBytesReader(w, r.Body, 96*1024)
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		decoder := json.NewDecoder(body)
+		decoder.DisallowUnknownFields()
+		var input request
+		if err := decoder.Decode(&input); err != nil {
+			writeProblem(w, "invalid JSON body", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+			writeProblem(w, "request must contain one JSON object", http.StatusBadRequest)
+			return
+		}
+		if strings.TrimSpace(input.Token) == "" || len(input.CSR) == 0 || len(input.CSR) > 64*1024 {
+			writeProblem(w, "token and bounded csr_pem are required", http.StatusBadRequest)
+			return
+		}
+		certificate, err := enrollment.Redeem(r.Context(), input.Token, []byte(input.CSR))
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "enrollment token is invalid, expired, or already used", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "host is not eligible for enrollment", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "CSR is invalid or uses an unsupported key", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "host enrollment could not be completed", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Certificate string `json:"certificate_pem"`
+		}{string(certificate)})
+	}
 }
 
 func queueVMAction(projects catalog.Projects) func(http.ResponseWriter, *http.Request, authn.Principal) {

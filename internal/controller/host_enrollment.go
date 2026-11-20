@@ -1,0 +1,52 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/hostagent"
+)
+
+type HostEnrollmentRepository interface {
+	IssueHostEnrollment(context.Context, string, string) (string, error)
+	EnrollmentHost(context.Context, string) (string, error)
+	ConsumeHostEnrollment(context.Context, string, string, []byte, string, time.Time) error
+}
+
+type HostEnrollment interface {
+	Issue(context.Context, string, string) (string, error)
+	Redeem(context.Context, string, []byte) ([]byte, error)
+}
+
+type HostEnrollmentService struct {
+	repository HostEnrollmentRepository
+	ca         *hostagent.CertificateAuthority
+}
+
+func NewHostEnrollmentService(repository HostEnrollmentRepository, ca *hostagent.CertificateAuthority) (*HostEnrollmentService, error) {
+	if repository == nil || ca == nil {
+		return nil, errors.New("host enrollment requires repository and certificate authority")
+	}
+	return &HostEnrollmentService{repository: repository, ca: ca}, nil
+}
+
+func (s *HostEnrollmentService) Issue(ctx context.Context, zoneID, hostID string) (string, error) {
+	return s.repository.IssueHostEnrollment(ctx, zoneID, hostID)
+}
+
+func (s *HostEnrollmentService) Redeem(ctx context.Context, token string, csr []byte) ([]byte, error) {
+	hostID, err := s.repository.EnrollmentHost(ctx, token)
+	if err != nil {
+		return nil, err
+	}
+	issued, err := s.ca.Issue(hostID, csr)
+	if err != nil {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	if err := s.repository.ConsumeHostEnrollment(ctx, token, hostID, issued.Fingerprint[:], issued.Serial, issued.NotAfter); err != nil {
+		return nil, err
+	}
+	return issued.PEM, nil
+}
