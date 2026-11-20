@@ -82,8 +82,10 @@ is not adopted on retry. No executor uses this initializer yet; the local lock
 does not fence other hosts, non-cooperating processes, or already-running guests.
 An internal helper can create a blank QCOW2 image in that directory using
 `qemu-img`. It requires a read-only consistency check, then syncs the staged
-image before publishing it without replacement. It does not adopt leftover
-images, import templates, or run VMs.
+image before publishing it without replacement. A separate internal helper
+imports trusted, size- and SHA-256-pinned raw templates into standalone QCOW2
+images through the same publication path. No template upload workflow or VM
+executor calls these helpers yet; neither helper adopts leftover images.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.

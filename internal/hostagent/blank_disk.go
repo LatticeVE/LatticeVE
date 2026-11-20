@@ -21,14 +21,14 @@ var ErrDiskImageExists = errors.New("root disk image already exists; reconcile i
 func CreateBlankRootDisk(ctx context.Context, pool *os.Root, identity DiskIdentity) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	return createBlankRootDisk(ctx, pool, identity, func(ctx context.Context, path string, size int64) error {
+	return stageRootDisk(ctx, pool, identity, func(ctx context.Context, path string, size int64) error {
 		return exec.CommandContext(ctx, "qemu-img", "create", "-f", "qcow2", path, strconv.FormatInt(size, 10)).Run()
 	})
 }
 
-func createBlankRootDisk(ctx context.Context, pool *os.Root, identity DiskIdentity, create func(context.Context, string, int64) error) error {
+func stageRootDisk(ctx context.Context, pool *os.Root, identity DiskIdentity, create func(context.Context, string, int64) error) error {
 	if pool == nil || !validDiskIdentity(identity) || identity.SizeBytes%512 != 0 {
-		return errors.New("blank root disk requires a valid identity and a sector-aligned size")
+		return errors.New("root disk requires a valid identity and a sector-aligned size")
 	}
 	return WithLocalDiskLock(pool, identity.DiskID, func() error {
 		if err := ctx.Err(); err != nil {

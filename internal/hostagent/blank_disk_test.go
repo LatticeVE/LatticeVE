@@ -31,7 +31,7 @@ func blankDiskFixture(t *testing.T) (*os.Root, DiskIdentity) {
 func TestCreateBlankRootDiskDoesNotPublishFailedImage(t *testing.T) {
 	root, id := blankDiskFixture(t)
 	interrupted := errors.New("interrupted writer")
-	err := createBlankRootDisk(context.Background(), root, id, func(_ context.Context, path string, _ int64) error {
+	err := stageRootDisk(context.Background(), root, id, func(_ context.Context, path string, _ int64) error {
 		if err := os.WriteFile(path, []byte("partial"), 0600); err != nil {
 			return err
 		}
@@ -82,7 +82,7 @@ func TestCreateBlankRootDiskRejectsInconsistentMetadata(t *testing.T) {
 		t.Skip("qemu-img unavailable")
 	}
 	root, id := blankDiskFixture(t)
-	err := createBlankRootDisk(context.Background(), root, id, func(ctx context.Context, path string, size int64) error {
+	err := stageRootDisk(context.Background(), root, id, func(ctx context.Context, path string, size int64) error {
 		if err := exec.CommandContext(ctx, "qemu-img", "create", "-f", "qcow2", path, strconv.FormatInt(size, 10)).Run(); err != nil {
 			t.Fatal(err)
 		}
