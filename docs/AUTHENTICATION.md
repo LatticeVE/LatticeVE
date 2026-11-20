@@ -20,6 +20,11 @@ system role bindings: `system_reader` or `system_admin` for reads, and
 `system_admin` for mutations. `POST /api/v1/accounts` is system-admin-only;
 `POST /api/v1/accounts/{accountID}/projects` requires an account admin or
 system admin and writes the project and its supported quota limits atomically.
+Account and project member APIs list, grant, and revoke scoped roles. Grants
+are restricted to the actor's issuer, recheck administrator privileges in the
+same transaction as the change, and record an immutable audit event. The first
+system administrator still requires trusted database bootstrap; the API never
+grants system roles.
 Configure
 `LATTICEVE_OAUTH2_INTROSPECTION_URL`, `LATTICEVE_OAUTH2_CLIENT_ID`,
 `LATTICEVE_OAUTH2_CLIENT_SECRET`, `LATTICEVE_OAUTH2_ISSUER`, and

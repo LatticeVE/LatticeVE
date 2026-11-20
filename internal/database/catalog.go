@@ -3,8 +3,10 @@ package database
 import (
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -113,6 +115,232 @@ func mapConflict(err error) error {
 		return catalog.ErrConflict
 	}
 	return err
+}
+
+func (c *Catalog) SetMembership(ctx context.Context, scopeType, scopeID string, actor, member catalog.Principal, role string) (catalog.Member, error) {
+	if !validIdentity(actor) || !validIdentity(member) || !validUUIDString(scopeID) {
+		return catalog.Member{}, errors.New("valid actor and member identities are required")
+	}
+	if actor.Issuer != member.Issuer {
+		return catalog.Member{}, errors.New("member issuer must match authenticated administrator issuer")
+	}
+	if !validRole(scopeType, role) {
+		return catalog.Member{}, errors.New("unsupported membership scope or role")
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.Member{}, err
+	}
+	defer tx.Rollback(ctx)
+	var actorID string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.principals WHERE issuer=$1 AND subject=$2 AND state='active' FOR SHARE`, actor.Issuer, actor.Subject).Scan(&actorID); errors.Is(err, pgx.ErrNoRows) {
+		return catalog.Member{}, catalog.ErrNotFound
+	} else if err != nil {
+		return catalog.Member{}, err
+	}
+	if err := lockMembershipScope(ctx, tx, scopeType, scopeID); err != nil {
+		return catalog.Member{}, err
+	}
+	if err := requireMembershipAdmin(ctx, tx, actorID, scopeType, scopeID); err != nil {
+		return catalog.Member{}, err
+	}
+	memberID, err := newUUID()
+	if err != nil {
+		return catalog.Member{}, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.principals (id, issuer, subject, principal_type)
+		VALUES ($1, $2, $3, $4) ON CONFLICT (issuer, subject) DO NOTHING`, memberID, member.Issuer, member.Subject, member.Type); err != nil {
+		return catalog.Member{}, err
+	}
+	var principal catalog.Member
+	if err := tx.QueryRow(ctx, `SELECT id::text, issuer, subject, principal_type FROM latticeve.principals
+		WHERE issuer=$1 AND subject=$2 FOR UPDATE`, member.Issuer, member.Subject).
+		Scan(&principal.ID, &principal.Issuer, &principal.Subject, &principal.PrincipalType); err != nil {
+		return catalog.Member{}, err
+	}
+	if principal.PrincipalType != member.Type {
+		return catalog.Member{}, catalog.ErrConflict
+	}
+	var tag pgconn.CommandTag
+	switch scopeType {
+	case "account":
+		tag, err = tx.Exec(ctx, `INSERT INTO latticeve.account_role_bindings AS current (account_id, principal_id, role)
+			VALUES ($1, $2, $3) ON CONFLICT (account_id, principal_id) DO UPDATE SET role=EXCLUDED.role
+			WHERE current.role IS DISTINCT FROM EXCLUDED.role`, scopeID, principal.ID, role)
+	case "project":
+		tag, err = tx.Exec(ctx, `INSERT INTO latticeve.project_role_bindings AS current (project_id, principal_id, role)
+			VALUES ($1, $2, $3) ON CONFLICT (project_id, principal_id) DO UPDATE SET role=EXCLUDED.role
+			WHERE current.role IS DISTINCT FROM EXCLUDED.role`, scopeID, principal.ID, role)
+	}
+	if err != nil {
+		return catalog.Member{}, err
+	}
+	principal.Role = role
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.authorization_audit (actor_id, target_id, scope_type, scope_id, action, role)
+			VALUES ($1, $2, $3, $4, 'grant', $5)`, actorID, principal.ID, scopeType, scopeID, role); err != nil {
+			return catalog.Member{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.Member{}, err
+	}
+	return principal, nil
+}
+
+func (c *Catalog) ListMemberships(ctx context.Context, scopeType, scopeID string) ([]catalog.Member, error) {
+	if !validUUIDString(scopeID) || scopeType != "account" && scopeType != "project" {
+		return nil, errors.New("valid membership scope and UUID are required")
+	}
+	var scopeExists bool
+	var err error
+	if scopeType == "account" {
+		err = c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.accounts WHERE id=$1::uuid AND state='enabled')`, scopeID).Scan(&scopeExists)
+	} else {
+		err = c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.projects p JOIN latticeve.accounts a ON a.id=p.account_id WHERE p.id=$1::uuid AND p.state='enabled' AND a.state='enabled')`, scopeID).Scan(&scopeExists)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !scopeExists {
+		return nil, catalog.ErrNotFound
+	}
+	var query string
+	if scopeType == "account" {
+		query = `SELECT p.id::text, p.issuer, p.subject, p.principal_type, b.role FROM latticeve.account_role_bindings b
+			JOIN latticeve.principals p ON p.id=b.principal_id WHERE b.account_id=$1 AND p.state='active' ORDER BY p.issuer,p.subject`
+	} else {
+		query = `SELECT p.id::text, p.issuer, p.subject, p.principal_type, b.role FROM latticeve.project_role_bindings b
+			JOIN latticeve.principals p ON p.id=b.principal_id WHERE b.project_id=$1 AND p.state='active' ORDER BY p.issuer,p.subject`
+	}
+	rows, err := c.pool.Query(ctx, query, scopeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.Member, 0)
+	for rows.Next() {
+		var item catalog.Member
+		if err := rows.Scan(&item.ID, &item.Issuer, &item.Subject, &item.PrincipalType, &item.Role); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (c *Catalog) RevokeMembership(ctx context.Context, scopeType, scopeID string, actor catalog.Principal, memberID string) error {
+	if !validIdentity(actor) || !validUUIDString(scopeID) || !validUUIDString(memberID) {
+		return errors.New("valid actor identity and scope/member UUIDs are required")
+	}
+	if scopeType != "account" && scopeType != "project" {
+		return errors.New("unsupported membership scope")
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var actorID string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.principals WHERE issuer=$1 AND subject=$2 AND state='active' FOR SHARE`, actor.Issuer, actor.Subject).Scan(&actorID); errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if err := lockMembershipScope(ctx, tx, scopeType, scopeID); err != nil {
+		return err
+	}
+	if err := requireMembershipAdmin(ctx, tx, actorID, scopeType, scopeID); err != nil {
+		return err
+	}
+	var role string
+	if scopeType == "account" {
+		err = tx.QueryRow(ctx, `DELETE FROM latticeve.account_role_bindings WHERE account_id=$1 AND principal_id=$2 RETURNING role`, scopeID, memberID).Scan(&role)
+	} else {
+		err = tx.QueryRow(ctx, `DELETE FROM latticeve.project_role_bindings WHERE project_id=$1 AND principal_id=$2 RETURNING role`, scopeID, memberID).Scan(&role)
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return tx.Commit(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.authorization_audit (actor_id,target_id,scope_type,scope_id,action,role)
+		VALUES ($1, $2, $3, $4, 'revoke', $5)`, actorID, memberID, scopeType, scopeID, role); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	return nil
+}
+
+func lockMembershipScope(ctx context.Context, tx pgx.Tx, scopeType, scopeID string) error {
+	var id string
+	var err error
+	switch scopeType {
+	case "account":
+		err = tx.QueryRow(ctx, `SELECT id::text FROM latticeve.accounts WHERE id=$1::uuid AND state='enabled' FOR UPDATE`, scopeID).Scan(&id)
+	case "project":
+		err = tx.QueryRow(ctx, `SELECT p.id::text FROM latticeve.projects p JOIN latticeve.accounts a ON a.id=p.account_id
+			WHERE p.id=$1::uuid AND p.state='enabled' AND a.state='enabled' FOR UPDATE OF p,a`, scopeID).Scan(&id)
+	default:
+		return errors.New("unsupported membership scope")
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	}
+	return err
+}
+
+func requireMembershipAdmin(ctx context.Context, tx pgx.Tx, actorID, scopeType, scopeID string) error {
+	var allowed bool
+	var err error
+	if scopeType == "account" {
+		err = tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM latticeve.system_role_bindings WHERE principal_id=$1 AND role='system_admin'
+			UNION ALL SELECT 1 FROM latticeve.account_role_bindings WHERE principal_id=$1 AND account_id=$2 AND role='account_admin'
+		)`, actorID, scopeID).Scan(&allowed)
+	} else {
+		err = tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM latticeve.system_role_bindings WHERE principal_id=$1 AND role='system_admin'
+			UNION ALL SELECT 1 FROM latticeve.projects p JOIN latticeve.account_role_bindings b ON b.account_id=p.account_id
+				WHERE p.id=$2 AND b.principal_id=$1 AND b.role='account_admin'
+			UNION ALL SELECT 1 FROM latticeve.project_role_bindings WHERE project_id=$2 AND principal_id=$1 AND role='project_admin'
+		)`, actorID, scopeID).Scan(&allowed)
+	}
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return catalog.ErrForbidden
+	}
+	return nil
+}
+
+func validIdentity(p catalog.Principal) bool {
+	return strings.TrimSpace(p.Issuer) != "" && len(p.Issuer) <= 2048 && strings.TrimSpace(p.Subject) != "" && len(p.Subject) <= 512 && (p.Type == "user" || p.Type == "service")
+}
+
+func validUUIDString(value string) bool {
+	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
+		return false
+	}
+	_, err := hex.DecodeString(strings.ReplaceAll(value, "-", ""))
+	return err == nil
+}
+
+func validRole(scopeType, role string) bool {
+	if scopeType == "account" {
+		return role == "account_admin" || role == "account_reader"
+	}
+	if scopeType == "project" {
+		return role == "project_admin" || role == "project_operator" || role == "project_reader"
+	}
+	return false
 }
 
 func (c *Catalog) ListForPrincipal(ctx context.Context, issuer, subject string) ([]catalog.Project, error) {

@@ -28,7 +28,7 @@ func TestHealthAndReadiness(t *testing.T) {
 		{"/vm", nil, http.StatusNotFound},
 	} {
 		w := httptest.NewRecorder()
-		Handler(tc.check, nil, nil, nil, nil, nil, nil).ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		Handler(tc.check, nil, nil, nil, nil, nil, nil, nil).ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
 		if w.Code != tc.status {
 			t.Fatalf("%s: got %d, want %d", tc.path, w.Code, tc.status)
 		}
@@ -44,6 +44,8 @@ type projectStore struct {
 	projects []catalog.Project
 	issuer   string
 	subject  string
+	scope    string
+	role     string
 	err      error
 }
 
@@ -54,6 +56,17 @@ func (s *projectStore) ListForPrincipal(_ context.Context, issuer, subject strin
 
 func (s *projectStore) CreateProject(context.Context, string, string, map[string]int64) (catalog.Project, error) {
 	return catalog.Project{}, s.err
+}
+
+func (s *projectStore) SetMembership(_ context.Context, scope, _ string, _, member catalog.Principal, role string) (catalog.Member, error) {
+	s.scope, s.role = scope, role
+	return catalog.Member{ID: "member-id", Issuer: member.Issuer, Subject: member.Subject, PrincipalType: member.Type, Role: role}, s.err
+}
+func (s *projectStore) ListMemberships(context.Context, string, string) ([]catalog.Member, error) {
+	return []catalog.Member{}, s.err
+}
+func (s *projectStore) RevokeMembership(context.Context, string, string, catalog.Principal, string) error {
+	return s.err
 }
 
 type accountStore struct{ err error }
@@ -103,7 +116,7 @@ func TestProjectListUsesAuthenticatedPrincipal(t *testing.T) {
 	request := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
 	request.Header.Set("Authorization", "Bearer good")
 	w := httptest.NewRecorder()
-	Handler(nil, nil, store, nil, authenticator, nil, nil).ServeHTTP(w, request)
+	Handler(nil, nil, store, nil, nil, authenticator, nil, nil).ServeHTTP(w, request)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"id":"project-1"`) {
 		t.Fatalf("list projects: status=%d body=%s", w.Code, w.Body.String())
 	}
@@ -128,7 +141,7 @@ func TestProjectListRequiresAuthentication(t *testing.T) {
 			request := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
 			request.Header.Set("Authorization", tc.header)
 			w := httptest.NewRecorder()
-			Handler(nil, nil, store, nil, tc.auth, nil, nil).ServeHTTP(w, request)
+			Handler(nil, nil, store, nil, nil, tc.auth, nil, nil).ServeHTTP(w, request)
 			if w.Code != tc.want {
 				t.Fatalf("got %d, want %d", w.Code, tc.want)
 			}
@@ -139,6 +152,9 @@ func TestProjectListRequiresAuthentication(t *testing.T) {
 type accountRoleAuthorizer struct{ allowed bool }
 
 func (a accountRoleAuthorizer) AccountAccess(context.Context, string, string, string, authz.Permission) (bool, error) {
+	return a.allowed, nil
+}
+func (a accountRoleAuthorizer) ProjectAccess(context.Context, string, string, string, authz.Permission) (bool, error) {
 	return a.allowed, nil
 }
 
@@ -160,9 +176,41 @@ func TestAccountAndProjectCreationRequireScopedAuthorization(t *testing.T) {
 			req.Header.Set("Authorization", "Bearer good")
 			req.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
-			Handler(nil, nil, &projectStore{}, accountStore{}, auth, &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.Admin: tc.system}}, accountRoleAuthorizer{tc.account}).ServeHTTP(w, req)
+			Handler(nil, nil, &projectStore{}, accountStore{}, &projectStore{}, auth, &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.Admin: tc.system}}, accountRoleAuthorizer{tc.account}).ServeHTTP(w, req)
 			if w.Code != tc.want {
 				t.Fatalf("status=%d want=%d body=%s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestMembershipMutationEnforcesScopeAndIssuer(t *testing.T) {
+	auth := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin", Type: "user"}}
+	for _, tc := range []struct {
+		name, method, path, body string
+		allowed                  bool
+		want                     int
+	}{
+		{"account denied", http.MethodPost, "/api/v1/accounts/00000000-0000-4000-8000-000000000000/members", `{"issuer":"https://idp.example","subject":"person","principal_type":"user","role":"account_reader"}`, false, http.StatusForbidden},
+		{"account members listed", http.MethodGet, "/api/v1/accounts/00000000-0000-4000-8000-000000000000/members", "", true, http.StatusOK},
+		{"account member created", http.MethodPost, "/api/v1/accounts/00000000-0000-4000-8000-000000000000/members", `{"issuer":"https://idp.example","subject":"person","principal_type":"user","role":"account_reader"}`, true, http.StatusOK},
+		{"account member revoked", http.MethodDelete, "/api/v1/accounts/00000000-0000-4000-8000-000000000000/members/00000000-0000-4000-8000-000000000001", "", true, http.StatusNoContent},
+		{"cross-issuer rejected", http.MethodPost, "/api/v1/accounts/00000000-0000-4000-8000-000000000000/members", `{"issuer":"https://other.example","subject":"person","principal_type":"user","role":"account_reader"}`, true, http.StatusBadRequest},
+		{"project member created", http.MethodPost, "/api/v1/projects/00000000-0000-4000-8000-000000000000/members", `{"issuer":"https://idp.example","subject":"person","principal_type":"user","role":"project_operator"}`, true, http.StatusOK},
+		{"project role rejected", http.MethodPost, "/api/v1/projects/00000000-0000-4000-8000-000000000000/members", `{"issuer":"https://idp.example","subject":"person","principal_type":"user","role":"account_admin"}`, true, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &projectStore{}
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer good")
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			Handler(nil, nil, store, accountStore{}, store, auth, &fakeSystemAuthorizer{}, accountRoleAuthorizer{tc.allowed}).ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("status=%d want=%d body=%s", w.Code, tc.want, w.Body.String())
+			}
+			if (tc.name == "account member created" || tc.name == "project member created") && (!strings.Contains(w.Body.String(), `"subject":"person"`) || store.role == "") {
+				t.Fatalf("membership not persisted as requested: scope=%q role=%q body=%s", store.scope, store.role, w.Body.String())
 			}
 		})
 	}
@@ -251,7 +299,7 @@ func (a *fakeSystemAuthorizer) SystemAccess(_ context.Context, _, _ string, perm
 }
 
 func authorizedHandler(zones catalog.Zones, authErr error, allowed bool) http.Handler {
-	return Handler(nil, zones, nil, nil,
+	return Handler(nil, zones, nil, nil, nil,
 		fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin", Type: "user"}, err: authErr},
 		&fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.View: allowed, authz.Admin: allowed}}, nil)
 }
@@ -275,7 +323,7 @@ func TestZoneRoutesRequireAuthenticationAndSystemRole(t *testing.T) {
 			request := httptest.NewRequest(http.MethodGet, "/api/v1/zones", nil)
 			request.Header.Set("Authorization", tc.header)
 			w := httptest.NewRecorder()
-			Handler(nil, &zoneStore{}, nil, nil, tc.auth, tc.authority, nil).ServeHTTP(w, request)
+			Handler(nil, &zoneStore{}, nil, nil, nil, tc.auth, tc.authority, nil).ServeHTTP(w, request)
 			if w.Code != tc.want {
 				t.Fatalf("got %d, want %d: %s", w.Code, tc.want, w.Body.String())
 			}

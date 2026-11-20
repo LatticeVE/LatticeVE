@@ -64,7 +64,7 @@ func run() error {
 	}
 	catalogStore := database.NewCatalog(pool)
 	policy := authz.New(pool)
-	srv := &http.Server{Addr: address, Handler: controller.Handler(check, catalogStore, catalogStore, catalogStore, authenticator, policy, policy), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: address, Handler: controller.Handler(check, catalogStore, catalogStore, catalogStore, catalogStore, authenticator, policy, policy), ReadHeaderTimeout: 5 * time.Second}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)

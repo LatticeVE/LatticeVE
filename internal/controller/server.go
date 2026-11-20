@@ -29,9 +29,10 @@ type SystemAuthorizer interface {
 
 type AccountAuthorizer interface {
 	AccountAccess(context.Context, string, string, string, authz.Permission) (bool, error)
+	ProjectAccess(context.Context, string, string, string, authz.Permission) (bool, error)
 }
 
-func Handler(ready Check, zones catalog.Zones, projects catalog.Projects, accounts catalog.Accounts, authenticator TokenAuthenticator, authorizer SystemAuthorizer, accountAuthorizer AccountAuthorizer) http.Handler {
+func Handler(ready Check, zones catalog.Zones, projects catalog.Projects, accounts catalog.Accounts, memberships catalog.Memberships, authenticator TokenAuthenticator, authorizer SystemAuthorizer, accountAuthorizer AccountAuthorizer) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -55,13 +56,27 @@ func Handler(ready Check, zones catalog.Zones, projects catalog.Projects, accoun
 		mux.Handle("GET /api/v1/projects", requireAuthentication(authenticator, listProjects(projects)))
 		if accounts != nil {
 			mux.Handle("POST /api/v1/accounts", requireSystem(authenticator, authorizer, authz.Admin, createAccount(accounts)))
-			mux.Handle("POST /api/v1/accounts/{accountID}/projects", requireAccount(authenticator, accountAuthorizer, authz.Admin, createProject(projects)))
+			mux.Handle("POST /api/v1/accounts/{accountID}/projects", requireAccount(authenticator, accountAuthorizer, authz.Admin, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { createProject(projects)(w, r) }))
+			if memberships != nil {
+				mux.Handle("GET /api/v1/accounts/{accountID}/members", requireAccount(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+					listMemberships(memberships, "account")(w, r)
+				}))
+				mux.Handle("POST /api/v1/accounts/{accountID}/members", requireAccount(authenticator, accountAuthorizer, authz.Admin, setMembership(memberships, "account")))
+				mux.Handle("DELETE /api/v1/accounts/{accountID}/members/{memberID}", requireAccount(authenticator, accountAuthorizer, authz.Admin, revokeMembership(memberships, "account")))
+			}
+		}
+		if memberships != nil {
+			mux.Handle("GET /api/v1/projects/{projectID}/members", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+				listMemberships(memberships, "project")(w, r)
+			}))
+			mux.Handle("POST /api/v1/projects/{projectID}/members", requireProject(authenticator, accountAuthorizer, authz.Admin, setMembership(memberships, "project")))
+			mux.Handle("DELETE /api/v1/projects/{projectID}/members/{memberID}", requireProject(authenticator, accountAuthorizer, authz.Admin, revokeMembership(memberships, "project")))
 		}
 	}
 	return mux
 }
 
-func requireAccount(authenticator TokenAuthenticator, authorizer AccountAuthorizer, permission authz.Permission, next http.HandlerFunc) http.Handler {
+func requireAccount(authenticator TokenAuthenticator, authorizer AccountAuthorizer, permission authz.Permission, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if authorizer == nil {
@@ -88,8 +103,139 @@ func requireAccount(authenticator TokenAuthenticator, authorizer AccountAuthoriz
 			writeProblem(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(ctx))
+		next(w, r.WithContext(ctx), principal)
 	})
+}
+
+func requireProject(authenticator TokenAuthenticator, authorizer AccountAuthorizer, permission authz.Permission, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if authorizer == nil {
+			writeProblem(w, "authorization is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		principal, ok := authenticateRequest(w, r.WithContext(ctx), authenticator)
+		if !ok {
+			return
+		}
+		projectID := r.PathValue("projectID")
+		if !validUUID(projectID) {
+			writeProblem(w, "projectID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		allowed, err := authorizer.ProjectAccess(ctx, principal.Issuer, principal.Subject, projectID, permission)
+		if err != nil {
+			writeProblem(w, "authorization service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !allowed {
+			writeProblem(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next(w, r.WithContext(ctx), principal)
+	})
+}
+
+func setMembership(memberships catalog.Memberships, scope string) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
+		var input struct {
+			Issuer  string `json:"issuer"`
+			Subject string `json:"subject"`
+			Type    string `json:"principal_type"`
+			Role    string `json:"role"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		if input.Issuer != actor.Issuer || strings.TrimSpace(input.Subject) == "" || len(input.Subject) > 512 || (input.Type != "user" && input.Type != "service") || !membershipRoleAllowed(scope, input.Role) {
+			writeProblem(w, "issuer, subject, principal_type, or role is invalid", http.StatusBadRequest)
+			return
+		}
+		scopeID := r.PathValue("accountID")
+		if scope == "project" {
+			scopeID = r.PathValue("projectID")
+		}
+		member, err := memberships.SetMembership(r.Context(), scope, scopeID,
+			catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type},
+			catalog.Principal{Issuer: input.Issuer, Subject: input.Subject, Type: input.Type}, input.Role)
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "principal identity conflicts with an existing principal", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "membership administration is no longer authorized", http.StatusForbidden)
+			return
+		}
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "scope or administrator principal not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "membership could not be stored", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Member catalog.Member `json:"member"`
+		}{member})
+	}
+}
+
+func listMemberships(memberships catalog.Memberships, scope string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		scopeID := r.PathValue("accountID")
+		if scope == "project" {
+			scopeID = r.PathValue("projectID")
+		}
+		members, err := memberships.ListMemberships(r.Context(), scope, scopeID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "scope not found or disabled", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "membership catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Members []catalog.Member `json:"members"`
+		}{members})
+	}
+}
+
+func revokeMembership(memberships catalog.Memberships, scope string) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
+		scopeID, memberID := r.PathValue("accountID"), r.PathValue("memberID")
+		if scope == "project" {
+			scopeID = r.PathValue("projectID")
+		}
+		if !validUUID(memberID) {
+			writeProblem(w, "memberID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		err := memberships.RevokeMembership(r.Context(), scope, scopeID,
+			catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type}, memberID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "scope or administrator principal not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "membership administration is no longer authorized", http.StatusForbidden)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "membership could not be revoked", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func membershipRoleAllowed(scope, role string) bool {
+	if scope == "account" {
+		return role == "account_admin" || role == "account_reader"
+	}
+	return scope == "project" && (role == "project_admin" || role == "project_operator" || role == "project_reader")
 }
 
 func createAccount(accounts catalog.Accounts) http.Handler {

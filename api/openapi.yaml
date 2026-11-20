@@ -166,6 +166,76 @@ paths:
           $ref: '#/components/responses/ServiceUnavailable'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/accounts/{accountID}/members:
+    parameters:
+      - $ref: '#/components/parameters/AccountID'
+    get:
+      tags: [Tenancy]
+      operationId: listAccountMembers
+      summary: List account role assignments
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Account members.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Members' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: setAccountMember
+      summary: Create or replace an account role assignment
+      description: Requires account_admin or system_admin. The target issuer must match the acting principal's issuer.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AccountMemberInput'
+      responses:
+        '200':
+          description: Role assignment stored and audited.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [member]
+                properties:
+                  member: { $ref: '#/components/schemas/Member' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/accounts/{accountID}/members/{memberID}:
+    parameters:
+      - $ref: '#/components/parameters/AccountID'
+      - $ref: '#/components/parameters/MemberID'
+    delete:
+      tags: [Tenancy]
+      operationId: revokeAccountMember
+      summary: Revoke an account role assignment
+      security:
+        - bearerAuth: []
+      responses:
+        '204': { description: Assignment revoked; repeated revoke is idempotent. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/zones:
     get:
       tags: [Infrastructure]
@@ -195,6 +265,76 @@ paths:
           $ref: '#/components/responses/ServiceUnavailable'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/projects/{projectID}/members:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listProjectMembers
+      summary: List project role assignments
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Project members.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Members' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: setProjectMember
+      summary: Create or replace a project role assignment
+      description: Requires project_admin, account_admin, or system_admin. The target issuer must match the acting principal's issuer.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProjectMemberInput'
+      responses:
+        '200':
+          description: Role assignment stored and audited.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [member]
+                properties:
+                  member: { $ref: '#/components/schemas/Member' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/members/{memberID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - $ref: '#/components/parameters/MemberID'
+    delete:
+      tags: [Tenancy]
+      operationId: revokeProjectMember
+      summary: Revoke a project role assignment
+      security:
+        - bearerAuth: []
+      responses:
+        '204': { description: Assignment revoked; repeated revoke is idempotent. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
     post:
       tags: [Infrastructure]
       operationId: createZone
@@ -259,6 +399,16 @@ components:
       schema:
         type: string
         format: uuid
+    ProjectID:
+      name: projectID
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    MemberID:
+      name: memberID
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
   schemas:
     Problem:
       type: object
@@ -290,6 +440,42 @@ components:
         name: { type: string }
         state: { type: string, enum: [enabled, disabled] }
         created_at: { type: string, format: date-time }
+    Member:
+      type: object
+      required: [id, issuer, subject, principal_type, role]
+      properties:
+        id: { type: string, format: uuid }
+        issuer: { type: string, format: uri }
+        subject: { type: string }
+        principal_type: { type: string, enum: [user, service] }
+        role:
+          type: string
+          enum: [account_admin, account_reader, project_admin, project_operator, project_reader]
+    Members:
+      type: object
+      required: [members]
+      properties:
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/Member' }
+    AccountMemberInput:
+      type: object
+      additionalProperties: false
+      required: [issuer, subject, principal_type, role]
+      properties:
+        issuer: { type: string, format: uri }
+        subject: { type: string, minLength: 1, maxLength: 512 }
+        principal_type: { type: string, enum: [user, service] }
+        role: { type: string, enum: [account_admin, account_reader] }
+    ProjectMemberInput:
+      type: object
+      additionalProperties: false
+      required: [issuer, subject, principal_type, role]
+      properties:
+        issuer: { type: string, format: uri }
+        subject: { type: string, minLength: 1, maxLength: 512 }
+        principal_type: { type: string, enum: [user, service] }
+        role: { type: string, enum: [project_admin, project_operator, project_reader] }
     Zone:
       type: object
       required: [id, name, description, state, created_at]

@@ -54,8 +54,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 23 {
-		t.Fatalf("LatticeVE schema table count = %d, want 23: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 24 {
+		t.Fatalf("LatticeVE schema table count = %d, want 24: %v", tableCount, err)
 	}
 	catalogStore := NewCatalog(pool)
 	createdAccount, err := catalogStore.CreateAccount(ctx, "api-test-account")
@@ -161,6 +161,53 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.account_role_bindings (account_id, principal_id, role) VALUES ($1, $2, 'account_admin')", accountID, accountPrincipalID); err != nil {
 		t.Fatal("grant account role:", err)
+	}
+	adminIdentity := catalog.Principal{Issuer: issuer, Subject: "account-admin", Type: "user"}
+	memberIdentity := catalog.Principal{Issuer: issuer, Subject: "managed-member", Type: "user"}
+	member, err := catalogStore.SetMembership(ctx, "account", accountID, adminIdentity, memberIdentity, "account_reader")
+	if err != nil || member.ID == "" || member.Role != "account_reader" {
+		t.Fatalf("set account membership: %#v err=%v", member, err)
+	}
+	managedProjects, err := catalogStore.ListForPrincipal(ctx, issuer, "managed-member")
+	if err != nil || len(managedProjects) != 1 || managedProjects[0].ID != projectID {
+		t.Fatalf("managed account member project visibility: %#v err=%v", managedProjects, err)
+	}
+	conflictingIdentity := memberIdentity
+	conflictingIdentity.Type = "service"
+	if _, err := catalogStore.SetMembership(ctx, "account", accountID, adminIdentity, conflictingIdentity, "account_reader"); err == nil {
+		t.Fatal("principal type change unexpectedly succeeded")
+	}
+	if err := catalogStore.RevokeMembership(ctx, "account", accountID, adminIdentity, member.ID); err != nil {
+		t.Fatal("revoke account membership:", err)
+	}
+	if err := catalogStore.RevokeMembership(ctx, "account", accountID, adminIdentity, member.ID); err != nil {
+		t.Fatal("idempotent account membership revoke:", err)
+	}
+	if remaining, err := catalogStore.ListForPrincipal(ctx, issuer, "managed-member"); err != nil || len(remaining) != 0 {
+		t.Fatalf("revoked account membership remains visible: %#v err=%v", remaining, err)
+	}
+	projectMember, err := catalogStore.SetMembership(ctx, "project", projectID, adminIdentity, memberIdentity, "project_operator")
+	if err != nil || projectMember.Role != "project_operator" {
+		t.Fatalf("set project membership: %#v err=%v", projectMember, err)
+	}
+	if allowed, err := policy.ProjectAccess(ctx, issuer, "managed-member", projectID, authz.Operate); err != nil || !allowed {
+		t.Fatalf("project membership did not grant project operation: allowed=%t err=%v", allowed, err)
+	}
+	if err := catalogStore.RevokeMembership(ctx, "project", projectID, adminIdentity, projectMember.ID); err != nil {
+		t.Fatal("revoke project membership:", err)
+	}
+	if allowed, err := policy.ProjectAccess(ctx, issuer, "managed-member", projectID, authz.View); err != nil || allowed {
+		t.Fatalf("revoked project member retained access: allowed=%t err=%v", allowed, err)
+	}
+	var auditCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.authorization_audit WHERE target_id=$1`, member.ID).Scan(&auditCount); err != nil || auditCount != 4 {
+		t.Fatalf("membership audit events=%d, want four grant/revoke events; err=%v", auditCount, err)
+	}
+	if auditCount != 4 {
+		t.Fatalf("membership audit events=%d, want 4", auditCount)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.authorization_audit SET role=role WHERE target_id=$1`, member.ID); err == nil {
+		t.Fatal("authorization audit update unexpectedly succeeded")
 	}
 	if allowed, err := policy.ProjectAccess(ctx, issuer, "account-admin", projectID, authz.Admin); err != nil || !allowed {
 		t.Fatalf("account admin project access: allowed=%t err=%v", allowed, err)

@@ -44,9 +44,10 @@ Do not point this early-stage controller at an existing application database
 or infrastructure installation.
 
 OpenID Connect browser login and full OAuth2 support are still in progress.
-Schema v5 includes issuer/subject principals and system/account/project role
-bindings; the zone catalog now enforces system roles using introspected OAuth2
-access tokens. See
+Schema v6 includes issuer/subject principals, scoped role bindings, and an
+immutable membership audit log. Account and project administrators can manage
+members through scope-checked APIs; the zone catalog enforces system roles
+using introspected OAuth2 access tokens. See
 [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md).
 
 The implemented HTTP contract is in [api/openapi.yaml](api/openapi.yaml). It
