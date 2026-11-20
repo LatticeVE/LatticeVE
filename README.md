@@ -71,6 +71,10 @@ missing and partial artifacts from ownership conflicts. A bounded, read-only
 QCOW2 header check rejects the wrong virtual size, backing-file references, and
 unsupported image features. A passing header is not proof of image integrity or
 that the disk is unattached.
+The separate libvirt observer checks active system QEMU domains for local file
+references, including backing chains and mirrors. No observed reference is not
+proof that a disk is unattached: inventory can race with changes and does not
+cover processes outside system libvirt. No cleanup path is enabled.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.
