@@ -417,8 +417,21 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.templates (id,name,image_ref,os_type,minimum_cpus,minimum_memory_bytes,state)
-		VALUES ($1,'vm-test-template','test-image','linux',1,1073741824,'ready')`, vmTemplateID); err != nil {
+		VALUES ($1,'vm-test-template','test-image','linux',1,1073741824,'preparing')`, vmTemplateID); err != nil {
 		t.Fatal("create VM template:", err)
+	}
+	rawDigest := sha256.Sum256([]byte("verified raw fixture"))
+	const rawBytes = 8 << 20
+	if err := catalogStore.RecordVerifiedRawTemplate(ctx, vmTemplateID, 513, rawDigest); err != catalog.ErrInvalidSpecification {
+		t.Fatalf("accepted a non-sector-aligned template: %v", err)
+	}
+	for range 2 {
+		if err := catalogStore.RecordVerifiedRawTemplate(ctx, vmTemplateID, rawBytes, rawDigest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := catalogStore.RecordVerifiedRawTemplate(ctx, vmTemplateID, rawBytes, sha256.Sum256([]byte("changed fixture"))); err != catalog.ErrInvalidState {
+		t.Fatalf("replaced a verified template: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.vm_offerings (id,name,cpus,memory_bytes,root_disk_bytes,state)
 		VALUES ($1,'vm-test-offering',2,2147483648,10737418240,'enabled')`, vmOfferingID); err != nil {
@@ -514,8 +527,18 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE latticeve.storage_pools SET state='enabled' WHERE id=$1`, poolRecord.ID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET root_disk_bytes=$2 WHERE id=$1`, winner.vm.ID, rawBytes-512); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vmCatalog.PrepareRootDisk(ctx, winner.job, "vm-fixture-worker", vmFixtureJob.FencingToken, host.ID, poolRecord.ID); err != catalog.ErrOfferingUnavailable {
+		t.Fatalf("accepted a template larger than the root disk: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET root_disk_bytes=$2 WHERE id=$1`, winner.vm.ID, winner.vm.RootDiskBytes); err != nil {
+		t.Fatal(err)
+	}
 	intent, err := vmCatalog.PrepareRootDisk(ctx, winner.job, "vm-fixture-worker", vmFixtureJob.FencingToken, host.ID, poolRecord.ID)
-	if err != nil || intent.ID == "" || intent.SizeBytes != winner.vm.RootDiskBytes || intent.VMID != winner.vm.ID {
+	if err != nil || intent.ID == "" || intent.SizeBytes != winner.vm.RootDiskBytes || intent.VMID != winner.vm.ID ||
+		intent.TemplateID != vmTemplateID || intent.RawSizeBytes != rawBytes || intent.RawSHA256 != rawDigest {
 		t.Fatalf("prepare disk intent: %#v %v", intent, err)
 	}
 	store := jobs.NewStore(pool)

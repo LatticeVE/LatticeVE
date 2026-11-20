@@ -84,8 +84,10 @@ An internal helper can create a blank QCOW2 image in that directory using
 `qemu-img`. It requires a read-only consistency check, then syncs the staged
 image before publishing it without replacement. A separate internal helper
 imports trusted, size- and SHA-256-pinned raw templates into standalone QCOW2
-images through the same publication path. No template upload workflow or VM
-executor calls these helpers yet; neither helper adopts leftover images.
+images through the same publication path. New disk intents snapshot the
+verified template ID, raw byte size, and digest. Existing intents without a
+snapshot are not automatically adopted. There is no template upload workflow
+or VM executor using these helpers yet; neither helper adopts leftover images.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.
@@ -132,7 +134,7 @@ Do not point this early-stage controller at an existing application database
 or infrastructure installation.
 
 OpenID Connect browser login and full OAuth2 support are still in progress.
-Schema v13 includes issuer/subject principals, scoped role bindings, one-time
+Schema v14 includes issuer/subject principals, scoped role bindings, one-time
 host enrollment tokens, and agent certificate identities, plus an
 immutable membership audit log. Account and project administrators can manage
 members through scope-checked APIs; the zone catalog enforces system roles
