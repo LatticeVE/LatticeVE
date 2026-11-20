@@ -1,0 +1,75 @@
+//go:build linux || darwin
+
+package hostagent
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+)
+
+func blankDiskFixture(t *testing.T) (*os.Root, DiskIdentity) {
+	t.Helper()
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	return root, DiskIdentity{
+		DiskID: "00000000-0000-4000-8000-000000000001", VMID: "00000000-0000-4000-8000-000000000002",
+		HostID: "00000000-0000-4000-8000-000000000003", PoolID: "00000000-0000-4000-8000-000000000004",
+		VMGeneration: 1, SizeBytes: 8 << 20,
+	}
+}
+
+func TestCreateBlankRootDiskDoesNotPublishFailedImage(t *testing.T) {
+	root, id := blankDiskFixture(t)
+	interrupted := errors.New("interrupted writer")
+	err := createBlankRootDisk(context.Background(), root, id, func(_ context.Context, path string, _ int64) error {
+		if err := os.WriteFile(path, []byte("partial"), 0600); err != nil {
+			return err
+		}
+		return interrupted
+	})
+	if !errors.Is(err, interrupted) {
+		t.Fatalf("expected writer error, got %v", err)
+	}
+	state, err := InspectRootDisk(root, id)
+	if err != nil || state != DiskPartial {
+		t.Fatalf("expected owned manifest only, got %q, %v", state, err)
+	}
+	files, err := os.ReadDir(filepath.Join(root.Name(), id.DiskID))
+	if err != nil || len(files) != 1 || files[0].Name() != "owner.json" {
+		t.Fatalf("unexpected disk artifacts: %v, %v", files, err)
+	}
+}
+
+func TestCreateBlankRootDiskWithQEMU(t *testing.T) {
+	if _, err := exec.LookPath("qemu-img"); err != nil {
+		t.Skip("qemu-img unavailable")
+	}
+	root, id := blankDiskFixture(t)
+	ctx := context.Background()
+	if err := CreateBlankRootDisk(ctx, root, id); err != nil {
+		t.Fatal(err)
+	}
+	state, err := InspectRootDisk(root, id)
+	if err != nil || state != DiskPresent {
+		t.Fatalf("published image did not pass preflight: %q, %v", state, err)
+	}
+	path := filepath.Join(id.DiskID, "root.qcow2")
+	before, err := root.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CreateBlankRootDisk(ctx, root, id); !errors.Is(err, ErrDiskImageExists) {
+		t.Fatalf("repeat creation: %v", err)
+	}
+	after, err := root.Lstat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("repeat creation replaced image: %v", err)
+	}
+}

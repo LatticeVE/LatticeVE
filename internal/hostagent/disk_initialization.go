@@ -18,40 +18,45 @@ func InitializeRootDisk(pool *os.Root, identity DiskIdentity) (DiskArtifactState
 	}
 	var state DiskArtifactState
 	err := WithLocalDiskLock(pool, identity.DiskID, func() error {
-		current, err := InspectRootDisk(pool, identity)
-		if err != nil {
-			return err
-		}
-		if current == DiskConflict {
-			return ErrDiskOwnershipConflict
-		}
-		name := strings.ToLower(identity.DiskID)
-		if current == DiskMissing {
-			if err := pool.Mkdir(name, 0700); err != nil {
-				return err
-			}
-		}
-		dir, err := pool.OpenRoot(name)
-		if err != nil {
-			return err
-		}
-		defer dir.Close()
-		if current == DiskMissing {
-			if err := publishDiskManifest(dir, identity); err != nil {
-				return err
-			}
-			current = DiskPartial
-		}
-		if err := syncDiskDirectory(dir); err != nil {
-			return err
-		}
-		if err := syncDiskDirectory(pool); err != nil {
-			return err
-		}
-		state = current
-		return nil
+		var err error
+		state, err = initializeRootDiskLocked(pool, identity)
+		return err
 	})
 	return state, err
+}
+
+func initializeRootDiskLocked(pool *os.Root, identity DiskIdentity) (DiskArtifactState, error) {
+	current, err := InspectRootDisk(pool, identity)
+	if err != nil {
+		return "", err
+	}
+	if current == DiskConflict {
+		return "", ErrDiskOwnershipConflict
+	}
+	name := strings.ToLower(identity.DiskID)
+	if current == DiskMissing {
+		if err := pool.Mkdir(name, 0700); err != nil {
+			return "", err
+		}
+	}
+	dir, err := pool.OpenRoot(name)
+	if err != nil {
+		return "", err
+	}
+	defer dir.Close()
+	if current == DiskMissing {
+		if err := publishDiskManifest(dir, identity); err != nil {
+			return "", err
+		}
+		current = DiskPartial
+	}
+	if err := syncDiskDirectory(dir); err != nil {
+		return "", err
+	}
+	if err := syncDiskDirectory(pool); err != nil {
+		return "", err
+	}
+	return current, nil
 }
 
 func publishDiskManifest(dir *os.Root, identity DiskIdentity) (result error) {
