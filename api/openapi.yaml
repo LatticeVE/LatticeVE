@@ -1,0 +1,345 @@
+openapi: 3.1.0
+info:
+  title: LatticeVE API
+  version: 0.1.0
+  description: >-
+    Initial control-plane API. This contract describes implemented routes only;
+    it does not imply VM, OVN, or Kubernetes lifecycle support.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development only; production TLS is not implemented.
+tags:
+  - name: Health
+  - name: Tenancy
+  - name: Infrastructure
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      operationId: liveness
+      summary: Check that the process is running
+      responses:
+        '204':
+          description: Process is alive.
+  /readyz:
+    get:
+      tags: [Health]
+      operationId: readiness
+      summary: Check that the controller can use its database
+      responses:
+        '204':
+          description: Database schema is ready.
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /api/v1/projects:
+    get:
+      tags: [Tenancy]
+      operationId: listProjects
+      summary: List projects visible to the authenticated principal
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Projects returned from role-filtered database query.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [projects]
+                properties:
+                  projects:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Project'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/accounts:
+    post:
+      tags: [Tenancy]
+      operationId: createAccount
+      summary: Create an account
+      description: Requires the system_admin role.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name:
+                  $ref: '#/components/schemas/ResourceName'
+      responses:
+        '201':
+          description: Account created.
+          headers:
+            Location:
+              schema: { type: string }
+              description: URI of the new account.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account]
+                properties:
+                  account:
+                    $ref: '#/components/schemas/Account'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/accounts/{accountID}/projects:
+    parameters:
+      - $ref: '#/components/parameters/AccountID'
+    post:
+      tags: [Tenancy]
+      operationId: createProject
+      summary: Create a project under an account
+      description: Requires account_admin or system_admin. Project and quotas are persisted atomically.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name:
+                  $ref: '#/components/schemas/ResourceName'
+                quotas:
+                  type: object
+                  description: Hard limits; omitted resources have no explicit quota row.
+                  propertyNames:
+                    enum: [instances, vcpus, memory_bytes, storage_bytes, public_ipv4]
+                  additionalProperties:
+                    type: integer
+                    format: int64
+                    minimum: 0
+      responses:
+        '201':
+          description: Project and requested quota limits created.
+          headers:
+            Location:
+              schema: { type: string }
+              description: URI of the new project.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [project]
+                properties:
+                  project:
+                    $ref: '#/components/schemas/Project'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /api/v1/zones:
+    get:
+      tags: [Infrastructure]
+      operationId: listZones
+      summary: List zones
+      description: Requires system_reader or system_admin.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Zones returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [zones]
+                properties:
+                  zones:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Zone'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags: [Infrastructure]
+      operationId: createZone
+      summary: Create a zone
+      description: Requires system_admin. This catalog operation does not provision hosts.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name:
+                  $ref: '#/components/schemas/ResourceName'
+                description:
+                  type: string
+                  maxLength: 1024
+                  default: ''
+      responses:
+        '201':
+          description: Zone created.
+          headers:
+            Location:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [zone]
+                properties:
+                  zone:
+                    $ref: '#/components/schemas/Zone'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: OAuth2 access token
+  parameters:
+    AccountID:
+      name: accountID
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type: { type: string, const: 'about:blank' }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+    ResourceName:
+      type: string
+      minLength: 1
+      maxLength: 128
+      description: Trimmed, non-empty name. Leading/trailing whitespace is removed.
+    Account:
+      type: object
+      required: [id, name, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        state: { type: string, enum: [enabled, disabled] }
+        created_at: { type: string, format: date-time }
+    Project:
+      type: object
+      required: [id, account_id, name, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        account_id: { type: string, format: uuid }
+        name: { type: string }
+        state: { type: string, enum: [enabled, disabled] }
+        created_at: { type: string, format: date-time }
+    Zone:
+      type: object
+      required: [id, name, description, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        state: { type: string, enum: [enabled, disabled] }
+        created_at: { type: string, format: date-time }
+  responses:
+    BadRequest:
+      description: Invalid JSON, fields, name, or quota.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Unauthorized:
+      description: Missing or invalid bearer token.
+      headers:
+        WWW-Authenticate:
+          schema: { type: string }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: Authenticated principal lacks the required role.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotFound:
+      description: Account does not exist or is disabled.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: A resource with the requested scoped name already exists.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    UnsupportedMediaType:
+      description: Request Content-Type must be application/json.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    ServiceUnavailable:
+      description: Authentication, authorization, or database service unavailable.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InternalError:
+      description: Unexpected internal catalog error.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }

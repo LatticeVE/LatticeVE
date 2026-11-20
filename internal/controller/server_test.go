@@ -151,8 +151,9 @@ func TestAccountAndProjectCreationRequireScopedAuthorization(t *testing.T) {
 	}{
 		{"account denied", http.MethodPost, "/api/v1/accounts", `{"name":"team"}`, false, false, http.StatusForbidden},
 		{"account created", http.MethodPost, "/api/v1/accounts", `{"name":"team"}`, true, false, http.StatusCreated},
-		{"project denied", http.MethodPost, "/api/v1/accounts/a1/projects", `{"name":"dev"}`, false, false, http.StatusForbidden},
-		{"project invalid quota", http.MethodPost, "/api/v1/accounts/a1/projects", `{"name":"dev","quotas":{"bogus":1}}`, false, true, http.StatusBadRequest},
+		{"project denied", http.MethodPost, "/api/v1/accounts/00000000-0000-4000-8000-000000000000/projects", `{"name":"dev"}`, false, false, http.StatusForbidden},
+		{"project invalid quota", http.MethodPost, "/api/v1/accounts/00000000-0000-4000-8000-000000000000/projects", `{"name":"dev","quotas":{"bogus":1}}`, false, true, http.StatusBadRequest},
+		{"malformed account ID", http.MethodPost, "/api/v1/accounts/not-a-uuid/projects", `{"name":"dev"}`, false, true, http.StatusBadRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
@@ -191,6 +192,18 @@ func TestCreateZoneRejectsInvalidRequests(t *testing.T) {
 				t.Fatalf("got %d, want %d: %s", w.Code, tc.want, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestAPIErrorUsesProblemDetails(t *testing.T) {
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/zones", strings.NewReader("{"))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	authorizedHandler(&zoneStore{}, nil, true).ServeHTTP(w, request)
+	if w.Code != http.StatusBadRequest || w.Header().Get("Content-Type") != "application/problem+json" ||
+		!strings.Contains(w.Body.String(), `"status":400`) || !strings.Contains(w.Body.String(), `"detail":"invalid JSON body"`) {
+		t.Fatalf("unexpected problem response: status=%d content-type=%q body=%s", w.Code, w.Header().Get("Content-Type"), w.Body.String())
 	}
 }
 

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -41,7 +42,7 @@ func Handler(ready Check, zones catalog.Zones, projects catalog.Projects, accoun
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
 		if ready == nil || ready(ctx) != nil {
-			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			writeProblem(w, "not ready", http.StatusServiceUnavailable)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -64,7 +65,7 @@ func requireAccount(authenticator TokenAuthenticator, authorizer AccountAuthoriz
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if authorizer == nil {
-			http.Error(w, "authorization is not configured", http.StatusServiceUnavailable)
+			writeProblem(w, "authorization is not configured", http.StatusServiceUnavailable)
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -73,13 +74,18 @@ func requireAccount(authenticator TokenAuthenticator, authorizer AccountAuthoriz
 		if !ok {
 			return
 		}
-		allowed, err := authorizer.AccountAccess(ctx, principal.Issuer, principal.Subject, r.PathValue("accountID"), permission)
+		accountID := r.PathValue("accountID")
+		if !validUUID(accountID) {
+			writeProblem(w, "accountID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		allowed, err := authorizer.AccountAccess(ctx, principal.Issuer, principal.Subject, accountID, permission)
 		if err != nil {
-			http.Error(w, "authorization service unavailable", http.StatusServiceUnavailable)
+			writeProblem(w, "authorization service unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		if !allowed {
-			http.Error(w, "forbidden", http.StatusForbidden)
+			writeProblem(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -96,16 +102,16 @@ func createAccount(accounts catalog.Accounts) http.Handler {
 		}
 		name, ok := validName(input.Name)
 		if !ok {
-			http.Error(w, "name must be 1-128 characters", http.StatusBadRequest)
+			writeProblem(w, "name must be 1-128 characters", http.StatusBadRequest)
 			return
 		}
 		account, err := accounts.CreateAccount(r.Context(), name)
 		if errors.Is(err, catalog.ErrConflict) {
-			http.Error(w, "account name already exists", http.StatusConflict)
+			writeProblem(w, "account name already exists", http.StatusConflict)
 			return
 		}
 		if err != nil {
-			http.Error(w, "catalog unavailable", http.StatusInternalServerError)
+			writeProblem(w, "catalog unavailable", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Location", "/api/v1/accounts/"+account.ID)
@@ -126,26 +132,26 @@ func createProject(projects catalog.Projects) http.HandlerFunc {
 		}
 		name, ok := validName(input.Name)
 		if !ok {
-			http.Error(w, "name must be 1-128 characters", http.StatusBadRequest)
+			writeProblem(w, "name must be 1-128 characters", http.StatusBadRequest)
 			return
 		}
 		for resource, limit := range input.Quotas {
 			if limit < 0 || !map[string]bool{"instances": true, "vcpus": true, "memory_bytes": true, "storage_bytes": true, "public_ipv4": true}[resource] {
-				http.Error(w, "invalid quota resource or limit", http.StatusBadRequest)
+				writeProblem(w, "invalid quota resource or limit", http.StatusBadRequest)
 				return
 			}
 		}
 		project, err := projects.CreateProject(r.Context(), r.PathValue("accountID"), name, input.Quotas)
 		if errors.Is(err, catalog.ErrConflict) {
-			http.Error(w, "project name already exists", http.StatusConflict)
+			writeProblem(w, "project name already exists", http.StatusConflict)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
-			http.Error(w, "account not found or disabled", http.StatusNotFound)
+			writeProblem(w, "account not found or disabled", http.StatusNotFound)
 			return
 		}
 		if err != nil {
-			http.Error(w, "catalog unavailable", http.StatusInternalServerError)
+			writeProblem(w, "catalog unavailable", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Location", "/api/v1/projects/"+project.ID)
@@ -160,21 +166,29 @@ func validName(value string) (string, bool) {
 	return value, utf8.ValidString(value) && len([]rune(value)) >= 1 && len([]rune(value)) <= 128
 }
 
+func validUUID(value string) bool {
+	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
+		return false
+	}
+	_, err := hex.DecodeString(strings.ReplaceAll(value, "-", ""))
+	return err == nil
+}
+
 func decodeJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
-		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
 		return false
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
-		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		writeProblem(w, "invalid JSON body", http.StatusBadRequest)
 		return false
 	}
 	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		http.Error(w, "request must contain one JSON object", http.StatusBadRequest)
+		writeProblem(w, "request must contain one JSON object", http.StatusBadRequest)
 		return false
 	}
 	return true
@@ -195,7 +209,7 @@ func requireSystem(authenticator TokenAuthenticator, authorizer SystemAuthorizer
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if authorizer == nil {
-			http.Error(w, "authentication is not configured", http.StatusServiceUnavailable)
+			writeProblem(w, "authentication is not configured", http.StatusServiceUnavailable)
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -206,11 +220,11 @@ func requireSystem(authenticator TokenAuthenticator, authorizer SystemAuthorizer
 		}
 		allowed, err := authorizer.SystemAccess(ctx, principal.Issuer, principal.Subject, permission)
 		if err != nil {
-			http.Error(w, "authorization service unavailable", http.StatusServiceUnavailable)
+			writeProblem(w, "authorization service unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		if !allowed {
-			http.Error(w, "forbidden", http.StatusForbidden)
+			writeProblem(w, "forbidden", http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -219,17 +233,17 @@ func requireSystem(authenticator TokenAuthenticator, authorizer SystemAuthorizer
 
 func authenticateRequest(w http.ResponseWriter, r *http.Request, authenticator TokenAuthenticator) (authn.Principal, bool) {
 	if authenticator == nil {
-		http.Error(w, "authentication is not configured", http.StatusServiceUnavailable)
+		writeProblem(w, "authentication is not configured", http.StatusServiceUnavailable)
 		return authn.Principal{}, false
 	}
 	principal, err := authenticator.Authenticate(r.Context(), r.Header.Get("Authorization"))
 	if errors.Is(err, authn.ErrUnauthenticated) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="latticeve"`)
-		http.Error(w, "authentication required", http.StatusUnauthorized)
+		writeProblem(w, "authentication required", http.StatusUnauthorized)
 		return authn.Principal{}, false
 	}
 	if err != nil {
-		http.Error(w, "authentication provider unavailable", http.StatusServiceUnavailable)
+		writeProblem(w, "authentication provider unavailable", http.StatusServiceUnavailable)
 		return authn.Principal{}, false
 	}
 	return principal, true
@@ -239,7 +253,7 @@ func listZones(zones catalog.Zones) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		items, err := zones.ListZones(r.Context())
 		if err != nil {
-			http.Error(w, "catalog unavailable", http.StatusInternalServerError)
+			writeProblem(w, "catalog unavailable", http.StatusInternalServerError)
 			return
 		}
 		writeJSON(w, http.StatusOK, struct {
@@ -252,7 +266,7 @@ func listProjects(projects catalog.Projects) func(http.ResponseWriter, *http.Req
 	return func(w http.ResponseWriter, r *http.Request, principal authn.Principal) {
 		items, err := projects.ListForPrincipal(r.Context(), principal.Issuer, principal.Subject)
 		if err != nil {
-			http.Error(w, "project catalog unavailable", http.StatusInternalServerError)
+			writeProblem(w, "project catalog unavailable", http.StatusInternalServerError)
 			return
 		}
 		writeJSON(w, http.StatusOK, struct {
@@ -269,7 +283,7 @@ func createZone(zones catalog.Zones) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if err != nil || mediaType != "application/json" {
-			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
@@ -277,25 +291,25 @@ func createZone(zones catalog.Zones) http.HandlerFunc {
 		decoder.DisallowUnknownFields()
 		var input request
 		if err := decoder.Decode(&input); err != nil {
-			http.Error(w, "invalid JSON body", http.StatusBadRequest)
+			writeProblem(w, "invalid JSON body", http.StatusBadRequest)
 			return
 		}
 		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			http.Error(w, "request must contain one JSON object", http.StatusBadRequest)
+			writeProblem(w, "request must contain one JSON object", http.StatusBadRequest)
 			return
 		}
 		input.Name = strings.TrimSpace(input.Name)
 		if !utf8.ValidString(input.Name) || !utf8.ValidString(input.Description) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || len([]rune(input.Description)) > 1024 {
-			http.Error(w, "name must be 1-128 characters and description at most 1024 characters", http.StatusBadRequest)
+			writeProblem(w, "name must be 1-128 characters and description at most 1024 characters", http.StatusBadRequest)
 			return
 		}
 		zone, err := zones.CreateZone(r.Context(), input.Name, input.Description)
 		if errors.Is(err, catalog.ErrConflict) {
-			http.Error(w, "zone name already exists", http.StatusConflict)
+			writeProblem(w, "zone name already exists", http.StatusConflict)
 			return
 		}
 		if err != nil {
-			http.Error(w, "catalog unavailable", http.StatusInternalServerError)
+			writeProblem(w, "catalog unavailable", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Location", "/api/v1/zones/"+zone.ID)
@@ -310,4 +324,16 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeProblem(w http.ResponseWriter, detail string, status int) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(struct {
+		Type   string `json:"type"`
+		Title  string `json:"title"`
+		Status int    `json:"status"`
+		Detail string `json:"detail"`
+	}{"about:blank", http.StatusText(status), status, detail})
 }

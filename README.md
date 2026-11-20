@@ -49,6 +49,10 @@ bindings; the zone catalog now enforces system roles using introspected OAuth2
 access tokens. See
 [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md).
 
+The implemented HTTP contract is in [api/openapi.yaml](api/openapi.yaml). It
+describes only existing routes and reflects the current loopback-only,
+pre-production security boundary.
+
 ## PostgreSQL Integration Test
 
 The migration integration test uses only a disposable database. With a local
