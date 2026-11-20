@@ -56,7 +56,10 @@ controller because there is no trusted Linux host executor. Project-scoped VM cr
 templates, reserves quotas, and atomically commits queued VM desired state with
 its idempotent create job. Lifecycle jobs created under schema v12 bind to a
 specific VM generation; successful completion commits both the job and VM state
-under the current worker lease. Older jobs are not automatically bound to a VM
+under the current worker lease. Exhausted retries put the matching VM in
+`error` without advancing its observed generation. Lifecycle operations remain
+blocked on that VM until runtime ownership and state can be reconciled.
+Older jobs are not automatically bound to a VM
 generation. There is no host agent to launch guests yet.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable

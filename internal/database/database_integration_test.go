@@ -911,6 +911,61 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 			t.Fatal("complete concurrently claimed job:", err)
 		}
 	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.project_quotas WHERE project_id=$1`, vmProjectID); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"reported", "expired"} {
+		vm, jobID, err := vmCatalog.CreateVM(ctx, adminIdentity, vmProjectID, catalog.VMCreateSpec{
+			Name: "failure-" + mode, TemplateID: vmTemplateID, OfferingID: vmOfferingID, IdempotencyKey: "failure-" + mode,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET max_attempts=2 WHERE id=$1`, jobID); err != nil {
+			t.Fatal(err)
+		}
+		job, ok, err := jobStore.Claim(ctx, "failure-worker", time.Minute)
+		if err != nil || !ok || job.ID != jobID {
+			t.Fatalf("claim failure fixture: %#v %t %v", job, ok, err)
+		}
+		if err := jobStore.Fail(ctx, jobID, "failure-worker", job.FencingToken, errors.New("retryable fixture"), 0); err != nil {
+			t.Fatal(err)
+		}
+		pending, err := scanVMRow(pool.QueryRow(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE id=$1`, vm.ID))
+		if err != nil || pending.State != "queued" {
+			t.Fatalf("retry changed VM state: %#v %v", pending, err)
+		}
+		job, ok, err = jobStore.Claim(ctx, "failure-worker", time.Minute)
+		if err != nil || !ok || job.ID != jobID || job.Attempts != 2 {
+			t.Fatalf("claim final attempt: %#v %t %v", job, ok, err)
+		}
+		if mode == "reported" {
+			if err := jobStore.Fail(ctx, jobID, "failure-worker", job.FencingToken-1, errors.New("stale"), 0); err != jobs.ErrStaleLease {
+				t.Fatalf("stale failure: %v", err)
+			}
+			if err := jobStore.Fail(ctx, jobID, "failure-worker", job.FencingToken, errors.New("runtime unknown"), 0); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET lease_until=clock_timestamp() WHERE id=$1`, jobID); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := jobStore.Claim(ctx, "failure-reaper", time.Minute); err != nil || ok {
+				t.Fatalf("expired final attempt was reclaimed: %t %v", ok, err)
+			}
+		}
+		failed, err := scanVMRow(pool.QueryRow(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE id=$1`, vm.ID))
+		if err != nil || failed.State != "error" || failed.DesiredGeneration != 1 || failed.ObservedGeneration != 0 {
+			t.Fatalf("terminal %s VM failure: %#v %v", mode, failed, err)
+		}
+		failedJob, err := vmCatalog.GetJob(ctx, vmProjectID, jobID)
+		if err != nil || failedJob.Status != "failed" {
+			t.Fatalf("terminal %s job failure: %#v %v", mode, failedJob, err)
+		}
+		if _, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, vm.ID, "delete", "delete-uncertain-"+mode); !errors.Is(err, catalog.ErrInvalidState) {
+			t.Fatalf("delete accepted an unobserved failed VM: %v", err)
+		}
+	}
 	if _, err := pool.Exec(ctx, "UPDATE latticeve.schema_version SET version = 99"); err != nil {
 		t.Fatal(err)
 	}

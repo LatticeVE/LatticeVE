@@ -195,7 +195,8 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 	if active {
 		return catalog.VM{}, "", catalog.ErrConflict
 	}
-	valid := action == "start" && vm.State == "stopped" || action == "stop" && vm.State == "running" || action == "delete" && (vm.State == "stopped" || vm.State == "error")
+	valid := action == "start" && vm.State == "stopped" || action == "stop" && vm.State == "running" ||
+		action == "delete" && (vm.State == "stopped" || vm.State == "error" && vm.ObservedGeneration == vm.DesiredGeneration)
 	if !valid {
 		return catalog.VM{}, "", catalog.ErrInvalidState
 	}

@@ -173,6 +173,15 @@ func validateOperation(op Operation) (Operation, error) {
 	return op, nil
 }
 
+// The observed generation only advances on confirmed success. An error with
+// an unobserved generation must not authorize another lifecycle operation.
+const markFailedVM = `
+	UPDATE latticeve.virtual_machines AS vm SET state='error', updated_at=now()
+	FROM finished AS j WHERE j.status='failed' AND vm.id=j.resource_id AND vm.project_id=j.project_id
+		AND vm.desired_generation=j.vm_generation AND vm.observed_generation<j.vm_generation
+		AND vm.state=CASE j.action WHEN 'create' THEN 'queued' WHEN 'delete' THEN 'deleting' ELSE 'provisioning' END
+`
+
 func (s *Store) Claim(ctx context.Context, worker string, lease time.Duration) (Job, bool, error) {
 	if err := validateLease(worker, lease); err != nil {
 		return Job{}, false, err
@@ -182,9 +191,12 @@ func (s *Store) Claim(ctx context.Context, worker string, lease time.Duration) (
 		return Job{}, false, err
 	}
 	defer tx.Rollback(context.Background())
-	if _, err = tx.Exec(ctx, `UPDATE latticeve.jobs SET status = 'failed', lease_owner = NULL,
+	if _, err = tx.Exec(ctx, `WITH finished AS (
+		UPDATE latticeve.jobs SET status = 'failed', lease_owner = NULL,
 		lease_until = NULL, last_error = 'lease expired after maximum attempts', updated_at = now()
-		WHERE status = 'running' AND lease_until <= clock_timestamp() AND attempts >= max_attempts`); err != nil {
+		WHERE status = 'running' AND lease_until <= clock_timestamp() AND attempts >= max_attempts
+		RETURNING resource_id, project_id, vm_generation, action, status
+	)`+markFailedVM); err != nil {
 		return Job{}, false, err
 	}
 	job, err := scanJob(tx.QueryRow(ctx, `WITH candidate AS (
@@ -282,19 +294,30 @@ func (s *Store) Fail(ctx context.Context, id, worker string, token int64, cause 
 	if cause == nil || retryAfter < 0 || retryAfter > 24*time.Hour {
 		return errors.New("failure cause and retry delay (0-24h) are required")
 	}
-	message := strings.ToValidUTF8(cause.Error(), "?")
+	if err := validateLeaseIdentity(id, worker, token); err != nil {
+		return err
+	}
+	message := strings.ReplaceAll(strings.ToValidUTF8(cause.Error(), "?"), "\x00", "?")
 	if len(message) > 2048 {
 		message = message[:2048]
 		for !utf8.ValidString(message) {
 			message = message[:len(message)-1]
 		}
 	}
-	return s.updateLease(ctx, `UPDATE latticeve.jobs SET
+	var count int
+	err := s.pool.QueryRow(ctx, `WITH finished AS (
+		UPDATE latticeve.jobs SET
 		status = CASE WHEN attempts < max_attempts THEN 'queued' ELSE 'failed' END,
 		available_at = clock_timestamp() + make_interval(secs => $5::double precision),
 		lease_owner = NULL, lease_until = NULL, last_error = $4, updated_at = now()
-		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND fencing_token = $3 AND lease_until > clock_timestamp()`,
-		id, worker, token, message, retryAfter.Seconds())
+		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND fencing_token = $3 AND lease_until > clock_timestamp()
+		RETURNING resource_id, project_id, vm_generation, action, status
+	), mark_vm AS (`+markFailedVM+`)
+	SELECT count(*) FROM finished`, id, worker, token, message, retryAfter.Seconds()).Scan(&count)
+	if err == nil && count != 1 {
+		return ErrStaleLease
+	}
+	return err
 }
 
 func (s *Store) updateLease(ctx context.Context, query string, args ...any) error {
