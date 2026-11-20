@@ -54,7 +54,10 @@ executes host actions yet. An executor-independent lease-renewing worker
 runner exists for tests and adapter development, but is not started by the
 controller because there is no trusted Linux host executor. Project-scoped VM creation validates offerings and
 templates, reserves quotas, and atomically commits queued VM desired state with
-its idempotent create job. There is no host agent to launch guests yet.
+its idempotent create job. Lifecycle jobs created under schema v12 bind to a
+specific VM generation; successful completion commits both the job and VM state
+under the current worker lease. Older jobs are not automatically bound to a VM
+generation. There is no host agent to launch guests yet.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.
@@ -101,7 +104,7 @@ Do not point this early-stage controller at an existing application database
 or infrastructure installation.
 
 OpenID Connect browser login and full OAuth2 support are still in progress.
-Schema v11 includes issuer/subject principals, scoped role bindings, one-time
+Schema v12 includes issuer/subject principals, scoped role bindings, one-time
 host enrollment tokens, and agent certificate identities, plus an
 immutable membership audit log. Account and project administrators can manage
 members through scope-checked APIs; the zone catalog enforces system roles

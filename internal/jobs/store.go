@@ -225,10 +225,57 @@ func (s *Store) Renew(ctx context.Context, id, worker string, token int64, lease
 }
 
 func (s *Store) Complete(ctx context.Context, id, worker string, token int64) error {
-	return s.updateLease(ctx, `UPDATE latticeve.jobs SET status = 'succeeded', lease_owner = NULL,
+	if err := validateLeaseIdentity(id, worker, token); err != nil {
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+	var projectID, vmID, action string
+	var generation pgtype.Int8
+	err = tx.QueryRow(ctx, `UPDATE latticeve.jobs SET status = 'succeeded', lease_owner = NULL,
 		lease_until = NULL, last_error = '', updated_at = now()
-		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND fencing_token = $3 AND lease_until > clock_timestamp()`,
-		id, worker, token)
+		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND fencing_token = $3 AND lease_until > clock_timestamp()
+		RETURNING project_id::text, resource_id::text, action, vm_generation`, id, worker, token).
+		Scan(&projectID, &vmID, &action, &generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrStaleLease
+	}
+	if err != nil {
+		return err
+	}
+	if !generation.Valid {
+		var managed bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.virtual_machines WHERE id=$1 AND project_id=$2)`, vmID, projectID).Scan(&managed); err != nil {
+			return err
+		}
+		if managed {
+			return ErrStaleLease
+		}
+	} else {
+		expected, target := "provisioning", "stopped"
+		switch action {
+		case "create":
+			expected = "queued"
+		case "start":
+			target = "running"
+		case "delete":
+			expected, target = "deleting", "deleted"
+		}
+		tag, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines
+			SET state=$4, observed_generation=$3, updated_at=now()
+			WHERE project_id=$1 AND id=$2 AND desired_generation=$3 AND state=$5 AND observed_generation<$3`,
+			projectID, vmID, generation.Int64, target, expected)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrStaleLease
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) Fail(ctx context.Context, id, worker string, token int64, cause error, retryAfter time.Duration) error {
@@ -257,8 +304,11 @@ func (s *Store) updateLease(ctx context.Context, query string, args ...any) erro
 	id, idOK := args[0].(string)
 	worker, workerOK := args[1].(string)
 	token, tokenOK := args[2].(int64)
-	if !idOK || !validUUID(id) || !workerOK || strings.TrimSpace(worker) == "" || !tokenOK || token <= 0 {
+	if !idOK || !workerOK || !tokenOK {
 		return errors.New("valid job ID, worker, and fencing token are required")
+	}
+	if err := validateLeaseIdentity(id, worker, token); err != nil {
+		return err
 	}
 	tag, err := s.pool.Exec(ctx, query, args...)
 	if err != nil {
@@ -266,6 +316,13 @@ func (s *Store) updateLease(ctx context.Context, query string, args ...any) erro
 	}
 	if tag.RowsAffected() != 1 {
 		return ErrStaleLease
+	}
+	return nil
+}
+
+func validateLeaseIdentity(id, worker string, token int64) error {
+	if !validUUID(id) || strings.TrimSpace(worker) == "" || token <= 0 {
+		return errors.New("valid job ID, worker, and fencing token are required")
 	}
 	return nil
 }

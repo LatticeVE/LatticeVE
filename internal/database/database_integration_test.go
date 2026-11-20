@@ -494,7 +494,13 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := vmCatalog.GetJob(ctx, projectID, winner.job); !errors.Is(err, catalog.ErrNotFound) {
 		t.Fatalf("cross-project job lookup error=%v, want not found", err)
 	}
-	// Complete the isolated VM fixture job so the following lease test exercises only its own job.
+	assertVMState := func(state string, generation int64) {
+		t.Helper()
+		vm, err := scanVMRow(pool.QueryRow(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE id=$1`, winner.vm.ID))
+		if err != nil || vm.State != state || vm.ObservedGeneration != generation {
+			t.Fatalf("VM state=%q observed generation=%d, want %q/%d: %v", vm.State, vm.ObservedGeneration, state, generation, err)
+		}
+	}
 	vmFixtureJob, ok, err := jobs.NewStore(pool).Claim(ctx, "vm-fixture-worker", time.Minute)
 	if err != nil || !ok || vmFixtureJob.ID != winner.job {
 		t.Fatalf("claim VM fixture job: %#v ok=%t err=%v", vmFixtureJob, ok, err)
@@ -502,9 +508,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := jobs.NewStore(pool).Complete(ctx, vmFixtureJob.ID, "vm-fixture-worker", vmFixtureJob.FencingToken); err != nil {
 		t.Fatal("complete isolated VM fixture job:", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state='stopped' WHERE id=$1`, winner.vm.ID); err != nil {
-		t.Fatal("set VM stopped fixture:", err)
-	}
+	assertVMState("stopped", 1)
 	startedVM, startJobID, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "start", "vm-start-1")
 	if err != nil || startedVM.State != "provisioning" || startedVM.DesiredGeneration != 2 {
 		t.Fatalf("queue start: %#v job=%s err=%v", startedVM, startJobID, err)
@@ -520,12 +524,28 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || !ok || startJob.ID != startJobID {
 		t.Fatalf("claim start action: %#v ok=%t err=%v", startJob, ok, err)
 	}
+	if err := jobs.NewStore(pool).Complete(ctx, startJob.ID, "vm-action-worker", startJob.FencingToken+1); err != jobs.ErrStaleLease {
+		t.Fatalf("complete start with stale token: %v", err)
+	}
+	assertVMState("provisioning", 1)
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET desired_generation=3 WHERE id=$1`, winner.vm.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := jobs.NewStore(pool).Complete(ctx, startJob.ID, "vm-action-worker", startJob.FencingToken); err != jobs.ErrStaleLease {
+		t.Fatalf("complete start with wrong generation: %v", err)
+	}
+	jobStatus, err = vmCatalog.GetJob(ctx, vmProjectID, startJobID)
+	if err != nil || jobStatus.Status != "running" {
+		t.Fatalf("generation mismatch did not roll back job update: %#v err=%v", jobStatus, err)
+	}
+	assertVMState("provisioning", 1)
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET desired_generation=2 WHERE id=$1`, winner.vm.ID); err != nil {
+		t.Fatal(err)
+	}
 	if err := jobs.NewStore(pool).Complete(ctx, startJob.ID, "vm-action-worker", startJob.FencingToken); err != nil {
 		t.Fatal("complete start action:", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state='running' WHERE id=$1`, winner.vm.ID); err != nil {
-		t.Fatal("set VM running fixture:", err)
-	}
+	assertVMState("running", 2)
 	stoppingVM, stopJobID, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "stop", "vm-stop-1")
 	if err != nil || stoppingVM.State != "provisioning" || stoppingVM.DesiredGeneration != 3 {
 		t.Fatalf("queue stop: %#v job=%s err=%v", stoppingVM, stopJobID, err)
@@ -537,9 +557,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := jobs.NewStore(pool).Complete(ctx, stopJob.ID, "vm-action-worker", stopJob.FencingToken); err != nil {
 		t.Fatal("complete stop action:", err)
 	}
-	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state='stopped' WHERE id=$1`, winner.vm.ID); err != nil {
-		t.Fatal("set VM stopped before delete fixture:", err)
-	}
+	assertVMState("stopped", 3)
 	deletedVM, deleteJobID, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "delete", "vm-delete-1")
 	if err != nil || deletedVM.State != "deleting" || deletedVM.DesiredGeneration != 4 {
 		t.Fatalf("queue delete: %#v job=%s err=%v", deletedVM, deleteJobID, err)
@@ -554,6 +572,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := jobs.NewStore(pool).Complete(ctx, deleteJob.ID, "vm-action-worker", deleteJob.FencingToken); err != nil {
 		t.Fatal("complete delete action:", err)
 	}
+	assertVMState("deleted", 4)
 	if _, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "start", "vm-start-after-delete"); !errors.Is(err, catalog.ErrInvalidState) {
 		t.Fatalf("start deleting VM error=%v, want invalid state", err)
 	}

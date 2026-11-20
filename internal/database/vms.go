@@ -128,6 +128,9 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		return catalog.VM{}, "", mapConflict(err)
 	}
 	job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vm.ID, Action: "create", IdempotencyKey: spec.IdempotencyKey, Request: request})
+	if err == nil {
+		_, err = tx.Exec(ctx, `UPDATE latticeve.jobs SET vm_generation=$2 WHERE id=$1`, job.ID, vm.DesiredGeneration)
+	}
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
@@ -206,6 +209,9 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 		return catalog.VM{}, "", err
 	}
 	job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vmID, Action: action, IdempotencyKey: idempotencyKey, Request: request})
+	if err == nil {
+		_, err = tx.Exec(ctx, `UPDATE latticeve.jobs SET vm_generation=$2 WHERE id=$1`, job.ID, vm.DesiredGeneration)
+	}
 	if errors.Is(err, jobs.ErrIdempotencyConflict) {
 		return catalog.VM{}, "", err
 	}
