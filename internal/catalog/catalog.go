@@ -30,6 +30,36 @@ type Infrastructure interface {
 	Hosts
 	StoragePools
 	VMConfigurations
+	NetworkOfferings
+}
+
+type NetworkOffering struct {
+	ID           string    `json:"id"`
+	Name         string    `json:"name"`
+	Topology     string    `json:"topology"`
+	IPv4Enabled  bool      `json:"ipv4_enabled"`
+	IPv6Enabled  bool      `json:"ipv6_enabled"`
+	DHCP4Enabled bool      `json:"dhcp4_enabled"`
+	DHCP6Enabled bool      `json:"dhcp6_enabled"`
+	RAEnabled    bool      `json:"ra_enabled"`
+	State        string    `json:"state"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type NetworkOfferingSpec struct {
+	Name         string
+	Topology     string
+	IPv4Enabled  bool
+	IPv6Enabled  bool
+	DHCP4Enabled bool
+	DHCP6Enabled bool
+	RAEnabled    bool
+}
+
+type NetworkOfferings interface {
+	ListNetworkOfferings(context.Context) ([]NetworkOffering, error)
+	CreateNetworkOffering(context.Context, NetworkOfferingSpec) (NetworkOffering, error)
 }
 
 type Host struct {

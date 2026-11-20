@@ -37,6 +37,9 @@ readiness endpoints, authenticated project listing, account/project and
 membership management, queued VM creation/listing and project-scoped job
 status, zone catalog APIs, host and storage-pool inventory APIs, and VM template
 and offering catalogs, plus project-scoped network creation and listing.
+System administrators can configure network offerings, while project operators
+can create desired networks that remain pending until a networking reconciler
+is available.
 The project list is filtered in PostgreSQL to the authenticated principal's
 project/account/system roles. Zone creation and host registration are catalog
 operations, not provisioning: registered hosts remain `discovered` until a

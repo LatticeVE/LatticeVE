@@ -61,6 +61,8 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		mux.Handle("POST /api/v1/templates", requireSystem(authenticator, authorizer, authz.Admin, createTemplate(zones)))
 		mux.Handle("GET /api/v1/vm-offerings", requireSystem(authenticator, authorizer, authz.View, listVMOfferings(zones)))
 		mux.Handle("POST /api/v1/vm-offerings", requireSystem(authenticator, authorizer, authz.Admin, createVMOffering(zones)))
+		mux.Handle("GET /api/v1/network-offerings", requireSystem(authenticator, authorizer, authz.View, listNetworkOfferings(zones)))
+		mux.Handle("POST /api/v1/network-offerings", requireSystem(authenticator, authorizer, authz.Admin, createNetworkOffering(zones)))
 	}
 	if projects != nil {
 		mux.Handle("GET /api/v1/projects", requireAuthentication(authenticator, listProjects(projects)))
@@ -89,6 +91,55 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		}
 	}
 	return mux
+}
+
+func listNetworkOfferings(store catalog.NetworkOfferings) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := store.ListNetworkOfferings(r.Context())
+		if err != nil {
+			writeProblem(w, "network offering catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Offerings []catalog.NetworkOffering `json:"offerings"`
+		}{items})
+	}
+}
+
+func createNetworkOffering(store catalog.NetworkOfferings) http.HandlerFunc {
+	type request struct {
+		Name         string `json:"name"`
+		Topology     string `json:"topology"`
+		IPv4Enabled  bool   `json:"ipv4_enabled"`
+		IPv6Enabled  bool   `json:"ipv6_enabled"`
+		DHCP4Enabled bool   `json:"dhcp4_enabled"`
+		DHCP6Enabled bool   `json:"dhcp6_enabled"`
+		RAEnabled    bool   `json:"ra_enabled"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		var input request
+		if !decodeJSONBody(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || input.Topology != "l2" && input.Topology != "routed" || !input.IPv4Enabled && !input.IPv6Enabled || input.DHCP4Enabled && !input.IPv4Enabled || input.DHCP6Enabled && !input.IPv6Enabled || input.RAEnabled && !input.IPv6Enabled {
+			writeProblem(w, "name, topology, and compatible IP-family and DHCP/RA settings are required", http.StatusBadRequest)
+			return
+		}
+		item, err := store.CreateNetworkOffering(r.Context(), catalog.NetworkOfferingSpec{Name: input.Name, Topology: input.Topology, IPv4Enabled: input.IPv4Enabled, IPv6Enabled: input.IPv6Enabled, DHCP4Enabled: input.DHCP4Enabled, DHCP6Enabled: input.DHCP6Enabled, RAEnabled: input.RAEnabled})
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "network offering name already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "network offering catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/network-offerings/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Offering catalog.NetworkOffering `json:"offering"`
+		}{item})
+	}
 }
 
 func listNetworks(projects catalog.NetworkCatalog) http.HandlerFunc {

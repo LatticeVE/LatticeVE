@@ -465,6 +465,59 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/network-offerings:
+    get:
+      tags: [Infrastructure]
+      operationId: listNetworkOfferings
+      summary: List network offerings
+      description: Requires system_reader or system_admin.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Network offerings returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offerings]
+                properties:
+                  offerings:
+                    type: array
+                    items: { $ref: '#/components/schemas/NetworkOffering' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: createNetworkOffering
+      summary: Create a network offering
+      description: Requires system_admin.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateNetworkOfferingInput' }
+      responses:
+        '201':
+          description: Network offering created.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offering]
+                properties:
+                  offering: { $ref: '#/components/schemas/NetworkOffering' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
     post:
       tags: [Infrastructure]
       operationId: createVMOffering
@@ -1031,6 +1084,33 @@ components:
         state: { type: string, enum: [pending, ready, error, deleting] }
         desired_generation: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }
+    CreateNetworkOfferingInput:
+      type: object
+      additionalProperties: false
+      required: [name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        topology: { type: string, enum: [l2, routed] }
+        ipv4_enabled: { type: boolean }
+        ipv6_enabled: { type: boolean }
+        dhcp4_enabled: { type: boolean }
+        dhcp6_enabled: { type: boolean }
+        ra_enabled: { type: boolean }
+    NetworkOffering:
+      type: object
+      required: [id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        topology: { type: string, enum: [l2, routed] }
+        ipv4_enabled: { type: boolean }
+        ipv6_enabled: { type: boolean }
+        dhcp4_enabled: { type: boolean }
+        dhcp6_enabled: { type: boolean }
+        ra_enabled: { type: boolean }
+        state: { type: string, enum: [enabled, disabled] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
   responses:
     BadRequest:
       description: Invalid JSON, fields, name, or quota.

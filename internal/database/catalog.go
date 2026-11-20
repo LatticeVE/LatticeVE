@@ -294,6 +294,46 @@ func (c *Catalog) CreateNetwork(ctx context.Context, spec catalog.NetworkSpec) (
 	return catalogNetwork(item), nil
 }
 
+func (c *Catalog) ListNetworkOfferings(ctx context.Context) ([]catalog.NetworkOffering, error) {
+	rows, err := c.pool.Query(ctx, `SELECT id::text, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at FROM latticeve.network_offerings ORDER BY name, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.NetworkOffering, 0)
+	for rows.Next() {
+		var item catalog.NetworkOffering
+		if err := rows.Scan(&item.ID, &item.Name, &item.Topology, &item.IPv4Enabled, &item.IPv6Enabled, &item.DHCP4Enabled, &item.DHCP6Enabled, &item.RAEnabled, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (c *Catalog) CreateNetworkOffering(ctx context.Context, spec catalog.NetworkOfferingSpec) (catalog.NetworkOffering, error) {
+	spec.Name = strings.TrimSpace(spec.Name)
+	if spec.Name == "" || len([]rune(spec.Name)) > 128 || (spec.Topology != "l2" && spec.Topology != "routed") || !spec.IPv4Enabled && !spec.IPv6Enabled || spec.DHCP4Enabled && !spec.IPv4Enabled || spec.DHCP6Enabled && !spec.IPv6Enabled || spec.RAEnabled && !spec.IPv6Enabled {
+		return catalog.NetworkOffering{}, errors.New("invalid network offering specification")
+	}
+	id, err := newUUID()
+	if err != nil {
+		return catalog.NetworkOffering{}, err
+	}
+	var item catalog.NetworkOffering
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.network_offerings (id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id::text, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at`,
+		id, spec.Name, spec.Topology, spec.IPv4Enabled, spec.IPv6Enabled, spec.DHCP4Enabled, spec.DHCP6Enabled, spec.RAEnabled).
+		Scan(&item.ID, &item.Name, &item.Topology, &item.IPv4Enabled, &item.IPv6Enabled, &item.DHCP4Enabled, &item.DHCP6Enabled, &item.RAEnabled, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		return catalog.NetworkOffering{}, mapConflict(err)
+	}
+	return item, nil
+}
+
 func catalogNetwork(item networking.Network) catalog.Network {
 	return catalog.Network{ID: item.ID, ProjectID: item.ProjectID, ZoneID: item.ZoneID, OfferingID: item.OfferingID, Name: item.Name,
 		IPv4CIDR: item.IPv4CIDR, IPv4Gateway: item.IPv4Gateway, IPv6Prefix: item.IPv6Prefix, IPv6Gateway: item.IPv6Gateway,

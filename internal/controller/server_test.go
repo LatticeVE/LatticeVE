@@ -37,16 +37,18 @@ func TestHealthAndReadiness(t *testing.T) {
 }
 
 type zoneStore struct {
-	created      catalog.Zone
-	host         catalog.Host
-	hostSpec     catalog.HostSpec
-	pool         catalog.StoragePool
-	poolSpec     catalog.StoragePoolSpec
-	template     catalog.Template
-	templateSpec catalog.TemplateSpec
-	offering     catalog.VMOffering
-	offeringSpec catalog.VMOfferingSpec
-	err          error
+	created          catalog.Zone
+	host             catalog.Host
+	hostSpec         catalog.HostSpec
+	pool             catalog.StoragePool
+	poolSpec         catalog.StoragePoolSpec
+	template         catalog.Template
+	templateSpec     catalog.TemplateSpec
+	offering         catalog.VMOffering
+	offeringSpec     catalog.VMOfferingSpec
+	networkOfferings []catalog.NetworkOffering
+	networkOffering  catalog.NetworkOffering
+	err              error
 }
 
 type projectStore struct {
@@ -189,6 +191,36 @@ func (s *zoneStore) CreateVMOffering(_ context.Context, spec catalog.VMOfferingS
 	}
 	s.offering = catalog.VMOffering{ID: "offering-id", Name: spec.Name, CPUs: spec.CPUs, MemoryBytes: spec.MemoryBytes, RootDiskBytes: spec.RootDiskBytes, State: "enabled"}
 	return s.offering, nil
+}
+func (s *zoneStore) ListNetworkOfferings(context.Context) ([]catalog.NetworkOffering, error) {
+	return s.networkOfferings, s.err
+}
+func (s *zoneStore) CreateNetworkOffering(_ context.Context, spec catalog.NetworkOfferingSpec) (catalog.NetworkOffering, error) {
+	if s.err != nil {
+		return catalog.NetworkOffering{}, s.err
+	}
+	s.networkOffering = catalog.NetworkOffering{ID: "net-offer-id", Name: spec.Name, Topology: spec.Topology, IPv4Enabled: spec.IPv4Enabled, IPv6Enabled: spec.IPv6Enabled, DHCP4Enabled: spec.DHCP4Enabled, DHCP6Enabled: spec.DHCP6Enabled, RAEnabled: spec.RAEnabled, State: "enabled"}
+	return s.networkOffering, nil
+}
+
+func TestCreateNetworkOfferingChecksIPFamilyDependencies(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{`{"name":"routed-v4","topology":"routed","ipv4_enabled":true,"dhcp4_enabled":true}`, http.StatusCreated},
+		{`{"name":"invalid","topology":"l2","ipv4_enabled":false,"ipv6_enabled":false}`, http.StatusBadRequest},
+		{`{"name":"invalid","topology":"routed","ipv4_enabled":true,"dhcp4_enabled":true,"dhcp6_enabled":true}`, http.StatusBadRequest},
+	} {
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/network-offerings", strings.NewReader(tc.body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer good")
+		w := httptest.NewRecorder()
+		authorizedHandler(&zoneStore{}, nil, true).ServeHTTP(w, request)
+		if w.Code != tc.want {
+			t.Fatalf("body=%s: got %d want %d: %s", tc.body, w.Code, tc.want, w.Body.String())
+		}
+	}
 }
 
 func TestTemplateAndVMOfferingCatalogRoutes(t *testing.T) {

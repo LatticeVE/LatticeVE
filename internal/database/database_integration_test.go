@@ -76,6 +76,14 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := catalogStore.CreateProject(ctx, "00000000-0000-4000-8000-000000000000", "missing-account-project", nil); err != catalog.ErrNotFound {
 		t.Fatalf("missing account error=%v, want not found", err)
 	}
+	networkOfferingRecord, err := catalogStore.CreateNetworkOffering(ctx, catalog.NetworkOfferingSpec{Name: "api-routed-dual", Topology: "routed", IPv4Enabled: true, IPv6Enabled: true, DHCP4Enabled: true, DHCP6Enabled: true, RAEnabled: true})
+	if err != nil || networkOfferingRecord.State != "enabled" {
+		t.Fatalf("create network offering: %#v, %v", networkOfferingRecord, err)
+	}
+	networkOfferings, err := catalogStore.ListNetworkOfferings(ctx)
+	if err != nil || len(networkOfferings) != 1 || networkOfferings[0].ID != networkOfferingRecord.ID {
+		t.Fatalf("list network offerings: %#v, %v", networkOfferings, err)
+	}
 	zone, err := catalogStore.CreateZone(ctx, "test-zone", "isolated integration fixture")
 	if err != nil || zone.ID == "" || zone.State != "enabled" {
 		t.Fatalf("create zone: %#v, %v", zone, err)
