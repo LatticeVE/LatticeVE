@@ -34,7 +34,8 @@ records only. The controller does not provision hosts or adopt any existing
 application schema. The database user must be authorized to create a schema.
 `serve` refuses a missing or unexpected schema version and exposes health and
 readiness endpoints, authenticated project listing, account/project and
-membership management, queued VM creation/listing, and zone catalog APIs.
+membership management, queued VM creation/listing and project-scoped job
+status, and zone catalog APIs.
 The project list is filtered in PostgreSQL to the authenticated principal's
 project/account/system roles. Zone creation is an early catalog API, not host
 provisioning. Zone endpoints require OAuth2 token introspection and system

@@ -343,6 +343,36 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/jobs/{jobID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: jobID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: getProjectJob
+      summary: Read a project-scoped operation status
+      description: Internal request payloads, fencing tokens, and raw worker errors are not returned.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Sanitized operation status.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job]
+                properties:
+                  job: { $ref: '#/components/schemas/Job' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
     post:
       tags: [Tenancy]
       operationId: createProjectVM
@@ -550,6 +580,20 @@ components:
       properties:
         vm: { $ref: '#/components/schemas/VM' }
         job_id: { type: string, format: uuid }
+    Job:
+      type: object
+      required: [id, project_id, resource_type, resource_id, action, status, attempts, max_attempts, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        resource_type: { type: string, enum: [vm] }
+        resource_id: { type: string, format: uuid }
+        action: { type: string, enum: [create, start, stop, delete] }
+        status: { type: string, enum: [queued, running, succeeded, failed] }
+        attempts: { type: integer, minimum: 0 }
+        max_attempts: { type: integer, minimum: 1 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     AccountMemberInput:
       type: object
       additionalProperties: false

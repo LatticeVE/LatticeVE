@@ -69,6 +69,20 @@ type Projects interface {
 	CreateProject(context.Context, string, string, map[string]int64) (Project, error)
 	CreateVM(context.Context, Principal, string, VMCreateSpec) (VM, string, error)
 	ListVMs(context.Context, string) ([]VM, error)
+	GetJob(context.Context, string, string) (Job, error)
+}
+
+type Job struct {
+	ID           string    `json:"id"`
+	ProjectID    string    `json:"project_id"`
+	ResourceType string    `json:"resource_type"`
+	ResourceID   string    `json:"resource_id"`
+	Action       string    `json:"action"`
+	Status       string    `json:"status"`
+	Attempts     int       `json:"attempts"`
+	MaxAttempts  int       `json:"max_attempts"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 type VMCreateSpec struct {

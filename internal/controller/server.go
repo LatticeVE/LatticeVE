@@ -57,6 +57,7 @@ func Handler(ready Check, zones catalog.Zones, projects catalog.Projects, accoun
 		mux.Handle("GET /api/v1/projects", requireAuthentication(authenticator, listProjects(projects)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProject(authenticator, accountAuthorizer, authz.Operate, createVM(projects)))
+		mux.Handle("GET /api/v1/projects/{projectID}/jobs/{jobID}", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { getJob(projects)(w, r) }))
 		if accounts != nil {
 			mux.Handle("POST /api/v1/accounts", requireSystem(authenticator, authorizer, authz.Admin, createAccount(accounts)))
 			mux.Handle("POST /api/v1/accounts/{accountID}/projects", requireAccount(authenticator, accountAuthorizer, authz.Admin, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { createProject(projects)(w, r) }))
@@ -89,6 +90,28 @@ func listVMs(projects catalog.Projects) http.HandlerFunc {
 		writeJSON(w, http.StatusOK, struct {
 			VMs []catalog.VM `json:"vms"`
 		}{vms})
+	}
+}
+
+func getJob(projects catalog.Projects) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		jobID := r.PathValue("jobID")
+		if !validUUID(jobID) {
+			writeProblem(w, "jobID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		job, err := projects.GetJob(r.Context(), r.PathValue("projectID"), jobID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "job not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "job catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Job catalog.Job `json:"job"`
+		}{job})
 	}
 }
 

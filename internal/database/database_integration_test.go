@@ -321,6 +321,13 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.jobs WHERE project_id=$1 AND action='create' AND resource_id=$2`, vmProjectID, winner.vm.ID).Scan(&createJobCount); err != nil || createJobCount != 1 {
 		t.Fatalf("create jobs for reserved VM=%d err=%v", createJobCount, err)
 	}
+	jobStatus, err := vmCatalog.GetJob(ctx, vmProjectID, winner.job)
+	if err != nil || jobStatus.Status != "queued" || jobStatus.ResourceID != winner.vm.ID {
+		t.Fatalf("read VM operation status: %#v err=%v", jobStatus, err)
+	}
+	if _, err := vmCatalog.GetJob(ctx, projectID, winner.job); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("cross-project job lookup error=%v, want not found", err)
+	}
 	// Complete the isolated VM fixture job so the following lease test exercises only its own job.
 	vmFixtureJob, ok, err := jobs.NewStore(pool).Claim(ctx, "vm-fixture-worker", time.Minute)
 	if err != nil || !ok || vmFixtureJob.ID != winner.job {

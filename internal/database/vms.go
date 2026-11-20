@@ -160,6 +160,20 @@ func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, 
 	return items, nil
 }
 
+func (c *Catalog) GetJob(ctx context.Context, projectID, jobID string) (catalog.Job, error) {
+	if !validUUIDString(projectID) || !validUUIDString(jobID) {
+		return catalog.Job{}, errors.New("project and job IDs must be UUIDs")
+	}
+	var job catalog.Job
+	err := c.pool.QueryRow(ctx, `SELECT id::text,project_id::text,resource_type,resource_id::text,action,status,attempts,max_attempts,created_at,updated_at
+		FROM latticeve.jobs WHERE project_id=$1 AND id=$2`, projectID, jobID).Scan(
+		&job.ID, &job.ProjectID, &job.ResourceType, &job.ResourceID, &job.Action, &job.Status, &job.Attempts, &job.MaxAttempts, &job.CreatedAt, &job.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.Job{}, catalog.ErrNotFound
+	}
+	return job, err
+}
+
 func authorizeVMCreate(ctx context.Context, tx pgx.Tx, actor catalog.Principal, projectID string) (string, error) {
 	var project string
 	err := tx.QueryRow(ctx, `SELECT p.id::text FROM latticeve.projects p JOIN latticeve.accounts a ON a.id=p.account_id

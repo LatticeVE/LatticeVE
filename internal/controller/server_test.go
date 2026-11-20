@@ -68,6 +68,9 @@ func (s *projectStore) CreateVM(_ context.Context, actor catalog.Principal, proj
 func (s *projectStore) ListVMs(context.Context, string) ([]catalog.VM, error) {
 	return []catalog.VM{}, s.err
 }
+func (s *projectStore) GetJob(_ context.Context, projectID, jobID string) (catalog.Job, error) {
+	return catalog.Job{ID: jobID, ProjectID: projectID, Status: "queued"}, s.err
+}
 
 func (s *projectStore) SetMembership(_ context.Context, scope, _ string, _, member catalog.Principal, role string) (catalog.Member, error) {
 	s.scope, s.role = scope, role
@@ -260,6 +263,19 @@ func TestVMCreateIsProjectScopedAndDurable(t *testing.T) {
 				t.Fatalf("VM desired state/job not returned: actor=%#v spec=%#v body=%s", store.vmActor, store.vmSpec, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestJobStatusIsProjectScopedAndSanitized(t *testing.T) {
+	const projectID = "00000000-0000-4000-8000-000000000000"
+	const jobID = "00000000-0000-4000-8000-000000000001"
+	store := &projectStore{}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/jobs/"+jobID, nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	Handler(nil, nil, store, nil, nil, fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "reader", Type: "user"}}, nil, accountRoleAuthorizer{true}).ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"queued"`) || strings.Contains(w.Body.String(), "fencing_token") || strings.Contains(w.Body.String(), "last_error") || strings.Contains(w.Body.String(), "request") {
+		t.Fatalf("unexpected job response: status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 
