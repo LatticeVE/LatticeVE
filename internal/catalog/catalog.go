@@ -103,10 +103,22 @@ type Host struct {
 	State             string     `json:"state"`
 	CPUs              int        `json:"cpus"`
 	MemoryBytes       int64      `json:"memory_bytes"`
+	Architecture      string     `json:"architecture"`
+	KVMAvailable      bool       `json:"kvm_available"`
+	LibvirtVersion    string     `json:"libvirt_version"`
 	AgentVersion      string     `json:"agent_version"`
 	LastHeartbeatAt   *time.Time `json:"last_heartbeat_at"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+type HostHeartbeat struct {
+	AgentVersion   string
+	Architecture   string
+	CPUs           int
+	MemoryBytes    int64
+	KVMAvailable   bool
+	LibvirtVersion string
 }
 
 type HostSpec struct {
@@ -123,7 +135,7 @@ type Hosts interface {
 	IssueHostEnrollment(context.Context, string, string) (string, error)
 	EnrollmentHost(context.Context, string) (string, error)
 	ConsumeHostEnrollment(context.Context, string, string, []byte, string, time.Time) error
-	RecordHostHeartbeat(context.Context, string, []byte, string) (Host, error)
+	RecordHostHeartbeat(context.Context, string, []byte, HostHeartbeat) (Host, error)
 }
 
 type StoragePool struct {

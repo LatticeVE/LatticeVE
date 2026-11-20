@@ -62,13 +62,15 @@ needed before a template can be used. These endpoints require OAuth2
 token introspection and system role bindings; without them they fail closed.
 Without TLS credentials the listener remains loopback-only.
 
-This is not a production release. There is no controller failover, host
-enrollment, OVN reconciler, executable VM lifecycle, or k3s lifecycle.
+This is not a production release. There is no controller failover, OVN
+reconciler, executable VM lifecycle, or k3s lifecycle. Hosts enroll with
+one-time credentials and remain unschedulable until a trusted heartbeat
+confirms Linux architecture, usable KVM, and libvirt.
 Do not point this early-stage controller at an existing application database
 or infrastructure installation.
 
 OpenID Connect browser login and full OAuth2 support are still in progress.
-Schema v8 includes issuer/subject principals, scoped role bindings, one-time
+Schema v9 includes issuer/subject principals, scoped role bindings, one-time
 host enrollment tokens, and agent certificate identities, plus an
 immutable membership audit log. Account and project administrators can manage
 members through scope-checked APIs; the zone catalog enforces system roles

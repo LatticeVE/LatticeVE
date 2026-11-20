@@ -140,7 +140,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM latticeve.host_agent_certificates WHERE fingerprint=$1`, fingerprint[:]).Scan(&revoked); err != nil || !revoked {
 		t.Fatalf("previous host certificate revoked=%t err=%v", revoked, err)
 	}
-	if _, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, fingerprint[:], "0.1.0"); err != catalog.ErrNotFound {
+	validHeartbeat := catalog.HostHeartbeat{AgentVersion: "0.1.1", Architecture: "amd64", CPUs: 4, MemoryBytes: 8 << 30, KVMAvailable: true, LibvirtVersion: "libvirt 10.0"}
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, fingerprint[:], validHeartbeat); err != catalog.ErrNotFound {
 		t.Fatalf("revoked certificate heartbeat error=%v, want not found", err)
 	}
 	if _, err := catalogStore.EnrollmentHost(ctx, replacementToken); err != nil {
@@ -150,8 +151,15 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := catalogStore.ConsumeHostEnrollment(ctx, replacementToken, host.ID, newFingerprint[:], "def456", time.Now().Add(90*24*time.Hour)); err != nil {
 		t.Fatal("consume replacement enrollment:", err)
 	}
-	heartbeatHost, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, newFingerprint[:], "0.1.1")
-	if err != nil || heartbeatHost.State != "enabled" || heartbeatHost.AgentVersion != "0.1.1" || heartbeatHost.LastHeartbeatAt == nil {
+	ineligibleHeartbeat := validHeartbeat
+	ineligibleHeartbeat.KVMAvailable = false
+	ineligibleHeartbeat.LibvirtVersion = ""
+	heartbeatHost, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, newFingerprint[:], ineligibleHeartbeat)
+	if err != nil || heartbeatHost.State != "discovered" || heartbeatHost.KVMAvailable || heartbeatHost.LastHeartbeatAt == nil {
+		t.Fatalf("record ineligible host heartbeat: %#v, %v", heartbeatHost, err)
+	}
+	heartbeatHost, err = catalogStore.RecordHostHeartbeat(ctx, host.ID, newFingerprint[:], validHeartbeat)
+	if err != nil || heartbeatHost.State != "enabled" || heartbeatHost.AgentVersion != "0.1.1" || heartbeatHost.Architecture != "amd64" || !heartbeatHost.KVMAvailable || heartbeatHost.CPUs != 4 || heartbeatHost.MemoryBytes != 8<<30 || heartbeatHost.LastHeartbeatAt == nil {
 		t.Fatalf("record host heartbeat: %#v, %v", heartbeatHost, err)
 	}
 	hosts, err := catalogStore.ListHosts(ctx, zone.ID)

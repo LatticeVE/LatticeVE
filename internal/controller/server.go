@@ -123,17 +123,25 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 			return
 		}
 		var input struct {
-			AgentVersion string `json:"agent_version"`
+			AgentVersion   string `json:"agent_version"`
+			Architecture   string `json:"architecture"`
+			CPUs           int    `json:"cpus"`
+			MemoryBytes    int64  `json:"memory_bytes"`
+			KVMAvailable   bool   `json:"kvm_available"`
+			LibvirtVersion string `json:"libvirt_version"`
 		}
 		if !decodeJSONBody(w, r, &input) {
 			return
 		}
-		if !utf8.ValidString(input.AgentVersion) || strings.TrimSpace(input.AgentVersion) == "" || strings.ContainsRune(input.AgentVersion, '\x00') || len([]rune(input.AgentVersion)) > 128 {
-			writeProblem(w, "agent_version must be 1-128 characters", http.StatusBadRequest)
+		if !utf8.ValidString(input.AgentVersion) || strings.TrimSpace(input.AgentVersion) == "" || strings.ContainsRune(input.AgentVersion, '\x00') || len([]rune(input.AgentVersion)) > 128 ||
+			(input.Architecture != "amd64" && input.Architecture != "arm64") || input.CPUs < 1 || input.CPUs > 65536 || input.MemoryBytes < 1 ||
+			!utf8.ValidString(input.LibvirtVersion) || strings.ContainsRune(input.LibvirtVersion, '\x00') || len([]rune(input.LibvirtVersion)) > 128 || input.KVMAvailable && strings.TrimSpace(input.LibvirtVersion) == "" {
+			writeProblem(w, "heartbeat requires valid host capabilities and agent version", http.StatusBadRequest)
 			return
 		}
 		fingerprint := sha256.Sum256(certificate.Raw)
-		host, err := enrollment.Heartbeat(r.Context(), hostID, fingerprint[:], input.AgentVersion)
+		heartbeat := catalog.HostHeartbeat{AgentVersion: input.AgentVersion, Architecture: input.Architecture, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, KVMAvailable: input.KVMAvailable, LibvirtVersion: input.LibvirtVersion}
+		host, err := enrollment.Heartbeat(r.Context(), hostID, fingerprint[:], heartbeat)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
 			return

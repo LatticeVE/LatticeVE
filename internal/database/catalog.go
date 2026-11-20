@@ -77,7 +77,7 @@ func (c *Catalog) ListHosts(ctx context.Context, zoneID string) ([]catalog.Host,
 	if !zoneExists {
 		return nil, catalog.ErrNotFound
 	}
-	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, agent_version, last_heartbeat_at, created_at, updated_at
+	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, architecture, kvm_available, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at
 		FROM latticeve.hosts WHERE zone_id = $1::uuid ORDER BY name, id`, zoneID)
 	if err != nil {
 		return nil, err
@@ -86,7 +86,7 @@ func (c *Catalog) ListHosts(ctx context.Context, zoneID string) ([]catalog.Host,
 	hosts := make([]catalog.Host, 0)
 	for rows.Next() {
 		var host catalog.Host
-		if err := rows.Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt); err != nil {
+		if err := rows.Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt); err != nil {
 			return nil, err
 		}
 		hosts = append(hosts, host)
@@ -113,9 +113,9 @@ func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalo
 	var host catalog.Host
 	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, cpus, memory_bytes)
 		SELECT $1, z.id, $3, $4::inet, $5, $6 FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
-		RETURNING id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, agent_version, last_heartbeat_at, created_at, updated_at`,
+		RETURNING id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, architecture, kvm_available, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at`,
 		id, spec.ZoneID, spec.Name, address.String(), spec.CPUs, spec.MemoryBytes).
-		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
+		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.Host{}, catalog.ErrNotFound
@@ -216,8 +216,10 @@ func (c *Catalog) ConsumeHostEnrollment(ctx context.Context, token, hostID strin
 	return tx.Commit(ctx)
 }
 
-func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, fingerprint []byte, agentVersion string) (catalog.Host, error) {
-	if !validUUIDString(hostID) || len(fingerprint) != sha256.Size || !utf8.ValidString(agentVersion) || strings.TrimSpace(agentVersion) == "" || strings.ContainsRune(agentVersion, '\x00') || len([]rune(agentVersion)) > 128 {
+func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, fingerprint []byte, heartbeat catalog.HostHeartbeat) (catalog.Host, error) {
+	if !validUUIDString(hostID) || len(fingerprint) != sha256.Size || !utf8.ValidString(heartbeat.AgentVersion) || strings.TrimSpace(heartbeat.AgentVersion) == "" || strings.ContainsRune(heartbeat.AgentVersion, '\x00') || len([]rune(heartbeat.AgentVersion)) > 128 ||
+		(heartbeat.Architecture != "amd64" && heartbeat.Architecture != "arm64") || heartbeat.CPUs < 1 || heartbeat.CPUs > 65536 || heartbeat.MemoryBytes < 1 ||
+		!utf8.ValidString(heartbeat.LibvirtVersion) || strings.ContainsRune(heartbeat.LibvirtVersion, '\x00') || len([]rune(heartbeat.LibvirtVersion)) > 128 || heartbeat.KVMAvailable && strings.TrimSpace(heartbeat.LibvirtVersion) == "" {
 		return catalog.Host{}, catalog.ErrInvalidSpecification
 	}
 	tx, err := c.pool.Begin(ctx)
@@ -245,10 +247,17 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 		return catalog.Host{}, err
 	}
 	var host catalog.Host
-	err = tx.QueryRow(ctx, `UPDATE latticeve.hosts SET state='enabled',agent_version=$2,last_heartbeat_at=clock_timestamp(),updated_at=clock_timestamp()
+	eligible := heartbeat.KVMAvailable && strings.TrimSpace(heartbeat.LibvirtVersion) != ""
+	newState := state
+	if eligible {
+		newState = "enabled"
+	} else {
+		newState = "discovered"
+	}
+	err = tx.QueryRow(ctx, `UPDATE latticeve.hosts SET state=$2,cpus=$3,memory_bytes=$4,architecture=$5,kvm_available=$6,libvirt_version=$7,agent_version=$8,last_heartbeat_at=clock_timestamp(),updated_at=clock_timestamp()
 		WHERE id=$1 AND state IN ('discovered','enabled','unreachable')
-		RETURNING id::text,zone_id::text,name,host(management_address),state,cpus,memory_bytes,agent_version,last_heartbeat_at,created_at,updated_at`, hostID, agentVersion).
-		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
+		RETURNING id::text,zone_id::text,name,host(management_address),state,cpus,memory_bytes,architecture,kvm_available,libvirt_version,agent_version,last_heartbeat_at,created_at,updated_at`, hostID, newState, heartbeat.CPUs, heartbeat.MemoryBytes, heartbeat.Architecture, heartbeat.KVMAvailable, heartbeat.LibvirtVersion, heartbeat.AgentVersion).
+		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Host{}, catalog.ErrConflict
 	}

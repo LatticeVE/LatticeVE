@@ -190,8 +190,12 @@ func (s *zoneStore) EnrollmentHost(context.Context, string) (string, error) {
 func (s *zoneStore) ConsumeHostEnrollment(context.Context, string, string, []byte, string, time.Time) error {
 	return s.err
 }
-func (s *zoneStore) RecordHostHeartbeat(_ context.Context, hostID string, _ []byte, version string) (catalog.Host, error) {
-	return catalog.Host{ID: hostID, State: "enabled", AgentVersion: version}, s.err
+func (s *zoneStore) RecordHostHeartbeat(_ context.Context, hostID string, _ []byte, heartbeat catalog.HostHeartbeat) (catalog.Host, error) {
+	state := "discovered"
+	if heartbeat.KVMAvailable && heartbeat.LibvirtVersion != "" {
+		state = "enabled"
+	}
+	return catalog.Host{ID: hostID, State: state, AgentVersion: heartbeat.AgentVersion, Architecture: heartbeat.Architecture, CPUs: heartbeat.CPUs, MemoryBytes: heartbeat.MemoryBytes, KVMAvailable: heartbeat.KVMAvailable, LibvirtVersion: heartbeat.LibvirtVersion}, s.err
 }
 
 func (s *zoneStore) CreateHost(_ context.Context, spec catalog.HostSpec) (catalog.Host, error) {
@@ -287,12 +291,13 @@ func TestProviderNetworkRegistrationDefaultsDisabled(t *testing.T) {
 }
 
 type fakeHostEnrollment struct {
-	issued               int
-	redeemed             int
-	err                  error
-	heartbeatHost        string
-	heartbeatVersion     string
-	heartbeatFingerprint []byte
+	issued                int
+	redeemed              int
+	err                   error
+	heartbeatHost         string
+	heartbeatVersion      string
+	heartbeatFingerprint  []byte
+	heartbeatCapabilities catalog.HostHeartbeat
 }
 
 func (s *fakeHostEnrollment) Issue(context.Context, string, string) (string, error) {
@@ -306,13 +311,14 @@ func (s *fakeHostEnrollment) Redeem(_ context.Context, token string, csr []byte)
 	}
 	return []byte("signed-certificate"), nil
 }
-func (s *fakeHostEnrollment) Heartbeat(_ context.Context, hostID string, fingerprint []byte, version string) (catalog.Host, error) {
-	s.heartbeatHost, s.heartbeatVersion = hostID, version
+func (s *fakeHostEnrollment) Heartbeat(_ context.Context, hostID string, fingerprint []byte, capabilities catalog.HostHeartbeat) (catalog.Host, error) {
+	s.heartbeatHost, s.heartbeatVersion = hostID, capabilities.AgentVersion
+	s.heartbeatCapabilities = capabilities
 	s.heartbeatFingerprint = append([]byte(nil), fingerprint...)
 	if s.err != nil {
 		return catalog.Host{}, s.err
 	}
-	return catalog.Host{ID: hostID, State: "enabled", AgentVersion: version}, nil
+	return catalog.Host{ID: hostID, State: "enabled", AgentVersion: capabilities.AgentVersion}, nil
 }
 func TestHostEnrollmentRequiresAdminAndHTTPSForRedemption(t *testing.T) {
 	store, service := &zoneStore{}, &fakeHostEnrollment{}
@@ -345,7 +351,8 @@ func TestHostEnrollmentRequiresAdminAndHTTPSForRedemption(t *testing.T) {
 
 func TestHostHeartbeatRequiresVerifiedHostBoundCertificate(t *testing.T) {
 	service := &fakeHostEnrollment{}
-	request := httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(`{"agent_version":"0.1.0"}`))
+	body := `{"agent_version":"0.1.0","architecture":"amd64","cpus":4,"memory_bytes":8589934592,"kvm_available":true,"libvirt_version":"libvirt 10.0"}`
+	request := httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
@@ -356,14 +363,28 @@ func TestHostHeartbeatRequiresVerifiedHostBoundCertificate(t *testing.T) {
 	hostID := "00000000-0000-4000-8000-000000000001"
 	identity, _ := url.Parse("spiffe://latticeve/host/" + hostID)
 	leaf := &x509.Certificate{Raw: []byte("verified-certificate"), URIs: []*url.URL{identity}}
-	request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(`{"agent_version":"0.1.0"}`))
+	request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(body))
 	request.Header.Set("Content-Type", "application/json")
 	request.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
 	w = httptest.NewRecorder()
 	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
 	wantFingerprint := sha256.Sum256(leaf.Raw)
-	if w.Code != http.StatusOK || service.heartbeatHost != hostID || service.heartbeatVersion != "0.1.0" || string(service.heartbeatFingerprint) != string(wantFingerprint[:]) {
+	if w.Code != http.StatusOK || service.heartbeatHost != hostID || service.heartbeatVersion != "0.1.0" || service.heartbeatCapabilities.Architecture != "amd64" || !service.heartbeatCapabilities.KVMAvailable || string(service.heartbeatFingerprint) != string(wantFingerprint[:]) {
 		t.Fatalf("heartbeat: status=%d body=%s host=%q version=%q", w.Code, w.Body.String(), service.heartbeatHost, service.heartbeatVersion)
+	}
+	for _, invalid := range []string{
+		`{"agent_version":"0.1.0","architecture":"mips","cpus":4,"memory_bytes":1024,"kvm_available":false,"libvirt_version":""}`,
+		`{"agent_version":"0.1.0","architecture":"amd64","cpus":0,"memory_bytes":1024,"kvm_available":false,"libvirt_version":""}`,
+		`{"agent_version":"0.1.0","architecture":"amd64","cpus":4,"memory_bytes":1024,"kvm_available":true,"libvirt_version":""}`,
+	} {
+		request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(invalid))
+		request.Header.Set("Content-Type", "application/json")
+		request.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+		w = httptest.NewRecorder()
+		Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("invalid heartbeat %s: status=%d body=%s", invalid, w.Code, w.Body.String())
+		}
 	}
 }
 
