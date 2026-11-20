@@ -22,7 +22,9 @@ projects, quotas, and durable VM operation jobs. System administrators can
 create accounts; account administrators can create projects with transactional
 quota limits. Jobs support idempotent
 submission, bounded retries, worker leases, and fencing tokens; no worker
-executes host actions yet. Project-scoped VM creation validates offerings and
+executes host actions yet. An executor-independent lease-renewing worker
+runner exists for tests and adapter development, but is not started by the
+controller because there is no trusted Linux host executor. Project-scoped VM creation validates offerings and
 templates, reserves quotas, and atomically commits queued VM desired state with
 its idempotent create job. There is no host agent to launch guests yet.
 Networking catalog tables include network
