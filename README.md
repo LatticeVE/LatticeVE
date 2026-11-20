@@ -67,8 +67,10 @@ retries cannot silently choose a different disk or host. It does not reserve
 physical storage capacity, authorize host operations, or create or clean up files.
 The host agent also has a read-only disk inspector for that future executor. It
 compares a versioned ownership manifest with the disk intent, distinguishes
-missing and partial artifacts from ownership conflicts, and never treats file
-presence as proof of a valid or unattached disk.
+missing and partial artifacts from ownership conflicts. A bounded, read-only
+QCOW2 header check rejects the wrong virtual size, backing-file references, and
+unsupported image features. A passing header is not proof of image integrity or
+that the disk is unattached.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.

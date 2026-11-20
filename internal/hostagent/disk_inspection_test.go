@@ -1,6 +1,7 @@
 package hostagent
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -26,6 +27,19 @@ func TestInspectRootDisk(t *testing.T) {
 	}
 	wrong := id
 	wrong.VMGeneration++
+	validImage := func(change func([]byte)) string {
+		header := make([]byte, 512)
+		copy(header, "QFI\xfb")
+		binary.BigEndian.PutUint32(header[4:8], 3)
+		binary.BigEndian.PutUint32(header[20:24], 9)
+		binary.BigEndian.PutUint64(header[24:32], uint64(id.SizeBytes))
+		binary.BigEndian.PutUint32(header[96:100], 4)
+		binary.BigEndian.PutUint32(header[100:104], 104)
+		if change != nil {
+			change(header)
+		}
+		return string(header)
+	}
 	for _, tc := range []struct {
 		name, metadata, artifact string
 		want                     DiskArtifactState
@@ -37,7 +51,15 @@ func TestInspectRootDisk(t *testing.T) {
 		{"wrong-generation", manifest(wrong), "-", DiskConflict},
 		{"partial", manifest(id), "-", DiskPartial},
 		{"empty-image", manifest(id), "", DiskPartial},
-		{"nonempty-not-verified", manifest(id), "not necessarily a qcow2 image", DiskPresent},
+		{"invalid-image", manifest(id), strings.Repeat("x", 512), DiskInvalidImage},
+		{"truncated-image", manifest(id), validImage(nil)[:80], DiskInvalidImage},
+		{"wrong-size", manifest(id), validImage(func(h []byte) { binary.BigEndian.PutUint64(h[24:32], 1024) }), DiskInvalidImage},
+		{"backing-file", manifest(id), validImage(func(h []byte) { binary.BigEndian.PutUint64(h[8:16], 128) }), DiskInvalidImage},
+		{"external-data", manifest(id), validImage(func(h []byte) { binary.BigEndian.PutUint64(h[72:80], 4) }), DiskInvalidImage},
+		{"dirty", manifest(id), validImage(func(h []byte) { binary.BigEndian.PutUint64(h[72:80], 1) }), DiskInvalidImage},
+		{"misaligned-header", manifest(id), validImage(func(h []byte) { binary.BigEndian.PutUint32(h[100:104], 105) }), DiskInvalidImage},
+		{"v2-unverified", manifest(id), validImage(func(h []byte) { binary.BigEndian.PutUint32(h[4:8], 2) }), DiskPresent},
+		{"header-valid-but-unverified", manifest(id), validImage(nil), DiskPresent},
 		{"image-symlink", manifest(id), "symlink", DiskConflict},
 		{"manifest-symlink", "symlink", "-", DiskConflict},
 		{"directory-symlink", "dir-symlink", "-", DiskConflict},

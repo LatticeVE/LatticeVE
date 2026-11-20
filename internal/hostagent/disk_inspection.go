@@ -22,10 +22,11 @@ type DiskIdentity struct {
 type DiskArtifactState string
 
 const (
-	DiskMissing  DiskArtifactState = "missing"
-	DiskPartial  DiskArtifactState = "partial"
-	DiskPresent  DiskArtifactState = "present_unverified"
-	DiskConflict DiskArtifactState = "conflict"
+	DiskMissing      DiskArtifactState = "missing"
+	DiskPartial      DiskArtifactState = "partial"
+	DiskPresent      DiskArtifactState = "present_unverified"
+	DiskInvalidImage DiskArtifactState = "invalid_image"
+	DiskConflict     DiskArtifactState = "conflict"
 )
 
 type diskManifest struct {
@@ -115,6 +116,25 @@ func InspectRootDisk(pool *os.Root, expected DiskIdentity) (DiskArtifactState, e
 	}
 	if artifact.Size() == 0 {
 		return DiskPartial, nil
+	}
+	image, err := dir.Open("root.qcow2")
+	if err != nil {
+		return "", err
+	}
+	defer image.Close()
+	openedImage, err := image.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !os.SameFile(artifact, openedImage) {
+		return DiskConflict, nil
+	}
+	ok, err := checkQCOW2Header(image, openedImage.Size(), expected.SizeBytes)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return DiskInvalidImage, nil
 	}
 	return DiskPresent, nil
 }
