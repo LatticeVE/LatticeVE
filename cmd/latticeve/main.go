@@ -85,6 +85,13 @@ func run() error {
 		return errors.New("OAuth2 introspection must be configured before enabling a non-loopback TLS listener")
 	}
 	catalogStore := database.NewCatalog(pool)
+	unreachableAfter, err := hostUnreachableAfter(os.Getenv("LATTICEVE_HOST_UNREACHABLE_AFTER"))
+	if err != nil {
+		return err
+	}
+	go controller.RunHostLiveness(ctx, catalogStore, unreachableAfter, func(err error) {
+		log.Printf("host liveness sweep failed: %v", err)
+	})
 	policy := authz.New(pool)
 	apiHandler := controller.Handler(check, catalogStore, catalogStore, catalogStore, catalogStore, authenticator, policy, policy)
 	if enrollment != nil {
@@ -122,6 +129,17 @@ func run() error {
 		}
 		return nil
 	}
+}
+
+func hostUnreachableAfter(raw string) (time.Duration, error) {
+	if raw == "" {
+		return 3 * time.Minute, nil
+	}
+	duration, err := time.ParseDuration(raw)
+	if err != nil || duration < 30*time.Second || duration > time.Hour {
+		return 0, errors.New("LATTICEVE_HOST_UNREACHABLE_AFTER must be between 30s and 1h")
+	}
+	return duration, nil
 }
 
 func httpListenerConfig(address, certFile, keyFile string) (string, *tls.Config, bool, error) {

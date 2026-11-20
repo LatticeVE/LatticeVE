@@ -166,6 +166,24 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || len(hosts) != 1 || hosts[0].ID != host.ID {
 		t.Fatalf("list hosts: %#v, %v", hosts, err)
 	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.hosts SET last_heartbeat_at=clock_timestamp()-interval '2 minutes' WHERE id=$1`, host.ID); err != nil {
+		t.Fatal("age host heartbeat:", err)
+	}
+	marked, err := catalogStore.MarkStaleHostsUnreachable(ctx, time.Minute)
+	if err != nil || marked != 1 {
+		t.Fatalf("mark stale host: count=%d err=%v", marked, err)
+	}
+	marked, err = catalogStore.MarkStaleHostsUnreachable(ctx, time.Minute)
+	if err != nil || marked != 0 {
+		t.Fatalf("repeat stale sweep: count=%d err=%v", marked, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.hosts SET state='maintenance' WHERE id=$1`, host.ID); err != nil {
+		t.Fatal("set host maintenance:", err)
+	}
+	marked, err = catalogStore.MarkStaleHostsUnreachable(ctx, time.Minute)
+	if err != nil || marked != 0 {
+		t.Fatalf("maintenance host changed by stale sweep: count=%d err=%v", marked, err)
+	}
 	if _, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "other", ManagementAddress: "192.0.2.10", CPUs: 2, MemoryBytes: 1024}); err != catalog.ErrConflict {
 		t.Fatalf("duplicate host address error=%v, want conflict", err)
 	}

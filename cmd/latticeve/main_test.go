@@ -104,3 +104,17 @@ func TestOAuth2IntrospectionEnvironment(t *testing.T) {
 		t.Fatal("non-HTTPS provider accepted")
 	}
 }
+
+func TestHostUnreachableAfterConfig(t *testing.T) {
+	if got, err := hostUnreachableAfter(""); err != nil || got != 3*time.Minute {
+		t.Fatalf("default timeout=%s err=%v", got, err)
+	}
+	if got, err := hostUnreachableAfter("45s"); err != nil || got != 45*time.Second {
+		t.Fatalf("configured timeout=%s err=%v", got, err)
+	}
+	for _, value := range []string{"invalid", "29s", "61m"} {
+		if _, err := hostUnreachableAfter(value); err == nil {
+			t.Errorf("accepted timeout %q", value)
+		}
+	}
+}

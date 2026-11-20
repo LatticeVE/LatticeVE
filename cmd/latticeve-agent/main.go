@@ -83,8 +83,8 @@ func run() error {
 	interval := 30 * time.Second
 	if raw := os.Getenv("LATTICEVE_AGENT_HEARTBEAT_INTERVAL"); raw != "" {
 		parsed, err := time.ParseDuration(raw)
-		if err != nil || parsed < 5*time.Second || parsed > 5*time.Minute {
-			return errors.New("LATTICEVE_AGENT_HEARTBEAT_INTERVAL must be between 5s and 5m")
+		if err != nil || parsed < 5*time.Second || parsed > time.Minute {
+			return errors.New("LATTICEVE_AGENT_HEARTBEAT_INTERVAL must be between 5s and 1m")
 		}
 		interval = parsed
 	}

@@ -26,6 +26,18 @@ type Catalog struct {
 
 func NewCatalog(pool *pgxpool.Pool) *Catalog { return &Catalog{pool: pool} }
 
+func (c *Catalog) MarkStaleHostsUnreachable(ctx context.Context, olderThan time.Duration) (int64, error) {
+	if olderThan < time.Second || olderThan > 24*time.Hour {
+		return 0, catalog.ErrInvalidSpecification
+	}
+	tag, err := c.pool.Exec(ctx, `UPDATE latticeve.hosts SET state='unreachable',updated_at=clock_timestamp()
+		WHERE state='enabled' AND last_heartbeat_at IS NOT NULL AND last_heartbeat_at < clock_timestamp() - ($1::double precision * interval '1 microsecond')`, olderThan.Microseconds())
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 func (c *Catalog) ListZones(ctx context.Context) ([]catalog.Zone, error) {
 	rows, err := c.pool.Query(ctx, `SELECT id::text, name, description, state, created_at
 		FROM latticeve.zones ORDER BY name, id`)

@@ -28,8 +28,11 @@ issued host certificate and never overwrites existing credentials. After
 enrollment, run `go run ./cmd/latticeve-agent` with
 `LATTICEVE_AGENT_VERSION` set. Heartbeats run every 30 seconds by default;
 `LATTICEVE_AGENT_HEARTBEAT_INTERVAL` accepts durations from 5 seconds to
-5 minutes. The agent requires `/dev/kvm` and `virsh` for a host to become
-compute-enabled; it does not execute VM operations.
+1 minute. The controller marks an enabled host unreachable after 3 minutes
+without a heartbeat by default; `LATTICEVE_HOST_UNREACHABLE_AFTER` accepts
+30 seconds to 1 hour and should be set to more than twice the agent interval.
+The agent requires `/dev/kvm` and `virsh` for a host to become compute-enabled;
+it does not execute VM operations.
 
 `migrate` creates the `latticeve` schema and advances its versioned catalog
 tables for zones, hosts, one-time enrollment tokens and agent certificate
