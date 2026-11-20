@@ -65,6 +65,10 @@ The controller has an internal root-disk intent store for future provisioning.
 It records a stable disk ID and placement under the current create-job lease so
 retries cannot silently choose a different disk or host. It does not reserve
 physical storage capacity, authorize host operations, or create or clean up files.
+The host agent also has a read-only disk inspector for that future executor. It
+compares a versioned ownership manifest with the disk intent, distinguishes
+missing and partial artifacts from ownership conflicts, and never treats file
+presence as proof of a valid or unattached disk.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.
