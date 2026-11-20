@@ -121,6 +121,60 @@ func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalo
 	return host, nil
 }
 
+func (c *Catalog) ListStoragePools(ctx context.Context, zoneID string) ([]catalog.StoragePool, error) {
+	if !validUUIDString(zoneID) {
+		return nil, catalog.ErrNotFound
+	}
+	var exists bool
+	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.zones WHERE id = $1::uuid)`, zoneID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, catalog.ErrNotFound
+	}
+	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, backend, capacity_bytes, available_bytes, state, created_at, updated_at
+		FROM latticeve.storage_pools WHERE zone_id = $1::uuid ORDER BY name, id`, zoneID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	pools := make([]catalog.StoragePool, 0)
+	for rows.Next() {
+		var pool catalog.StoragePool
+		if err := rows.Scan(&pool.ID, &pool.ZoneID, &pool.Name, &pool.Backend, &pool.CapacityBytes, &pool.AvailableBytes, &pool.State, &pool.CreatedAt, &pool.UpdatedAt); err != nil {
+			return nil, err
+		}
+		pools = append(pools, pool)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return pools, nil
+}
+
+func (c *Catalog) CreateStoragePool(ctx context.Context, spec catalog.StoragePoolSpec) (catalog.StoragePool, error) {
+	spec.Name = strings.TrimSpace(spec.Name)
+	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.CapacityBytes <= 0 || (spec.Backend != "directory" && spec.Backend != "lvm" && spec.Backend != "ceph") {
+		return catalog.StoragePool{}, errors.New("invalid storage pool specification")
+	}
+	id, err := newUUID()
+	if err != nil {
+		return catalog.StoragePool{}, err
+	}
+	var pool catalog.StoragePool
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.storage_pools (id, zone_id, name, backend, capacity_bytes, available_bytes, state)
+		SELECT $1, z.id, $3, $4, $5, 0, 'unreachable' FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
+		RETURNING id::text, zone_id::text, name, backend, capacity_bytes, available_bytes, state, created_at, updated_at`, id, spec.ZoneID, spec.Name, spec.Backend, spec.CapacityBytes).
+		Scan(&pool.ID, &pool.ZoneID, &pool.Name, &pool.Backend, &pool.CapacityBytes, &pool.AvailableBytes, &pool.State, &pool.CreatedAt, &pool.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.StoragePool{}, catalog.ErrNotFound
+		}
+		return catalog.StoragePool{}, mapConflict(err)
+	}
+	return pool, nil
+}
+
 func (c *Catalog) CreateAccount(ctx context.Context, name string) (catalog.Account, error) {
 	id, err := newUUID()
 	if err != nil {

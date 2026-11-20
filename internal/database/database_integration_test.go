@@ -101,6 +101,14 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: "00000000-0000-4000-8000-000000000000", Name: "missing-zone", ManagementAddress: "192.0.2.11", CPUs: 2, MemoryBytes: 1024}); err != catalog.ErrNotFound {
 		t.Fatalf("missing zone host error=%v, want not found", err)
 	}
+	poolRecord, err := catalogStore.CreateStoragePool(ctx, catalog.StoragePoolSpec{ZoneID: zone.ID, Name: "local", Backend: "directory", CapacityBytes: 100 << 30})
+	if err != nil || poolRecord.State != "unreachable" || poolRecord.AvailableBytes != 0 {
+		t.Fatalf("register storage pool: %#v, %v", poolRecord, err)
+	}
+	storagePools, err := catalogStore.ListStoragePools(ctx, zone.ID)
+	if err != nil || len(storagePools) != 1 || storagePools[0].ID != poolRecord.ID {
+		t.Fatalf("list storage pools: %#v, %v", storagePools, err)
+	}
 	accountID, err := newUUID()
 	if err != nil {
 		t.Fatal(err)

@@ -55,6 +55,8 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		mux.Handle("POST /api/v1/zones", requireSystem(authenticator, authorizer, authz.Admin, createZone(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/hosts", requireSystem(authenticator, authorizer, authz.View, listHosts(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts", requireSystem(authenticator, authorizer, authz.Admin, createHost(zones)))
+		mux.Handle("GET /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.View, listStoragePools(zones)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.Admin, createStoragePool(zones)))
 	}
 	if projects != nil {
 		mux.Handle("GET /api/v1/projects", requireAuthentication(authenticator, listProjects(projects)))
@@ -81,6 +83,82 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		}
 	}
 	return mux
+}
+
+func listStoragePools(inventory catalog.StoragePools) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		zoneID := r.PathValue("zoneID")
+		if !validUUID(zoneID) {
+			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		pools, err := inventory.ListStoragePools(r.Context(), zoneID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "zone not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "storage pool catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			StoragePools []catalog.StoragePool `json:"storage_pools"`
+		}{pools})
+	}
+}
+
+func createStoragePool(inventory catalog.StoragePools) http.HandlerFunc {
+	type request struct {
+		Name          string `json:"name"`
+		Backend       string `json:"backend"`
+		CapacityBytes int64  `json:"capacity_bytes"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		zoneID := r.PathValue("zoneID")
+		if !validUUID(zoneID) {
+			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		var input request
+		if err := decoder.Decode(&input); err != nil {
+			writeProblem(w, "invalid JSON body", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+			writeProblem(w, "request must contain one JSON object", http.StatusBadRequest)
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if !utf8.ValidString(input.Name) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || (input.Backend != "directory" && input.Backend != "lvm" && input.Backend != "ceph") || input.CapacityBytes <= 0 {
+			writeProblem(w, "name, supported backend, and positive capacity_bytes are required", http.StatusBadRequest)
+			return
+		}
+		pool, err := inventory.CreateStoragePool(r.Context(), catalog.StoragePoolSpec{ZoneID: zoneID, Name: input.Name, Backend: input.Backend, CapacityBytes: input.CapacityBytes})
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "enabled zone not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "storage pool name already exists in zone", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "storage pool catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/zones/"+zoneID+"/storage-pools/"+pool.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			StoragePool catalog.StoragePool `json:"storage_pool"`
+		}{pool})
+	}
 }
 
 func listHosts(inventory catalog.Hosts) http.HandlerFunc {

@@ -328,6 +328,67 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/zones/{zoneID}/storage-pools:
+    parameters:
+      - name: zoneID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Infrastructure]
+      operationId: listZoneStoragePools
+      summary: List storage pools registered in a zone
+      description: Requires system_reader or system_admin. New records remain unreachable with zero available capacity until verified by a storage agent.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Storage pools returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [storage_pools]
+                properties:
+                  storage_pools:
+                    type: array
+                    items: { $ref: '#/components/schemas/StoragePool' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: registerZoneStoragePool
+      summary: Register storage pool inventory in a zone
+      description: Requires system_admin. Registration does not discover or enable storage.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateStoragePoolInput' }
+      responses:
+        '201':
+          description: Storage pool inventory registered as unreachable.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [storage_pool]
+                properties:
+                  storage_pool: { $ref: '#/components/schemas/StoragePool' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/members:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -706,6 +767,27 @@ components:
         memory_bytes: { type: integer, format: int64, minimum: 1 }
         agent_version: { type: string }
         last_heartbeat_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CreateStoragePoolInput:
+      type: object
+      additionalProperties: false
+      required: [name, backend, capacity_bytes]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        backend: { type: string, enum: [directory, lvm, ceph] }
+        capacity_bytes: { type: integer, format: int64, minimum: 1 }
+    StoragePool:
+      type: object
+      required: [id, zone_id, name, backend, capacity_bytes, available_bytes, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        name: { type: string }
+        backend: { type: string, enum: [directory, lvm, ceph] }
+        capacity_bytes: { type: integer, format: int64, minimum: 1 }
+        available_bytes: { type: integer, format: int64, minimum: 0 }
+        state: { type: string, enum: [enabled, disabled, unreachable] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
   responses:

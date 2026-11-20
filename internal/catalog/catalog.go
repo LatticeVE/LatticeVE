@@ -28,6 +28,7 @@ type Zones interface {
 type Infrastructure interface {
 	Zones
 	Hosts
+	StoragePools
 }
 
 type Host struct {
@@ -55,6 +56,30 @@ type HostSpec struct {
 type Hosts interface {
 	ListHosts(context.Context, string) ([]Host, error)
 	CreateHost(context.Context, HostSpec) (Host, error)
+}
+
+type StoragePool struct {
+	ID             string    `json:"id"`
+	ZoneID         string    `json:"zone_id"`
+	Name           string    `json:"name"`
+	Backend        string    `json:"backend"`
+	CapacityBytes  int64     `json:"capacity_bytes"`
+	AvailableBytes int64     `json:"available_bytes"`
+	State          string    `json:"state"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+type StoragePoolSpec struct {
+	ZoneID        string
+	Name          string
+	Backend       string
+	CapacityBytes int64
+}
+
+type StoragePools interface {
+	ListStoragePools(context.Context, string) ([]StoragePool, error)
+	CreateStoragePool(context.Context, StoragePoolSpec) (StoragePool, error)
 }
 
 type Project struct {

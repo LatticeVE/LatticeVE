@@ -40,6 +40,8 @@ type zoneStore struct {
 	created  catalog.Zone
 	host     catalog.Host
 	hostSpec catalog.HostSpec
+	pool     catalog.StoragePool
+	poolSpec catalog.StoragePoolSpec
 	err      error
 }
 
@@ -114,6 +116,39 @@ func (s *zoneStore) CreateHost(_ context.Context, spec catalog.HostSpec) (catalo
 	}
 	s.host = catalog.Host{ID: "host-id", ZoneID: spec.ZoneID, Name: spec.Name, ManagementAddress: spec.ManagementAddress, State: "discovered", CPUs: spec.CPUs, MemoryBytes: spec.MemoryBytes}
 	return s.host, nil
+}
+
+func (s *zoneStore) ListStoragePools(context.Context, string) ([]catalog.StoragePool, error) {
+	return []catalog.StoragePool{s.pool}, s.err
+}
+
+func (s *zoneStore) CreateStoragePool(_ context.Context, spec catalog.StoragePoolSpec) (catalog.StoragePool, error) {
+	s.poolSpec = spec
+	if s.err != nil {
+		return catalog.StoragePool{}, s.err
+	}
+	s.pool = catalog.StoragePool{ID: "pool-id", ZoneID: spec.ZoneID, Name: spec.Name, Backend: spec.Backend, CapacityBytes: spec.CapacityBytes, State: "unreachable"}
+	return s.pool, nil
+}
+
+func TestStoragePoolRegistrationRemainsUnreachable(t *testing.T) {
+	store := &zoneStore{}
+	zoneID := "00000000-0000-4000-8000-000000000001"
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/storage-pools", strings.NewReader(`{"name":"fast","backend":"lvm","capacity_bytes":1073741824}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, request)
+	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"state":"unreachable"`) || !strings.Contains(w.Body.String(), `"available_bytes":0`) {
+		t.Fatalf("register: status=%d body=%s", w.Code, w.Body.String())
+	}
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/zones/"+zoneID+"/storage-pools", nil)
+	request.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, request)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"storage_pools":[{"id":"pool-id"`) {
+		t.Fatalf("list: status=%d body=%s", w.Code, w.Body.String())
+	}
 }
 
 func TestCreateAndListDiscoveredHost(t *testing.T) {
