@@ -55,8 +55,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 28 {
-		t.Fatalf("LatticeVE schema table count = %d, want 28: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 29 {
+		t.Fatalf("LatticeVE schema table count = %d, want 29: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !validUUIDString(clusterID) {
@@ -504,6 +504,39 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	vmFixtureJob, ok, err := jobs.NewStore(pool).Claim(ctx, "vm-fixture-worker", time.Minute)
 	if err != nil || !ok || vmFixtureJob.ID != winner.job {
 		t.Fatalf("claim VM fixture job: %#v ok=%t err=%v", vmFixtureJob, ok, err)
+	}
+	if _, err := vmCatalog.PrepareRootDisk(ctx, winner.job, "vm-fixture-worker", vmFixtureJob.FencingToken, host.ID, poolRecord.ID); err != catalog.ErrInvalidState {
+		t.Fatalf("disk intent accepted unavailable placement: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.hosts SET state='enabled' WHERE id=$1`, host.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.storage_pools SET state='enabled' WHERE id=$1`, poolRecord.ID); err != nil {
+		t.Fatal(err)
+	}
+	intent, err := vmCatalog.PrepareRootDisk(ctx, winner.job, "vm-fixture-worker", vmFixtureJob.FencingToken, host.ID, poolRecord.ID)
+	if err != nil || intent.ID == "" || intent.SizeBytes != winner.vm.RootDiskBytes || intent.VMID != winner.vm.ID {
+		t.Fatalf("prepare disk intent: %#v %v", intent, err)
+	}
+	store := jobs.NewStore(pool)
+	if err := store.Fail(ctx, winner.job, "vm-fixture-worker", vmFixtureJob.FencingToken, errors.New("simulated interruption"), 0); err != nil {
+		t.Fatal(err)
+	}
+	previousFence := vmFixtureJob.FencingToken
+	vmFixtureJob, ok, err = store.Claim(ctx, "vm-fixture-worker", time.Minute)
+	if err != nil || !ok || vmFixtureJob.ID != winner.job {
+		t.Fatalf("reclaim VM create job: %#v %t %v", vmFixtureJob, ok, err)
+	}
+	restartedCatalog := NewCatalog(pool)
+	if _, err := restartedCatalog.PrepareRootDisk(ctx, winner.job, "vm-fixture-worker", previousFence, host.ID, poolRecord.ID); err != jobs.ErrStaleLease {
+		t.Fatalf("old lease could prepare a disk: %v", err)
+	}
+	recovered, err := restartedCatalog.PrepareRootDisk(ctx, winner.job, "vm-fixture-worker", vmFixtureJob.FencingToken, host.ID, poolRecord.ID)
+	if err != nil || recovered != intent {
+		t.Fatalf("retry changed disk intent: %#v %v", recovered, err)
+	}
+	if _, err := restartedCatalog.PrepareRootDisk(ctx, winner.job, "vm-fixture-worker", vmFixtureJob.FencingToken, host.ID, zone.ID); err != catalog.ErrConflict {
+		t.Fatalf("retry could change the storage pool: %v", err)
 	}
 	if err := jobs.NewStore(pool).Complete(ctx, vmFixtureJob.ID, "vm-fixture-worker", vmFixtureJob.FencingToken); err != nil {
 		t.Fatal("complete isolated VM fixture job:", err)

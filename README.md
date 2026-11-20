@@ -61,6 +61,10 @@ under the current worker lease. Exhausted retries put the matching VM in
 blocked on that VM until runtime ownership and state can be reconciled.
 Older jobs are not automatically bound to a VM
 generation. There is no host agent to launch guests yet.
+The controller has an internal root-disk intent store for future provisioning.
+It records a stable disk ID and placement under the current create-job lease so
+retries cannot silently choose a different disk or host. It does not reserve
+physical storage capacity, authorize host operations, or create or clean up files.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.
@@ -107,7 +111,7 @@ Do not point this early-stage controller at an existing application database
 or infrastructure installation.
 
 OpenID Connect browser login and full OAuth2 support are still in progress.
-Schema v12 includes issuer/subject principals, scoped role bindings, one-time
+Schema v13 includes issuer/subject principals, scoped role bindings, one-time
 host enrollment tokens, and agent certificate identities, plus an
 immutable membership audit log. Account and project administrators can manage
 members through scope-checked APIs; the zone catalog enforces system roles
