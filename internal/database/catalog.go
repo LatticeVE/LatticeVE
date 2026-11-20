@@ -137,6 +137,55 @@ func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalo
 	return host, nil
 }
 
+func (c *Catalog) CreateHostAndEnrollment(ctx context.Context, spec catalog.HostSpec) (catalog.Host, string, error) {
+	spec.Name = strings.TrimSpace(spec.Name)
+	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 || spec.CPUs <= 0 || spec.MemoryBytes <= 0 {
+		return catalog.Host{}, "", catalog.ErrInvalidSpecification
+	}
+	address, err := netip.ParseAddr(spec.ManagementAddress)
+	if err != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
+		return catalog.Host{}, "", catalog.ErrInvalidSpecification
+	}
+	hostID, err := newUUID()
+	if err != nil {
+		return catalog.Host{}, "", err
+	}
+	enrollmentID, err := newUUID()
+	if err != nil {
+		return catalog.Host{}, "", err
+	}
+	var secret [32]byte
+	if _, err := rand.Read(secret[:]); err != nil {
+		return catalog.Host{}, "", err
+	}
+	token := base64.RawURLEncoding.EncodeToString(secret[:])
+	tokenHash := sha256.Sum256(secret[:])
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.Host{}, "", err
+	}
+	defer tx.Rollback(ctx)
+	var host catalog.Host
+	err = tx.QueryRow(ctx, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, cpus, memory_bytes)
+		SELECT $1, z.id, $3, $4::inet, $5, $6 FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
+		RETURNING id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, architecture, kvm_available, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at`,
+		hostID, spec.ZoneID, spec.Name, address.String(), spec.CPUs, spec.MemoryBytes).
+		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.Host{}, "", catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.Host{}, "", mapConflict(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_enrollment_tokens (id,host_id,token_hash,expires_at) VALUES ($1,$2,$3,clock_timestamp()+interval '15 minutes')`, enrollmentID, host.ID, tokenHash[:]); err != nil {
+		return catalog.Host{}, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.Host{}, "", err
+	}
+	return host, token, nil
+}
+
 func (c *Catalog) IssueHostEnrollment(ctx context.Context, zoneID, hostID string) (string, error) {
 	if !validUUIDString(zoneID) || !validUUIDString(hostID) {
 		return "", catalog.ErrNotFound

@@ -265,6 +265,42 @@ paths:
           $ref: '#/components/responses/ServiceUnavailable'
         '500':
           $ref: '#/components/responses/InternalError'
+    post:
+      tags: [Infrastructure]
+      operationId: createZone
+      summary: Create a zone
+      description: Requires system_admin. This catalog operation does not provision hosts.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { $ref: '#/components/schemas/ResourceName' }
+                description: { type: string, maxLength: 1024, default: '' }
+      responses:
+        '201':
+          description: Zone created.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [zone]
+                properties:
+                  zone: { $ref: '#/components/schemas/Zone' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/zones/{zoneID}/hosts:
     parameters:
       - name: zoneID
@@ -296,6 +332,77 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: registerZoneHost
+      summary: Register host inventory in a zone
+      description: Requires system_admin. Registration records inventory only and always starts in discovered state; it does not enroll or enable the host.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateHostInput' }
+      responses:
+        '201':
+          description: Host inventory registered.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [host]
+                properties:
+                  host: { $ref: '#/components/schemas/Host' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/zones/{zoneID}/hosts/join:
+    parameters:
+      - name: zoneID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Infrastructure]
+      operationId: joinHostToZone
+      summary: Register a host and issue its enrollment token
+      description: Requires system_admin. Host inventory and a short-lived one-time token are created atomically. The token is returned once and must be sent securely to the node.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateHostInput' }
+      responses:
+        '201':
+          description: Host registered and ready to redeem the one-time token.
+          headers:
+            Location: { schema: { type: string } }
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [host, enrollment_token, expires_in_seconds]
+                properties:
+                  host: { $ref: '#/components/schemas/Host' }
+                  enrollment_token: { type: string, minLength: 43, maxLength: 43 }
+                  expires_in_seconds: { type: integer, const: 900 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/zones/{zoneID}/provider-networks:
     parameters:
       - name: zoneID
@@ -323,6 +430,37 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: registerProviderNetwork
+      summary: Register provider network inventory
+      description: Requires system_admin. New mappings remain disabled until host bridge mapping and external connectivity are verified.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateProviderNetworkInput' }
+      responses:
+        '201':
+          description: Provider network registered as disabled.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [provider_network]
+                properties:
+                  provider_network: { $ref: '#/components/schemas/ProviderNetwork' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/zones/{zoneID}/hosts/{hostID}/enrollment:
@@ -421,69 +559,6 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
-        '500': { $ref: '#/components/responses/InternalError' }
-    post:
-      tags: [Infrastructure]
-      operationId: registerProviderNetwork
-      summary: Register provider network inventory
-      description: Requires system_admin. New mappings remain disabled until host bridge mapping and external connectivity are verified.
-      security: [{ bearerAuth: [] }]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/CreateProviderNetworkInput' }
-      responses:
-        '201':
-          description: Provider network registered as disabled.
-          headers:
-            Location: { schema: { type: string } }
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [provider_network]
-                properties:
-                  provider_network: { $ref: '#/components/schemas/ProviderNetwork' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
-        '500': { $ref: '#/components/responses/InternalError' }
-    post:
-      tags: [Infrastructure]
-      operationId: registerZoneHost
-      summary: Register host inventory in a zone
-      description: Requires system_admin. Registration records inventory only and always starts in discovered state; it does not enroll or enable the host.
-      security:
-        - bearerAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/CreateHostInput' }
-      responses:
-        '201':
-          description: Host inventory registered.
-          headers:
-            Location: { schema: { type: string } }
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [host]
-                properties:
-                  host: { $ref: '#/components/schemas/Host' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/zones/{zoneID}/storage-pools:
@@ -623,6 +698,36 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: createVMOffering
+      summary: Create a VM offering
+      description: Requires system_admin. Offerings describe requested resources and do not imply host capacity.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateVMOfferingInput' }
+      responses:
+        '201':
+          description: Offering created.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offering]
+                properties:
+                  offering: { $ref: '#/components/schemas/VMOffering' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/network-offerings:
     get:
       tags: [Infrastructure]
@@ -669,36 +774,6 @@ paths:
                 required: [offering]
                 properties:
                   offering: { $ref: '#/components/schemas/NetworkOffering' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '409': { $ref: '#/components/responses/Conflict' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
-        '500': { $ref: '#/components/responses/InternalError' }
-    post:
-      tags: [Infrastructure]
-      operationId: createVMOffering
-      summary: Create a VM offering
-      description: Requires system_admin. Offerings describe requested resources and do not imply host capacity.
-      security: [{ bearerAuth: [] }]
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/CreateVMOfferingInput' }
-      responses:
-        '201':
-          description: Offering created.
-          headers:
-            Location: { schema: { type: string } }
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [offering]
-                properties:
-                  offering: { $ref: '#/components/schemas/VMOffering' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -976,56 +1051,6 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
-    post:
-      tags: [Infrastructure]
-      operationId: createZone
-      summary: Create a zone
-      description: Requires system_admin. This catalog operation does not provision hosts.
-      security:
-        - bearerAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              additionalProperties: false
-              required: [name]
-              properties:
-                name:
-                  $ref: '#/components/schemas/ResourceName'
-                description:
-                  type: string
-                  maxLength: 1024
-                  default: ''
-      responses:
-        '201':
-          description: Zone created.
-          headers:
-            Location:
-              schema: { type: string }
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [zone]
-                properties:
-                  zone:
-                    $ref: '#/components/schemas/Zone'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '409':
-          $ref: '#/components/responses/Conflict'
-        '415':
-          $ref: '#/components/responses/UnsupportedMediaType'
-        '503':
-          $ref: '#/components/responses/ServiceUnavailable'
-        '500':
-          $ref: '#/components/responses/InternalError'
 components:
   securitySchemes:
     bearerAuth:

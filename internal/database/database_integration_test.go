@@ -859,4 +859,18 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if Ready(ctx, pool) == nil || Migrate(ctx, pool) == nil {
 		t.Fatal("unknown schema version accepted")
 	}
+	joinedHost, joinToken, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "joined-node", ManagementAddress: "192.0.2.20", CPUs: 4, MemoryBytes: 8 << 30})
+	if err != nil || joinedHost.State != "discovered" || joinToken == "" {
+		t.Fatalf("atomic host registration: host=%#v token=%t err=%v", joinedHost, joinToken != "", err)
+	}
+	registeredID, err := catalogStore.EnrollmentHost(ctx, joinToken)
+	if err != nil || registeredID != joinedHost.ID {
+		t.Fatalf("resolve join token: host=%q err=%v", registeredID, err)
+	}
+	if _, _, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "conflicting-node", ManagementAddress: "192.0.2.20", CPUs: 2, MemoryBytes: 1 << 30}); err != catalog.ErrConflict {
+		t.Fatalf("duplicate join error=%v, want conflict", err)
+	}
+	if _, err := catalogStore.EnrollmentHost(ctx, joinToken); err != nil {
+		t.Fatalf("failed join transaction invalidated issued token: %v", err)
+	}
 }

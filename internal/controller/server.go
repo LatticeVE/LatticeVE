@@ -61,6 +61,7 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		mux.Handle("POST /api/v1/zones", requireSystem(authenticator, authorizer, authz.Admin, createZone(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/hosts", requireSystem(authenticator, authorizer, authz.View, listHosts(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts", requireSystem(authenticator, authorizer, authz.Admin, createHost(zones)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/join", requireSystem(authenticator, authorizer, authz.Admin, joinHost(enrollment)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/{hostID}/enrollment", requireSystem(authenticator, authorizer, authz.Admin, issueHostEnrollment(enrollment)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.View, listStoragePools(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.Admin, createStoragePool(zones)))
@@ -768,6 +769,60 @@ func createHost(inventory catalog.Hosts) http.HandlerFunc {
 		writeJSON(w, http.StatusCreated, struct {
 			Host catalog.Host `json:"host"`
 		}{host})
+	}
+}
+
+func joinHost(enrollment HostEnrollment) http.HandlerFunc {
+	type request struct {
+		Name              string `json:"name"`
+		ManagementAddress string `json:"management_address"`
+		CPUs              int    `json:"cpus"`
+		MemoryBytes       int64  `json:"memory_bytes"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if enrollment == nil {
+			writeProblem(w, "host enrollment is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		zoneID := r.PathValue("zoneID")
+		if !validUUID(zoneID) {
+			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input request
+		if !decodeJSONBody(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		address, parseErr := netip.ParseAddr(input.ManagementAddress)
+		if !utf8.ValidString(input.Name) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 253 || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() || input.CPUs <= 0 || input.MemoryBytes <= 0 {
+			writeProblem(w, "name, unicast management_address, positive cpus, and positive memory_bytes are required", http.StatusBadRequest)
+			return
+		}
+		host, token, err := enrollment.Register(r.Context(), catalog.HostSpec{ZoneID: zoneID, Name: input.Name, ManagementAddress: address.String(), CPUs: input.CPUs, MemoryBytes: input.MemoryBytes})
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "host join specification is invalid", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "enabled zone not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "host name or management address already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "host join could not be registered", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Location", "/api/v1/zones/"+zoneID+"/hosts/"+host.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Host             catalog.Host `json:"host"`
+			EnrollmentToken  string       `json:"enrollment_token"`
+			ExpiresInSeconds int          `json:"expires_in_seconds"`
+		}{host, token, 900})
 	}
 }
 

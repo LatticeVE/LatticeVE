@@ -292,12 +292,23 @@ func TestProviderNetworkRegistrationDefaultsDisabled(t *testing.T) {
 
 type fakeHostEnrollment struct {
 	issued                int
+	registered            int
 	redeemed              int
 	err                   error
+	registeredSpec        catalog.HostSpec
 	heartbeatHost         string
 	heartbeatVersion      string
 	heartbeatFingerprint  []byte
 	heartbeatCapabilities catalog.HostHeartbeat
+}
+
+func (s *fakeHostEnrollment) Register(_ context.Context, spec catalog.HostSpec) (catalog.Host, string, error) {
+	s.registered++
+	s.registeredSpec = spec
+	if s.err != nil {
+		return catalog.Host{}, "", s.err
+	}
+	return catalog.Host{ID: "host-joined", ZoneID: spec.ZoneID, Name: spec.Name, ManagementAddress: spec.ManagementAddress, State: "discovered"}, "one-time-enrollment-token", nil
 }
 
 func (s *fakeHostEnrollment) Issue(context.Context, string, string) (string, error) {
@@ -346,6 +357,29 @@ func TestHostEnrollmentRequiresAdminAndHTTPSForRedemption(t *testing.T) {
 	Handler(nil, store, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"certificate_pem":"signed-certificate"`) || service.redeemed != 1 {
 		t.Fatalf("HTTPS redemption: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestHostJoinRegistersAndReturnsOneTimeEnrollment(t *testing.T) {
+	zoneID := "00000000-0000-4000-8000-000000000001"
+	service := &fakeHostEnrollment{}
+	handler := Handler(nil, &zoneStore{}, nil, nil, nil, fakeTokenAuthenticator{}, &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.Admin: true}}, nil, service)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/hosts/join", strings.NewReader(`{"name":"worker-2","management_address":"192.0.2.12","cpus":8,"memory_bytes":17179869184}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, request)
+	if w.Code != http.StatusCreated || service.registered != 1 || service.registeredSpec.Name != "worker-2" || service.registeredSpec.ZoneID != zoneID || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), `"enrollment_token":"one-time-enrollment-token"`) || !strings.Contains(w.Body.String(), `"state":"discovered"`) {
+		t.Fatalf("join status=%d headers=%v body=%s spec=%#v", w.Code, w.Header(), w.Body.String(), service.registeredSpec)
+	}
+	denied := Handler(nil, &zoneStore{}, nil, nil, nil, fakeTokenAuthenticator{}, &fakeSystemAuthorizer{}, nil, service)
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/hosts/join", strings.NewReader(`{"name":"worker-3","management_address":"192.0.2.13","cpus":4,"memory_bytes":8589934592}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	denied.ServeHTTP(w, request)
+	if w.Code != http.StatusForbidden || service.registered != 1 || strings.Contains(w.Body.String(), "one-time-enrollment-token") {
+		t.Fatalf("unauthorized join status=%d body=%s registrations=%d", w.Code, w.Body.String(), service.registered)
 	}
 }
 

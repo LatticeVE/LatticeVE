@@ -62,10 +62,13 @@ System administrators can configure network offerings and register provider
 network mappings. Provider mappings remain disabled until their host bridge
 mapping and external path are verified. Project operators can create desired
 networks that remain pending until a networking reconciler is available.
-System administrators can issue short-lived host enrollment tokens. Only token
-hashes are stored, CSRs are signature-checked, and the dedicated host-agent CA
-issues host-bound client certificates. Hosts remain `discovered` until a
-verified mTLS heartbeat matches the certificate fingerprint and host URI.
+System administrators can register a host and receive its short-lived,
+one-time enrollment token atomically through the zone host join API. Only token
+hashes are stored, CSRs are signature-checked, and the installation's dedicated
+host-agent CA issues host-bound client certificates. Nodes joining an existing
+installation trust that installation's CA; they do not create a separate CA.
+Hosts remain `discovered` until a verified mTLS heartbeat matches the
+certificate fingerprint and host URI.
 Hosts without usable KVM/libvirt remain discovered; disabled and maintenance
 hosts cannot be re-enabled by heartbeat.
 The project list is filtered in PostgreSQL to the authenticated principal's
