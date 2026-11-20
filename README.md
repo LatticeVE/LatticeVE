@@ -12,7 +12,13 @@ development database and set `LATTICEVE_LISTEN` to a loopback address such as
 `127.0.0.1:8080`. For a remotely reachable listener, also configure OAuth2
 introspection and `LATTICEVE_TLS_CERT_FILE` / `LATTICEVE_TLS_KEY_FILE`; TLS 1.3
 is required. Host enrollment also requires a dedicated CA configured with
-`LATTICEVE_AGENT_CA_CERT_FILE` and `LATTICEVE_AGENT_CA_KEY_FILE`. Then run:
+`LATTICEVE_AGENT_CA_CERT_FILE` and `LATTICEVE_AGENT_CA_KEY_FILE`.
+
+Generate the host-agent CA once for the installation with
+`go run ./cmd/latticeve agent-ca init /etc/latticeve/pki`. Back up the private
+key securely and reuse this CA when adding hosts or controllers; do not generate
+a new CA for each node. Copy only `host-agent-ca.crt` to joining hosts.
+Then run:
 
 ```sh
 go run ./cmd/latticeve migrate

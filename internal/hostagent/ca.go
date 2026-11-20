@@ -4,6 +4,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -16,6 +17,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -35,6 +37,65 @@ type IssuedCertificate struct {
 	Fingerprint [32]byte
 	Serial      string
 	NotAfter    time.Time
+}
+
+func GenerateCertificateAuthority() ([]byte, []byte, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, nil, err
+	}
+	if serial.Sign() == 0 {
+		serial.SetInt64(1)
+	}
+	now := time.Now().UTC()
+	publicDER, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyID := sha256.Sum256(publicDER)
+	template := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "LatticeVE Host Agent CA"},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.AddDate(10, 0, 0),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		MaxPathLen:            0,
+		MaxPathLenZero:        true,
+		SubjectKeyId:          append([]byte(nil), keyID[:20]...),
+	}
+	certificateDER, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	privateKeyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	certificatePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificateDER})
+	privateKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privateKeyDER})
+	return certificatePEM, privateKeyPEM, nil
+}
+
+func CreateCertificateAuthorityFiles(directory string) (string, string, error) {
+	certificateFile := filepath.Join(directory, "host-agent-ca.crt")
+	keyFile := filepath.Join(directory, "host-agent-ca.key")
+	if err := requireAbsent(certificateFile, keyFile); err != nil {
+		return "", "", err
+	}
+	certificatePEM, keyPEM, err := GenerateCertificateAuthority()
+	if err != nil {
+		return "", "", err
+	}
+	if err := writeCredentialPair(certificateFile, certificatePEM, keyFile, keyPEM); err != nil {
+		return "", "", err
+	}
+	return certificateFile, keyFile, nil
 }
 
 func LoadCertificateAuthority(certFile, keyFile string) (*CertificateAuthority, error) {

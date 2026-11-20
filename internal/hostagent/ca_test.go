@@ -51,6 +51,29 @@ func TestIssueBindsCertificateIdentityToRegisteredHost(t *testing.T) {
 	}
 }
 
+func TestCreateCertificateAuthorityFilesIsSecureAndNoOverwrite(t *testing.T) {
+	directory := filepath.Join(t.TempDir(), "pki")
+	if err := os.Mkdir(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	certificateFile, keyFile, err := CreateCertificateAuthorityFiles(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCertificateAuthority(certificateFile, keyFile); err != nil {
+		t.Fatalf("generated CA is not loadable: %v", err)
+	}
+	for _, path := range []string{certificateFile, keyFile} {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("permissions for %s: mode=%v err=%v", path, info, err)
+		}
+	}
+	if _, _, err := CreateCertificateAuthorityFiles(directory); err == nil {
+		t.Fatal("overwrote existing installation CA")
+	}
+}
+
 func TestIssueRejectsInvalidCSRAndHostID(t *testing.T) {
 	ca, key, _, _ := createTestCA(t)
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)

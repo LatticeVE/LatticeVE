@@ -30,8 +30,11 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) == 4 && os.Args[1] == "agent-ca" && os.Args[2] == "init" {
+		return initializeAgentCA(os.Args[3])
+	}
 	if len(os.Args) != 2 || (os.Args[1] != "serve" && os.Args[1] != "migrate") {
-		return errors.New("usage: latticeve serve|migrate")
+		return errors.New("usage: latticeve serve|migrate | latticeve agent-ca init <directory>")
 	}
 	dsn := os.Getenv("LATTICEVE_DATABASE_URL")
 	if dsn == "" {
@@ -141,6 +144,22 @@ func run() error {
 		}
 		return nil
 	}
+}
+
+func initializeAgentCA(directory string) error {
+	if directory == "" {
+		return errors.New("agent CA output directory is required")
+	}
+	if err := os.MkdirAll(directory, 0700); err != nil {
+		return fmt.Errorf("create agent CA directory: %w", err)
+	}
+	certificateFile, keyFile, err := hostagent.CreateCertificateAuthorityFiles(directory)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Created host-agent CA certificate: %s\n", certificateFile)
+	fmt.Printf("Created host-agent CA private key: %s\n", keyFile)
+	return nil
 }
 
 func hostUnreachableAfter(raw string) (time.Duration, error) {
