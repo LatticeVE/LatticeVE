@@ -125,8 +125,6 @@ type HostSpec struct {
 	ZoneID            string
 	Name              string
 	ManagementAddress string
-	CPUs              int
-	MemoryBytes       int64
 }
 
 type Hosts interface {

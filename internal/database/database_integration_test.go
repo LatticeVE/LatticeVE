@@ -132,8 +132,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := catalogStore.CreateProviderNetwork(ctx, catalog.ProviderNetworkSpec{ZoneID: zone.ID, Name: "bad-uplink", PhysicalNetwork: "uplink-api", VLANID: 31, MTU: 1450, IPv4CIDR: "203.0.114.0/24", IPv4Gateway: "203.0.114.1", IPv4AllocationStart: "203.0.114.1", IPv4AllocationEnd: "203.0.114.20"}); err != catalog.ErrInvalidSpecification {
 		t.Fatalf("gateway inside provider allocation range error=%v, want invalid specification", err)
 	}
-	host, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "kvm1", ManagementAddress: "192.0.2.10", CPUs: 8, MemoryBytes: 16 << 30})
-	if err != nil || host.ID == "" || host.State != "discovered" || host.ZoneID != zone.ID {
+	host, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "kvm1", ManagementAddress: "192.0.2.10"})
+	if err != nil || host.ID == "" || host.State != "discovered" || host.ZoneID != zone.ID || host.CPUs != 0 || host.MemoryBytes != 0 {
 		t.Fatalf("register host: %#v, %v", host, err)
 	}
 	oldEnrollment, err := catalogStore.IssueHostEnrollment(ctx, zone.ID, host.ID)
@@ -223,10 +223,10 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || marked != 0 {
 		t.Fatalf("maintenance host changed by stale sweep: count=%d err=%v", marked, err)
 	}
-	if _, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "other", ManagementAddress: "192.0.2.10", CPUs: 2, MemoryBytes: 1024}); err != catalog.ErrConflict {
+	if _, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "other", ManagementAddress: "192.0.2.10"}); err != catalog.ErrConflict {
 		t.Fatalf("duplicate host address error=%v, want conflict", err)
 	}
-	if _, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: "00000000-0000-4000-8000-000000000000", Name: "missing-zone", ManagementAddress: "192.0.2.11", CPUs: 2, MemoryBytes: 1024}); err != catalog.ErrNotFound {
+	if _, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: "00000000-0000-4000-8000-000000000000", Name: "missing-zone", ManagementAddress: "192.0.2.11"}); err != catalog.ErrNotFound {
 		t.Fatalf("missing zone host error=%v, want not found", err)
 	}
 	poolRecord, err := catalogStore.CreateStoragePool(ctx, catalog.StoragePoolSpec{ZoneID: zone.ID, Name: "local", Backend: "directory", CapacityBytes: 100 << 30})
@@ -898,8 +898,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if Ready(ctx, pool) == nil || Migrate(ctx, pool) == nil {
 		t.Fatal("unknown schema version accepted")
 	}
-	joinedHost, joinedClusterID, joinToken, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "joined-node", ManagementAddress: "192.0.2.20", CPUs: 4, MemoryBytes: 8 << 30})
-	if err != nil || joinedHost.State != "discovered" || joinToken == "" {
+	joinedHost, joinedClusterID, joinToken, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "joined-node", ManagementAddress: "192.0.2.20"})
+	if err != nil || joinedHost.State != "discovered" || joinedHost.CPUs != 0 || joinedHost.MemoryBytes != 0 || joinToken == "" {
 		t.Fatalf("atomic host registration: host=%#v token=%t err=%v", joinedHost, joinToken != "", err)
 	}
 	if joinedClusterID != clusterID {
@@ -909,7 +909,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || registeredID != joinedHost.ID {
 		t.Fatalf("resolve join token: host=%q err=%v", registeredID, err)
 	}
-	if _, _, _, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "conflicting-node", ManagementAddress: "192.0.2.20", CPUs: 2, MemoryBytes: 1 << 30}); err != catalog.ErrConflict {
+	if _, _, _, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "conflicting-node", ManagementAddress: "192.0.2.20"}); err != catalog.ErrConflict {
 		t.Fatalf("duplicate join error=%v, want conflict", err)
 	}
 	if _, err := catalogStore.EnrollmentHost(ctx, joinToken); err != nil {

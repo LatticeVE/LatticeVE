@@ -773,8 +773,6 @@ func createHost(inventory catalog.Hosts) http.HandlerFunc {
 	type request struct {
 		Name              string `json:"name"`
 		ManagementAddress string `json:"management_address"`
-		CPUs              int    `json:"cpus"`
-		MemoryBytes       int64  `json:"memory_bytes"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		zoneID := r.PathValue("zoneID")
@@ -801,11 +799,11 @@ func createHost(inventory catalog.Hosts) http.HandlerFunc {
 		}
 		input.Name = strings.TrimSpace(input.Name)
 		address, parseErr := netip.ParseAddr(input.ManagementAddress)
-		if !utf8.ValidString(input.Name) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 253 || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() || input.CPUs <= 0 || input.MemoryBytes <= 0 {
-			writeProblem(w, "name, unicast management_address, positive cpus, and positive memory_bytes are required", http.StatusBadRequest)
+		if !utf8.ValidString(input.Name) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 253 || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
+			writeProblem(w, "name and unicast management_address are required", http.StatusBadRequest)
 			return
 		}
-		host, err := inventory.CreateHost(r.Context(), catalog.HostSpec{ZoneID: zoneID, Name: input.Name, ManagementAddress: address.String(), CPUs: input.CPUs, MemoryBytes: input.MemoryBytes})
+		host, err := inventory.CreateHost(r.Context(), catalog.HostSpec{ZoneID: zoneID, Name: input.Name, ManagementAddress: address.String()})
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "enabled zone not found", http.StatusNotFound)
 			return
@@ -829,8 +827,6 @@ func joinHost(enrollment HostEnrollment) http.HandlerFunc {
 	type request struct {
 		Name              string `json:"name"`
 		ManagementAddress string `json:"management_address"`
-		CPUs              int    `json:"cpus"`
-		MemoryBytes       int64  `json:"memory_bytes"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if enrollment == nil {
@@ -848,11 +844,11 @@ func joinHost(enrollment HostEnrollment) http.HandlerFunc {
 		}
 		input.Name = strings.TrimSpace(input.Name)
 		address, parseErr := netip.ParseAddr(input.ManagementAddress)
-		if !utf8.ValidString(input.Name) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 253 || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() || input.CPUs <= 0 || input.MemoryBytes <= 0 {
-			writeProblem(w, "name, unicast management_address, positive cpus, and positive memory_bytes are required", http.StatusBadRequest)
+		if !utf8.ValidString(input.Name) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 253 || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
+			writeProblem(w, "name and unicast management_address are required", http.StatusBadRequest)
 			return
 		}
-		host, clusterID, token, err := enrollment.Register(r.Context(), catalog.HostSpec{ZoneID: zoneID, Name: input.Name, ManagementAddress: address.String(), CPUs: input.CPUs, MemoryBytes: input.MemoryBytes})
+		host, clusterID, token, err := enrollment.Register(r.Context(), catalog.HostSpec{ZoneID: zoneID, Name: input.Name, ManagementAddress: address.String()})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
 			writeProblem(w, "host join specification is invalid", http.StatusBadRequest)
 			return

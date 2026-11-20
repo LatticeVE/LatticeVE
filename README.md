@@ -79,7 +79,8 @@ installation trust that installation's CA; they do not create a separate CA.
 The installation UUID and CA certificate fingerprint are persisted; controllers
 must present the pinned CA to serve host-agent endpoints. In-place CA rotation
 is not implemented. Hosts remain `discovered` until a verified mTLS heartbeat matches the
-certificate fingerprint and host URI.
+certificate fingerprint and host URI. Host CPU and memory start at zero and are
+populated only by that authenticated heartbeat, not by admin-provided estimates.
 Hosts without usable KVM/libvirt remain discovered; disabled and maintenance
 hosts cannot be re-enabled by heartbeat.
 The project list is filtered in PostgreSQL to the authenticated principal's
@@ -100,7 +101,7 @@ Do not point this early-stage controller at an existing application database
 or infrastructure installation.
 
 OpenID Connect browser login and full OAuth2 support are still in progress.
-Schema v10 includes issuer/subject principals, scoped role bindings, one-time
+Schema v11 includes issuer/subject principals, scoped role bindings, one-time
 host enrollment tokens, and agent certificate identities, plus an
 immutable membership audit log. Account and project administrators can manage
 members through scope-checked APIs; the zone catalog enforces system roles

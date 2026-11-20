@@ -203,7 +203,7 @@ func (s *zoneStore) CreateHost(_ context.Context, spec catalog.HostSpec) (catalo
 	if s.err != nil {
 		return catalog.Host{}, s.err
 	}
-	s.host = catalog.Host{ID: "host-id", ZoneID: spec.ZoneID, Name: spec.Name, ManagementAddress: spec.ManagementAddress, State: "discovered", CPUs: spec.CPUs, MemoryBytes: spec.MemoryBytes}
+	s.host = catalog.Host{ID: "host-id", ZoneID: spec.ZoneID, Name: spec.Name, ManagementAddress: spec.ManagementAddress, State: "discovered"}
 	return s.host, nil
 }
 
@@ -378,7 +378,7 @@ func TestHostJoinRegistersAndReturnsOneTimeEnrollment(t *testing.T) {
 	zoneID := "00000000-0000-4000-8000-000000000001"
 	service := &fakeHostEnrollment{}
 	handler := Handler(nil, &zoneStore{}, nil, nil, nil, fakeTokenAuthenticator{}, &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.Admin: true}}, nil, service)
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/hosts/join", strings.NewReader(`{"name":"worker-2","management_address":"192.0.2.12","cpus":8,"memory_bytes":17179869184}`))
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/hosts/join", strings.NewReader(`{"name":"worker-2","management_address":"192.0.2.12"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer good")
 	w := httptest.NewRecorder()
@@ -387,7 +387,7 @@ func TestHostJoinRegistersAndReturnsOneTimeEnrollment(t *testing.T) {
 		t.Fatalf("join status=%d headers=%v body=%s spec=%#v", w.Code, w.Header(), w.Body.String(), service.registeredSpec)
 	}
 	denied := Handler(nil, &zoneStore{}, nil, nil, nil, fakeTokenAuthenticator{}, &fakeSystemAuthorizer{}, nil, service)
-	request = httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/hosts/join", strings.NewReader(`{"name":"worker-3","management_address":"192.0.2.13","cpus":4,"memory_bytes":8589934592}`))
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/hosts/join", strings.NewReader(`{"name":"worker-3","management_address":"192.0.2.13"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer good")
 	w = httptest.NewRecorder()
@@ -521,12 +521,12 @@ func TestCreateAndListDiscoveredHost(t *testing.T) {
 	store := &zoneStore{}
 	handler := authorizedHandler(store, nil, true)
 	zoneID := "00000000-0000-4000-8000-000000000001"
-	request := httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/hosts", strings.NewReader(`{"name":"kvm1","management_address":"192.0.2.10","cpus":8,"memory_bytes":17179869184}`))
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/hosts", strings.NewReader(`{"name":"kvm1","management_address":"192.0.2.10"}`))
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer good")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, request)
-	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"state":"discovered"`) || store.hostSpec.ZoneID != zoneID {
+	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"state":"discovered"`) || !strings.Contains(w.Body.String(), `"cpus":0`) || !strings.Contains(w.Body.String(), `"memory_bytes":0`) || store.hostSpec.ZoneID != zoneID {
 		t.Fatalf("create: status=%d body=%s spec=%#v", w.Code, w.Body.String(), store.hostSpec)
 	}
 	request = httptest.NewRequest(http.MethodGet, "/api/v1/zones/"+zoneID+"/hosts", nil)
@@ -540,8 +540,8 @@ func TestCreateAndListDiscoveredHost(t *testing.T) {
 
 func TestCreateHostRejectsInvalidAddressAndUnknownFields(t *testing.T) {
 	for _, body := range []string{
-		`{"name":"kvm1","management_address":"127.0.0.1","cpus":2,"memory_bytes":1024}`,
-		`{"name":"kvm1","management_address":"192.0.2.10","cpus":2,"memory_bytes":1024,"state":"enabled"}`,
+		`{"name":"kvm1","management_address":"127.0.0.1"}`,
+		`{"name":"kvm1","management_address":"192.0.2.10","state":"enabled"}`,
 	} {
 		request := httptest.NewRequest(http.MethodPost, "/api/v1/zones/00000000-0000-4000-8000-000000000001/hosts", strings.NewReader(body))
 		request.Header.Set("Content-Type", "application/json")

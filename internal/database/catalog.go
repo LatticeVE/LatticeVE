@@ -155,7 +155,7 @@ func (c *Catalog) ListHosts(ctx context.Context, zoneID string) ([]catalog.Host,
 
 func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalog.Host, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
-	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 || spec.CPUs <= 0 || spec.MemoryBytes <= 0 {
+	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 {
 		return catalog.Host{}, errors.New("invalid host specification")
 	}
 	address, err := netip.ParseAddr(spec.ManagementAddress)
@@ -168,9 +168,9 @@ func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalo
 	}
 	var host catalog.Host
 	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, cpus, memory_bytes)
-		SELECT $1, z.id, $3, $4::inet, $5, $6 FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
+		SELECT $1, z.id, $3, $4::inet, 0, 0 FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
 		RETURNING id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, architecture, kvm_available, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at`,
-		id, spec.ZoneID, spec.Name, address.String(), spec.CPUs, spec.MemoryBytes).
+		id, spec.ZoneID, spec.Name, address.String()).
 		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -183,7 +183,7 @@ func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalo
 
 func (c *Catalog) CreateHostAndEnrollment(ctx context.Context, spec catalog.HostSpec) (catalog.Host, string, string, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
-	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 || spec.CPUs <= 0 || spec.MemoryBytes <= 0 {
+	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 {
 		return catalog.Host{}, "", "", catalog.ErrInvalidSpecification
 	}
 	address, err := netip.ParseAddr(spec.ManagementAddress)
@@ -215,9 +215,9 @@ func (c *Catalog) CreateHostAndEnrollment(ctx context.Context, spec catalog.Host
 	}
 	var host catalog.Host
 	err = tx.QueryRow(ctx, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, cpus, memory_bytes)
-		SELECT $1, z.id, $3, $4::inet, $5, $6 FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
+		SELECT $1, z.id, $3, $4::inet, 0, 0 FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
 		RETURNING id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, architecture, kvm_available, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at`,
-		hostID, spec.ZoneID, spec.Name, address.String(), spec.CPUs, spec.MemoryBytes).
+		hostID, spec.ZoneID, spec.Name, address.String()).
 		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Host{}, "", "", catalog.ErrNotFound
