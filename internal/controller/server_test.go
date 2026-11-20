@@ -50,14 +50,16 @@ type zoneStore struct {
 }
 
 type projectStore struct {
-	projects []catalog.Project
-	issuer   string
-	subject  string
-	scope    string
-	role     string
-	vmSpec   catalog.VMCreateSpec
-	vmActor  catalog.Principal
-	err      error
+	projects    []catalog.Project
+	issuer      string
+	subject     string
+	scope       string
+	role        string
+	vmSpec      catalog.VMCreateSpec
+	vmActor     catalog.Principal
+	err         error
+	networks    []catalog.Network
+	networkSpec catalog.NetworkSpec
 }
 
 func (s *projectStore) ListForPrincipal(_ context.Context, issuer, subject string) ([]catalog.Project, error) {
@@ -78,6 +80,37 @@ func (s *projectStore) ListVMs(context.Context, string) ([]catalog.VM, error) {
 }
 func (s *projectStore) GetJob(_ context.Context, projectID, jobID string) (catalog.Job, error) {
 	return catalog.Job{ID: jobID, ProjectID: projectID, Status: "queued"}, s.err
+}
+func (s *projectStore) ListNetworks(context.Context, string) ([]catalog.Network, error) {
+	return s.networks, s.err
+}
+func (s *projectStore) CreateNetwork(_ context.Context, spec catalog.NetworkSpec) (catalog.Network, error) {
+	s.networkSpec = spec
+	return catalog.Network{ID: "network-id", ProjectID: spec.ProjectID, ZoneID: spec.ZoneID, OfferingID: spec.OfferingID, Name: spec.Name, IPv4CIDR: spec.IPv4CIDR, State: "pending"}, s.err
+}
+
+func TestProjectNetworkRoutesAreScopedAndValidateInput(t *testing.T) {
+	store := &projectStore{}
+	auth := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "operator", Type: "user"}}
+	authority := accountRoleAuthorizer{true}
+	projectID := "00000000-0000-4000-8000-000000000003"
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/networks", strings.NewReader(`{"zone_id":"00000000-0000-4000-8000-000000000001","offering_id":"00000000-0000-4000-8000-000000000002","name":"private","ipv4_cidr":"10.8.0.0/16","ipv4_gateway":"10.8.0.1"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	Handler(nil, nil, store, nil, nil, auth, nil, authority).ServeHTTP(w, request)
+	if w.Code != http.StatusCreated || store.networkSpec.ProjectID != projectID || !strings.Contains(w.Body.String(), `"state":"pending"`) {
+		t.Fatalf("create: status=%d body=%s spec=%#v", w.Code, w.Body.String(), store.networkSpec)
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/networks", strings.NewReader(`{"zone_id":"00000000-0000-4000-8000-000000000001","offering_id":"00000000-0000-4000-8000-000000000002","name":"bad","ipv4_cidr":"10.8.1.0/16"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	Handler(nil, nil, store, nil, nil, auth, nil, authority).ServeHTTP(w, request)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("noncanonical prefix: status=%d body=%s", w.Code, w.Body.String())
+	}
 }
 
 func (s *projectStore) SetMembership(_ context.Context, scope, _ string, _, member catalog.Principal, role string) (catalog.Member, error) {

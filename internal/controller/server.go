@@ -66,6 +66,8 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		mux.Handle("GET /api/v1/projects", requireAuthentication(authenticator, listProjects(projects)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProject(authenticator, accountAuthorizer, authz.Operate, createVM(projects)))
+		mux.Handle("GET /api/v1/projects/{projectID}/networks", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listNetworks(projects)(w, r) }))
+		mux.Handle("POST /api/v1/projects/{projectID}/networks", requireProject(authenticator, accountAuthorizer, authz.Operate, createNetwork(projects)))
 		mux.Handle("GET /api/v1/projects/{projectID}/jobs/{jobID}", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { getJob(projects)(w, r) }))
 		if accounts != nil {
 			mux.Handle("POST /api/v1/accounts", requireSystem(authenticator, authorizer, authz.Admin, createAccount(accounts)))
@@ -87,6 +89,88 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		}
 	}
 	return mux
+}
+
+func listNetworks(projects catalog.NetworkCatalog) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := projects.ListNetworks(r.Context(), r.PathValue("projectID"))
+		if err != nil {
+			writeProblem(w, "network catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Networks []catalog.Network `json:"networks"`
+		}{items})
+	}
+}
+
+func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	type request struct {
+		ZoneID            string `json:"zone_id"`
+		OfferingID        string `json:"offering_id"`
+		Name              string `json:"name"`
+		IPv4CIDR          string `json:"ipv4_cidr"`
+		IPv4Gateway       string `json:"ipv4_gateway"`
+		IPv6Prefix        string `json:"ipv6_prefix"`
+		IPv6Gateway       string `json:"ipv6_gateway"`
+		ProviderNetworkID string `json:"provider_network_id"`
+	}
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		var input request
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.Name, _ = validName(input.Name)
+		if input.Name == "" || !validUUID(input.ZoneID) || !validUUID(input.OfferingID) || input.ProviderNetworkID != "" && !validUUID(input.ProviderNetworkID) {
+			writeProblem(w, "name, zone_id, offering_id, or provider_network_id is invalid", http.StatusBadRequest)
+			return
+		}
+		for _, item := range []struct {
+			prefix, gateway string
+			bits            int
+		}{{input.IPv4CIDR, input.IPv4Gateway, 32}, {input.IPv6Prefix, input.IPv6Gateway, 128}} {
+			if item.prefix == "" && item.gateway == "" {
+				continue
+			}
+			prefix, err := netip.ParsePrefix(item.prefix)
+			if err != nil || prefix != prefix.Masked() || item.bits == 32 && !prefix.Addr().Is4() || item.bits == 128 && (!prefix.Addr().Is6() || prefix.Bits() != 64) {
+				writeProblem(w, "IPv4 CIDR must be canonical and IPv6 prefix must be a canonical /64", http.StatusBadRequest)
+				return
+			}
+			if item.gateway != "" {
+				gateway, err := netip.ParseAddr(item.gateway)
+				if err != nil || !prefix.Contains(gateway) || gateway.Is4() != (item.bits == 32) {
+					writeProblem(w, "gateway must belong to its network prefix", http.StatusBadRequest)
+					return
+				}
+			}
+		}
+		if input.IPv4CIDR == "" && input.IPv6Prefix == "" {
+			writeProblem(w, "at least one IP prefix is required", http.StatusBadRequest)
+			return
+		}
+		item, err := projects.CreateNetwork(r.Context(), catalog.NetworkSpec{ProjectID: r.PathValue("projectID"), ZoneID: input.ZoneID, OfferingID: input.OfferingID, Name: input.Name, IPv4CIDR: input.IPv4CIDR, IPv4Gateway: input.IPv4Gateway, IPv6Prefix: input.IPv6Prefix, IPv6Gateway: input.IPv6Gateway, ProviderNetworkID: input.ProviderNetworkID})
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "zone or network offering not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrOfferingUnavailable) {
+			writeProblem(w, "network offering or provider network is unavailable or incompatible", http.StatusUnprocessableEntity)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "network name or address range conflicts with existing state", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "network could not be persisted", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+item.ProjectID+"/networks/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Network catalog.Network `json:"network"`
+		}{item})
+	}
 }
 
 func listTemplates(store catalog.VMConfigurations) http.HandlerFunc {

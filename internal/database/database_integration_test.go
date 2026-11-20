@@ -416,6 +416,15 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || createdNetwork.State != "pending" {
 		t.Fatalf("create tenant network: %#v, %v", createdNetwork, err)
 	}
+	apiNetwork, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{ProjectID: projectID, ZoneID: zone.ID, OfferingID: offeringID,
+		Name: "api-network", IPv4CIDR: "10.30.0.0/16", IPv4Gateway: "10.30.0.1"})
+	if err != nil || apiNetwork.State != "pending" || apiNetwork.ProjectID != projectID {
+		t.Fatalf("create network through catalog API: %#v, %v", apiNetwork, err)
+	}
+	apiNetworks, err := catalogStore.ListNetworks(ctx, projectID)
+	if err != nil || len(apiNetworks) != 2 {
+		t.Fatalf("list project networks: %#v, %v", apiNetworks, err)
+	}
 	if _, err := networkStore.CreateNetwork(ctx, networkSpec); err != nil {
 		t.Fatal("idempotent network create:", err)
 	}

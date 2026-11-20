@@ -91,6 +91,33 @@ type Store struct{ pool *pgxpool.Pool }
 
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
+func (s *Store) ListNetworks(ctx context.Context, projectID string) ([]Network, error) {
+	if !validUUID(projectID) {
+		return nil, errors.New("project ID must be a UUID")
+	}
+	rows, err := s.pool.Query(ctx, `SELECT n.id::text, n.project_id::text, n.zone_id::text, n.offering_id::text, n.name,
+		coalesce(n.ipv4_cidr::text, ''), coalesce(host(n.ipv4_gateway), ''), coalesce(n.ipv6_prefix::text, ''), coalesce(host(n.ipv6_gateway), ''),
+		coalesce(b.provider_network_id::text, ''), n.state, n.desired_generation, n.created_at
+		FROM latticeve.networks n LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
+		WHERE n.project_id = $1 ORDER BY n.name, n.id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]Network, 0)
+	for rows.Next() {
+		var item Network
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.ZoneID, &item.OfferingID, &item.Name, &item.IPv4CIDR, &item.IPv4Gateway, &item.IPv6Prefix, &item.IPv6Gateway, &item.ProviderNetworkID, &item.State, &item.Generation, &item.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, error) {
 	if !validUUID(spec.ID) || !validUUID(spec.ProjectID) || !validUUID(spec.ZoneID) || !validUUID(spec.OfferingID) {
 		return Network{}, errors.New("network, project, zone, and offering IDs must be UUIDs")

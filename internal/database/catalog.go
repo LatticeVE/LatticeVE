@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/networking"
 )
 
 type Catalog struct {
@@ -255,6 +256,48 @@ func (c *Catalog) CreateVMOffering(ctx context.Context, spec catalog.VMOfferingS
 		return catalog.VMOffering{}, mapConflict(err)
 	}
 	return item, nil
+}
+
+func (c *Catalog) ListNetworks(ctx context.Context, projectID string) ([]catalog.Network, error) {
+	items, err := networking.NewStore(c.pool).ListNetworks(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]catalog.Network, 0, len(items))
+	for _, item := range items {
+		result = append(result, catalogNetwork(item))
+	}
+	return result, nil
+}
+
+func (c *Catalog) CreateNetwork(ctx context.Context, spec catalog.NetworkSpec) (catalog.Network, error) {
+	id, err := newUUID()
+	if err != nil {
+		return catalog.Network{}, err
+	}
+	item, err := networking.NewStore(c.pool).CreateNetwork(ctx, networking.NetworkSpec{
+		ID: id, ProjectID: spec.ProjectID, ZoneID: spec.ZoneID, OfferingID: spec.OfferingID, Name: spec.Name,
+		IPv4CIDR: spec.IPv4CIDR, IPv4Gateway: spec.IPv4Gateway, IPv6Prefix: spec.IPv6Prefix, IPv6Gateway: spec.IPv6Gateway, ProviderNetworkID: spec.ProviderNetworkID,
+	})
+	if errors.Is(err, networking.ErrNotFound) {
+		return catalog.Network{}, catalog.ErrNotFound
+	}
+	if errors.Is(err, networking.ErrOfferingUnavailable) || errors.Is(err, networking.ErrProviderUnavailable) {
+		return catalog.Network{}, catalog.ErrOfferingUnavailable
+	}
+	if errors.Is(err, networking.ErrConflict) || errors.Is(err, networking.ErrCIDROverlap) || errors.Is(err, networking.ErrAddressInUse) {
+		return catalog.Network{}, catalog.ErrConflict
+	}
+	if err != nil {
+		return catalog.Network{}, err
+	}
+	return catalogNetwork(item), nil
+}
+
+func catalogNetwork(item networking.Network) catalog.Network {
+	return catalog.Network{ID: item.ID, ProjectID: item.ProjectID, ZoneID: item.ZoneID, OfferingID: item.OfferingID, Name: item.Name,
+		IPv4CIDR: item.IPv4CIDR, IPv4Gateway: item.IPv4Gateway, IPv6Prefix: item.IPv6Prefix, IPv6Gateway: item.IPv6Gateway,
+		ProviderNetworkID: item.ProviderNetworkID, State: item.State, DesiredGeneration: item.Generation, CreatedAt: item.CreatedAt}
 }
 
 func (c *Catalog) CreateAccount(ctx context.Context, name string) (catalog.Account, error) {

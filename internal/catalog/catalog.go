@@ -168,11 +168,45 @@ type Accounts interface {
 }
 
 type Projects interface {
+	NetworkCatalog
 	ListForPrincipal(context.Context, string, string) ([]Project, error)
 	CreateProject(context.Context, string, string, map[string]int64) (Project, error)
 	CreateVM(context.Context, Principal, string, VMCreateSpec) (VM, string, error)
 	ListVMs(context.Context, string) ([]VM, error)
 	GetJob(context.Context, string, string) (Job, error)
+}
+
+type Network struct {
+	ID                string    `json:"id"`
+	ProjectID         string    `json:"project_id"`
+	ZoneID            string    `json:"zone_id"`
+	OfferingID        string    `json:"offering_id"`
+	Name              string    `json:"name"`
+	IPv4CIDR          string    `json:"ipv4_cidr,omitempty"`
+	IPv4Gateway       string    `json:"ipv4_gateway,omitempty"`
+	IPv6Prefix        string    `json:"ipv6_prefix,omitempty"`
+	IPv6Gateway       string    `json:"ipv6_gateway,omitempty"`
+	ProviderNetworkID string    `json:"provider_network_id,omitempty"`
+	State             string    `json:"state"`
+	DesiredGeneration int64     `json:"desired_generation"`
+	CreatedAt         time.Time `json:"created_at"`
+}
+
+type NetworkSpec struct {
+	ProjectID         string
+	ZoneID            string
+	OfferingID        string
+	Name              string
+	IPv4CIDR          string
+	IPv4Gateway       string
+	IPv6Prefix        string
+	IPv6Gateway       string
+	ProviderNetworkID string
+}
+
+type NetworkCatalog interface {
+	ListNetworks(context.Context, string) ([]Network, error)
+	CreateNetwork(context.Context, NetworkSpec) (Network, error)
 }
 
 type Job struct {

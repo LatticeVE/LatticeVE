@@ -573,6 +573,67 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/networks:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listProjectNetworks
+      summary: List project networks
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Networks returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [networks]
+                properties:
+                  networks:
+                    type: array
+                    items: { $ref: '#/components/schemas/Network' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: createProjectNetwork
+      summary: Create a desired project network
+      description: Requires project_operator or higher. The network remains pending until a networking agent realizes it.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateNetworkInput' }
+      responses:
+        '201':
+          description: Network desired state persisted as pending.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [network]
+                properties:
+                  network: { $ref: '#/components/schemas/Network' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422':
+          description: Network offering or provider network is unavailable or incompatible.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/jobs/{jobID}:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -940,6 +1001,36 @@ components:
         state: { type: string, enum: [enabled, disabled] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    CreateNetworkInput:
+      type: object
+      additionalProperties: false
+      required: [zone_id, offering_id, name]
+      properties:
+        zone_id: { type: string, format: uuid }
+        offering_id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 128 }
+        ipv4_cidr: { type: string, format: ipv4-cidr }
+        ipv4_gateway: { type: string, format: ipv4 }
+        ipv6_prefix: { type: string, description: Canonical IPv6 /64 prefix }
+        ipv6_gateway: { type: string, format: ipv6 }
+        provider_network_id: { type: string, format: uuid }
+    Network:
+      type: object
+      required: [id, project_id, zone_id, offering_id, name, state, desired_generation, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        offering_id: { type: string, format: uuid }
+        name: { type: string }
+        ipv4_cidr: { type: string, format: ipv4-cidr }
+        ipv4_gateway: { type: string, format: ipv4 }
+        ipv6_prefix: { type: string, description: Canonical IPv6 /64 prefix }
+        ipv6_gateway: { type: string, format: ipv6 }
+        provider_network_id: { type: string, format: uuid }
+        state: { type: string, enum: [pending, ready, error, deleting] }
+        desired_generation: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
   responses:
     BadRequest:
       description: Invalid JSON, fields, name, or quota.
