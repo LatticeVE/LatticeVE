@@ -35,11 +35,12 @@ application schema. The database user must be authorized to create a schema.
 `serve` refuses a missing or unexpected schema version and exposes health and
 readiness endpoints, authenticated project listing, account/project and
 membership management, queued VM creation/listing and project-scoped job
-status, and zone catalog APIs.
+status, zone catalog APIs, and zone-scoped host inventory APIs.
 The project list is filtered in PostgreSQL to the authenticated principal's
-project/account/system roles. Zone creation is an early catalog API, not host
-provisioning. Zone endpoints require OAuth2 token introspection and system
-role bindings; without them they fail closed. The listener remains
+project/account/system roles. Zone creation and host registration are catalog
+operations, not provisioning: registered hosts remain `discovered` until a
+trusted enrollment workflow is implemented. These endpoints require OAuth2
+token introspection and system role bindings; without them they fail closed. The listener remains
 loopback-only until authenticated TLS is implemented.
 
 This is not a production release. There is no controller failover, host

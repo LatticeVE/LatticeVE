@@ -265,6 +265,69 @@ paths:
           $ref: '#/components/responses/ServiceUnavailable'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/zones/{zoneID}/hosts:
+    parameters:
+      - name: zoneID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Infrastructure]
+      operationId: listZoneHosts
+      summary: List hosts registered in a zone
+      description: Requires system_reader or system_admin. Hosts remain discovered until enrolled by a trusted agent workflow.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Hosts returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hosts]
+                properties:
+                  hosts:
+                    type: array
+                    items: { $ref: '#/components/schemas/Host' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: registerZoneHost
+      summary: Register host inventory in a zone
+      description: Requires system_admin. Registration records inventory only and always starts in discovered state; it does not enroll or enable the host.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateHostInput' }
+      responses:
+        '201':
+          description: Host inventory registered.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [host]
+                properties:
+                  host: { $ref: '#/components/schemas/Host' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/members:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -621,6 +684,30 @@ components:
         description: { type: string }
         state: { type: string, enum: [enabled, disabled] }
         created_at: { type: string, format: date-time }
+    CreateHostInput:
+      type: object
+      additionalProperties: false
+      required: [name, management_address, cpus, memory_bytes]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 253 }
+        management_address: { type: string, description: IPv4 or IPv6 unicast address }
+        cpus: { type: integer, minimum: 1 }
+        memory_bytes: { type: integer, format: int64, minimum: 1 }
+    Host:
+      type: object
+      required: [id, zone_id, name, management_address, state, cpus, memory_bytes, agent_version, last_heartbeat_at, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        name: { type: string }
+        management_address: { type: string, description: IPv4 or IPv6 unicast address }
+        state: { type: string, enum: [discovered, enabled, disabled, maintenance, unreachable] }
+        cpus: { type: integer, minimum: 1 }
+        memory_bytes: { type: integer, format: int64, minimum: 1 }
+        agent_version: { type: string }
+        last_heartbeat_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
   responses:
     BadRequest:
       description: Invalid JSON, fields, name, or quota.

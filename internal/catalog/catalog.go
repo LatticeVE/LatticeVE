@@ -25,6 +25,38 @@ type Zones interface {
 	CreateZone(context.Context, string, string) (Zone, error)
 }
 
+type Infrastructure interface {
+	Zones
+	Hosts
+}
+
+type Host struct {
+	ID                string     `json:"id"`
+	ZoneID            string     `json:"zone_id"`
+	Name              string     `json:"name"`
+	ManagementAddress string     `json:"management_address"`
+	State             string     `json:"state"`
+	CPUs              int        `json:"cpus"`
+	MemoryBytes       int64      `json:"memory_bytes"`
+	AgentVersion      string     `json:"agent_version"`
+	LastHeartbeatAt   *time.Time `json:"last_heartbeat_at"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+type HostSpec struct {
+	ZoneID            string
+	Name              string
+	ManagementAddress string
+	CPUs              int
+	MemoryBytes       int64
+}
+
+type Hosts interface {
+	ListHosts(context.Context, string) ([]Host, error)
+	CreateHost(context.Context, HostSpec) (Host, error)
+}
+
 type Project struct {
 	ID        string    `json:"id"`
 	AccountID string    `json:"account_id"`

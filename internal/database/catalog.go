@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"unicode/utf8"
 
@@ -59,6 +60,65 @@ func (c *Catalog) CreateZone(ctx context.Context, name, description string) (cat
 		return catalog.Zone{}, err
 	}
 	return zone, nil
+}
+
+func (c *Catalog) ListHosts(ctx context.Context, zoneID string) ([]catalog.Host, error) {
+	if !validUUIDString(zoneID) {
+		return nil, catalog.ErrNotFound
+	}
+	var zoneExists bool
+	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.zones WHERE id = $1::uuid)`, zoneID).Scan(&zoneExists); err != nil {
+		return nil, err
+	}
+	if !zoneExists {
+		return nil, catalog.ErrNotFound
+	}
+	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, agent_version, last_heartbeat_at, created_at, updated_at
+		FROM latticeve.hosts WHERE zone_id = $1::uuid ORDER BY name, id`, zoneID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	hosts := make([]catalog.Host, 0)
+	for rows.Next() {
+		var host catalog.Host
+		if err := rows.Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt); err != nil {
+			return nil, err
+		}
+		hosts = append(hosts, host)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return hosts, nil
+}
+
+func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalog.Host, error) {
+	spec.Name = strings.TrimSpace(spec.Name)
+	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 || spec.CPUs <= 0 || spec.MemoryBytes <= 0 {
+		return catalog.Host{}, errors.New("invalid host specification")
+	}
+	address, err := netip.ParseAddr(spec.ManagementAddress)
+	if err != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
+		return catalog.Host{}, errors.New("management address must be a unicast IP address")
+	}
+	id, err := newUUID()
+	if err != nil {
+		return catalog.Host{}, err
+	}
+	var host catalog.Host
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, cpus, memory_bytes)
+		SELECT $1, z.id, $3, $4::inet, $5, $6 FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
+		RETURNING id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, agent_version, last_heartbeat_at, created_at, updated_at`,
+		id, spec.ZoneID, spec.Name, address.String(), spec.CPUs, spec.MemoryBytes).
+		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.Host{}, catalog.ErrNotFound
+		}
+		return catalog.Host{}, mapConflict(err)
+	}
+	return host, nil
 }
 
 func (c *Catalog) CreateAccount(ctx context.Context, name string) (catalog.Account, error) {

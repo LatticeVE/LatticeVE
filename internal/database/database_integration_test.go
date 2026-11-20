@@ -87,6 +87,20 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := catalogStore.CreateZone(ctx, "test-zone", "duplicate"); err != catalog.ErrConflict {
 		t.Fatalf("duplicate zone error = %v, want conflict", err)
 	}
+	host, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "kvm1", ManagementAddress: "192.0.2.10", CPUs: 8, MemoryBytes: 16 << 30})
+	if err != nil || host.ID == "" || host.State != "discovered" || host.ZoneID != zone.ID {
+		t.Fatalf("register host: %#v, %v", host, err)
+	}
+	hosts, err := catalogStore.ListHosts(ctx, zone.ID)
+	if err != nil || len(hosts) != 1 || hosts[0].ID != host.ID {
+		t.Fatalf("list hosts: %#v, %v", hosts, err)
+	}
+	if _, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "other", ManagementAddress: "192.0.2.10", CPUs: 2, MemoryBytes: 1024}); err != catalog.ErrConflict {
+		t.Fatalf("duplicate host address error=%v, want conflict", err)
+	}
+	if _, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: "00000000-0000-4000-8000-000000000000", Name: "missing-zone", ManagementAddress: "192.0.2.11", CPUs: 2, MemoryBytes: 1024}); err != catalog.ErrNotFound {
+		t.Fatalf("missing zone host error=%v, want not found", err)
+	}
 	accountID, err := newUUID()
 	if err != nil {
 		t.Fatal(err)
