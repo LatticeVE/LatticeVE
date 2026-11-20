@@ -1,0 +1,64 @@
+# LatticeVE
+
+LatticeVE is an early-stage, fresh-install-only private cloud control plane. The
+initial target is a single controller, PostgreSQL, OVN networking and QEMU/KVM
+hosts. This repository does not currently manage VMs, networking or k3s.
+
+## Controller foundation
+
+Set `LATTICEVE_DATABASE_URL` to a PostgreSQL connection URL for a dedicated
+development database and set `LATTICEVE_LISTEN` to a loopback address such as
+`127.0.0.1:8080`. Then run:
+
+```sh
+go run ./cmd/latticeve migrate
+go run ./cmd/latticeve serve
+```
+
+`migrate` creates the `latticeve` schema and advances its versioned catalog
+tables for zones, hosts, storage pools, templates, VM offerings, accounts,
+projects, quotas, and durable VM operation jobs. System administrators can
+create accounts; account administrators can create projects with transactional
+quota limits. Jobs support idempotent
+submission, bounded retries, worker leases, and fencing tokens; no worker
+executes host actions yet. Networking catalog tables include network
+offerings, explicit provider networks and bindings, tenant networks, durable
+ports/IP allocations, and ordered security-group rules attached to ports.
+Private dual-stack address reservations are transactional; public address
+allocation and OVN reconciliation are not implemented. These are desired-state
+records only. The controller does not provision hosts or adopt any existing
+application schema. The database user must be authorized to create a schema.
+`serve` refuses a missing or unexpected schema version and exposes health and
+readiness endpoints, authenticated project listing, account/project creation,
+and `GET`/`POST` `/api/v1/zones`.
+The project list is filtered in PostgreSQL to the authenticated principal's
+project/account/system roles. Zone creation is an early catalog API, not host
+provisioning. Zone endpoints require OAuth2 token introspection and system
+role bindings; without them they fail closed. The listener remains
+loopback-only until authenticated TLS is implemented.
+
+This is not a production release. There is no controller failover, distributed
+fencing, project-scoped API authorization, host enrollment, OVN reconciler, VM
+or k3s lifecycle.
+Do not point this early-stage controller at an existing application database
+or infrastructure installation.
+
+OpenID Connect browser login and full OAuth2 support are still in progress.
+Schema v5 includes issuer/subject principals and system/account/project role
+bindings; the zone catalog now enforces system roles using introspected OAuth2
+access tokens. See
+[docs/AUTHENTICATION.md](docs/AUTHENTICATION.md).
+
+## PostgreSQL Integration Test
+
+The migration integration test uses only a disposable database. With a local
+Docker-compatible engine running, run:
+
+```sh
+./scripts/test-postgres-integration.sh
+```
+
+The script uses the selected Docker CLI context, requires its endpoint to be a
+local Unix socket, publishes PostgreSQL on an ephemeral loopback port, and
+removes its temporary container on exit. It does not depend on Colima or a
+persistent database volume.

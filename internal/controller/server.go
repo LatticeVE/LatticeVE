@@ -1,0 +1,313 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/latticeve/latticeve/internal/authn"
+	"github.com/latticeve/latticeve/internal/authz"
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+type Check func(context.Context) error
+
+type TokenAuthenticator interface {
+	Authenticate(context.Context, string) (authn.Principal, error)
+}
+
+type SystemAuthorizer interface {
+	SystemAccess(context.Context, string, string, authz.Permission) (bool, error)
+}
+
+type AccountAuthorizer interface {
+	AccountAccess(context.Context, string, string, string, authz.Permission) (bool, error)
+}
+
+func Handler(ready Check, zones catalog.Zones, projects catalog.Projects, accounts catalog.Accounts, authenticator TokenAuthenticator, authorizer SystemAuthorizer, accountAuthorizer AccountAuthorizer) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if ready == nil || ready(ctx) != nil {
+			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	if zones != nil {
+		mux.Handle("GET /api/v1/zones", requireSystem(authenticator, authorizer, authz.View, listZones(zones)))
+		mux.Handle("POST /api/v1/zones", requireSystem(authenticator, authorizer, authz.Admin, createZone(zones)))
+	}
+	if projects != nil {
+		mux.Handle("GET /api/v1/projects", requireAuthentication(authenticator, listProjects(projects)))
+		if accounts != nil {
+			mux.Handle("POST /api/v1/accounts", requireSystem(authenticator, authorizer, authz.Admin, createAccount(accounts)))
+			mux.Handle("POST /api/v1/accounts/{accountID}/projects", requireAccount(authenticator, accountAuthorizer, authz.Admin, createProject(projects)))
+		}
+	}
+	return mux
+}
+
+func requireAccount(authenticator TokenAuthenticator, authorizer AccountAuthorizer, permission authz.Permission, next http.HandlerFunc) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if authorizer == nil {
+			http.Error(w, "authorization is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		principal, ok := authenticateRequest(w, r.WithContext(ctx), authenticator)
+		if !ok {
+			return
+		}
+		allowed, err := authorizer.AccountAccess(ctx, principal.Issuer, principal.Subject, r.PathValue("accountID"), permission)
+		if err != nil {
+			http.Error(w, "authorization service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !allowed {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func createAccount(accounts catalog.Accounts) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Name string `json:"name"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		name, ok := validName(input.Name)
+		if !ok {
+			http.Error(w, "name must be 1-128 characters", http.StatusBadRequest)
+			return
+		}
+		account, err := accounts.CreateAccount(r.Context(), name)
+		if errors.Is(err, catalog.ErrConflict) {
+			http.Error(w, "account name already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			http.Error(w, "catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/accounts/"+account.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Account catalog.Account `json:"account"`
+		}{account})
+	})
+}
+
+func createProject(projects catalog.Projects) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Name   string           `json:"name"`
+			Quotas map[string]int64 `json:"quotas"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		name, ok := validName(input.Name)
+		if !ok {
+			http.Error(w, "name must be 1-128 characters", http.StatusBadRequest)
+			return
+		}
+		for resource, limit := range input.Quotas {
+			if limit < 0 || !map[string]bool{"instances": true, "vcpus": true, "memory_bytes": true, "storage_bytes": true, "public_ipv4": true}[resource] {
+				http.Error(w, "invalid quota resource or limit", http.StatusBadRequest)
+				return
+			}
+		}
+		project, err := projects.CreateProject(r.Context(), r.PathValue("accountID"), name, input.Quotas)
+		if errors.Is(err, catalog.ErrConflict) {
+			http.Error(w, "project name already exists", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrNotFound) {
+			http.Error(w, "account not found or disabled", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			http.Error(w, "catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+project.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Project catalog.Project `json:"project"`
+		}{project})
+	}
+}
+
+func validName(value string) (string, bool) {
+	value = strings.TrimSpace(value)
+	return value, utf8.ValidString(value) && len([]rune(value)) >= 1 && len([]rune(value)) <= 128
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, value any) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(value); err != nil {
+		http.Error(w, "invalid JSON body", http.StatusBadRequest)
+		return false
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		http.Error(w, "request must contain one JSON object", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func requireAuthentication(authenticator TokenAuthenticator, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		principal, ok := authenticateRequest(w, r, authenticator)
+		if !ok {
+			return
+		}
+		next(w, r, principal)
+	})
+}
+
+func requireSystem(authenticator TokenAuthenticator, authorizer SystemAuthorizer, permission authz.Permission, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if authorizer == nil {
+			http.Error(w, "authentication is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		principal, ok := authenticateRequest(w, r.WithContext(ctx), authenticator)
+		if !ok {
+			return
+		}
+		allowed, err := authorizer.SystemAccess(ctx, principal.Issuer, principal.Subject, permission)
+		if err != nil {
+			http.Error(w, "authorization service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !allowed {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func authenticateRequest(w http.ResponseWriter, r *http.Request, authenticator TokenAuthenticator) (authn.Principal, bool) {
+	if authenticator == nil {
+		http.Error(w, "authentication is not configured", http.StatusServiceUnavailable)
+		return authn.Principal{}, false
+	}
+	principal, err := authenticator.Authenticate(r.Context(), r.Header.Get("Authorization"))
+	if errors.Is(err, authn.ErrUnauthenticated) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="latticeve"`)
+		http.Error(w, "authentication required", http.StatusUnauthorized)
+		return authn.Principal{}, false
+	}
+	if err != nil {
+		http.Error(w, "authentication provider unavailable", http.StatusServiceUnavailable)
+		return authn.Principal{}, false
+	}
+	return principal, true
+}
+
+func listZones(zones catalog.Zones) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := zones.ListZones(r.Context())
+		if err != nil {
+			http.Error(w, "catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Zones []catalog.Zone `json:"zones"`
+		}{items})
+	}
+}
+
+func listProjects(projects catalog.Projects) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, principal authn.Principal) {
+		items, err := projects.ListForPrincipal(r.Context(), principal.Issuer, principal.Subject)
+		if err != nil {
+			http.Error(w, "project catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Projects []catalog.Project `json:"projects"`
+		}{items})
+	}
+}
+
+func createZone(zones catalog.Zones) http.HandlerFunc {
+	type request struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" {
+			http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		var input request
+		if err := decoder.Decode(&input); err != nil {
+			http.Error(w, "invalid JSON body", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+			http.Error(w, "request must contain one JSON object", http.StatusBadRequest)
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if !utf8.ValidString(input.Name) || !utf8.ValidString(input.Description) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || len([]rune(input.Description)) > 1024 {
+			http.Error(w, "name must be 1-128 characters and description at most 1024 characters", http.StatusBadRequest)
+			return
+		}
+		zone, err := zones.CreateZone(r.Context(), input.Name, input.Description)
+		if errors.Is(err, catalog.ErrConflict) {
+			http.Error(w, "zone name already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			http.Error(w, "catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/zones/"+zone.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Zone catalog.Zone `json:"zone"`
+		}{zone})
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}

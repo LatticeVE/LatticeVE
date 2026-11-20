@@ -1,0 +1,530 @@
+package database
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/latticeve/latticeve/internal/authz"
+	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/jobs"
+	"github.com/latticeve/latticeve/internal/networking"
+)
+
+// The caller must supply a newly created disposable database.
+func TestMigrateAndReadyPostgres(t *testing.T) {
+	dsn := os.Getenv("LATTICEVE_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("LATTICEVE_TEST_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	var db string
+	if err := pool.QueryRow(ctx, "SELECT current_database()").Scan(&db); err != nil || db != "latticeve_disposable_test" {
+		t.Fatal("dedicated latticeve_disposable_test database required", err)
+	}
+	var present bool
+	if err := pool.QueryRow(ctx, "SELECT to_regnamespace('latticeve') IS NOT NULL").Scan(&present); err != nil || present {
+		t.Fatal("test requires an empty LatticeVE schema", err)
+	}
+	if err := Ready(ctx, pool); err == nil {
+		t.Fatal("uninitialized database reported ready")
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal("migration retry:", err)
+	}
+	if err := Ready(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var version, tableCount int
+	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
+		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 23 {
+		t.Fatalf("LatticeVE schema table count = %d, want 23: %v", tableCount, err)
+	}
+	catalogStore := NewCatalog(pool)
+	createdAccount, err := catalogStore.CreateAccount(ctx, "api-test-account")
+	if err != nil || createdAccount.ID == "" || createdAccount.State != "enabled" {
+		t.Fatalf("create account: %#v, %v", createdAccount, err)
+	}
+	if _, err := catalogStore.CreateAccount(ctx, "api-test-account"); err != catalog.ErrConflict {
+		t.Fatalf("duplicate account error=%v, want conflict", err)
+	}
+	createdProject, err := catalogStore.CreateProject(ctx, createdAccount.ID, "api-test-project", map[string]int64{"instances": 4, "vcpus": 12})
+	if err != nil || createdProject.AccountID != createdAccount.ID {
+		t.Fatalf("create project: %#v, %v", createdProject, err)
+	}
+	var quotaCount int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM latticeve.project_quotas WHERE project_id = $1", createdProject.ID).Scan(&quotaCount); err != nil || quotaCount != 2 {
+		t.Fatalf("project quotas=%d err=%v", quotaCount, err)
+	}
+	if _, err := catalogStore.CreateProject(ctx, "00000000-0000-4000-8000-000000000000", "missing-account-project", nil); err != catalog.ErrNotFound {
+		t.Fatalf("missing account error=%v, want not found", err)
+	}
+	zone, err := catalogStore.CreateZone(ctx, "test-zone", "isolated integration fixture")
+	if err != nil || zone.ID == "" || zone.State != "enabled" {
+		t.Fatalf("create zone: %#v, %v", zone, err)
+	}
+	zones, err := catalogStore.ListZones(ctx)
+	if err != nil || len(zones) != 1 || zones[0].ID != zone.ID {
+		t.Fatalf("list zones: %#v, %v", zones, err)
+	}
+	if _, err := catalogStore.CreateZone(ctx, "test-zone", "duplicate"); err != catalog.ErrConflict {
+		t.Fatalf("duplicate zone error = %v, want conflict", err)
+	}
+	accountID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	projectID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.accounts (id, name) VALUES ($1, 'job-test-account')", accountID); err != nil {
+		t.Fatal("create job test account:", err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.projects (id, account_id, name) VALUES ($1, $2, 'job-test-project')", projectID, accountID); err != nil {
+		t.Fatal("create job test project:", err)
+	}
+	otherAccountID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherProjectID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.accounts (id, name) VALUES ($1, 'other-test-account')", otherAccountID); err != nil {
+		t.Fatal("create other account:", err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.projects (id, account_id, name) VALUES ($1, $2, 'other-project')", otherProjectID, otherAccountID); err != nil {
+		t.Fatal("create other project:", err)
+	}
+	principalID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer, subject := "https://identity.example.test", "user-123"
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.principals (id, issuer, subject, principal_type) VALUES ($1, $2, $3, 'user')", principalID, issuer, subject); err != nil {
+		t.Fatal("create principal:", err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.project_role_bindings (project_id, principal_id, role) VALUES ($1, $2, 'project_operator')", projectID, principalID); err != nil {
+		t.Fatal("grant project role:", err)
+	}
+	policy := authz.New(pool)
+	for _, test := range []struct {
+		label      string
+		issuer     string
+		subject    string
+		projectID  string
+		permission authz.Permission
+		want       bool
+	}{
+		{"operator view", issuer, subject, projectID, authz.View, true},
+		{"operator action", issuer, subject, projectID, authz.Operate, true},
+		{"operator cannot administer", issuer, subject, projectID, authz.Admin, false},
+		{"unknown identity", issuer, "unknown", projectID, authz.View, false},
+	} {
+		allowed, err := policy.ProjectAccess(ctx, test.issuer, test.subject, test.projectID, test.permission)
+		if err != nil || allowed != test.want {
+			t.Fatalf("%s: allowed=%t want=%t err=%v", test.label, allowed, test.want, err)
+		}
+	}
+	visibleProjects, err := NewCatalog(pool).ListForPrincipal(ctx, issuer, subject)
+	if err != nil || len(visibleProjects) != 1 || visibleProjects[0].ID != projectID {
+		t.Fatalf("project-scoped listing leaked or lost projects: %#v err=%v", visibleProjects, err)
+	}
+	if unknown, err := NewCatalog(pool).ListForPrincipal(ctx, issuer, "unbound-subject"); err != nil || len(unknown) != 0 {
+		t.Fatalf("unbound principal project listing = %#v err=%v", unknown, err)
+	}
+	accountPrincipalID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.principals (id, issuer, subject, principal_type) VALUES ($1, $2, 'account-admin', 'user')", accountPrincipalID, issuer); err != nil {
+		t.Fatal("create account principal:", err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.account_role_bindings (account_id, principal_id, role) VALUES ($1, $2, 'account_admin')", accountID, accountPrincipalID); err != nil {
+		t.Fatal("grant account role:", err)
+	}
+	if allowed, err := policy.ProjectAccess(ctx, issuer, "account-admin", projectID, authz.Admin); err != nil || !allowed {
+		t.Fatalf("account admin project access: allowed=%t err=%v", allowed, err)
+	}
+	accountProjects, err := NewCatalog(pool).ListForPrincipal(ctx, issuer, "account-admin")
+	if err != nil || len(accountProjects) != 1 || accountProjects[0].ID != projectID {
+		t.Fatalf("account-scoped project listing: %#v err=%v", accountProjects, err)
+	}
+	if _, err := pool.Exec(ctx, "UPDATE latticeve.principals SET state = 'disabled' WHERE id = $1", principalID); err != nil {
+		t.Fatal("disable principal:", err)
+	}
+	if allowed, err := policy.ProjectAccess(ctx, issuer, subject, projectID, authz.View); err != nil || allowed {
+		t.Fatalf("disabled principal retained access: allowed=%t err=%v", allowed, err)
+	}
+	systemReaderID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.principals (id, issuer, subject, principal_type) VALUES ($1, $2, 'system-reader', 'user')", systemReaderID, issuer); err != nil {
+		t.Fatal("create system reader:", err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.system_role_bindings (principal_id, role) VALUES ($1, 'system_reader')", systemReaderID); err != nil {
+		t.Fatal("grant system reader:", err)
+	}
+	if allowed, err := policy.SystemAccess(ctx, issuer, "system-reader", authz.View); err != nil || !allowed {
+		t.Fatalf("system reader view: allowed=%t err=%v", allowed, err)
+	}
+	if allowed, err := policy.SystemAccess(ctx, issuer, "system-reader", authz.Admin); err != nil || allowed {
+		t.Fatalf("system reader admin access: allowed=%t err=%v", allowed, err)
+	}
+	systemProjects, err := NewCatalog(pool).ListForPrincipal(ctx, issuer, "system-reader")
+	if err != nil || len(systemProjects) != 3 {
+		t.Fatalf("system-scoped project listing: %d projects, want 3 err=%v", len(systemProjects), err)
+	}
+	offeringID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_offerings
+		(id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled)
+		VALUES ($1, 'dual-stack-routed', 'routed', true, true, true, true, true)`, offeringID); err != nil {
+		t.Fatal("create network offering:", err)
+	}
+	directOfferingID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_offerings
+		(id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled)
+		VALUES ($1, 'provider-l2', 'l2', true, true, true, true, true)`, directOfferingID); err != nil {
+		t.Fatal("create provider-backed offering:", err)
+	}
+	providerID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.provider_networks
+		(id, zone_id, name, physical_network, vlan_id, mtu, ipv4_cidr, ipv4_gateway,
+		 ipv4_allocation_start, ipv4_allocation_end, ipv6_prefix, ipv6_gateway, state)
+		VALUES ($1, $2, 'uplink-vlan-120', 'uplink0', 120, 1450, '198.51.100.0/24',
+		 '198.51.100.1', '198.51.100.10', '198.51.100.200', '2001:db8:120::/64',
+		 '2001:db8:120::1', 'enabled')`, providerID, zone.ID); err != nil {
+		t.Fatal("create explicit provider network:", err)
+	}
+	networkID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	networkStore := networking.NewStore(pool)
+	networkSpec := networking.NetworkSpec{ID: networkID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: offeringID,
+		Name: "tenant-dual-stack", IPv4CIDR: "10.20.0.0/16", IPv4Gateway: "10.20.0.1",
+		IPv6Prefix: "fd12:3456:789a:1::/64", IPv6Gateway: "fd12:3456:789a:1::1"}
+	createdNetwork, err := networkStore.CreateNetwork(ctx, networkSpec)
+	if err != nil || createdNetwork.State != "pending" {
+		t.Fatalf("create tenant network: %#v, %v", createdNetwork, err)
+	}
+	if _, err := networkStore.CreateNetwork(ctx, networkSpec); err != nil {
+		t.Fatal("idempotent network create:", err)
+	}
+	overlapID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	overlap := networkSpec
+	overlap.ID, overlap.Name, overlap.IPv4CIDR, overlap.IPv4Gateway = overlapID, "overlapping-routed-network", "10.20.128.0/17", "10.20.128.1"
+	if _, err := networkStore.CreateNetwork(ctx, overlap); err != networking.ErrCIDROverlap {
+		t.Fatalf("overlapping routed network error = %v", err)
+	}
+	providerOverlapID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	providerOverlap := networkSpec
+	providerOverlap.ID, providerOverlap.Name, providerOverlap.IPv4CIDR, providerOverlap.IPv4Gateway = providerOverlapID, "provider-overlap", "198.51.100.0/24", "198.51.100.1"
+	providerOverlap.IPv6Prefix, providerOverlap.IPv6Gateway = "", ""
+	if _, err := networkStore.CreateNetwork(ctx, providerOverlap); err != networking.ErrCIDROverlap {
+		t.Fatalf("provider subnet overlap error = %v", err)
+	}
+	portStore := networking.NewStore(pool)
+	directNetworkID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directSpec := networking.NetworkSpec{ID: directNetworkID, ProjectID: projectID,
+		ZoneID: zone.ID, OfferingID: directOfferingID, Name: "tenant-provider-network",
+		IPv4CIDR: "198.51.100.0/24", IPv4Gateway: "198.51.100.1", ProviderNetworkID: providerID}
+	directNetwork, err := networkStore.CreateNetwork(ctx, directSpec)
+	if err != nil || directNetwork.ProviderNetworkID != providerID {
+		t.Fatalf("create provider-backed network: %#v, %v", directNetwork, err)
+	}
+	if _, err := networkStore.CreateNetwork(ctx, directSpec); err != nil {
+		t.Fatal("idempotent provider-backed network create:", err)
+	}
+	directPortID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	directVMID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := portStore.CreatePort(ctx, networking.PortSpec{ID: directPortID, ProjectID: projectID, NetworkID: directNetworkID, OwnerType: "vm", OwnerID: directVMID, MAC: "02:00:00:00:30:01"}); err != nil {
+		t.Fatal("create provider-backed port:", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, directPortID, "198.51.100.20", "private"); err != networking.ErrProviderAllocationUnsupported {
+		t.Fatalf("unimplemented provider IP allocation error = %v", err)
+	}
+	vmID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	portID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	portSpec := networking.PortSpec{ID: portID, ProjectID: projectID, NetworkID: networkID, OwnerType: "vm", OwnerID: vmID, MAC: "02:00:00:00:10:01"}
+	port, err := portStore.CreatePort(ctx, portSpec)
+	if err != nil || port.State != "pending" || port.ID != portID {
+		t.Fatalf("create managed port: %#v, %v", port, err)
+	}
+	securityGroupID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.security_groups (id, project_id, name) VALUES ($1, $2, 'default')", securityGroupID, projectID); err != nil {
+		t.Fatal("create security group:", err)
+	}
+	ruleID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.security_group_rules
+		(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr, port_start, port_end)
+		VALUES ($1, $2, $3, 'ingress', 100, 'allow', 'tcp', '192.0.2.0/24', 22, 22)`, ruleID, projectID, securityGroupID); err != nil {
+		t.Fatal("create security group rule:", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.port_security_groups (port_id, security_group_id, project_id)
+		VALUES ($1, $2, $3)`, portID, securityGroupID, projectID); err != nil {
+		t.Fatal("attach security group:", err)
+	}
+	portRetry, err := portStore.CreatePort(ctx, portSpec)
+	if err != nil || portRetry.ID != port.ID {
+		t.Fatalf("idempotent port creation: %#v, %v", portRetry, err)
+	}
+	addresses := []struct{ ip, kind string }{
+		{"10.20.1.10", "private"}, {"fd12:3456:789a:1::10", "private"},
+	}
+	for _, item := range addresses {
+		if _, err := portStore.AllocateAddress(ctx, portID, item.ip, item.kind); err != nil {
+			t.Fatalf("allocate %s: %v", item.ip, err)
+		}
+		if _, err := portStore.AllocateAddress(ctx, portID, item.ip, item.kind); err != nil {
+			t.Fatalf("idempotently allocate %s: %v", item.ip, err)
+		}
+	}
+	otherPortID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherVMID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := portStore.CreatePort(ctx, networking.PortSpec{ID: otherPortID, ProjectID: projectID, NetworkID: networkID, OwnerType: "vm", OwnerID: otherVMID, MAC: "02:00:00:00:10:02"}); err != nil {
+		t.Fatal("create second port:", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, otherPortID, "10.20.1.10", "private"); err != networking.ErrAddressInUse {
+		t.Fatalf("duplicate allocation error = %v, want address conflict", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, portID, "10.21.1.10", "private"); err != networking.ErrAddressOutsideNetwork {
+		t.Fatalf("out-of-network allocation error = %v", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, portID, "10.20.1.11", "public_ipv6"); err == nil {
+		t.Fatal("IPv4 address was accepted as public IPv6")
+	}
+	if err := portStore.ReleaseAddress(ctx, portID, "10.20.1.10"); err != nil {
+		t.Fatal("release owned address:", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, otherPortID, "10.20.1.10", "private"); err != nil {
+		t.Fatal("allocate released address to second port:", err)
+	}
+	if err := portStore.MarkPortDeleting(ctx, portID, "vm", vmID); err != nil {
+		t.Fatal("mark port deleting:", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, portID, "10.20.1.11", "private"); err != networking.ErrPortDeleting {
+		t.Fatalf("deleting port allocation error = %v", err)
+	}
+	if err := portStore.FinalizePortDeletion(ctx, portID, "vm", otherVMID); err != networking.ErrNotFound {
+		t.Fatalf("wrong owner finalized port: %v", err)
+	}
+	if err := portStore.FinalizePortDeletion(ctx, portID, "vm", vmID); err != nil {
+		t.Fatal("finalize port deletion:", err)
+	}
+	var remainingAllocations int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM latticeve.ip_allocations WHERE port_id = $1", portID).Scan(&remainingAllocations); err != nil || remainingAllocations != 0 {
+		t.Fatalf("allocations after finalized port deletion = %d: %v", remainingAllocations, err)
+	}
+	concurrentPorts := make([]networking.PortSpec, 2)
+	for i := range concurrentPorts {
+		id, err := newUUID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		owner, err := newUUID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		concurrentPorts[i] = networking.PortSpec{ID: id, ProjectID: projectID, NetworkID: networkID, OwnerType: "vm", OwnerID: owner, MAC: fmt.Sprintf("02:00:00:00:20:%02x", i+1)}
+		if _, err := portStore.CreatePort(ctx, concurrentPorts[i]); err != nil {
+			t.Fatal("create allocation race port:", err)
+		}
+	}
+	startAllocations := make(chan struct{})
+	allocationResults := make(chan error, len(concurrentPorts))
+	for _, spec := range concurrentPorts {
+		go func(portID string) {
+			<-startAllocations
+			_, err := portStore.AllocateAddress(ctx, portID, "10.20.1.12", "private")
+			allocationResults <- err
+		}(spec.ID)
+	}
+	close(startAllocations)
+	allocationSuccesses := 0
+	for range concurrentPorts {
+		err := <-allocationResults
+		if err == nil {
+			allocationSuccesses++
+		} else if err != networking.ErrAddressInUse {
+			t.Fatalf("concurrent address reservation error: %v", err)
+		}
+	}
+	if allocationSuccesses != 1 {
+		t.Fatalf("concurrent address reservations succeeded %d times, want exactly once", allocationSuccesses)
+	}
+	var addressOwner string
+	if err := pool.QueryRow(ctx, "SELECT port_id::text FROM latticeve.ip_allocations WHERE network_id = $1 AND address = '10.20.1.12'", networkID).Scan(&addressOwner); err != nil {
+		t.Fatal("find address owner:", err)
+	}
+	nonOwner := concurrentPorts[0].ID
+	if addressOwner == nonOwner {
+		nonOwner = concurrentPorts[1].ID
+	}
+	if err := portStore.ReleaseAddress(ctx, nonOwner, "10.20.1.12"); err != nil {
+		t.Fatal("release from non-owner port:", err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM latticeve.ip_allocations WHERE network_id = $1 AND address = '10.20.1.12'", networkID).Scan(&remainingAllocations); err != nil || remainingAllocations != 1 {
+		t.Fatalf("non-owner release changed allocation: count=%d err=%v", remainingAllocations, err)
+	}
+	jobStore := jobs.NewStore(pool)
+	resourceID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := jobs.Operation{ProjectID: projectID, ResourceID: resourceID, Action: "create", IdempotencyKey: "create-vm-1", Request: json.RawMessage(`{"template_id":"template-ref"}`)}
+	job, err := jobStore.Submit(ctx, op)
+	if err != nil || job.Status != "queued" || job.FencingToken != 0 {
+		t.Fatalf("submit job: %#v, %v", job, err)
+	}
+	retried, err := jobStore.Submit(ctx, op)
+	if err != nil || retried.ID != job.ID {
+		t.Fatalf("idempotent submit: %#v, %v", retried, err)
+	}
+	changed := op
+	changed.Action = "start"
+	if _, err := jobStore.Submit(ctx, changed); err != jobs.ErrIdempotencyConflict {
+		t.Fatalf("changed idempotency request error = %v, want conflict", err)
+	}
+	first, ok, err := jobStore.Claim(ctx, "worker-a", time.Second)
+	if err != nil || !ok || first.Attempts != 1 || first.FencingToken != 1 {
+		t.Fatalf("first claim: %#v, %t, %v", first, ok, err)
+	}
+	if err := jobStore.Renew(ctx, first.ID, "worker-a", first.FencingToken, time.Second); err != nil {
+		t.Fatal("renew lease:", err)
+	}
+	if err := jobStore.Fail(ctx, first.ID, "worker-a", first.FencingToken, errors.New("temporary failure"), 0); err != nil {
+		t.Fatal("requeue job:", err)
+	}
+	second, ok, err := jobStore.Claim(ctx, "worker-b", 2*time.Millisecond)
+	if err != nil || !ok || second.FencingToken != 2 || second.Attempts != 2 {
+		t.Fatalf("second claim: %#v, %t, %v", second, ok, err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	third, ok, err := jobStore.Claim(ctx, "worker-c", time.Second)
+	if err != nil || !ok || third.FencingToken != 3 || third.Attempts != 3 {
+		t.Fatalf("expired lease takeover: %#v, %t, %v", third, ok, err)
+	}
+	if err := jobStore.Complete(ctx, second.ID, "worker-b", second.FencingToken); err != jobs.ErrStaleLease {
+		t.Fatalf("stale worker completion error = %v, want stale lease", err)
+	}
+	if err := jobStore.Complete(ctx, third.ID, "worker-c", third.FencingToken); err != nil {
+		t.Fatal("complete fenced job:", err)
+	}
+	if _, ok, err := jobStore.Claim(ctx, "worker-d", time.Second); err != nil || ok {
+		t.Fatalf("completed job was claimable: ok=%t err=%v", ok, err)
+	}
+	const concurrentJobs = 8
+	for i := 0; i < concurrentJobs; i++ {
+		resourceID, err := newUUID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := jobStore.Submit(ctx, jobs.Operation{ProjectID: projectID, ResourceID: resourceID, Action: "start", IdempotencyKey: fmt.Sprintf("concurrent-%d", i)}); err != nil {
+			t.Fatal("submit concurrent job:", err)
+		}
+	}
+	type claimResult struct {
+		job jobs.Job
+		ok  bool
+		err error
+	}
+	results := make(chan claimResult, concurrentJobs)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrentJobs; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			job, ok, err := jobStore.Claim(ctx, fmt.Sprintf("parallel-%d", i), time.Minute)
+			results <- claimResult{job: job, ok: ok, err: err}
+		}(i)
+	}
+	wg.Wait()
+	close(results)
+	claimed := make(map[string]jobs.Job, concurrentJobs)
+	for result := range results {
+		if result.err != nil || !result.ok {
+			t.Fatalf("concurrent claim: ok=%t err=%v", result.ok, result.err)
+		}
+		if _, exists := claimed[result.job.ID]; exists {
+			t.Fatalf("job claimed more than once: %s", result.job.ID)
+		}
+		claimed[result.job.ID] = result.job
+	}
+	if len(claimed) != concurrentJobs {
+		t.Fatalf("claimed %d unique jobs, want %d", len(claimed), concurrentJobs)
+	}
+	for _, job := range claimed {
+		if err := jobStore.Complete(ctx, job.ID, *job.LeaseOwner, job.FencingToken); err != nil {
+			t.Fatal("complete concurrently claimed job:", err)
+		}
+	}
+	if _, err := pool.Exec(ctx, "UPDATE latticeve.schema_version SET version = 99"); err != nil {
+		t.Fatal(err)
+	}
+	if Ready(ctx, pool) == nil || Migrate(ctx, pool) == nil {
+		t.Fatal("unknown schema version accepted")
+	}
+}

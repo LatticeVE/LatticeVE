@@ -1,0 +1,80 @@
+package networking
+
+import (
+	"context"
+	"net/netip"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+func TestCreatePortRejectsInvalidSpecifications(t *testing.T) {
+	valid := PortSpec{
+		ID: "123e4567-e89b-42d3-a456-426614174000", ProjectID: "123e4567-e89b-42d3-a456-426614174001",
+		NetworkID: "123e4567-e89b-42d3-a456-426614174002", OwnerType: "vm",
+		OwnerID: "123e4567-e89b-42d3-a456-426614174003", MAC: "02:00:00:00:00:01",
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*PortSpec)
+	}{
+		{"invalid ID", func(p *PortSpec) { p.ID = "bad" }},
+		{"unsupported owner", func(p *PortSpec) { p.OwnerType = "host" }},
+		{"multicast MAC", func(p *PortSpec) { p.MAC = "01:00:5e:00:00:01" }},
+		{"zero MAC", func(p *PortSpec) { p.MAC = "00:00:00:00:00:00" }},
+		{"EUI-64 MAC", func(p *PortSpec) { p.MAC = "02:00:00:00:00:00:00:01" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := valid
+			tc.edit(&spec)
+			if _, err := (*Store)(nil).CreatePort(context.Background(), spec); err == nil {
+				t.Fatal("invalid port specification accepted")
+			}
+		})
+	}
+}
+
+func TestPrefixContains(t *testing.T) {
+	ipv4 := pgtype.Text{String: "10.20.0.0/16", Valid: true}
+	ipv6 := pgtype.Text{String: "fd12:3456:789a:1::/64", Valid: true}
+	for _, tc := range []struct {
+		address string
+		want    bool
+	}{
+		{"10.20.4.5", true}, {"10.21.4.5", false},
+		{"fd12:3456:789a:1::20", true}, {"fd12:3456:789a:2::20", false},
+	} {
+		address, err := netip.ParseAddr(tc.address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := prefixContains(ipv4, ipv6, address); got != tc.want {
+			t.Fatalf("prefixContains(%s) = %t, want %t", tc.address, got, tc.want)
+		}
+	}
+}
+
+func TestParseNetworkPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prefix  string
+		gateway string
+		family  int
+		valid   bool
+	}{
+		{"valid IPv4", "10.1.0.0/16", "10.1.0.1", 4, true},
+		{"host bits", "10.1.2.3/16", "10.1.0.1", 4, false},
+		{"wrong family", "fd12::/64", "", 4, false},
+		{"IPv6 not /64", "fd12:3456::/56", "fd12:3456::1", 6, false},
+		{"gateway outside", "10.1.0.0/16", "10.2.0.1", 4, false},
+		{"gateway without prefix", "", "10.1.0.1", 4, false},
+		{"valid IPv6 /64", "fd12:3456:789a:1::/64", "fd12:3456:789a:1::1", 6, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := parseNetworkPrefix(tc.prefix, tc.gateway, tc.family)
+			if (err == nil) != tc.valid {
+				t.Fatalf("parseNetworkPrefix(%q, %q): %v", tc.prefix, tc.gateway, err)
+			}
+		})
+	}
+}

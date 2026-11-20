@@ -1,0 +1,271 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/latticeve/latticeve/internal/authn"
+	"github.com/latticeve/latticeve/internal/authz"
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+func TestHealthAndReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		path   string
+		check  Check
+		status int
+	}{
+		{"/healthz", nil, http.StatusNoContent},
+		{"/readyz", nil, http.StatusServiceUnavailable},
+		{"/readyz", func(context.Context) error { return errors.New("database") }, http.StatusServiceUnavailable},
+		{"/readyz", func(context.Context) error { return nil }, http.StatusNoContent},
+		{"/vm", nil, http.StatusNotFound},
+	} {
+		w := httptest.NewRecorder()
+		Handler(tc.check, nil, nil, nil, nil, nil, nil).ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if w.Code != tc.status {
+			t.Fatalf("%s: got %d, want %d", tc.path, w.Code, tc.status)
+		}
+	}
+}
+
+type zoneStore struct {
+	created catalog.Zone
+	err     error
+}
+
+type projectStore struct {
+	projects []catalog.Project
+	issuer   string
+	subject  string
+	err      error
+}
+
+func (s *projectStore) ListForPrincipal(_ context.Context, issuer, subject string) ([]catalog.Project, error) {
+	s.issuer, s.subject = issuer, subject
+	return s.projects, s.err
+}
+
+func (s *projectStore) CreateProject(context.Context, string, string, map[string]int64) (catalog.Project, error) {
+	return catalog.Project{}, s.err
+}
+
+type accountStore struct{ err error }
+
+func (s accountStore) CreateAccount(context.Context, string) (catalog.Account, error) {
+	return catalog.Account{ID: "account-id", Name: "team", State: "enabled"}, s.err
+}
+
+func (s *zoneStore) ListZones(context.Context) ([]catalog.Zone, error) {
+	return []catalog.Zone{s.created}, s.err
+}
+
+func (s *zoneStore) CreateZone(_ context.Context, name, description string) (catalog.Zone, error) {
+	if s.err != nil {
+		return catalog.Zone{}, s.err
+	}
+	s.created = catalog.Zone{ID: "zone-id", Name: name, Description: description, State: "enabled", CreatedAt: time.Unix(1, 0).UTC()}
+	return s.created, nil
+}
+
+func TestCreateAndListZones(t *testing.T) {
+	store := &zoneStore{}
+	handler := authorizedHandler(store, nil, true)
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/zones", strings.NewReader(`{"name":"  west  ","description":"primary"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, request)
+	if w.Code != http.StatusCreated || w.Header().Get("Location") != "/api/v1/zones/zone-id" {
+		t.Fatalf("create: status=%d location=%q body=%s", w.Code, w.Header().Get("Location"), w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"name":"west"`) || !strings.Contains(w.Body.String(), `"description":"primary"`) {
+		t.Fatalf("unexpected create response: %s", w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	request = httptest.NewRequest(http.MethodGet, "/api/v1/zones", nil)
+	request.Header.Set("Authorization", "Bearer good")
+	handler.ServeHTTP(w, request)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"zones":[{"id":"zone-id"`) {
+		t.Fatalf("list: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestProjectListUsesAuthenticatedPrincipal(t *testing.T) {
+	store := &projectStore{projects: []catalog.Project{{ID: "project-1", Name: "dev", State: "enabled"}}}
+	authenticator := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "user-7", Type: "user"}}
+	request := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+	request.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	Handler(nil, nil, store, nil, authenticator, nil, nil).ServeHTTP(w, request)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"id":"project-1"`) {
+		t.Fatalf("list projects: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if store.issuer != authenticator.principal.Issuer || store.subject != authenticator.principal.Subject {
+		t.Fatalf("project query identity = %q/%q", store.issuer, store.subject)
+	}
+}
+
+func TestProjectListRequiresAuthentication(t *testing.T) {
+	store := &projectStore{}
+	for _, tc := range []struct {
+		name   string
+		auth   TokenAuthenticator
+		header string
+		want   int
+	}{
+		{"not configured", nil, "", http.StatusServiceUnavailable},
+		{"missing bearer", fakeTokenAuthenticator{}, "", http.StatusUnauthorized},
+		{"provider error", fakeTokenAuthenticator{err: authn.ErrProviderUnavailable}, "Bearer good", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+			request.Header.Set("Authorization", tc.header)
+			w := httptest.NewRecorder()
+			Handler(nil, nil, store, nil, tc.auth, nil, nil).ServeHTTP(w, request)
+			if w.Code != tc.want {
+				t.Fatalf("got %d, want %d", w.Code, tc.want)
+			}
+		})
+	}
+}
+
+type accountRoleAuthorizer struct{ allowed bool }
+
+func (a accountRoleAuthorizer) AccountAccess(context.Context, string, string, string, authz.Permission) (bool, error) {
+	return a.allowed, nil
+}
+
+func TestAccountAndProjectCreationRequireScopedAuthorization(t *testing.T) {
+	auth := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin"}}
+	for _, tc := range []struct {
+		name, method, path, body string
+		system, account          bool
+		want                     int
+	}{
+		{"account denied", http.MethodPost, "/api/v1/accounts", `{"name":"team"}`, false, false, http.StatusForbidden},
+		{"account created", http.MethodPost, "/api/v1/accounts", `{"name":"team"}`, true, false, http.StatusCreated},
+		{"project denied", http.MethodPost, "/api/v1/accounts/a1/projects", `{"name":"dev"}`, false, false, http.StatusForbidden},
+		{"project invalid quota", http.MethodPost, "/api/v1/accounts/a1/projects", `{"name":"dev","quotas":{"bogus":1}}`, false, true, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Authorization", "Bearer good")
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			Handler(nil, nil, &projectStore{}, accountStore{}, auth, &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.Admin: tc.system}}, accountRoleAuthorizer{tc.account}).ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("status=%d want=%d body=%s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestCreateZoneRejectsInvalidRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+		want        int
+	}{
+		{"wrong media type", "text/plain", `{"name":"west"}`, http.StatusUnsupportedMediaType},
+		{"invalid JSON", "application/json", `{`, http.StatusBadRequest},
+		{"unknown field", "application/json", `{"name":"west","state":"enabled"}`, http.StatusBadRequest},
+		{"multiple values", "application/json", `{"name":"west"}{}`, http.StatusBadRequest},
+		{"empty name", "application/json", `{"name":" "}`, http.StatusBadRequest},
+		{"long name", "application/json", fmt.Sprintf(`{"name":%q}`, strings.Repeat("a", 129)), http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/zones", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", tc.contentType)
+			request.Header.Set("Authorization", "Bearer good")
+			w := httptest.NewRecorder()
+			authorizedHandler(&zoneStore{}, nil, true).ServeHTTP(w, request)
+			if w.Code != tc.want {
+				t.Fatalf("got %d, want %d: %s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+}
+
+func TestZoneStoreErrorsAreMapped(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{{catalog.ErrConflict, http.StatusConflict}, {errors.New("database offline"), http.StatusInternalServerError}} {
+		store := &zoneStore{err: tc.err}
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/zones", strings.NewReader(`{"name":"west"}`))
+		request.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		request.Header.Set("Authorization", "Bearer good")
+		authorizedHandler(store, nil, true).ServeHTTP(w, request)
+		if w.Code != tc.want {
+			t.Fatalf("got %d, want %d", w.Code, tc.want)
+		}
+	}
+}
+
+type fakeTokenAuthenticator struct {
+	principal authn.Principal
+	err       error
+}
+
+func (a fakeTokenAuthenticator) Authenticate(_ context.Context, token string) (authn.Principal, error) {
+	if a.err != nil {
+		return authn.Principal{}, a.err
+	}
+	if token != "Bearer good" {
+		return authn.Principal{}, authn.ErrUnauthenticated
+	}
+	return a.principal, nil
+}
+
+type fakeSystemAuthorizer struct {
+	allowed map[authz.Permission]bool
+	err     error
+	seen    []authz.Permission
+}
+
+func (a *fakeSystemAuthorizer) SystemAccess(_ context.Context, _, _ string, permission authz.Permission) (bool, error) {
+	a.seen = append(a.seen, permission)
+	return a.allowed[permission], a.err
+}
+
+func authorizedHandler(zones catalog.Zones, authErr error, allowed bool) http.Handler {
+	return Handler(nil, zones, nil, nil,
+		fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin", Type: "user"}, err: authErr},
+		&fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.View: allowed, authz.Admin: allowed}}, nil)
+}
+
+func TestZoneRoutesRequireAuthenticationAndSystemRole(t *testing.T) {
+	tests := []struct {
+		name      string
+		auth      TokenAuthenticator
+		authority SystemAuthorizer
+		header    string
+		want      int
+	}{
+		{"auth not configured", nil, nil, "", http.StatusServiceUnavailable},
+		{"missing bearer", fakeTokenAuthenticator{}, &fakeSystemAuthorizer{}, "", http.StatusUnauthorized},
+		{"provider unavailable", fakeTokenAuthenticator{err: authn.ErrProviderUnavailable}, &fakeSystemAuthorizer{}, "Bearer good", http.StatusServiceUnavailable},
+		{"denied", fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "reader"}}, &fakeSystemAuthorizer{}, "Bearer good", http.StatusForbidden},
+		{"authorized", fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin"}}, &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.View: true}}, "Bearer good", http.StatusOK},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/zones", nil)
+			request.Header.Set("Authorization", tc.header)
+			w := httptest.NewRecorder()
+			Handler(nil, &zoneStore{}, nil, nil, tc.auth, tc.authority, nil).ServeHTTP(w, request)
+			if w.Code != tc.want {
+				t.Fatalf("got %d, want %d: %s", w.Code, tc.want, w.Body.String())
+			}
+		})
+	}
+}
