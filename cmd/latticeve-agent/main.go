@@ -16,10 +16,59 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	var err error
+	switch {
+	case len(os.Args) == 1:
+		err = run()
+	case len(os.Args) == 2 && os.Args[1] == "enroll":
+		err = enroll()
+	default:
+		err = errors.New("usage: latticeve-agent [enroll]")
+	}
+	if err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}
+}
+
+func enroll() error {
+	controllerURL := os.Getenv("LATTICEVE_CONTROLLER_URL")
+	controllerCAFile := os.Getenv("LATTICEVE_CONTROLLER_CA_FILE")
+	agentCAFile := os.Getenv("LATTICEVE_AGENT_CA_CERT_FILE")
+	token := os.Getenv("LATTICEVE_AGENT_ENROLLMENT_TOKEN")
+	certificateFile := os.Getenv("LATTICEVE_AGENT_CERT_FILE")
+	keyFile := os.Getenv("LATTICEVE_AGENT_KEY_FILE")
+	if controllerURL == "" || controllerCAFile == "" || agentCAFile == "" || token == "" || certificateFile == "" || keyFile == "" {
+		return errors.New("controller URL/CA, agent CA, enrollment token, certificate path, and key path are required for enrollment")
+	}
+	controllerRoots, err := loadCertificateRoots(controllerCAFile)
+	if err != nil {
+		return fmt.Errorf("load controller CA: %w", err)
+	}
+	agentRoots, err := loadCertificateRoots(agentCAFile)
+	if err != nil {
+		return fmt.Errorf("load agent CA: %w", err)
+	}
+	client, err := hostagent.NewEnrollmentClient(controllerURL, controllerRoots)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return client.Enroll(ctx, token, certificateFile, keyFile, agentRoots)
+}
+
+func loadCertificateRoots(path string) (*x509.CertPool, error) {
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(contents) {
+		return nil, errors.New("CA file contains no certificates")
+	}
+	return roots, nil
 }
 
 func run() error {
@@ -43,13 +92,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("load host-agent certificate: %w", err)
 	}
-	caPEM, err := os.ReadFile(caFile)
+	roots, err := loadCertificateRoots(caFile)
 	if err != nil {
 		return fmt.Errorf("load controller CA: %w", err)
-	}
-	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(caPEM) {
-		return errors.New("controller CA file contains no certificates")
 	}
 	client, err := hostagent.NewHeartbeatClient(controllerURL, certificate, roots)
 	if err != nil {

@@ -19,10 +19,13 @@ go run ./cmd/latticeve migrate
 go run ./cmd/latticeve serve
 ```
 
-On a registered Linux host with an issued agent certificate and the controller
-CA certificate installed, run `go run ./cmd/latticeve-agent` with
-`LATTICEVE_CONTROLLER_URL`, `LATTICEVE_AGENT_CERT_FILE`,
-`LATTICEVE_AGENT_KEY_FILE`, `LATTICEVE_CONTROLLER_CA_FILE`, and
+On a registered Linux host, set `LATTICEVE_CONTROLLER_URL`,
+`LATTICEVE_CONTROLLER_CA_FILE`, `LATTICEVE_AGENT_CA_CERT_FILE`,
+`LATTICEVE_AGENT_ENROLLMENT_TOKEN`, `LATTICEVE_AGENT_CERT_FILE`, and
+`LATTICEVE_AGENT_KEY_FILE` through a protected provisioning mechanism, then
+run `go run ./cmd/latticeve-agent enroll`. Enrollment verifies the server and
+issued host certificate and never overwrites existing credentials. After
+enrollment, run `go run ./cmd/latticeve-agent` with
 `LATTICEVE_AGENT_VERSION` set. Heartbeats run every 30 seconds by default;
 `LATTICEVE_AGENT_HEARTBEAT_INTERVAL` accepts durations from 5 seconds to
 5 minutes. The agent requires `/dev/kvm` and `virsh` for a host to become
