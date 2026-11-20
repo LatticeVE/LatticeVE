@@ -84,11 +84,23 @@ func createBlankRootDisk(ctx context.Context, pool *os.Root, identity DiskIdenti
 		if !ok {
 			return errors.New("staged image failed QCOW2 header checks")
 		}
+		if current, err := os.Lstat(path); err != nil || !os.SameFile(info, current) {
+			return errors.New("configured pool path no longer resolves to the staged image")
+		}
+		if err := exec.CommandContext(ctx, "qemu-img", "check", "-f", "qcow2", path).Run(); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("staged QCOW2 consistency check: %w", err)
+		}
 		if err := file.Sync(); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if current, err := dir.Lstat(staged); err != nil || !os.SameFile(info, current) {
+			return errors.New("staged image changed before publication")
 		}
 		if err := dir.Link(staged, "root.qcow2"); errors.Is(err, fs.ErrExist) {
 			return ErrDiskImageExists

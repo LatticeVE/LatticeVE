@@ -81,8 +81,9 @@ without replacing existing files. A directory left without ownership metadata
 is not adopted on retry. No executor uses this initializer yet; the local lock
 does not fence other hosts, non-cooperating processes, or already-running guests.
 An internal helper can create a blank QCOW2 image in that directory using
-`qemu-img`. It stages and syncs the image before publishing it without
-replacement. It does not adopt leftover images, import templates, or run VMs.
+`qemu-img`. It requires a read-only consistency check, then syncs the staged
+image before publishing it without replacement. It does not adopt leftover
+images, import templates, or run VMs.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.

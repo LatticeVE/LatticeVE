@@ -4,10 +4,13 @@ package hostagent
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -71,5 +74,34 @@ func TestCreateBlankRootDiskWithQEMU(t *testing.T) {
 	after, err := root.Lstat(path)
 	if err != nil || !os.SameFile(before, after) {
 		t.Fatalf("repeat creation replaced image: %v", err)
+	}
+}
+
+func TestCreateBlankRootDiskRejectsInconsistentMetadata(t *testing.T) {
+	if _, err := exec.LookPath("qemu-img"); err != nil {
+		t.Skip("qemu-img unavailable")
+	}
+	root, id := blankDiskFixture(t)
+	err := createBlankRootDisk(context.Background(), root, id, func(ctx context.Context, path string, size int64) error {
+		if err := exec.CommandContext(ctx, "qemu-img", "create", "-f", "qcow2", path, strconv.FormatInt(size, 10)).Run(); err != nil {
+			t.Fatal(err)
+		}
+		image, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			return err
+		}
+		defer image.Close()
+		// Point the refcount table outside the file without changing fields
+		// covered by the header preflight.
+		var offset [8]byte
+		binary.BigEndian.PutUint64(offset[:], uint64(1)<<62)
+		_, err = image.WriteAt(offset[:], 48)
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "consistency check:") {
+		t.Fatalf("expected consistency check rejection, got %v", err)
+	}
+	if state, err := InspectRootDisk(root, id); err != nil || state != DiskPartial {
+		t.Fatalf("inconsistent image appeared at final path: %q, %v", state, err)
 	}
 }
