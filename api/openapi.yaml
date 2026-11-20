@@ -686,6 +686,53 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vms/{vmID}/actions:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: queueVMAction
+      summary: Queue a VM start, stop, or delete action
+      description: Requires project_operator or higher. Start requires stopped, stop requires running, and delete requires stopped or error. Actions are durable intents and still require an executing host worker.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 200 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action: { type: string, enum: [start, stop, delete] }
+      responses:
+        '202':
+          description: Action intent and job persisted atomically.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vm, job_id]
+                properties:
+                  vm: { $ref: '#/components/schemas/VM' }
+                  job_id: { type: string, format: uuid }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/networks:
     parameters:
       - $ref: '#/components/parameters/ProjectID'

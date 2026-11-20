@@ -63,6 +63,7 @@ type projectStore struct {
 	err         error
 	networks    []catalog.Network
 	networkSpec catalog.NetworkSpec
+	vmAction    string
 }
 
 func (s *projectStore) ListForPrincipal(_ context.Context, issuer, subject string) ([]catalog.Project, error) {
@@ -83,6 +84,10 @@ func (s *projectStore) ListVMs(context.Context, string) ([]catalog.VM, error) {
 }
 func (s *projectStore) GetJob(_ context.Context, projectID, jobID string) (catalog.Job, error) {
 	return catalog.Job{ID: jobID, ProjectID: projectID, Status: "queued"}, s.err
+}
+func (s *projectStore) QueueVMAction(_ context.Context, _ catalog.Principal, projectID, vmID, action, _ string) (catalog.VM, string, error) {
+	s.vmAction = action
+	return catalog.VM{ID: vmID, ProjectID: projectID, State: "provisioning"}, "action-job", s.err
 }
 func (s *projectStore) ListNetworks(context.Context, string) ([]catalog.Network, error) {
 	return s.networks, s.err
@@ -113,6 +118,29 @@ func TestProjectNetworkRoutesAreScopedAndValidateInput(t *testing.T) {
 	Handler(nil, nil, store, nil, nil, auth, nil, authority).ServeHTTP(w, request)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("noncanonical prefix: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestQueueVMActionRequiresValidActionAndIdempotencyKey(t *testing.T) {
+	store := &projectStore{}
+	auth := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "operator", Type: "user"}}
+	projectID, vmID := "00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-000000000004"
+	for _, tc := range []struct {
+		action, key string
+		want        int
+	}{{"start", "start-1", http.StatusAccepted}, {"reboot", "start-2", http.StatusBadRequest}, {"stop", "", http.StatusBadRequest}} {
+		request := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/vms/"+vmID+"/actions", strings.NewReader(`{"action":"`+tc.action+`"}`))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer good")
+		request.Header.Set("Idempotency-Key", tc.key)
+		w := httptest.NewRecorder()
+		Handler(nil, nil, store, nil, nil, auth, nil, accountRoleAuthorizer{true}).ServeHTTP(w, request)
+		if w.Code != tc.want {
+			t.Fatalf("action=%s status=%d want=%d body=%s", tc.action, w.Code, tc.want, w.Body.String())
+		}
+	}
+	if store.vmAction != "start" {
+		t.Fatalf("queued action=%q", store.vmAction)
 	}
 }
 

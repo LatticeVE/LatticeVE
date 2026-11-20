@@ -34,7 +34,7 @@ records only. The controller does not provision hosts or adopt any existing
 application schema. The database user must be authorized to create a schema.
 `serve` refuses a missing or unexpected schema version and exposes health and
 readiness endpoints, authenticated project listing, account/project and
-membership management, queued VM creation/listing and project-scoped job
+membership management, queued VM create/start/stop/delete intents and project-scoped job
 status, zone catalog APIs, host and storage-pool inventory APIs, and VM template
 and offering catalogs, plus project-scoped network creation and listing.
 System administrators can configure network offerings and register provider

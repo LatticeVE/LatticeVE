@@ -70,6 +70,7 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		mux.Handle("GET /api/v1/projects", requireAuthentication(authenticator, listProjects(projects)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProject(authenticator, accountAuthorizer, authz.Operate, createVM(projects)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/actions", requireProject(authenticator, accountAuthorizer, authz.Operate, queueVMAction(projects)))
 		mux.Handle("GET /api/v1/projects/{projectID}/networks", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listNetworks(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/networks", requireProject(authenticator, accountAuthorizer, authz.Operate, createNetwork(projects)))
 		mux.Handle("GET /api/v1/projects/{projectID}/jobs/{jobID}", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { getJob(projects)(w, r) }))
@@ -93,6 +94,52 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		}
 	}
 	return mux
+}
+
+func queueVMAction(projects catalog.Projects) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
+		var input struct {
+			Action string `json:"action"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		vmID := r.PathValue("vmID")
+		if !validUUID(vmID) || input.Action != "start" && input.Action != "stop" && input.Action != "delete" {
+			writeProblem(w, "vmID or action is invalid", http.StatusBadRequest)
+			return
+		}
+		key := r.Header.Get("Idempotency-Key")
+		if !utf8.ValidString(key) || strings.TrimSpace(key) == "" || strings.ContainsRune(key, '\x00') || len([]rune(key)) > 200 {
+			writeProblem(w, "Idempotency-Key must be 1-200 characters", http.StatusBadRequest)
+			return
+		}
+		vm, jobID, err := projects.QueueVMAction(r.Context(), catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type}, r.PathValue("projectID"), vmID, input.Action, key)
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "VM not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidState) {
+			writeProblem(w, "VM is not in a state that permits this action", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) || errors.Is(err, jobs.ErrIdempotencyConflict) {
+			writeProblem(w, "VM has a competing operation or the idempotency key was reused", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "VM action could not be queued", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, struct {
+			VM    catalog.VM `json:"vm"`
+			JobID string     `json:"job_id"`
+		}{vm, jobID})
+	}
 }
 
 func listProviderNetworks(store catalog.ProviderNetworks) http.HandlerFunc {

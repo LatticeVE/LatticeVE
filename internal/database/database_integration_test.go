@@ -393,6 +393,61 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := jobs.NewStore(pool).Complete(ctx, vmFixtureJob.ID, "vm-fixture-worker", vmFixtureJob.FencingToken); err != nil {
 		t.Fatal("complete isolated VM fixture job:", err)
 	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state='stopped' WHERE id=$1`, winner.vm.ID); err != nil {
+		t.Fatal("set VM stopped fixture:", err)
+	}
+	startedVM, startJobID, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "start", "vm-start-1")
+	if err != nil || startedVM.State != "provisioning" || startedVM.DesiredGeneration != 2 {
+		t.Fatalf("queue start: %#v job=%s err=%v", startedVM, startJobID, err)
+	}
+	startRetry, retryStartJob, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "start", "vm-start-1")
+	if err != nil || startRetry.DesiredGeneration != startedVM.DesiredGeneration || retryStartJob != startJobID {
+		t.Fatalf("idempotent start retry: %#v %s err=%v", startRetry, retryStartJob, err)
+	}
+	if _, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "stop", "vm-stop-competing"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("competing VM action error=%v, want conflict", err)
+	}
+	startJob, ok, err := jobs.NewStore(pool).Claim(ctx, "vm-action-worker", time.Minute)
+	if err != nil || !ok || startJob.ID != startJobID {
+		t.Fatalf("claim start action: %#v ok=%t err=%v", startJob, ok, err)
+	}
+	if err := jobs.NewStore(pool).Complete(ctx, startJob.ID, "vm-action-worker", startJob.FencingToken); err != nil {
+		t.Fatal("complete start action:", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state='running' WHERE id=$1`, winner.vm.ID); err != nil {
+		t.Fatal("set VM running fixture:", err)
+	}
+	stoppingVM, stopJobID, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "stop", "vm-stop-1")
+	if err != nil || stoppingVM.State != "provisioning" || stoppingVM.DesiredGeneration != 3 {
+		t.Fatalf("queue stop: %#v job=%s err=%v", stoppingVM, stopJobID, err)
+	}
+	stopJob, ok, err := jobs.NewStore(pool).Claim(ctx, "vm-action-worker", time.Minute)
+	if err != nil || !ok || stopJob.ID != stopJobID {
+		t.Fatalf("claim stop action: %#v ok=%t err=%v", stopJob, ok, err)
+	}
+	if err := jobs.NewStore(pool).Complete(ctx, stopJob.ID, "vm-action-worker", stopJob.FencingToken); err != nil {
+		t.Fatal("complete stop action:", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state='stopped' WHERE id=$1`, winner.vm.ID); err != nil {
+		t.Fatal("set VM stopped before delete fixture:", err)
+	}
+	deletedVM, deleteJobID, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "delete", "vm-delete-1")
+	if err != nil || deletedVM.State != "deleting" || deletedVM.DesiredGeneration != 4 {
+		t.Fatalf("queue delete: %#v job=%s err=%v", deletedVM, deleteJobID, err)
+	}
+	if _, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "start", "vm-start-during-delete"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("competing action during delete error=%v, want conflict", err)
+	}
+	deleteJob, ok, err := jobs.NewStore(pool).Claim(ctx, "vm-action-worker", time.Minute)
+	if err != nil || !ok || deleteJob.ID != deleteJobID {
+		t.Fatalf("claim delete action: %#v ok=%t err=%v", deleteJob, ok, err)
+	}
+	if err := jobs.NewStore(pool).Complete(ctx, deleteJob.ID, "vm-action-worker", deleteJob.FencingToken); err != nil {
+		t.Fatal("complete delete action:", err)
+	}
+	if _, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, winner.vm.ID, "start", "vm-start-after-delete"); !errors.Is(err, catalog.ErrInvalidState) {
+		t.Fatalf("start deleting VM error=%v, want invalid state", err)
+	}
 	offeringID, err := newUUID()
 	if err != nil {
 		t.Fatal(err)

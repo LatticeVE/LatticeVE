@@ -12,6 +12,7 @@ var ErrForbidden = errors.New("catalog operation forbidden")
 var ErrQuotaExceeded = errors.New("project quota exceeded")
 var ErrOfferingUnavailable = errors.New("template or offering unavailable or incompatible")
 var ErrInvalidSpecification = errors.New("invalid resource specification")
+var ErrInvalidState = errors.New("invalid resource state transition")
 
 type Zone struct {
 	ID          string    `json:"id"`
@@ -234,6 +235,7 @@ type Projects interface {
 	ListForPrincipal(context.Context, string, string) ([]Project, error)
 	CreateProject(context.Context, string, string, map[string]int64) (Project, error)
 	CreateVM(context.Context, Principal, string, VMCreateSpec) (VM, string, error)
+	QueueVMAction(context.Context, Principal, string, string, string, string) (VM, string, error)
 	ListVMs(context.Context, string) ([]VM, error)
 	GetJob(context.Context, string, string) (Job, error)
 }

@@ -137,6 +137,87 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	return vm, job.ID, nil
 }
 
+func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, projectID, vmID, action, idempotencyKey string) (catalog.VM, string, error) {
+	if !validIdentity(actor) || !validUUIDString(projectID) || !validUUIDString(vmID) || action != "start" && action != "stop" && action != "delete" || !utf8.ValidString(idempotencyKey) || strings.TrimSpace(idempotencyKey) == "" || strings.ContainsRune(idempotencyKey, '\x00') || len([]rune(idempotencyKey)) > 200 {
+		return catalog.VM{}, "", errors.New("invalid VM action request")
+	}
+	request, err := json.Marshal(struct {
+		Action string `json:"action"`
+	}{action})
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := authorizeVMCreate(ctx, tx, actor, projectID); err != nil {
+		return catalog.VM{}, "", err
+	}
+	var priorResource, priorJob, priorAction string
+	var sameRequest bool
+	err = tx.QueryRow(ctx, `SELECT resource_id::text,id::text,action,resource_type='vm' AND request=$3::jsonb FROM latticeve.jobs WHERE project_id=$1 AND idempotency_key=$2`, projectID, idempotencyKey, string(request)).
+		Scan(&priorResource, &priorJob, &priorAction, &sameRequest)
+	if err == nil {
+		if !sameRequest || priorResource != vmID || priorAction != action {
+			return catalog.VM{}, "", jobs.ErrIdempotencyConflict
+		}
+		vm, err := scanVMRow(tx.QueryRow(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE project_id=$1 AND id=$2`, projectID, vmID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.VM{}, "", catalog.ErrNotFound
+		}
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return catalog.VM{}, "", err
+		}
+		return vm, priorJob, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VM{}, "", err
+	}
+	vm, err := scanVMRow(tx.QueryRow(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE project_id=$1 AND id=$2 FOR UPDATE`, projectID, vmID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VM{}, "", catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	var active bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.jobs WHERE project_id=$1 AND resource_id=$2 AND status IN ('queued','running'))`, projectID, vmID).Scan(&active); err != nil {
+		return catalog.VM{}, "", err
+	}
+	if active {
+		return catalog.VM{}, "", catalog.ErrConflict
+	}
+	valid := action == "start" && vm.State == "stopped" || action == "stop" && vm.State == "running" || action == "delete" && (vm.State == "stopped" || vm.State == "error")
+	if !valid {
+		return catalog.VM{}, "", catalog.ErrInvalidState
+	}
+	newState := "provisioning"
+	if action == "delete" {
+		newState = "deleting"
+	}
+	err = tx.QueryRow(ctx, `UPDATE latticeve.virtual_machines SET state=$3,desired_generation=desired_generation+1,updated_at=now() WHERE id=$1 AND project_id=$2 RETURNING `+vmColumns, vmID, projectID, newState).
+		Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.OfferingID, &vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt)
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vmID, Action: action, IdempotencyKey: idempotencyKey, Request: request})
+	if errors.Is(err, jobs.ErrIdempotencyConflict) {
+		return catalog.VM{}, "", err
+	}
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.VM{}, "", err
+	}
+	return vm, job.ID, nil
+}
+
 func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, error) {
 	if !validUUIDString(projectID) {
 		return nil, errors.New("project ID must be a UUID")
