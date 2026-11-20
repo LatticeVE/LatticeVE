@@ -1,0 +1,111 @@
+package hostagent
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+func TestHeartbeatClientSendsHostIdentityAndCapabilities(t *testing.T) {
+	ca, _, _, _ := createTestCA(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostID := "00000000-0000-4000-8000-000000000001"
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: "host"}, URIs: mustHostURI(t, hostID)}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued, err := ca.Issue(hostID, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientCert, err := tls.X509KeyPair(issued.PEM, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: mustECKey(t, key)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(clientCert.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if identity, err := HostIDFromCertificate(leaf); err != nil || identity != hostID {
+		t.Fatalf("client certificate identity=%q err=%v", identity, err)
+	}
+	client, err := NewHeartbeatClient("https://controller.example", clientCert, ca.CertPool())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	var received bool
+	client.client.Transport = heartbeatRoundTripper(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != http.MethodPost || r.URL.String() != "https://controller.example/api/agent/v1/heartbeat" || r.Header.Get("Content-Type") != "application/json" || !strings.Contains(string(body), `"kvm_available":true`) {
+			t.Errorf("request method=%s url=%s headers=%v body=%s err=%v", r.Method, r.URL, r.Header, body, err)
+		}
+		received = true
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"host":{"id":"` + hostID + `"}}`)), Header: make(http.Header), Request: r}, nil
+	})
+	caps := Capabilities{Architecture: "amd64", CPUs: 4, MemoryBytes: 8 << 30, KVMAvailable: true, LibvirtVersion: "libvirt 10"}
+	if err := client.Send(context.Background(), "0.1.0", caps); err != nil {
+		t.Fatal(err)
+	}
+	if !received {
+		t.Fatal("controller did not receive heartbeat")
+	}
+	for _, tc := range []struct {
+		version string
+		caps    Capabilities
+	}{
+		{"bad\x00version", caps},
+		{"0.1.0", Capabilities{Architecture: "amd64", CPUs: 65537, MemoryBytes: 1024}},
+		{"0.1.0", Capabilities{Architecture: "amd64", CPUs: 1, MemoryBytes: 1024, KVMAvailable: true}},
+	} {
+		if err := client.Send(context.Background(), tc.version, tc.caps); err == nil {
+			t.Errorf("accepted invalid heartbeat: %#v", tc)
+		}
+	}
+}
+
+type heartbeatRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f heartbeatRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func TestNewHeartbeatClientRequiresHTTPSAndHostCertificate(t *testing.T) {
+	if _, err := NewHeartbeatClient("http://controller.example", tls.Certificate{Certificate: [][]byte{{1}}}, x509.NewCertPool()); err == nil {
+		t.Fatal("accepted non-HTTPS controller URL")
+	}
+	if _, err := NewHeartbeatClient("https://controller.example", tls.Certificate{}, x509.NewCertPool()); err == nil {
+		t.Fatal("accepted missing client certificate")
+	}
+}
+
+func mustHostURI(t *testing.T, hostID string) []*url.URL {
+	t.Helper()
+	u, err := url.Parse("spiffe://latticeve/host/" + hostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []*url.URL{u}
+}
+
+func mustECKey(t *testing.T, key *ecdsa.PrivateKey) []byte {
+	t.Helper()
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return der
+}

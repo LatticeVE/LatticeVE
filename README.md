@@ -19,6 +19,15 @@ go run ./cmd/latticeve migrate
 go run ./cmd/latticeve serve
 ```
 
+On a registered Linux host with an issued agent certificate and the controller
+CA certificate installed, run `go run ./cmd/latticeve-agent` with
+`LATTICEVE_CONTROLLER_URL`, `LATTICEVE_AGENT_CERT_FILE`,
+`LATTICEVE_AGENT_KEY_FILE`, `LATTICEVE_CONTROLLER_CA_FILE`, and
+`LATTICEVE_AGENT_VERSION` set. Heartbeats run every 30 seconds by default;
+`LATTICEVE_AGENT_HEARTBEAT_INTERVAL` accepts durations from 5 seconds to
+5 minutes. The agent requires `/dev/kvm` and `virsh` for a host to become
+compute-enabled; it does not execute VM operations.
+
 `migrate` creates the `latticeve` schema and advances its versioned catalog
 tables for zones, hosts, one-time enrollment tokens and agent certificate
 identities, storage pools, templates, VM offerings, accounts,
@@ -50,12 +59,13 @@ networks that remain pending until a networking reconciler is available.
 System administrators can issue short-lived host enrollment tokens. Only token
 hashes are stored, CSRs are signature-checked, and the dedicated host-agent CA
 issues host-bound client certificates. Hosts remain `discovered` until a
-verified mTLS heartbeat matches the certificate fingerprint and host URI;
-disabled and maintenance hosts cannot be re-enabled by heartbeat.
+verified mTLS heartbeat matches the certificate fingerprint and host URI.
+Hosts without usable KVM/libvirt remain discovered; disabled and maintenance
+hosts cannot be re-enabled by heartbeat.
 The project list is filtered in PostgreSQL to the authenticated principal's
 project/account/system roles. Zone creation and host registration are catalog
-operations, not provisioning: registered hosts remain `discovered` until a
-trusted enrollment workflow is implemented; storage pools remain unreachable
+operations, not provisioning: a trusted agent heartbeat is required before a
+host is enabled; storage pools remain unreachable
 with no reported free capacity until verified by an agent. Template registration
 leaves images `preparing`; an image import and verification workflow is still
 needed before a template can be used. These endpoints require OAuth2
