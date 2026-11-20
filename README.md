@@ -75,6 +75,9 @@ The separate libvirt observer checks active system QEMU domains for local file
 references, including backing chains and mirrors. No observed reference is not
 proof that a disk is unattached: inventory can race with changes and does not
 cover processes outside system libvirt. No cleanup path is enabled.
+The agent has a per-disk advisory lock for cooperating operations on a trusted
+local filesystem. This lock is not wired into an executor and does not fence
+other hosts, non-cooperating processes, or already-running guests.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.
