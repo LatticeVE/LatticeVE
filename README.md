@@ -9,7 +9,9 @@ manage k3s.
 
 Set `LATTICEVE_DATABASE_URL` to a PostgreSQL connection URL for a dedicated
 development database and set `LATTICEVE_LISTEN` to a loopback address such as
-`127.0.0.1:8080`. Then run:
+`127.0.0.1:8080`. For a remotely reachable listener, also configure OAuth2
+introspection and `LATTICEVE_TLS_CERT_FILE` / `LATTICEVE_TLS_KEY_FILE`; TLS 1.3
+is required. Then run:
 
 ```sh
 go run ./cmd/latticeve migrate
@@ -50,8 +52,8 @@ trusted enrollment workflow is implemented; storage pools remain unreachable
 with no reported free capacity until verified by an agent. Template registration
 leaves images `preparing`; an image import and verification workflow is still
 needed before a template can be used. These endpoints require OAuth2
-token introspection and system role bindings; without them they fail closed. The listener remains
-loopback-only until authenticated TLS is implemented.
+token introspection and system role bindings; without them they fail closed.
+Without TLS credentials the listener remains loopback-only.
 
 This is not a production release. There is no controller failover, host
 enrollment, OVN reconciler, executable VM lifecycle, or k3s lifecycle.

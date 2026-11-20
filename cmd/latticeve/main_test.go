@@ -1,7 +1,19 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLoopbackAddress(t *testing.T) {
@@ -19,6 +31,55 @@ func TestLoopbackAddress(t *testing.T) {
 			t.Fatalf("%q: %v", tc.address, err)
 		}
 	}
+}
+
+func TestHTTPListenerConfigRequiresTLSCredentialsForNonLoopback(t *testing.T) {
+	if _, tlsConfig, useTLS, err := httpListenerConfig("127.0.0.1:8080", "", ""); err != nil || useTLS || tlsConfig != nil {
+		t.Fatalf("loopback config: tls=%v useTLS=%t err=%v", tlsConfig, useTLS, err)
+	}
+	for _, tc := range []struct{ address, cert, key string }{
+		{"0.0.0.0:8443", "", ""},
+		{"0.0.0.0:8443", "cert.pem", ""},
+		{"localhost:8443", "cert.pem", "key.pem"},
+	} {
+		if _, _, _, err := httpListenerConfig(tc.address, tc.cert, tc.key); err == nil {
+			t.Fatalf("accepted invalid TLS config %#v", tc)
+		}
+	}
+}
+
+func TestHTTPListenerConfigEnablesTLS13(t *testing.T) {
+	certFile, keyFile := writeTestCertificate(t)
+	address, config, useTLS, err := httpListenerConfig("0.0.0.0:8443", certFile, keyFile)
+	if err != nil || !useTLS || config == nil || config.MinVersion != tls.VersionTLS13 || address != "0.0.0.0:8443" {
+		t.Fatalf("address=%q tls=%v useTLS=%t err=%v", address, config, useTLS, err)
+	}
+}
+
+func writeTestCertificate(t *testing.T) (string, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "localhost"}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, DNSNames: []string{"localhost"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privateKey, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privateKey}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
 }
 
 func TestOAuth2IntrospectionEnvironment(t *testing.T) {

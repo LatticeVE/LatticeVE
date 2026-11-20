@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -47,7 +48,7 @@ func run() error {
 		defer cancel()
 		return database.Migrate(ctx, pool)
 	}
-	address, err := loopbackAddress(os.Getenv("LATTICEVE_LISTEN"))
+	address, tlsConfig, useTLS, err := httpListenerConfig(os.Getenv("LATTICEVE_LISTEN"), os.Getenv("LATTICEVE_TLS_CERT_FILE"), os.Getenv("LATTICEVE_TLS_KEY_FILE"))
 	if err != nil {
 		return err
 	}
@@ -62,15 +63,24 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if useTLS && authenticator == nil {
+		return errors.New("OAuth2 introspection must be configured before enabling a non-loopback TLS listener")
+	}
 	catalogStore := database.NewCatalog(pool)
 	policy := authz.New(pool)
-	srv := &http.Server{Addr: address, Handler: controller.Handler(check, catalogStore, catalogStore, catalogStore, catalogStore, authenticator, policy, policy), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: address, Handler: controller.Handler(check, catalogStore, catalogStore, catalogStore, catalogStore, authenticator, policy, policy), ReadHeaderTimeout: 5 * time.Second, TLSConfig: tlsConfig}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- srv.Serve(listener) }()
+	go func() {
+		if useTLS {
+			done <- srv.ServeTLS(listener, os.Getenv("LATTICEVE_TLS_CERT_FILE"), os.Getenv("LATTICEVE_TLS_KEY_FILE"))
+			return
+		}
+		done <- srv.Serve(listener)
+	}()
 	select {
 	case err := <-done:
 		return err
@@ -90,6 +100,24 @@ func run() error {
 		}
 		return nil
 	}
+}
+
+func httpListenerConfig(address, certFile, keyFile string) (string, *tls.Config, bool, error) {
+	if certFile == "" && keyFile == "" {
+		listenAddress, err := loopbackAddress(address)
+		return listenAddress, nil, false, err
+	}
+	if certFile == "" || keyFile == "" {
+		return "", nil, false, errors.New("both TLS certificate and key files are required")
+	}
+	endpoint, err := netip.ParseAddrPort(address)
+	if err != nil || endpoint.Addr().Zone() != "" || endpoint.Port() == 0 {
+		return "", nil, false, errors.New("TLS LATTICEVE_LISTEN must be an explicit IP address and nonzero port")
+	}
+	if _, err := tls.LoadX509KeyPair(certFile, keyFile); err != nil {
+		return "", nil, false, errors.New("invalid TLS certificate or key pair")
+	}
+	return address, &tls.Config{MinVersion: tls.VersionTLS13}, true, nil
 }
 
 func oauth2IntrospectorFromEnv() (*authn.Introspector, error) {
