@@ -216,6 +216,51 @@ func (c *Catalog) ConsumeHostEnrollment(ctx context.Context, token, hostID strin
 	return tx.Commit(ctx)
 }
 
+func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, fingerprint []byte, agentVersion string) (catalog.Host, error) {
+	if !validUUIDString(hostID) || len(fingerprint) != sha256.Size || !utf8.ValidString(agentVersion) || strings.TrimSpace(agentVersion) == "" || strings.ContainsRune(agentVersion, '\x00') || len([]rune(agentVersion)) > 128 {
+		return catalog.Host{}, catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.Host{}, err
+	}
+	defer tx.Rollback(ctx)
+	var state string
+	err = tx.QueryRow(ctx, `SELECT state FROM latticeve.hosts WHERE id=$1 FOR UPDATE`, hostID).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.Host{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.Host{}, err
+	}
+	if state != "discovered" && state != "enabled" && state != "unreachable" {
+		return catalog.Host{}, catalog.ErrConflict
+	}
+	var certificateActive bool
+	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL AND not_after>clock_timestamp() FROM latticeve.host_agent_certificates WHERE host_id=$1 AND fingerprint=$2 FOR SHARE`, hostID, fingerprint).Scan(&certificateActive)
+	if errors.Is(err, pgx.ErrNoRows) || err == nil && !certificateActive {
+		return catalog.Host{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.Host{}, err
+	}
+	var host catalog.Host
+	err = tx.QueryRow(ctx, `UPDATE latticeve.hosts SET state='enabled',agent_version=$2,last_heartbeat_at=clock_timestamp(),updated_at=clock_timestamp()
+		WHERE id=$1 AND state IN ('discovered','enabled','unreachable')
+		RETURNING id::text,zone_id::text,name,host(management_address),state,cpus,memory_bytes,agent_version,last_heartbeat_at,created_at,updated_at`, hostID, agentVersion).
+		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.Host{}, catalog.ErrConflict
+	}
+	if err != nil {
+		return catalog.Host{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.Host{}, err
+	}
+	return host, nil
+}
+
 func enrollmentTokenHash(token string) ([32]byte, error) {
 	var zero [32]byte
 	secret, err := base64.RawURLEncoding.DecodeString(token)

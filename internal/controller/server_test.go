@@ -2,11 +2,14 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -187,6 +190,9 @@ func (s *zoneStore) EnrollmentHost(context.Context, string) (string, error) {
 func (s *zoneStore) ConsumeHostEnrollment(context.Context, string, string, []byte, string, time.Time) error {
 	return s.err
 }
+func (s *zoneStore) RecordHostHeartbeat(_ context.Context, hostID string, _ []byte, version string) (catalog.Host, error) {
+	return catalog.Host{ID: hostID, State: "enabled", AgentVersion: version}, s.err
+}
 
 func (s *zoneStore) CreateHost(_ context.Context, spec catalog.HostSpec) (catalog.Host, error) {
 	s.hostSpec = spec
@@ -281,9 +287,12 @@ func TestProviderNetworkRegistrationDefaultsDisabled(t *testing.T) {
 }
 
 type fakeHostEnrollment struct {
-	issued   int
-	redeemed int
-	err      error
+	issued               int
+	redeemed             int
+	err                  error
+	heartbeatHost        string
+	heartbeatVersion     string
+	heartbeatFingerprint []byte
 }
 
 func (s *fakeHostEnrollment) Issue(context.Context, string, string) (string, error) {
@@ -297,7 +306,14 @@ func (s *fakeHostEnrollment) Redeem(_ context.Context, token string, csr []byte)
 	}
 	return []byte("signed-certificate"), nil
 }
-
+func (s *fakeHostEnrollment) Heartbeat(_ context.Context, hostID string, fingerprint []byte, version string) (catalog.Host, error) {
+	s.heartbeatHost, s.heartbeatVersion = hostID, version
+	s.heartbeatFingerprint = append([]byte(nil), fingerprint...)
+	if s.err != nil {
+		return catalog.Host{}, s.err
+	}
+	return catalog.Host{ID: hostID, State: "enabled", AgentVersion: version}, nil
+}
 func TestHostEnrollmentRequiresAdminAndHTTPSForRedemption(t *testing.T) {
 	store, service := &zoneStore{}, &fakeHostEnrollment{}
 	zoneID, hostID := "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
@@ -324,6 +340,30 @@ func TestHostEnrollmentRequiresAdminAndHTTPSForRedemption(t *testing.T) {
 	Handler(nil, store, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"certificate_pem":"signed-certificate"`) || service.redeemed != 1 {
 		t.Fatalf("HTTPS redemption: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestHostHeartbeatRequiresVerifiedHostBoundCertificate(t *testing.T) {
+	service := &fakeHostEnrollment{}
+	request := httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(`{"agent_version":"0.1.0"}`))
+	request.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("missing mTLS identity status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	hostID := "00000000-0000-4000-8000-000000000001"
+	identity, _ := url.Parse("spiffe://latticeve/host/" + hostID)
+	leaf := &x509.Certificate{Raw: []byte("verified-certificate"), URIs: []*url.URL{identity}}
+	request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(`{"agent_version":"0.1.0"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	w = httptest.NewRecorder()
+	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+	wantFingerprint := sha256.Sum256(leaf.Raw)
+	if w.Code != http.StatusOK || service.heartbeatHost != hostID || service.heartbeatVersion != "0.1.0" || string(service.heartbeatFingerprint) != string(wantFingerprint[:]) {
+		t.Fatalf("heartbeat: status=%d body=%s host=%q version=%q", w.Code, w.Body.String(), service.heartbeatHost, service.heartbeatVersion)
 	}
 }
 

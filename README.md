@@ -50,7 +50,8 @@ networks that remain pending until a networking reconciler is available.
 System administrators can issue short-lived host enrollment tokens. Only token
 hashes are stored, CSRs are signature-checked, and the dedicated host-agent CA
 issues host-bound client certificates. Hosts remain `discovered` until a
-verified mTLS heartbeat, which is not implemented yet.
+verified mTLS heartbeat matches the certificate fingerprint and host URI;
+disabled and maintenance hosts cannot be re-enabled by heartbeat.
 The project list is filtered in PostgreSQL to the authenticated principal's
 project/account/system roles. Zone creation and host registration are catalog
 operations, not provisioning: registered hosts remain `discovered` until a

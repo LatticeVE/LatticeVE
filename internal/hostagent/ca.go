@@ -126,6 +126,25 @@ func (ca *CertificateAuthority) Issue(hostID string, csrPEM []byte) (IssuedCerti
 
 func FingerprintString(fingerprint [32]byte) string { return hex.EncodeToString(fingerprint[:]) }
 
+func HostIDFromCertificate(certificate *x509.Certificate) (string, error) {
+	if certificate == nil || len(certificate.URIs) != 1 {
+		return "", errors.New("host certificate must contain exactly one URI identity")
+	}
+	identity := certificate.URIs[0]
+	if identity.Scheme != "spiffe" || identity.Host != "latticeve" || identity.User != nil || identity.RawQuery != "" || identity.Fragment != "" || identity.RawPath != "" || identity.Path == "" {
+		return "", errors.New("host certificate URI identity is invalid")
+	}
+	const prefix = "/host/"
+	if !strings.HasPrefix(identity.Path, prefix) {
+		return "", errors.New("host certificate URI identity is invalid")
+	}
+	hostID := strings.TrimPrefix(identity.Path, prefix)
+	if strings.Contains(hostID, "/") || !validUUID(hostID) {
+		return "", errors.New("host certificate URI identity is invalid")
+	}
+	return hostID, nil
+}
+
 func (ca *CertificateAuthority) CertPool() *x509.CertPool {
 	pool := x509.NewCertPool()
 	if ca != nil && ca.certificate != nil {

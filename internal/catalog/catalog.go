@@ -123,6 +123,7 @@ type Hosts interface {
 	IssueHostEnrollment(context.Context, string, string) (string, error)
 	EnrollmentHost(context.Context, string) (string, error)
 	ConsumeHostEnrollment(context.Context, string, string, []byte, string, time.Time) error
+	RecordHostHeartbeat(context.Context, string, []byte, string) (Host, error)
 }
 
 type StoragePool struct {

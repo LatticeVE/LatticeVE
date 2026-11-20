@@ -13,11 +13,13 @@ type HostEnrollmentRepository interface {
 	IssueHostEnrollment(context.Context, string, string) (string, error)
 	EnrollmentHost(context.Context, string) (string, error)
 	ConsumeHostEnrollment(context.Context, string, string, []byte, string, time.Time) error
+	RecordHostHeartbeat(context.Context, string, []byte, string) (catalog.Host, error)
 }
 
 type HostEnrollment interface {
 	Issue(context.Context, string, string) (string, error)
 	Redeem(context.Context, string, []byte) ([]byte, error)
+	Heartbeat(context.Context, string, []byte, string) (catalog.Host, error)
 }
 
 type HostEnrollmentService struct {
@@ -49,4 +51,8 @@ func (s *HostEnrollmentService) Redeem(ctx context.Context, token string, csr []
 		return nil, err
 	}
 	return issued.PEM, nil
+}
+
+func (s *HostEnrollmentService) Heartbeat(ctx context.Context, hostID string, fingerprint []byte, agentVersion string) (catalog.Host, error) {
+	return s.repository.RecordHostHeartbeat(ctx, hostID, fingerprint, agentVersion)
 }

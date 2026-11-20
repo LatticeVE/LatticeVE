@@ -132,12 +132,27 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := catalogStore.ConsumeHostEnrollment(ctx, enrollmentToken, host.ID, fingerprint[:], "abc123", time.Now().Add(90*24*time.Hour)); err != catalog.ErrNotFound {
 		t.Fatalf("replayed token error=%v, want not found", err)
 	}
-	if _, err := catalogStore.IssueHostEnrollment(ctx, zone.ID, host.ID); err != nil {
+	replacementToken, err := catalogStore.IssueHostEnrollment(ctx, zone.ID, host.ID)
+	if err != nil {
 		t.Fatal("issue replacement enrollment:", err)
 	}
 	var revoked bool
 	if err := pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM latticeve.host_agent_certificates WHERE fingerprint=$1`, fingerprint[:]).Scan(&revoked); err != nil || !revoked {
 		t.Fatalf("previous host certificate revoked=%t err=%v", revoked, err)
+	}
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, fingerprint[:], "0.1.0"); err != catalog.ErrNotFound {
+		t.Fatalf("revoked certificate heartbeat error=%v, want not found", err)
+	}
+	if _, err := catalogStore.EnrollmentHost(ctx, replacementToken); err != nil {
+		t.Fatal("resolve replacement token:", err)
+	}
+	newFingerprint := sha256.Sum256([]byte("replacement-client-certificate"))
+	if err := catalogStore.ConsumeHostEnrollment(ctx, replacementToken, host.ID, newFingerprint[:], "def456", time.Now().Add(90*24*time.Hour)); err != nil {
+		t.Fatal("consume replacement enrollment:", err)
+	}
+	heartbeatHost, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, newFingerprint[:], "0.1.1")
+	if err != nil || heartbeatHost.State != "enabled" || heartbeatHost.AgentVersion != "0.1.1" || heartbeatHost.LastHeartbeatAt == nil {
+		t.Fatalf("record host heartbeat: %#v, %v", heartbeatHost, err)
 	}
 	hosts, err := catalogStore.ListHosts(ctx, zone.ID)
 	if err != nil || len(hosts) != 1 || hosts[0].ID != host.ID {

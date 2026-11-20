@@ -386,6 +386,38 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/agent/v1/heartbeat:
+    post:
+      tags: [Infrastructure]
+      operationId: hostAgentHeartbeat
+      summary: Record a trusted host-agent heartbeat
+      description: Requires a verified client certificate issued for the registered host. The active stored fingerprint and SPIFFE host URI must both match. A valid heartbeat transitions discovered or unreachable hosts to enabled; disabled and maintenance hosts remain fenced.
+      security: [{ hostAgentMTLS: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [agent_version]
+              properties:
+                agent_version: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Host identity validated and heartbeat persisted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [host]
+                properties:
+                  host: { $ref: '#/components/schemas/Host' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
     post:
       tags: [Infrastructure]
       operationId: registerProviderNetwork
@@ -995,6 +1027,9 @@ components:
       type: http
       scheme: bearer
       bearerFormat: OAuth2 access token
+    hostAgentMTLS:
+      type: mutualTLS
+      description: Client certificate must chain to the configured host-agent CA and match a non-revoked host certificate record.
   parameters:
     AccountID:
       name: accountID

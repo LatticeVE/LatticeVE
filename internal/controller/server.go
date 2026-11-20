@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/jobs"
 )
 
@@ -99,7 +101,59 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		}
 	}
 	mux.HandleFunc("POST /api/agent/v1/enroll", redeemHostEnrollment(enrollment))
+	mux.HandleFunc("POST /api/agent/v1/heartbeat", hostAgentHeartbeat(enrollment))
 	return mux
+}
+
+func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if enrollment == nil {
+			writeProblem(w, "host-agent mTLS is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || len(r.TLS.VerifiedChains) == 0 {
+			w.Header().Set("WWW-Authenticate", `Mutual realm="latticeve-host-agent"`)
+			writeProblem(w, "verified host-agent client certificate required", http.StatusUnauthorized)
+			return
+		}
+		certificate := r.TLS.PeerCertificates[0]
+		hostID, err := hostagent.HostIDFromCertificate(certificate)
+		if err != nil {
+			writeProblem(w, "client certificate host identity is invalid", http.StatusUnauthorized)
+			return
+		}
+		var input struct {
+			AgentVersion string `json:"agent_version"`
+		}
+		if !decodeJSONBody(w, r, &input) {
+			return
+		}
+		if !utf8.ValidString(input.AgentVersion) || strings.TrimSpace(input.AgentVersion) == "" || strings.ContainsRune(input.AgentVersion, '\x00') || len([]rune(input.AgentVersion)) > 128 {
+			writeProblem(w, "agent_version must be 1-128 characters", http.StatusBadRequest)
+			return
+		}
+		fingerprint := sha256.Sum256(certificate.Raw)
+		host, err := enrollment.Heartbeat(r.Context(), hostID, fingerprint[:], input.AgentVersion)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "host is disabled or in maintenance", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "heartbeat payload is invalid", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "host heartbeat could not be recorded", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Host catalog.Host `json:"host"`
+		}{host})
+	}
 }
 
 func issueHostEnrollment(enrollment HostEnrollment) http.HandlerFunc {
