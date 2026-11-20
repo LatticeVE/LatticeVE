@@ -70,7 +70,9 @@ one-time enrollment token atomically through the zone host join API. Only token
 hashes are stored, CSRs are signature-checked, and the installation's dedicated
 host-agent CA issues host-bound client certificates. Nodes joining an existing
 installation trust that installation's CA; they do not create a separate CA.
-Hosts remain `discovered` until a verified mTLS heartbeat matches the
+The installation UUID and CA certificate fingerprint are persisted; controllers
+must present the pinned CA to serve host-agent endpoints. In-place CA rotation
+is not implemented. Hosts remain `discovered` until a verified mTLS heartbeat matches the
 certificate fingerprint and host URI.
 Hosts without usable KVM/libvirt remain discovered; disabled and maintenance
 hosts cannot be re-enabled by heartbeat.
@@ -92,7 +94,7 @@ Do not point this early-stage controller at an existing application database
 or infrastructure installation.
 
 OpenID Connect browser login and full OAuth2 support are still in progress.
-Schema v9 includes issuer/subject principals, scoped role bindings, one-time
+Schema v10 includes issuer/subject principals, scoped role bindings, one-time
 host enrollment tokens, and agent certificate identities, plus an
 immutable membership audit log. Account and project administrators can manage
 members through scope-checked APIs; the zone catalog enforces system roles

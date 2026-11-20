@@ -306,13 +306,13 @@ type fakeHostEnrollment struct {
 	heartbeatCapabilities catalog.HostHeartbeat
 }
 
-func (s *fakeHostEnrollment) Register(_ context.Context, spec catalog.HostSpec) (catalog.Host, string, error) {
+func (s *fakeHostEnrollment) Register(_ context.Context, spec catalog.HostSpec) (catalog.Host, string, string, error) {
 	s.registered++
 	s.registeredSpec = spec
 	if s.err != nil {
-		return catalog.Host{}, "", s.err
+		return catalog.Host{}, "", "", s.err
 	}
-	return catalog.Host{ID: "host-joined", ZoneID: spec.ZoneID, Name: spec.Name, ManagementAddress: spec.ManagementAddress, State: "discovered"}, "one-time-enrollment-token", nil
+	return catalog.Host{ID: "host-joined", ZoneID: spec.ZoneID, Name: spec.Name, ManagementAddress: spec.ManagementAddress, State: "discovered"}, "cluster-id", "one-time-enrollment-token", nil
 }
 
 func (s *fakeHostEnrollment) Issue(context.Context, string, string) (string, error) {
@@ -383,7 +383,7 @@ func TestHostJoinRegistersAndReturnsOneTimeEnrollment(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer good")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, request)
-	if w.Code != http.StatusCreated || service.registered != 1 || service.registeredSpec.Name != "worker-2" || service.registeredSpec.ZoneID != zoneID || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), `"enrollment_token":"one-time-enrollment-token"`) || !strings.Contains(w.Body.String(), `"state":"discovered"`) {
+	if w.Code != http.StatusCreated || service.registered != 1 || service.registeredSpec.Name != "worker-2" || service.registeredSpec.ZoneID != zoneID || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), `"cluster_id":"cluster-id"`) || !strings.Contains(w.Body.String(), `"enrollment_token":"one-time-enrollment-token"`) || !strings.Contains(w.Body.String(), `"state":"discovered"`) {
 		t.Fatalf("join status=%d headers=%v body=%s spec=%#v", w.Code, w.Header(), w.Body.String(), service.registeredSpec)
 	}
 	denied := Handler(nil, &zoneStore{}, nil, nil, nil, fakeTokenAuthenticator{}, &fakeSystemAuthorizer{}, nil, service)

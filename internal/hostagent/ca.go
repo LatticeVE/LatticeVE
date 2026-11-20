@@ -126,6 +126,13 @@ func (ca *CertificateAuthority) Issue(hostID string, csrPEM []byte) (IssuedCerti
 
 func FingerprintString(fingerprint [32]byte) string { return hex.EncodeToString(fingerprint[:]) }
 
+func (ca *CertificateAuthority) CertificateFingerprint() ([32]byte, error) {
+	if ca == nil || ca.certificate == nil {
+		return [32]byte{}, errors.New("host-agent CA is not configured")
+	}
+	return sha256.Sum256(ca.certificate.Raw), nil
+}
+
 func HostIDFromCertificate(certificate *x509.Certificate) (string, error) {
 	if certificate == nil || len(certificate.URIs) != 1 {
 		return "", errors.New("host certificate must contain exactly one URI identity")

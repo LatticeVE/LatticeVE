@@ -10,7 +10,7 @@ import (
 )
 
 type HostEnrollmentRepository interface {
-	CreateHostAndEnrollment(context.Context, catalog.HostSpec) (catalog.Host, string, error)
+	CreateHostAndEnrollment(context.Context, catalog.HostSpec) (catalog.Host, string, string, error)
 	RegisterRenewedHostCertificate(context.Context, string, []byte, []byte, string, time.Time) error
 	IssueHostEnrollment(context.Context, string, string) (string, error)
 	EnrollmentHost(context.Context, string) (string, error)
@@ -19,7 +19,7 @@ type HostEnrollmentRepository interface {
 }
 
 type HostEnrollment interface {
-	Register(context.Context, catalog.HostSpec) (catalog.Host, string, error)
+	Register(context.Context, catalog.HostSpec) (catalog.Host, string, string, error)
 	Renew(context.Context, string, []byte, []byte) ([]byte, error)
 	Issue(context.Context, string, string) (string, error)
 	Redeem(context.Context, string, []byte) ([]byte, error)
@@ -42,7 +42,7 @@ func (s *HostEnrollmentService) Issue(ctx context.Context, zoneID, hostID string
 	return s.repository.IssueHostEnrollment(ctx, zoneID, hostID)
 }
 
-func (s *HostEnrollmentService) Register(ctx context.Context, spec catalog.HostSpec) (catalog.Host, string, error) {
+func (s *HostEnrollmentService) Register(ctx context.Context, spec catalog.HostSpec) (catalog.Host, string, string, error) {
 	return s.repository.CreateHostAndEnrollment(ctx, spec)
 }
 

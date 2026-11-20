@@ -390,8 +390,9 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [host, enrollment_token, expires_in_seconds]
+                required: [cluster_id, host, enrollment_token, expires_in_seconds]
                 properties:
+                  cluster_id: { type: string, format: uuid }
                   host: { $ref: '#/components/schemas/Host' }
                   enrollment_token: { type: string, minLength: 43, maxLength: 43 }
                   expires_in_seconds: { type: integer, const: 900 }

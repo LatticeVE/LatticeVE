@@ -55,8 +55,33 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 27 {
-		t.Fatalf("LatticeVE schema table count = %d, want 27: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 28 {
+		t.Fatalf("LatticeVE schema table count = %d, want 28: %v", tableCount, err)
+	}
+	clusterID, err := NewCatalog(pool).ClusterID(ctx)
+	if err != nil || !validUUIDString(clusterID) {
+		t.Fatalf("cluster id=%q err=%v", clusterID, err)
+	}
+	clusterIDAgain, err := NewCatalog(pool).ClusterID(ctx)
+	if err != nil || clusterIDAgain != clusterID {
+		t.Fatalf("cluster id changed across reads: %q != %q err=%v", clusterIDAgain, clusterID, err)
+	}
+	if err := ValidateHostAgentCA(ctx, pool, nil); err != nil {
+		t.Fatalf("unconfigured CA on a new installation: %v", err)
+	}
+	agentCAFingerprint := sha256.Sum256([]byte("installation agent CA"))
+	if err := ValidateHostAgentCA(ctx, pool, agentCAFingerprint[:]); err != nil {
+		t.Fatalf("pin installation CA: %v", err)
+	}
+	if err := ValidateHostAgentCA(ctx, pool, agentCAFingerprint[:]); err != nil {
+		t.Fatalf("validate unchanged installation CA: %v", err)
+	}
+	wrongAgentCA := sha256.Sum256([]byte("different installation CA"))
+	if err := ValidateHostAgentCA(ctx, pool, wrongAgentCA[:]); err == nil {
+		t.Fatal("accepted a replacement CA without rotation")
+	}
+	if err := ValidateHostAgentCA(ctx, pool, nil); err == nil {
+		t.Fatal("accepted missing CA after installation CA was pinned")
 	}
 	catalogStore := NewCatalog(pool)
 	createdAccount, err := catalogStore.CreateAccount(ctx, "api-test-account")
@@ -873,15 +898,18 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if Ready(ctx, pool) == nil || Migrate(ctx, pool) == nil {
 		t.Fatal("unknown schema version accepted")
 	}
-	joinedHost, joinToken, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "joined-node", ManagementAddress: "192.0.2.20", CPUs: 4, MemoryBytes: 8 << 30})
+	joinedHost, joinedClusterID, joinToken, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "joined-node", ManagementAddress: "192.0.2.20", CPUs: 4, MemoryBytes: 8 << 30})
 	if err != nil || joinedHost.State != "discovered" || joinToken == "" {
 		t.Fatalf("atomic host registration: host=%#v token=%t err=%v", joinedHost, joinToken != "", err)
+	}
+	if joinedClusterID != clusterID {
+		t.Fatalf("joined host cluster id=%q want %q", joinedClusterID, clusterID)
 	}
 	registeredID, err := catalogStore.EnrollmentHost(ctx, joinToken)
 	if err != nil || registeredID != joinedHost.ID {
 		t.Fatalf("resolve join token: host=%q err=%v", registeredID, err)
 	}
-	if _, _, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "conflicting-node", ManagementAddress: "192.0.2.20", CPUs: 2, MemoryBytes: 1 << 30}); err != catalog.ErrConflict {
+	if _, _, _, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "conflicting-node", ManagementAddress: "192.0.2.20", CPUs: 2, MemoryBytes: 1 << 30}); err != catalog.ErrConflict {
 		t.Fatalf("duplicate join error=%v, want conflict", err)
 	}
 	if _, err := catalogStore.EnrollmentHost(ctx, joinToken); err != nil {

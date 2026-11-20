@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -17,6 +18,10 @@ import (
 
 func TestIssueBindsCertificateIdentityToRegisteredHost(t *testing.T) {
 	ca, _, _, _ := createTestCA(t)
+	fingerprint, err := ca.CertificateFingerprint()
+	if err != nil || fingerprint != sha256.Sum256(ca.certificate.Raw) {
+		t.Fatalf("CA fingerprint=%x err=%v", fingerprint, err)
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)

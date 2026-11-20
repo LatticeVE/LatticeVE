@@ -852,7 +852,7 @@ func joinHost(enrollment HostEnrollment) http.HandlerFunc {
 			writeProblem(w, "name, unicast management_address, positive cpus, and positive memory_bytes are required", http.StatusBadRequest)
 			return
 		}
-		host, token, err := enrollment.Register(r.Context(), catalog.HostSpec{ZoneID: zoneID, Name: input.Name, ManagementAddress: address.String(), CPUs: input.CPUs, MemoryBytes: input.MemoryBytes})
+		host, clusterID, token, err := enrollment.Register(r.Context(), catalog.HostSpec{ZoneID: zoneID, Name: input.Name, ManagementAddress: address.String(), CPUs: input.CPUs, MemoryBytes: input.MemoryBytes})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
 			writeProblem(w, "host join specification is invalid", http.StatusBadRequest)
 			return
@@ -872,10 +872,11 @@ func joinHost(enrollment HostEnrollment) http.HandlerFunc {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Location", "/api/v1/zones/"+zoneID+"/hosts/"+host.ID)
 		writeJSON(w, http.StatusCreated, struct {
+			ClusterID        string       `json:"cluster_id"`
 			Host             catalog.Host `json:"host"`
 			EnrollmentToken  string       `json:"enrollment_token"`
 			ExpiresInSeconds int          `json:"expires_in_seconds"`
-		}{host, token, 900})
+		}{clusterID, host, token, 900})
 	}
 }
 

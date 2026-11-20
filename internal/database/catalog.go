@@ -27,6 +27,49 @@ type Catalog struct {
 
 func NewCatalog(pool *pgxpool.Pool) *Catalog { return &Catalog{pool: pool} }
 
+func ValidateHostAgentCA(ctx context.Context, pool *pgxpool.Pool, fingerprint []byte) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var clusterID string
+	var pinned []byte
+	err = tx.QueryRow(ctx, `SELECT cluster_id::text,host_agent_ca_fingerprint FROM latticeve.installation_identity WHERE singleton=true FOR UPDATE`).Scan(&clusterID, &pinned)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errors.New("installation identity is missing")
+	}
+	if err != nil {
+		return err
+	}
+	if len(fingerprint) == 0 {
+		if len(pinned) != 0 {
+			return errors.New("the configured host-agent CA is required by this installation")
+		}
+		return tx.Commit(ctx)
+	}
+	if len(fingerprint) != sha256.Size {
+		return errors.New("invalid host-agent CA fingerprint")
+	}
+	if len(pinned) == 0 {
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.installation_identity SET host_agent_ca_fingerprint=$1 WHERE singleton=true`, fingerprint); err != nil {
+			return err
+		}
+	} else if subtle.ConstantTimeCompare(pinned, fingerprint) != 1 {
+		return errors.New("configured host-agent CA does not match the CA pinned to this installation")
+	}
+	return tx.Commit(ctx)
+}
+
+func (c *Catalog) ClusterID(ctx context.Context) (string, error) {
+	var id string
+	err := c.pool.QueryRow(ctx, `SELECT cluster_id::text FROM latticeve.installation_identity WHERE singleton=true`).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", errors.New("installation identity is missing")
+	}
+	return id, err
+}
+
 func (c *Catalog) MarkStaleHostsUnreachable(ctx context.Context, olderThan time.Duration) (int64, error) {
 	if olderThan < time.Second || olderThan > 24*time.Hour {
 		return 0, catalog.ErrInvalidSpecification
@@ -138,34 +181,38 @@ func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalo
 	return host, nil
 }
 
-func (c *Catalog) CreateHostAndEnrollment(ctx context.Context, spec catalog.HostSpec) (catalog.Host, string, error) {
+func (c *Catalog) CreateHostAndEnrollment(ctx context.Context, spec catalog.HostSpec) (catalog.Host, string, string, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
 	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 || spec.CPUs <= 0 || spec.MemoryBytes <= 0 {
-		return catalog.Host{}, "", catalog.ErrInvalidSpecification
+		return catalog.Host{}, "", "", catalog.ErrInvalidSpecification
 	}
 	address, err := netip.ParseAddr(spec.ManagementAddress)
 	if err != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
-		return catalog.Host{}, "", catalog.ErrInvalidSpecification
+		return catalog.Host{}, "", "", catalog.ErrInvalidSpecification
 	}
 	hostID, err := newUUID()
 	if err != nil {
-		return catalog.Host{}, "", err
+		return catalog.Host{}, "", "", err
 	}
 	enrollmentID, err := newUUID()
 	if err != nil {
-		return catalog.Host{}, "", err
+		return catalog.Host{}, "", "", err
 	}
 	var secret [32]byte
 	if _, err := rand.Read(secret[:]); err != nil {
-		return catalog.Host{}, "", err
+		return catalog.Host{}, "", "", err
 	}
 	token := base64.RawURLEncoding.EncodeToString(secret[:])
 	tokenHash := sha256.Sum256(secret[:])
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
-		return catalog.Host{}, "", err
+		return catalog.Host{}, "", "", err
 	}
 	defer tx.Rollback(ctx)
+	var clusterID string
+	if err := tx.QueryRow(ctx, `SELECT cluster_id::text FROM latticeve.installation_identity WHERE singleton=true`).Scan(&clusterID); err != nil {
+		return catalog.Host{}, "", "", err
+	}
 	var host catalog.Host
 	err = tx.QueryRow(ctx, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, cpus, memory_bytes)
 		SELECT $1, z.id, $3, $4::inet, $5, $6 FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
@@ -173,18 +220,18 @@ func (c *Catalog) CreateHostAndEnrollment(ctx context.Context, spec catalog.Host
 		hostID, spec.ZoneID, spec.Name, address.String(), spec.CPUs, spec.MemoryBytes).
 		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.Host{}, "", catalog.ErrNotFound
+		return catalog.Host{}, "", "", catalog.ErrNotFound
 	}
 	if err != nil {
-		return catalog.Host{}, "", mapConflict(err)
+		return catalog.Host{}, "", "", mapConflict(err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_enrollment_tokens (id,host_id,token_hash,expires_at) VALUES ($1,$2,$3,clock_timestamp()+interval '15 minutes')`, enrollmentID, host.ID, tokenHash[:]); err != nil {
-		return catalog.Host{}, "", err
+		return catalog.Host{}, "", "", err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return catalog.Host{}, "", err
+		return catalog.Host{}, "", "", err
 	}
-	return host, token, nil
+	return host, clusterID, token, nil
 }
 
 func (c *Catalog) IssueHostEnrollment(ctx context.Context, zoneID, hostID string) (string, error) {

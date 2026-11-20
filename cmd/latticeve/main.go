@@ -55,6 +55,7 @@ func run() error {
 	}
 	caCertFile, caKeyFile := os.Getenv("LATTICEVE_AGENT_CA_CERT_FILE"), os.Getenv("LATTICEVE_AGENT_CA_KEY_FILE")
 	var enrollment *controller.HostEnrollmentService
+	var agentCAFingerprint []byte
 	if caCertFile != "" || caKeyFile != "" {
 		if caCertFile == "" || caKeyFile == "" || !useTLS {
 			return errors.New("host-agent CA requires both CA files and an HTTPS listener")
@@ -63,6 +64,11 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		fingerprint, err := ca.CertificateFingerprint()
+		if err != nil {
+			return err
+		}
+		agentCAFingerprint = append([]byte(nil), fingerprint[:]...)
 		tlsConfig.ClientCAs = ca.CertPool()
 		tlsConfig.ClientAuth = tls.VerifyClientCertIfGiven
 		enrollment, err = controller.NewHostEnrollmentService(database.NewCatalog(pool), ca)
@@ -76,6 +82,12 @@ func run() error {
 	stop()
 	if err != nil {
 		return errors.New("LatticeVE database is unavailable or not migrated")
+	}
+	identityCtx, identityCancel := context.WithTimeout(ctx, 5*time.Second)
+	err = database.ValidateHostAgentCA(identityCtx, pool, agentCAFingerprint)
+	identityCancel()
+	if err != nil {
+		return fmt.Errorf("validate installation identity: %w", err)
 	}
 	authenticator, err := oauth2IntrospectorFromEnv()
 	if err != nil {
