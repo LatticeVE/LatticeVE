@@ -37,12 +37,16 @@ func TestHealthAndReadiness(t *testing.T) {
 }
 
 type zoneStore struct {
-	created  catalog.Zone
-	host     catalog.Host
-	hostSpec catalog.HostSpec
-	pool     catalog.StoragePool
-	poolSpec catalog.StoragePoolSpec
-	err      error
+	created      catalog.Zone
+	host         catalog.Host
+	hostSpec     catalog.HostSpec
+	pool         catalog.StoragePool
+	poolSpec     catalog.StoragePoolSpec
+	template     catalog.Template
+	templateSpec catalog.TemplateSpec
+	offering     catalog.VMOffering
+	offeringSpec catalog.VMOfferingSpec
+	err          error
 }
 
 type projectStore struct {
@@ -129,6 +133,46 @@ func (s *zoneStore) CreateStoragePool(_ context.Context, spec catalog.StoragePoo
 	}
 	s.pool = catalog.StoragePool{ID: "pool-id", ZoneID: spec.ZoneID, Name: spec.Name, Backend: spec.Backend, CapacityBytes: spec.CapacityBytes, State: "unreachable"}
 	return s.pool, nil
+}
+
+func (s *zoneStore) ListTemplates(context.Context) ([]catalog.Template, error) {
+	return []catalog.Template{s.template}, s.err
+}
+func (s *zoneStore) CreateTemplate(_ context.Context, spec catalog.TemplateSpec) (catalog.Template, error) {
+	s.templateSpec = spec
+	if s.err != nil {
+		return catalog.Template{}, s.err
+	}
+	s.template = catalog.Template{ID: "template-id", Name: spec.Name, ImageRef: spec.ImageRef, OSType: spec.OSType, MinimumCPUs: spec.MinimumCPUs, MinimumMemoryBytes: spec.MinimumMemoryBytes, State: "preparing"}
+	return s.template, nil
+}
+func (s *zoneStore) ListVMOfferings(context.Context) ([]catalog.VMOffering, error) {
+	return []catalog.VMOffering{s.offering}, s.err
+}
+func (s *zoneStore) CreateVMOffering(_ context.Context, spec catalog.VMOfferingSpec) (catalog.VMOffering, error) {
+	s.offeringSpec = spec
+	if s.err != nil {
+		return catalog.VMOffering{}, s.err
+	}
+	s.offering = catalog.VMOffering{ID: "offering-id", Name: spec.Name, CPUs: spec.CPUs, MemoryBytes: spec.MemoryBytes, RootDiskBytes: spec.RootDiskBytes, State: "enabled"}
+	return s.offering, nil
+}
+
+func TestTemplateAndVMOfferingCatalogRoutes(t *testing.T) {
+	store := &zoneStore{}
+	for _, tc := range []struct{ path, body, want string }{
+		{"/api/v1/templates", `{"name":"ubuntu","image_ref":"sha256:abc","os_type":"linux","minimum_cpus":1,"minimum_memory_bytes":1073741824}`, `"state":"preparing"`},
+		{"/api/v1/vm-offerings", `{"name":"small","cpus":2,"memory_bytes":2147483648,"root_disk_bytes":10737418240}`, `"state":"enabled"`},
+	} {
+		request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer good")
+		w := httptest.NewRecorder()
+		authorizedHandler(store, nil, true).ServeHTTP(w, request)
+		if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), tc.want) {
+			t.Fatalf("%s: status=%d body=%s", tc.path, w.Code, w.Body.String())
+		}
+	}
 }
 
 func TestStoragePoolRegistrationRemainsUnreachable(t *testing.T) {

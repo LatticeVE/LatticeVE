@@ -175,6 +175,88 @@ func (c *Catalog) CreateStoragePool(ctx context.Context, spec catalog.StoragePoo
 	return pool, nil
 }
 
+func (c *Catalog) ListTemplates(ctx context.Context) ([]catalog.Template, error) {
+	rows, err := c.pool.Query(ctx, `SELECT id::text, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, state, created_at, updated_at
+		FROM latticeve.templates ORDER BY name, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.Template, 0)
+	for rows.Next() {
+		var item catalog.Template
+		if err := rows.Scan(&item.ID, &item.Name, &item.ImageRef, &item.OSType, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (c *Catalog) CreateTemplate(ctx context.Context, spec catalog.TemplateSpec) (catalog.Template, error) {
+	spec.Name, spec.ImageRef, spec.OSType = strings.TrimSpace(spec.Name), strings.TrimSpace(spec.ImageRef), strings.TrimSpace(spec.OSType)
+	if spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.ImageRef == "" || len(spec.ImageRef) > 2048 || spec.OSType == "" || len([]rune(spec.OSType)) > 128 || spec.MinimumCPUs <= 0 || spec.MinimumMemoryBytes <= 0 {
+		return catalog.Template{}, errors.New("invalid template specification")
+	}
+	id, err := newUUID()
+	if err != nil {
+		return catalog.Template{}, err
+	}
+	var item catalog.Template
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.templates (id, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, state)
+		VALUES ($1, $2, $3, $4, $5, $6, 'preparing')
+		RETURNING id::text, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, state, created_at, updated_at`, id, spec.Name, spec.ImageRef, spec.OSType, spec.MinimumCPUs, spec.MinimumMemoryBytes).
+		Scan(&item.ID, &item.Name, &item.ImageRef, &item.OSType, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		return catalog.Template{}, mapConflict(err)
+	}
+	return item, nil
+}
+
+func (c *Catalog) ListVMOfferings(ctx context.Context) ([]catalog.VMOffering, error) {
+	rows, err := c.pool.Query(ctx, `SELECT id::text, name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at
+		FROM latticeve.vm_offerings ORDER BY name, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.VMOffering, 0)
+	for rows.Next() {
+		var item catalog.VMOffering
+		if err := rows.Scan(&item.ID, &item.Name, &item.CPUs, &item.MemoryBytes, &item.RootDiskBytes, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (c *Catalog) CreateVMOffering(ctx context.Context, spec catalog.VMOfferingSpec) (catalog.VMOffering, error) {
+	spec.Name = strings.TrimSpace(spec.Name)
+	if spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.CPUs <= 0 || spec.MemoryBytes <= 0 || spec.RootDiskBytes <= 0 {
+		return catalog.VMOffering{}, errors.New("invalid VM offering specification")
+	}
+	id, err := newUUID()
+	if err != nil {
+		return catalog.VMOffering{}, err
+	}
+	var item catalog.VMOffering
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.vm_offerings (id, name, cpus, memory_bytes, root_disk_bytes)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id::text, name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at`, id, spec.Name, spec.CPUs, spec.MemoryBytes, spec.RootDiskBytes).
+		Scan(&item.ID, &item.Name, &item.CPUs, &item.MemoryBytes, &item.RootDiskBytes, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		return catalog.VMOffering{}, mapConflict(err)
+	}
+	return item, nil
+}
+
 func (c *Catalog) CreateAccount(ctx context.Context, name string) (catalog.Account, error) {
 	id, err := newUUID()
 	if err != nil {

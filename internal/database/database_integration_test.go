@@ -109,6 +109,22 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || len(storagePools) != 1 || storagePools[0].ID != poolRecord.ID {
 		t.Fatalf("list storage pools: %#v, %v", storagePools, err)
 	}
+	templateRecord, err := catalogStore.CreateTemplate(ctx, catalog.TemplateSpec{Name: "ubuntu-image", ImageRef: "sha256:abc", OSType: "linux", MinimumCPUs: 1, MinimumMemoryBytes: 1 << 30})
+	if err != nil || templateRecord.State != "preparing" {
+		t.Fatalf("create template: %#v, %v", templateRecord, err)
+	}
+	templates, err := catalogStore.ListTemplates(ctx)
+	if err != nil || len(templates) != 1 || templates[0].ID != templateRecord.ID {
+		t.Fatalf("list templates: %#v, %v", templates, err)
+	}
+	offeringRecord, err := catalogStore.CreateVMOffering(ctx, catalog.VMOfferingSpec{Name: "small", CPUs: 2, MemoryBytes: 2 << 30, RootDiskBytes: 10 << 30})
+	if err != nil || offeringRecord.State != "enabled" {
+		t.Fatalf("create VM offering: %#v, %v", offeringRecord, err)
+	}
+	offerings, err := catalogStore.ListVMOfferings(ctx)
+	if err != nil || len(offerings) != 1 || offerings[0].ID != offeringRecord.ID {
+		t.Fatalf("list VM offerings: %#v, %v", offerings, err)
+	}
 	accountID, err := newUUID()
 	if err != nil {
 		t.Fatal(err)

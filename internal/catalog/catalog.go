@@ -29,6 +29,7 @@ type Infrastructure interface {
 	Zones
 	Hosts
 	StoragePools
+	VMConfigurations
 }
 
 type Host struct {
@@ -80,6 +81,51 @@ type StoragePoolSpec struct {
 type StoragePools interface {
 	ListStoragePools(context.Context, string) ([]StoragePool, error)
 	CreateStoragePool(context.Context, StoragePoolSpec) (StoragePool, error)
+}
+
+type Template struct {
+	ID                 string    `json:"id"`
+	Name               string    `json:"name"`
+	ImageRef           string    `json:"image_ref"`
+	OSType             string    `json:"os_type"`
+	MinimumCPUs        int       `json:"minimum_cpus"`
+	MinimumMemoryBytes int64     `json:"minimum_memory_bytes"`
+	State              string    `json:"state"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+type TemplateSpec struct {
+	Name               string
+	ImageRef           string
+	OSType             string
+	MinimumCPUs        int
+	MinimumMemoryBytes int64
+}
+
+type VMOffering struct {
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	CPUs          int       `json:"cpus"`
+	MemoryBytes   int64     `json:"memory_bytes"`
+	RootDiskBytes int64     `json:"root_disk_bytes"`
+	State         string    `json:"state"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type VMOfferingSpec struct {
+	Name          string
+	CPUs          int
+	MemoryBytes   int64
+	RootDiskBytes int64
+}
+
+type VMConfigurations interface {
+	ListTemplates(context.Context) ([]Template, error)
+	CreateTemplate(context.Context, TemplateSpec) (Template, error)
+	ListVMOfferings(context.Context) ([]VMOffering, error)
+	CreateVMOffering(context.Context, VMOfferingSpec) (VMOffering, error)
 }
 
 type Project struct {

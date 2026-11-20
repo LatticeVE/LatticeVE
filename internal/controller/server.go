@@ -57,6 +57,10 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts", requireSystem(authenticator, authorizer, authz.Admin, createHost(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.View, listStoragePools(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.Admin, createStoragePool(zones)))
+		mux.Handle("GET /api/v1/templates", requireSystem(authenticator, authorizer, authz.View, listTemplates(zones)))
+		mux.Handle("POST /api/v1/templates", requireSystem(authenticator, authorizer, authz.Admin, createTemplate(zones)))
+		mux.Handle("GET /api/v1/vm-offerings", requireSystem(authenticator, authorizer, authz.View, listVMOfferings(zones)))
+		mux.Handle("POST /api/v1/vm-offerings", requireSystem(authenticator, authorizer, authz.Admin, createVMOffering(zones)))
 	}
 	if projects != nil {
 		mux.Handle("GET /api/v1/projects", requireAuthentication(authenticator, listProjects(projects)))
@@ -83,6 +87,119 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		}
 	}
 	return mux
+}
+
+func listTemplates(store catalog.VMConfigurations) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := store.ListTemplates(r.Context())
+		if err != nil {
+			writeProblem(w, "template catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Templates []catalog.Template `json:"templates"`
+		}{items})
+	}
+}
+
+func createTemplate(store catalog.VMConfigurations) http.HandlerFunc {
+	type request struct {
+		Name               string `json:"name"`
+		ImageRef           string `json:"image_ref"`
+		OSType             string `json:"os_type"`
+		MinimumCPUs        int    `json:"minimum_cpus"`
+		MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		var input request
+		if !decodeJSONBody(w, r, &input) {
+			return
+		}
+		input.Name, input.ImageRef, input.OSType = strings.TrimSpace(input.Name), strings.TrimSpace(input.ImageRef), strings.TrimSpace(input.OSType)
+		if len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || len([]rune(input.OSType)) < 1 || len([]rune(input.OSType)) > 128 || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
+			writeProblem(w, "valid name, image_ref, os_type, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
+			return
+		}
+		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes})
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "template name already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "template catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/templates/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Template catalog.Template `json:"template"`
+		}{item})
+	}
+}
+
+func listVMOfferings(store catalog.VMConfigurations) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := store.ListVMOfferings(r.Context())
+		if err != nil {
+			writeProblem(w, "VM offering catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Offerings []catalog.VMOffering `json:"offerings"`
+		}{items})
+	}
+}
+
+func createVMOffering(store catalog.VMConfigurations) http.HandlerFunc {
+	type request struct {
+		Name          string `json:"name"`
+		CPUs          int    `json:"cpus"`
+		MemoryBytes   int64  `json:"memory_bytes"`
+		RootDiskBytes int64  `json:"root_disk_bytes"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		var input request
+		if !decodeJSONBody(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || input.CPUs <= 0 || input.MemoryBytes <= 0 || input.RootDiskBytes <= 0 {
+			writeProblem(w, "valid name and positive cpus, memory_bytes, and root_disk_bytes are required", http.StatusBadRequest)
+			return
+		}
+		item, err := store.CreateVMOffering(r.Context(), catalog.VMOfferingSpec{Name: input.Name, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, RootDiskBytes: input.RootDiskBytes})
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "VM offering name already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "VM offering catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/vm-offerings/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Offering catalog.VMOffering `json:"offering"`
+		}{item})
+	}
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, destination any) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return false
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(destination); err != nil {
+		writeProblem(w, "invalid JSON body", http.StatusBadRequest)
+		return false
+	}
+	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
+		writeProblem(w, "request must contain one JSON object", http.StatusBadRequest)
+		return false
+	}
+	return true
 }
 
 func listStoragePools(inventory catalog.StoragePools) http.HandlerFunc {

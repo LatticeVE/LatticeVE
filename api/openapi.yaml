@@ -389,6 +389,112 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/templates:
+    get:
+      tags: [Infrastructure]
+      operationId: listTemplates
+      summary: List VM templates
+      description: Requires system_reader or system_admin. Newly registered images remain preparing until a verified import workflow marks them ready.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Templates returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates]
+                properties:
+                  templates:
+                    type: array
+                    items: { $ref: '#/components/schemas/Template' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: createTemplate
+      summary: Register a VM template
+      description: Requires system_admin. Registration does not import or verify the referenced image.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTemplateInput' }
+      responses:
+        '201':
+          description: Template registered as preparing.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [template]
+                properties:
+                  template: { $ref: '#/components/schemas/Template' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/vm-offerings:
+    get:
+      tags: [Infrastructure]
+      operationId: listVMOfferings
+      summary: List VM offerings
+      description: Requires system_reader or system_admin.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Offerings returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offerings]
+                properties:
+                  offerings:
+                    type: array
+                    items: { $ref: '#/components/schemas/VMOffering' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: createVMOffering
+      summary: Create a VM offering
+      description: Requires system_admin. Offerings describe requested resources and do not imply host capacity.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateVMOfferingInput' }
+      responses:
+        '201':
+          description: Offering created.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offering]
+                properties:
+                  offering: { $ref: '#/components/schemas/VMOffering' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/members:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -788,6 +894,50 @@ components:
         capacity_bytes: { type: integer, format: int64, minimum: 1 }
         available_bytes: { type: integer, format: int64, minimum: 0 }
         state: { type: string, enum: [enabled, disabled, unreachable] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CreateTemplateInput:
+      type: object
+      additionalProperties: false
+      required: [name, image_ref, os_type, minimum_cpus, minimum_memory_bytes]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        image_ref: { type: string, minLength: 1, maxLength: 2048 }
+        os_type: { type: string, minLength: 1, maxLength: 128 }
+        minimum_cpus: { type: integer, minimum: 1 }
+        minimum_memory_bytes: { type: integer, format: int64, minimum: 1 }
+    Template:
+      type: object
+      required: [id, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        image_ref: { type: string }
+        os_type: { type: string }
+        minimum_cpus: { type: integer, minimum: 1 }
+        minimum_memory_bytes: { type: integer, format: int64, minimum: 1 }
+        state: { type: string, enum: [preparing, ready, disabled, error] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CreateVMOfferingInput:
+      type: object
+      additionalProperties: false
+      required: [name, cpus, memory_bytes, root_disk_bytes]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        cpus: { type: integer, minimum: 1 }
+        memory_bytes: { type: integer, format: int64, minimum: 1 }
+        root_disk_bytes: { type: integer, format: int64, minimum: 1 }
+    VMOffering:
+      type: object
+      required: [id, name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        cpus: { type: integer, minimum: 1 }
+        memory_bytes: { type: integer, format: int64, minimum: 1 }
+        root_disk_bytes: { type: integer, format: int64, minimum: 1 }
+        state: { type: string, enum: [enabled, disabled] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
   responses:
