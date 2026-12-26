@@ -16,7 +16,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -25,13 +27,15 @@ import (
 
 type HeartbeatClient struct {
 	endpoint string
+	base     string
 	hostID   string
+	mu       sync.RWMutex
 	client   *http.Client
 }
 
 func NewHeartbeatClient(controllerURL string, certificate tls.Certificate, roots *x509.CertPool) (*HeartbeatClient, error) {
 	base, err := url.Parse(controllerURL)
-	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || base.Path != "" && base.Path != "/" || roots == nil || len(roots.Subjects()) == 0 || len(certificate.Certificate) == 0 || certificate.PrivateKey == nil {
+	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || base.Path != "" && base.Path != "/" || roots == nil || roots.Equal(x509.NewCertPool()) || len(certificate.Certificate) == 0 || certificate.PrivateKey == nil {
 		return nil, errors.New("invalid host-agent heartbeat TLS configuration")
 	}
 	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
@@ -44,21 +48,47 @@ func NewHeartbeatClient(controllerURL string, certificate tls.Certificate, roots
 	}
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: roots}}
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &HeartbeatClient{endpoint: strings.TrimSuffix(base.String(), "/") + "/api/agent/v1/heartbeat", hostID: hostID, client: client}, nil
+	baseURL := strings.TrimSuffix(base.String(), "/")
+	return &HeartbeatClient{endpoint: baseURL + "/api/agent/v1/heartbeat", base: baseURL, hostID: hostID, client: client}, nil
+}
+
+func (c *HeartbeatClient) HostID() string {
+	if c == nil {
+		return ""
+	}
+	return c.hostID
+}
+
+func (c *HeartbeatClient) baseURL() string {
+	if c == nil {
+		return ""
+	}
+	return c.base
+}
+
+func (c *HeartbeatClient) httpClient() *http.Client {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.client
 }
 
 func (c *HeartbeatClient) Send(ctx context.Context, version string, capabilities Capabilities) error {
-	if c == nil || c.client == nil || !validHeartbeatText(version, true) || (capabilities.Architecture != "amd64" && capabilities.Architecture != "arm64") || capabilities.CPUs < 1 || capabilities.CPUs > 65536 || capabilities.MemoryBytes < 1 || !validHeartbeatText(capabilities.LibvirtVersion, false) || capabilities.KVMAvailable && strings.TrimSpace(capabilities.LibvirtVersion) == "" {
+	httpClient := c.httpClient()
+	if c == nil || httpClient == nil || !validHeartbeatText(version, true) || (capabilities.Architecture != "amd64" && capabilities.Architecture != "arm64") || capabilities.CPUs < 1 || capabilities.CPUs > 65536 || capabilities.MemoryBytes < 1 || !validHeartbeatText(capabilities.LibvirtVersion, false) {
 		return errors.New("invalid host-agent heartbeat")
 	}
 	body, err := json.Marshal(struct {
-		AgentVersion   string `json:"agent_version"`
-		Architecture   string `json:"architecture"`
-		CPUs           int    `json:"cpus"`
-		MemoryBytes    int64  `json:"memory_bytes"`
-		KVMAvailable   bool   `json:"kvm_available"`
-		LibvirtVersion string `json:"libvirt_version"`
-	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.KVMAvailable, capabilities.LibvirtVersion})
+		AgentVersion   string                          `json:"agent_version"`
+		Architecture   string                          `json:"architecture"`
+		CPUs           int                             `json:"cpus"`
+		MemoryBytes    int64                           `json:"memory_bytes"`
+		KVMAvailable   bool                            `json:"kvm_available"`
+		LibvirtVersion string                          `json:"libvirt_version"`
+		StoragePools   []catalog.HostStoragePoolReport `json:"storage_pools,omitempty"`
+	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.KVMAvailable, capabilities.LibvirtVersion, capabilities.StoragePools})
 	if err != nil {
 		return err
 	}
@@ -67,7 +97,7 @@ func (c *HeartbeatClient) Send(ctx context.Context, version string, capabilities
 		return err
 	}
 	request.Header.Set("Content-Type", "application/json")
-	response, err := c.client.Do(request)
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return err
 	}
@@ -93,10 +123,11 @@ func (c *HeartbeatClient) Send(ctx context.Context, version string, capabilities
 }
 
 func (c *HeartbeatClient) Renew(ctx context.Context, certificateFile string, privateKey crypto.Signer, agentRoots *x509.CertPool) error {
-	if c == nil || c.client == nil || certificateFile == "" || privateKey == nil || agentRoots == nil || len(agentRoots.Subjects()) == 0 {
+	httpClient := c.httpClient()
+	if c == nil || httpClient == nil || certificateFile == "" || privateKey == nil || agentRoots == nil || agentRoots.Equal(x509.NewCertPool()) {
 		return errors.New("invalid host-agent renewal configuration")
 	}
-	transport, ok := c.client.Transport.(*http.Transport)
+	transport, ok := httpClient.Transport.(*http.Transport)
 	if !ok {
 		return errors.New("host-agent renewal requires the configured TLS transport")
 	}
@@ -118,7 +149,7 @@ func (c *HeartbeatClient) Renew(ctx context.Context, certificateFile string, pri
 		return err
 	}
 	request.Header.Set("Content-Type", "application/json")
-	response, err := c.client.Do(request)
+	response, err := httpClient.Do(request)
 	if err != nil {
 		return err
 	}
@@ -150,8 +181,10 @@ func (c *HeartbeatClient) Renew(ctx context.Context, certificateFile string, pri
 	tlsConfig := transport.TLSClientConfig.Clone()
 	tlsConfig.Certificates = []tls.Certificate{issued}
 	updated.TLSClientConfig = tlsConfig
+	c.mu.Lock()
 	previousClient := c.client
 	c.client = &http.Client{Transport: updated, Timeout: previousClient.Timeout, CheckRedirect: previousClient.CheckRedirect}
+	c.mu.Unlock()
 	previousClient.CloseIdleConnections()
 	return nil
 }
@@ -191,7 +224,19 @@ func persistRenewedCertificate(path string, certificatePEM []byte, hostID string
 	if err := os.Rename(temporary, path); err != nil {
 		return tls.Certificate{}, fmt.Errorf("replace host certificate: %w", err)
 	}
+	if err := syncParentDirectory(path); err != nil {
+		return tls.Certificate{}, fmt.Errorf("sync host certificate directory: %w", err)
+	}
 	return tls.Certificate{Certificate: [][]byte{leaf.Raw}, PrivateKey: privateKey, Leaf: leaf}, nil
+}
+
+func syncParentDirectory(path string) error {
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func validHeartbeatText(value string, required bool) bool {
@@ -199,7 +244,7 @@ func validHeartbeatText(value string, required bool) bool {
 }
 
 func (c *HeartbeatClient) CloseIdleConnections() {
-	if c != nil && c.client != nil {
-		c.client.CloseIdleConnections()
+	if httpClient := c.httpClient(); httpClient != nil {
+		httpClient.CloseIdleConnections()
 	}
 }

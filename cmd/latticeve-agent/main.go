@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -111,24 +112,78 @@ func run() error {
 		return errors.New("host-agent private key cannot create certificate requests")
 	}
 	defer client.CloseIdleConnections()
+
+	configuredPools, err := hostagent.ParseStoragePools(os.Getenv("LATTICEVE_AGENT_STORAGE_POOLS"))
+	if err != nil {
+		return err
+	}
+	poolRoots := make(map[string]*os.Root, len(configuredPools))
+	poolPaths := make(map[string]string, len(configuredPools))
+	for _, p := range configuredPools {
+		if err := os.MkdirAll(p.LocalPath, 0711); err != nil {
+			return fmt.Errorf("create storage pool directory %s: %w", p.LocalPath, err)
+		}
+		root, err := os.OpenRoot(p.LocalPath)
+		if err != nil {
+			return fmt.Errorf("open storage pool root %s: %w", p.LocalPath, err)
+		}
+		defer root.Close()
+		poolRoots[p.PoolID] = root
+		poolPaths[p.PoolID] = p.LocalPath
+	}
+
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	var wg sync.WaitGroup
+	if len(configuredPools) > 0 {
+		taskClient, err := hostagent.NewTaskClient(client)
+		if err != nil {
+			return err
+		}
+		executor := &hostagent.VMExecutor{
+			HostID:    client.HostID(),
+			Pools:     poolRoots,
+			PoolPaths: poolPaths,
+			Libvirt:   hostagent.NewLibvirtManager(nil),
+			Templates: taskClient,
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = hostagent.RunTaskLoop(ctx, taskClient, executor, 60*time.Second, 5*time.Second, func(err error) {
+				log.Printf("host task loop error: %v", err)
+			})
+		}()
+	}
+
 	for {
-		if leaf, err := x509.ParseCertificate(certificate.Certificate[0]); err == nil && time.Until(leaf.NotAfter) <= 30*24*time.Hour {
-			renewCtx, stop := context.WithTimeout(ctx, 12*time.Second)
-			err = client.Renew(renewCtx, certificateFile, privateKey, agentRoots)
-			stop()
-			if err == nil {
-				certificate, err = tls.LoadX509KeyPair(certificateFile, keyFile)
+		var forceRenew bool
+		bundleCtx, bundleStop := context.WithTimeout(ctx, 5*time.Second)
+		bundle, bundleErr := client.FetchCABundle(bundleCtx)
+		bundleStop()
+		if bundleErr == nil {
+			if updatedRoots, persistErr := hostagent.PersistCABundle(agentCAFile, []byte(bundle.BundlePEM)); persistErr == nil {
+				agentRoots = updatedRoots
 			}
-			if err != nil && ctx.Err() == nil {
-				log.Printf("host certificate renewal failed: %v", err)
+			if len(certificate.Certificate) > 0 {
+				if leaf, parseErr := x509.ParseCertificate(certificate.Certificate[0]); parseErr == nil {
+					forceRenew = hostagent.NeedsCARotationRenewal(leaf, bundle)
+				}
 			}
+		}
+		var renewErr error
+		certificate, renewErr = maybeRenewCertificate(ctx, client, certificate, certificateFile, keyFile, privateKey, agentRoots, forceRenew)
+		if renewErr != nil && ctx.Err() == nil {
+			log.Printf("host certificate renewal failed: %v", renewErr)
 		}
 		probeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 		capabilities, probeErr := hostagent.ProbeCapabilities(probeCtx)
 		stop()
 		if probeErr == nil {
+			if len(configuredPools) > 0 {
+				capabilities.StoragePools = hostagent.ProbeStoragePools(configuredPools)
+			}
 			heartbeatCtx, stop := context.WithTimeout(ctx, 12*time.Second)
 			probeErr = client.Send(heartbeatCtx, version, capabilities)
 			stop()
@@ -140,8 +195,34 @@ func run() error {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			wg.Wait()
 			return nil
 		case <-timer.C:
 		}
 	}
+}
+
+type certificateRenewer interface {
+	Renew(context.Context, string, crypto.Signer, *x509.CertPool) error
+}
+
+func maybeRenewCertificate(ctx context.Context, renewer certificateRenewer, current tls.Certificate, certificateFile, keyFile string, privateKey crypto.Signer, agentRoots *x509.CertPool, force bool) (tls.Certificate, error) {
+	if len(current.Certificate) == 0 {
+		return current, errors.New("host-agent certificate is missing")
+	}
+	leaf, err := x509.ParseCertificate(current.Certificate[0])
+	if err != nil || (!force && time.Until(leaf.NotAfter) > 30*24*time.Hour) {
+		return current, nil
+	}
+	renewCtx, stop := context.WithTimeout(ctx, 12*time.Second)
+	err = renewer.Renew(renewCtx, certificateFile, privateKey, agentRoots)
+	stop()
+	if err != nil {
+		return current, err
+	}
+	reloaded, err := tls.LoadX509KeyPair(certificateFile, keyFile)
+	if err != nil {
+		return current, err
+	}
+	return reloaded, nil
 }

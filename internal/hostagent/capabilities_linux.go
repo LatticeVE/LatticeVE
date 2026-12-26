@@ -64,11 +64,3 @@ func totalMemoryBytes(path string) (int64, error) {
 	}
 	return 0, os.ErrInvalid
 }
-
-func libvirtVersion(output string) string {
-	version := strings.TrimSpace(output)
-	if len(version) > 128 {
-		version = version[:128]
-	}
-	return version
-}

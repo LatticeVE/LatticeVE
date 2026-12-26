@@ -1,0 +1,257 @@
+package hostagent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+type TaskClient struct {
+	heartbeat *HeartbeatClient
+}
+
+func NewTaskClient(heartbeat *HeartbeatClient) (*TaskClient, error) {
+	if heartbeat == nil || heartbeat.httpClient() == nil {
+		return nil, errors.New("task client requires a configured heartbeat client")
+	}
+	return &TaskClient{heartbeat: heartbeat}, nil
+}
+
+func (c *TaskClient) Claim(ctx context.Context, lease time.Duration) (catalog.HostVMTask, bool, error) {
+	httpClient := c.heartbeat.httpClient()
+	if c == nil || httpClient == nil {
+		return catalog.HostVMTask{}, false, errors.New("task client is not configured")
+	}
+	seconds := int(lease.Seconds())
+	if seconds < 10 {
+		seconds = 10
+	}
+	if seconds > 600 {
+		seconds = 600
+	}
+	body, err := json.Marshal(struct {
+		LeaseSeconds int `json:"lease_seconds"`
+	}{seconds})
+	if err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.heartbeat.baseURL()+"/api/agent/v1/tasks/claim", bytes.NewReader(body))
+	if err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNoContent {
+		return catalog.HostVMTask{}, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return catalog.HostVMTask{}, false, fmt.Errorf("claim task returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024+1))
+	if err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+	if len(data) > 64*1024 {
+		return catalog.HostVMTask{}, false, errors.New("claim task response too large")
+	}
+	var out struct {
+		Task catalog.HostVMTask `json:"task"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+	return out.Task, true, nil
+}
+
+func (c *TaskClient) Renew(ctx context.Context, jobID string, fencingToken int64, lease time.Duration) error {
+	seconds := int(lease.Seconds())
+	if seconds < 10 {
+		seconds = 10
+	}
+	if seconds > 600 {
+		seconds = 600
+	}
+	return c.postTaskAction(ctx, "/api/agent/v1/tasks/"+strings.ToLower(jobID)+"/renew", struct {
+		FencingToken int64 `json:"fencing_token"`
+		LeaseSeconds int   `json:"lease_seconds"`
+	}{fencingToken, seconds})
+}
+
+func (c *TaskClient) Complete(ctx context.Context, jobID string, fencingToken int64) error {
+	return c.postTaskAction(ctx, "/api/agent/v1/tasks/"+strings.ToLower(jobID)+"/complete", struct {
+		FencingToken int64 `json:"fencing_token"`
+	}{fencingToken})
+}
+
+func (c *TaskClient) Fail(ctx context.Context, jobID string, fencingToken int64, cause error, retryAfter time.Duration) error {
+	msg := "execution failed"
+	if cause != nil && strings.TrimSpace(cause.Error()) != "" {
+		msg = cause.Error()
+	}
+	return c.postTaskAction(ctx, "/api/agent/v1/tasks/"+strings.ToLower(jobID)+"/fail", struct {
+		FencingToken      int64  `json:"fencing_token"`
+		Error             string `json:"error"`
+		RetryAfterSeconds int    `json:"retry_after_seconds"`
+	}{fencingToken, msg, int(retryAfter.Seconds())})
+}
+
+func (c *TaskClient) OpenRawTemplate(ctx context.Context, templateID string) (io.ReadCloser, error) {
+	httpClient := c.heartbeat.httpClient()
+	if c == nil || httpClient == nil || !catalog.ValidUUID(templateID) {
+		return nil, errors.New("invalid template download request")
+	}
+	// Clone client without short request timeout for large template streaming.
+	streamClient := *httpClient
+	streamClient.Timeout = 0
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.heartbeat.baseURL()+"/api/agent/v1/templates/"+strings.ToLower(templateID)+"/raw", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("download raw template returned HTTP %d", resp.StatusCode)
+	}
+	return resp.Body, nil
+}
+
+func (c *TaskClient) postTaskAction(ctx context.Context, path string, payload any) error {
+	httpClient := c.heartbeat.httpClient()
+	if c == nil || httpClient == nil {
+		return errors.New("task client is not configured")
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.heartbeat.baseURL()+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("task endpoint %s returned HTTP %d", path, resp.StatusCode)
+	}
+	return nil
+}
+
+type TaskStore interface {
+	Claim(context.Context, time.Duration) (catalog.HostVMTask, bool, error)
+	Renew(context.Context, string, int64, time.Duration) error
+	Complete(context.Context, string, int64) error
+	Fail(context.Context, string, int64, error, time.Duration) error
+}
+
+type TaskExecutor interface {
+	Execute(context.Context, catalog.HostVMTask) error
+}
+
+func RunTaskLoop(ctx context.Context, store TaskStore, executor TaskExecutor, leaseDuration, pollInterval time.Duration, reportError func(error)) error {
+	if store == nil || executor == nil || leaseDuration < 10*time.Second || pollInterval <= 0 {
+		return errors.New("task loop requires store, executor, >=10s lease, and positive poll interval")
+	}
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		claimed, err := runTaskOnce(ctx, store, executor, leaseDuration)
+		if err != nil && ctx.Err() == nil && reportError != nil {
+			reportError(err)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if claimed {
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func runTaskOnce(ctx context.Context, store TaskStore, executor TaskExecutor, leaseDuration time.Duration) (bool, error) {
+	claimCtx, claimCancel := context.WithTimeout(ctx, 10*time.Second)
+	task, ok, err := store.Claim(claimCtx, leaseDuration)
+	claimCancel()
+	if err != nil || !ok {
+		return ok, err
+	}
+	execCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	renewDone := make(chan error, 1)
+	go renewTaskWhileRunning(execCtx, cancel, store, task, leaseDuration, renewDone)
+	execErr := executor.Execute(execCtx, task)
+	cancel()
+	if renewErr := <-renewDone; renewErr != nil {
+		return true, fmt.Errorf("task lease renewal failed: %w", renewErr)
+	}
+	if ctx.Err() != nil {
+		return true, ctx.Err()
+	}
+	reportCtx, reportCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer reportCancel()
+	if execErr != nil {
+		if err := store.Fail(reportCtx, task.JobID, task.FencingToken, execErr, 5*time.Second); err != nil {
+			return true, fmt.Errorf("report task failure: %w", err)
+		}
+		return true, nil
+	}
+	if err := store.Complete(reportCtx, task.JobID, task.FencingToken); err != nil {
+		return true, fmt.Errorf("complete task: %w", err)
+	}
+	return true, nil
+}
+
+func renewTaskWhileRunning(ctx context.Context, cancel context.CancelFunc, store TaskStore, task catalog.HostVMTask, leaseDuration time.Duration, done chan<- error) {
+	interval := leaseDuration / 3
+	if interval < time.Second {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			done <- nil
+			return
+		case <-ticker.C:
+			renewCtx, renewCancel := context.WithTimeout(ctx, interval)
+			err := store.Renew(renewCtx, task.JobID, task.FencingToken, leaseDuration)
+			renewCancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					done <- nil
+					return
+				}
+				cancel()
+				done <- err
+				return
+			}
+		}
+	}
+}

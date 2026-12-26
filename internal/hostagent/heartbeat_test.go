@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestHeartbeatClientSendsHostIdentityAndCapabilities(t *testing.T) {
@@ -71,11 +72,21 @@ func TestHeartbeatClientSendsHostIdentityAndCapabilities(t *testing.T) {
 	}{
 		{"bad\x00version", caps},
 		{"0.1.0", Capabilities{Architecture: "amd64", CPUs: 65537, MemoryBytes: 1024}},
-		{"0.1.0", Capabilities{Architecture: "amd64", CPUs: 1, MemoryBytes: 1024, KVMAvailable: true}},
 	} {
 		if err := client.Send(context.Background(), tc.version, tc.caps); err == nil {
 			t.Errorf("accepted invalid heartbeat: %#v", tc)
 		}
+	}
+	if err := client.Send(context.Background(), "0.1.0", Capabilities{Architecture: "amd64", CPUs: 1, MemoryBytes: 1024, KVMAvailable: true}); err != nil {
+		t.Fatalf("KVM without libvirt should be reportable as discovered: %v", err)
+	}
+}
+
+func TestLibvirtVersionTruncatesRunesSafely(t *testing.T) {
+	input := strings.Repeat("é", 150)
+	got := libvirtVersion(input)
+	if !utf8.ValidString(got) || len([]rune(got)) != 128 {
+		t.Fatalf("libvirtVersion produced invalid UTF-8 or wrong rune count: valid=%t runes=%d", utf8.ValidString(got), len([]rune(got)))
 	}
 }
 
