@@ -23,7 +23,7 @@ type RootDiskIntent struct {
 // PrepareRootDisk records a stable disk identity before any host I/O. It is
 // not a launch authorization or proof that storage is reachable from the host.
 func (c *Catalog) PrepareRootDisk(ctx context.Context, jobID, worker string, fence int64, hostID, poolID string) (RootDiskIntent, error) {
-	if !validUUIDString(jobID) || !validUUIDString(hostID) || !validUUIDString(poolID) || strings.TrimSpace(worker) == "" || fence <= 0 {
+	if !catalog.ValidUUID(jobID) || !catalog.ValidUUID(hostID) || !catalog.ValidUUID(poolID) || strings.TrimSpace(worker) == "" || fence <= 0 {
 		return RootDiskIntent{}, catalog.ErrInvalidSpecification
 	}
 	tx, err := c.pool.Begin(ctx)

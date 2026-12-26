@@ -64,6 +64,10 @@ func TestAuthenticateRejectsInactiveAndInvalidClaims(t *testing.T) {
 		{"not yet valid", fmt.Sprintf(`{"active":true,"iss":"%s","aud":"%s","sub":"u","exp":%d,"nbf":%d}`, testIssuer, testAudience, now+60, now+60)},
 		{"missing expiration", fmt.Sprintf(`{"active":true,"iss":"%s","aud":"%s","sub":"u"}`, testIssuer, testAudience)},
 		{"missing identity", fmt.Sprintf(`{"active":true,"iss":"%s","aud":"%s","exp":%d}`, testIssuer, testAudience, now+60)},
+		{"whitespace subject", fmt.Sprintf(`{"active":true,"iss":"%s","aud":"%s","sub":"   ","exp":%d}`, testIssuer, testAudience, now+60)},
+		{"whitespace client_id", fmt.Sprintf(`{"active":true,"iss":"%s","aud":"%s","client_id":" \t ","exp":%d}`, testIssuer, testAudience, now+60)},
+		{"nul byte subject", fmt.Sprintf(`{"active":true,"iss":"%s","aud":"%s","sub":"u\u00001","exp":%d}`, testIssuer, testAudience, now+60)},
+		{"oversized subject", fmt.Sprintf(`{"active":true,"iss":"%s","aud":"%s","sub":%q,"exp":%d}`, testIssuer, testAudience, strings.Repeat("a", 513), now+60)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {

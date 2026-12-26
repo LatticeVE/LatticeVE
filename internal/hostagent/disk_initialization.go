@@ -35,7 +35,7 @@ func initializeRootDiskLocked(pool *os.Root, identity DiskIdentity) (DiskArtifac
 	}
 	name := strings.ToLower(identity.DiskID)
 	if current == DiskMissing {
-		if err := pool.Mkdir(name, 0700); err != nil {
+		if err := pool.Mkdir(name, 0711); err != nil {
 			return "", err
 		}
 	}

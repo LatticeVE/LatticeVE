@@ -35,7 +35,7 @@ func (c *EnrollmentClient) CloseIdleConnections() {
 
 func NewEnrollmentClient(controllerURL string, roots *x509.CertPool) (*EnrollmentClient, error) {
 	base, err := url.Parse(controllerURL)
-	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || base.Path != "" && base.Path != "/" || roots == nil || len(roots.Subjects()) == 0 {
+	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || base.Path != "" && base.Path != "/" || roots == nil || roots.Equal(x509.NewCertPool()) {
 		return nil, errors.New("invalid host-agent enrollment TLS configuration")
 	}
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots}}
@@ -44,7 +44,7 @@ func NewEnrollmentClient(controllerURL string, roots *x509.CertPool) (*Enrollmen
 }
 
 func (c *EnrollmentClient) Enroll(ctx context.Context, token, certificateFile, keyFile string, agentRoots *x509.CertPool) error {
-	if c == nil || c.client == nil || strings.TrimSpace(token) == "" || len(token) > 256 || agentRoots == nil || len(agentRoots.Subjects()) == 0 || certificateFile == "" || keyFile == "" || filepath.Clean(certificateFile) == filepath.Clean(keyFile) {
+	if c == nil || c.client == nil || strings.TrimSpace(token) == "" || len(token) > 256 || agentRoots == nil || agentRoots.Equal(x509.NewCertPool()) || certificateFile == "" || keyFile == "" || filepath.Clean(certificateFile) == filepath.Clean(keyFile) {
 		return errors.New("invalid host-agent enrollment request")
 	}
 	if err := requireAbsent(certificateFile, keyFile); err != nil {
@@ -149,6 +149,14 @@ func writeCredentialPair(certificateFile string, certificate []byte, keyFile str
 			_ = os.Remove(keyFile)
 		}
 		return fmt.Errorf("install host certificate without overwriting existing files: %w", err)
+	}
+	if err := syncParentDirectory(keyFile); err != nil {
+		return fmt.Errorf("sync host private key directory: %w", err)
+	}
+	if filepath.Dir(filepath.Clean(certificateFile)) != filepath.Dir(filepath.Clean(keyFile)) {
+		if err := syncParentDirectory(certificateFile); err != nil {
+			return fmt.Errorf("sync host certificate directory: %w", err)
+		}
 	}
 	return nil
 }

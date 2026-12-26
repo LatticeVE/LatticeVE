@@ -112,3 +112,98 @@ func TestRetryDelayCapsAtFiveMinutes(t *testing.T) {
 		t.Fatalf("delay=%s, want 5m", got)
 	}
 }
+
+type blockingRenewStore struct {
+	fakeStore
+	renewStarted chan struct{}
+}
+
+func (s *blockingRenewStore) Renew(ctx context.Context, _ string, _ string, _ int64, _ time.Duration) error {
+	select {
+	case <-s.renewStarted:
+	default:
+		close(s.renewStarted)
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestRunOnceDoesNotBlockOnStuckRenewalWhenExecuteFinishes(t *testing.T) {
+	store := &blockingRenewStore{
+		fakeStore:    fakeStore{claimed: true, job: jobs.Job{ID: "job-id", FencingToken: 1}},
+		renewStarted: make(chan struct{}),
+	}
+	worker := Worker{ID: "worker-1", LeaseDuration: 30 * time.Millisecond, PollInterval: time.Millisecond, Store: store, Executor: fakeExecutor{
+		execute: func(context.Context, jobs.Job) error {
+			<-store.renewStarted
+			return nil
+		},
+	}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := worker.RunOnce(context.Background())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil || !store.completed {
+			t.Fatalf("err=%v completed=%t", err, store.completed)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("RunOnce blocked waiting for stuck renewal")
+	}
+}
+
+type multiClaimStore struct {
+	mu        sync.Mutex
+	remaining int
+}
+
+func (s *multiClaimStore) Claim(context.Context, string, time.Duration) (jobs.Job, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.remaining <= 0 {
+		return jobs.Job{}, false, nil
+	}
+	s.remaining--
+	return jobs.Job{ID: "job", FencingToken: 1}, true, nil
+}
+func (s *multiClaimStore) Renew(context.Context, string, string, int64, time.Duration) error {
+	return nil
+}
+func (s *multiClaimStore) Complete(context.Context, string, string, int64) error {
+	return nil
+}
+func (s *multiClaimStore) Fail(context.Context, string, string, int64, error, time.Duration) error {
+	return nil
+}
+
+func TestRunDrainsQueuedJobsWithoutWaitingForPollInterval(t *testing.T) {
+	store := &multiClaimStore{remaining: 3}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	var executed int
+	var mu sync.Mutex
+	worker := Worker{
+		ID:            "worker-1",
+		LeaseDuration: 60 * time.Millisecond,
+		PollInterval:  5 * time.Second,
+		Store:         store,
+		Executor: fakeExecutor{execute: func(context.Context, jobs.Job) error {
+			mu.Lock()
+			executed++
+			if executed == 3 {
+				cancel()
+			}
+			mu.Unlock()
+			return nil
+		}},
+	}
+	_ = worker.Run(ctx)
+	mu.Lock()
+	got := executed
+	mu.Unlock()
+	if got != 3 {
+		t.Fatalf("executed %d jobs, want 3 immediately", got)
+	}
+}

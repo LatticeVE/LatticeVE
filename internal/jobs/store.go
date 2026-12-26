@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/latticeve/latticeve/internal/catalog"
 )
 
 var (
@@ -145,7 +146,7 @@ func SubmitInTx(ctx context.Context, tx pgx.Tx, op Operation) (Job, error) {
 }
 
 func validateOperation(op Operation) (Operation, error) {
-	if !validUUID(op.ProjectID) || !validUUID(op.ResourceID) {
+	if !catalog.ValidUUID(op.ProjectID) || !catalog.ValidUUID(op.ResourceID) {
 		return Operation{}, errors.New("project and resource IDs must be UUIDs")
 	}
 	if op.Action != "create" && op.Action != "start" && op.Action != "stop" && op.Action != "delete" {
@@ -344,7 +345,7 @@ func (s *Store) updateLease(ctx context.Context, query string, args ...any) erro
 }
 
 func validateLeaseIdentity(id, worker string, token int64) error {
-	if !validUUID(id) || strings.TrimSpace(worker) == "" || token <= 0 {
+	if !catalog.ValidUUID(id) || strings.TrimSpace(worker) == "" || token <= 0 {
 		return errors.New("valid job ID, worker, and fencing token are required")
 	}
 	return nil
@@ -358,21 +359,6 @@ func validateLease(worker string, lease time.Duration) error {
 		return errors.New("lease duration must be between 1ms and 24h")
 	}
 	return nil
-}
-
-func validUUID(value string) bool {
-	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
-		return false
-	}
-	for i, r := range value {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			continue
-		}
-		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
-			return false
-		}
-	}
-	return true
 }
 
 func newUUID() (string, error) {

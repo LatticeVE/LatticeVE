@@ -2,6 +2,7 @@ package hostagent
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -22,20 +23,32 @@ func CreateRootDiskFromRawTemplate(ctx context.Context, pool *os.Root, identity 
 	if source == nil || sourceBytes <= 0 || sourceBytes%512 != 0 || sourceBytes > identity.SizeBytes {
 		return errors.New("raw template must have a positive sector-aligned size that fits the root disk")
 	}
-	return stageRootDisk(ctx, pool, identity, func(ctx context.Context, path string, targetBytes int64) error {
-		file, err := os.CreateTemp(filepath.Dir(path), ".raw-template-*")
+	return stageRootDisk(ctx, pool, identity, func(ctx context.Context, dir *os.Root, path string, targetBytes int64) error {
+		rawName := ".raw-template-" + rand.Text()
+		file, err := dir.OpenFile(rawName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 		if err != nil {
 			return err
 		}
-		defer os.Remove(file.Name())
+		defer dir.Remove(rawName)
 		defer file.Close()
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		rawPath := filepath.Join(filepath.Dir(path), rawName)
+		if current, err := os.Lstat(rawPath); err != nil || !os.SameFile(info, current) {
+			return errors.New("staged raw template path no longer resolves to the temporary file")
+		}
 		if err := copyVerifiedRawTemplate(ctx, file, source, sourceBytes, digest); err != nil {
 			return err
 		}
 		if err := file.Close(); err != nil {
 			return err
 		}
-		if err := exec.CommandContext(ctx, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", file.Name(), path).Run(); err != nil {
+		if current, err := os.Lstat(rawPath); err != nil || !os.SameFile(info, current) {
+			return errors.New("staged raw template path changed before conversion")
+		}
+		if err := exec.CommandContext(ctx, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", rawPath, path).Run(); err != nil {
 			return fmt.Errorf("convert raw template: %w", err)
 		}
 		if targetBytes > sourceBytes {

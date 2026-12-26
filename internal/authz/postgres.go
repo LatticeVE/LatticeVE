@@ -95,17 +95,12 @@ func (a *Authorizer) AccountAccess(ctx context.Context, issuer, subject, account
 	if strings.TrimSpace(issuer) == "" || len(issuer) > 2048 || strings.TrimSpace(subject) == "" || len(subject) > 512 || accountID == "" {
 		return false, errors.New("issuer, subject, and account ID are required")
 	}
-	var roles []string
-	switch permission {
-	case View:
-		roles = []string{"system_admin", "system_reader", "account_admin", "account_reader"}
-	case Operate, Admin:
-		roles = []string{"system_admin", "account_admin"}
-	default:
-		return false, errors.New("unsupported account permission")
+	systemRoles, accountRoles, err := allowedAccountRoles(permission)
+	if err != nil {
+		return false, err
 	}
 	var allowed bool
-	err := a.pool.QueryRow(ctx, `SELECT EXISTS (
+	err = a.pool.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM latticeve.principals p
 		JOIN latticeve.system_role_bindings b ON b.principal_id = p.id
 		WHERE p.issuer = $1 AND p.subject = $2 AND p.state = 'active' AND b.role = ANY($4::text[])
@@ -113,7 +108,17 @@ func (a *Authorizer) AccountAccess(ctx context.Context, issuer, subject, account
 		SELECT 1 FROM latticeve.principals p
 		JOIN latticeve.account_role_bindings b ON b.principal_id = p.id
 		WHERE p.issuer = $1 AND p.subject = $2 AND p.state = 'active' AND b.account_id = $3::uuid AND b.role = ANY($5::text[])
-	)`, issuer, subject, accountID,
-		[]string{"system_admin", "system_reader"}, roles).Scan(&allowed)
+	)`, issuer, subject, accountID, systemRoles, accountRoles).Scan(&allowed)
 	return allowed, err
+}
+
+func allowedAccountRoles(permission Permission) ([]string, []string, error) {
+	switch permission {
+	case View:
+		return []string{"system_admin", "system_reader"}, []string{"account_admin", "account_reader"}, nil
+	case Operate, Admin:
+		return []string{"system_admin"}, []string{"account_admin"}, nil
+	default:
+		return nil, nil, errors.New("unsupported account permission")
+	}
 }

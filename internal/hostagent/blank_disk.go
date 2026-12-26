@@ -21,12 +21,12 @@ var ErrDiskImageExists = errors.New("root disk image already exists; reconcile i
 func CreateBlankRootDisk(ctx context.Context, pool *os.Root, identity DiskIdentity) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	return stageRootDisk(ctx, pool, identity, func(ctx context.Context, path string, size int64) error {
+	return stageRootDisk(ctx, pool, identity, func(ctx context.Context, _ *os.Root, path string, size int64) error {
 		return exec.CommandContext(ctx, "qemu-img", "create", "-f", "qcow2", path, strconv.FormatInt(size, 10)).Run()
 	})
 }
 
-func stageRootDisk(ctx context.Context, pool *os.Root, identity DiskIdentity, create func(context.Context, string, int64) error) error {
+func stageRootDisk(ctx context.Context, pool *os.Root, identity DiskIdentity, create func(context.Context, *os.Root, string, int64) error) error {
 	if pool == nil || !validDiskIdentity(identity) || identity.SizeBytes%512 != 0 {
 		return errors.New("root disk requires a valid identity and a sector-aligned size")
 	}
@@ -70,7 +70,7 @@ func stageRootDisk(ctx context.Context, pool *os.Root, identity DiskIdentity, cr
 		if current, err := os.Lstat(path); err != nil || !os.SameFile(info, current) {
 			return errors.New("configured pool path no longer resolves to the staged image")
 		}
-		if err := create(ctx, path, identity.SizeBytes); err != nil {
+		if err := create(ctx, dir, path, identity.SizeBytes); err != nil {
 			return fmt.Errorf("create staged QCOW2 image: %w", err)
 		}
 		current, err := dir.Lstat(staged)

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 var (
@@ -109,6 +110,9 @@ func (i *Introspector) Authenticate(ctx context.Context, authorization string) (
 			return Principal{}, ErrUnauthenticated
 		}
 		principal.Subject, principal.Type = result.ClientID, "service"
+	}
+	if !utf8.ValidString(principal.Subject) || strings.TrimSpace(principal.Subject) == "" || strings.ContainsRune(principal.Subject, '\x00') || len(principal.Subject) > 512 {
+		return Principal{}, ErrUnauthenticated
 	}
 	return principal, nil
 }

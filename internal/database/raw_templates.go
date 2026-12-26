@@ -10,7 +10,7 @@ import (
 // RecordVerifiedRawTemplate is an internal transition for a trusted importer
 // that has already verified the stored artifact. It does not inspect image bytes.
 func (c *Catalog) RecordVerifiedRawTemplate(ctx context.Context, templateID string, sizeBytes int64, digest [sha256.Size]byte) error {
-	if !validUUIDString(templateID) || sizeBytes <= 0 || sizeBytes%512 != 0 {
+	if !catalog.ValidUUID(templateID) || sizeBytes <= 0 || sizeBytes%512 != 0 {
 		return catalog.ErrInvalidSpecification
 	}
 	tag, err := c.pool.Exec(ctx, `UPDATE latticeve.templates

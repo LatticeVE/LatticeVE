@@ -44,8 +44,12 @@ func (w Worker) Run(ctx context.Context) error {
 	ticker := time.NewTicker(w.PollInterval)
 	defer ticker.Stop()
 	for {
-		if _, err := w.RunOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		claimed, err := w.RunOnce(ctx)
+		if err != nil && !errors.Is(err, context.Canceled) {
 			return err
+		}
+		if claimed && ctx.Err() == nil {
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -101,10 +105,14 @@ func (w Worker) renewWhileRunning(ctx context.Context, cancel context.CancelFunc
 			done <- nil
 			return
 		case <-ticker.C:
-			renewCtx, renewCancel := context.WithTimeout(context.Background(), interval)
+			renewCtx, renewCancel := context.WithTimeout(ctx, interval)
 			err := w.Store.Renew(renewCtx, job.ID, w.ID, job.FencingToken, w.LeaseDuration)
 			renewCancel()
 			if err != nil {
+				if ctx.Err() != nil {
+					done <- nil
+					return
+				}
 				cancel()
 				done <- err
 				return
