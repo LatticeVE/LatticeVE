@@ -1,0 +1,176 @@
+package templates
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"strings"
+
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+// Store persists verified, sector-aligned raw template images inside an
+// agent/controller-controlled directory using os.Root to prevent path traversal.
+type Store struct {
+	root *os.Root
+}
+
+func OpenStore(dir string) (*Store, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("template store directory is required")
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, fmt.Errorf("create template store directory: %w", err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open template store root: %w", err)
+	}
+	return &Store{root: root}, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.root == nil {
+		return nil
+	}
+	return s.root.Close()
+}
+
+func (s *Store) ImportRaw(ctx context.Context, templateID string, src io.Reader, maxBytes int64) (int64, [sha256.Size]byte, bool, error) {
+	var zero [sha256.Size]byte
+	if s == nil || s.root == nil || !catalog.ValidUUID(templateID) || src == nil || maxBytes <= 0 {
+		return 0, zero, false, catalog.ErrInvalidSpecification
+	}
+	tmpName := ".import-" + rand.Text()
+	file, err := s.root.OpenFile(tmpName, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return 0, zero, false, err
+	}
+	defer s.root.Remove(tmpName)
+	defer file.Close()
+
+	hasher := sha256.New()
+	reader := ctxReader{ctx: ctx, src: io.LimitReader(src, maxBytes+1)}
+	sizeBytes, err := io.Copy(io.MultiWriter(file, hasher), reader)
+	if err != nil {
+		return 0, zero, false, err
+	}
+	if sizeBytes == 0 || sizeBytes > maxBytes || sizeBytes%512 != 0 {
+		return 0, zero, false, catalog.ErrInvalidSpecification
+	}
+	if err := file.Sync(); err != nil {
+		return 0, zero, false, err
+	}
+	if err := file.Close(); err != nil {
+		return 0, zero, false, err
+	}
+	var digest [sha256.Size]byte
+	copy(digest[:], hasher.Sum(nil))
+
+	finalName := rawFilename(templateID)
+	err = s.root.Link(tmpName, finalName)
+	if errors.Is(err, fs.ErrExist) {
+		existingSize, existingDigest, checkErr := s.hashExisting(finalName)
+		if checkErr != nil {
+			return 0, zero, false, checkErr
+		}
+		if existingSize != sizeBytes || existingDigest != digest {
+			return 0, zero, false, catalog.ErrConflict
+		}
+		return sizeBytes, digest, false, nil
+	}
+	if err != nil {
+		return 0, zero, false, err
+	}
+	if err := syncRootDir(s.root); err != nil {
+		return 0, zero, true, err
+	}
+	return sizeBytes, digest, true, nil
+}
+
+func (s *Store) OpenRaw(templateID string) (*os.File, int64, error) {
+	if s == nil || s.root == nil || !catalog.ValidUUID(templateID) {
+		return nil, 0, catalog.ErrInvalidSpecification
+	}
+	file, err := s.root.Open(rawFilename(templateID))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, 0, catalog.ErrNotFound
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, 0, catalog.ErrConflict
+	}
+	return file, info.Size(), nil
+}
+
+func (s *Store) Delete(templateID string) error {
+	if s == nil || s.root == nil || !catalog.ValidUUID(templateID) {
+		return catalog.ErrInvalidSpecification
+	}
+	if err := s.root.Remove(rawFilename(templateID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return syncRootDir(s.root)
+}
+
+func (s *Store) hashExisting(name string) (int64, [sha256.Size]byte, error) {
+	var zero [sha256.Size]byte
+	file, err := s.root.Open(name)
+	if err != nil {
+		return 0, zero, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return 0, zero, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, zero, catalog.ErrConflict
+	}
+	hasher := sha256.New()
+	n, err := io.Copy(hasher, file)
+	if err != nil {
+		return 0, zero, err
+	}
+	var digest [sha256.Size]byte
+	copy(digest[:], hasher.Sum(nil))
+	return n, digest, nil
+}
+
+func rawFilename(templateID string) string {
+	return strings.ToLower(templateID) + ".raw"
+}
+
+func syncRootDir(root *os.Root) error {
+	dir, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+type ctxReader struct {
+	ctx context.Context
+	src io.Reader
+}
+
+func (r ctxReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.src.Read(p)
+}
