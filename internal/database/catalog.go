@@ -6,10 +6,11 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/jobs"
 	"github.com/latticeve/latticeve/internal/networking"
 )
 
@@ -32,7 +34,7 @@ func ValidateHostAgentCA(ctx context.Context, pool *pgxpool.Pool, fingerprint []
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.Background())
 	var clusterID string
 	var pinned []byte
 	err = tx.QueryRow(ctx, `SELECT cluster_id::text,host_agent_ca_fingerprint FROM latticeve.installation_identity WHERE singleton=true FOR UPDATE`).Scan(&clusterID, &pinned)
@@ -79,7 +81,118 @@ func (c *Catalog) MarkStaleHostsUnreachable(ctx context.Context, olderThan time.
 	if err != nil {
 		return 0, err
 	}
+	if err := c.failoverUnreachableHostVMs(ctx); err != nil {
+		return tag.RowsAffected(), err
+	}
 	return tag.RowsAffected(), nil
+}
+
+func (c *Catalog) failoverUnreachableHostVMs(ctx context.Context) error {
+	rows, err := c.pool.Query(ctx, `SELECT vm.id::text, vm.project_id::text, h.zone_id::text, h.id::text, vm.storage_pool_id::text
+		FROM latticeve.virtual_machines vm
+		JOIN latticeve.hosts h ON h.id = vm.host_id
+		JOIN latticeve.storage_pools sp ON sp.id = vm.storage_pool_id
+		WHERE vm.state = 'running'
+			AND h.state = 'unreachable'
+			AND sp.shared = true
+			AND sp.state = 'enabled'
+			AND NOT EXISTS (
+				SELECT 1 FROM latticeve.jobs j
+				WHERE j.project_id = vm.project_id AND j.resource_id = vm.id AND j.status IN ('queued', 'running')
+			)
+		ORDER BY vm.created_at, vm.id`)
+	if err != nil {
+		return err
+	}
+	type candidate struct {
+		vmID, projectID, zoneID, oldHostID, poolID string
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var item candidate
+		if err := rows.Scan(&item.vmID, &item.projectID, &item.zoneID, &item.oldHostID, &item.poolID); err != nil {
+			rows.Close()
+			return err
+		}
+		candidates = append(candidates, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, item := range candidates {
+		if err := c.failoverSingleVM(ctx, item.vmID, item.projectID, item.zoneID, item.oldHostID, item.poolID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Catalog) failoverSingleVM(ctx context.Context, vmID, projectID, zoneID, oldHostID, poolID string) error {
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+
+	var state, hostID, hostState string
+	var desiredGen int64
+	err = tx.QueryRow(ctx, `SELECT vm.state, vm.host_id::text, h.state, vm.desired_generation
+		FROM latticeve.virtual_machines vm
+		JOIN latticeve.hosts h ON h.id = vm.host_id
+		WHERE vm.id = $1 AND vm.project_id = $2 FOR UPDATE OF vm`, vmID, projectID).
+		Scan(&state, &hostID, &hostState, &desiredGen)
+	if errors.Is(err, pgx.ErrNoRows) || state != "running" || hostID != oldHostID || hostState != "unreachable" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var active bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.jobs WHERE project_id=$1 AND resource_id=$2 AND status IN ('queued','running'))`, projectID, vmID).Scan(&active); err != nil || active {
+		return err
+	}
+	var targetHost string
+	err = tx.QueryRow(ctx, `SELECT h.id::text
+		FROM latticeve.hosts h
+		JOIN latticeve.host_storage_pools hsp ON hsp.host_id = h.id
+		WHERE h.zone_id = $1 AND h.id <> $2 AND h.state = 'enabled' AND h.kvm_available = true
+			AND hsp.storage_pool_id = $3 AND hsp.state = 'enabled'
+		ORDER BY (SELECT count(*) FROM latticeve.virtual_machines vm2 WHERE vm2.host_id = h.id AND vm2.state IN ('running', 'provisioning')), h.id
+		LIMIT 1`, zoneID, oldHostID, poolID).Scan(&targetHost)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	nextGen := desiredGen + 1
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines
+		SET host_id = $2, state = 'provisioning', desired_generation = $3, updated_at = now()
+		WHERE id = $1`, vmID, targetHost, nextGen); err != nil {
+		return err
+	}
+	reqJSON, _ := json.Marshal(struct {
+		Action         string `json:"action"`
+		FailoverFrom   string `json:"failover_from"`
+		FailoverTarget string `json:"failover_target"`
+	}{"start", oldHostID, targetHost})
+	job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{
+		ProjectID:      projectID,
+		ResourceID:     vmID,
+		Action:         "start",
+		IdempotencyKey: fmt.Sprintf("ha-failover:%s:%d", vmID, nextGen),
+		Request:        reqJSON,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.jobs SET vm_generation = $2 WHERE id = $1`, job.ID, nextGen); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (c *Catalog) ListZones(ctx context.Context) ([]catalog.Zone, error) {
@@ -123,7 +236,7 @@ func (c *Catalog) CreateZone(ctx context.Context, name, description string) (cat
 }
 
 func (c *Catalog) ListHosts(ctx context.Context, zoneID string) ([]catalog.Host, error) {
-	if !validUUIDString(zoneID) {
+	if !catalog.ValidUUID(zoneID) {
 		return nil, catalog.ErrNotFound
 	}
 	var zoneExists bool
@@ -155,7 +268,7 @@ func (c *Catalog) ListHosts(ctx context.Context, zoneID string) ([]catalog.Host,
 
 func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalog.Host, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
-	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 {
+	if !catalog.ValidUUID(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 {
 		return catalog.Host{}, errors.New("invalid host specification")
 	}
 	address, err := netip.ParseAddr(spec.ManagementAddress)
@@ -183,7 +296,7 @@ func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalo
 
 func (c *Catalog) CreateHostAndEnrollment(ctx context.Context, spec catalog.HostSpec) (catalog.Host, string, string, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
-	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 {
+	if !catalog.ValidUUID(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 253 {
 		return catalog.Host{}, "", "", catalog.ErrInvalidSpecification
 	}
 	address, err := netip.ParseAddr(spec.ManagementAddress)
@@ -208,7 +321,7 @@ func (c *Catalog) CreateHostAndEnrollment(ctx context.Context, spec catalog.Host
 	if err != nil {
 		return catalog.Host{}, "", "", err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.Background())
 	var clusterID string
 	if err := tx.QueryRow(ctx, `SELECT cluster_id::text FROM latticeve.installation_identity WHERE singleton=true`).Scan(&clusterID); err != nil {
 		return catalog.Host{}, "", "", err
@@ -235,7 +348,7 @@ func (c *Catalog) CreateHostAndEnrollment(ctx context.Context, spec catalog.Host
 }
 
 func (c *Catalog) IssueHostEnrollment(ctx context.Context, zoneID, hostID string) (string, error) {
-	if !validUUIDString(zoneID) || !validUUIDString(hostID) {
+	if !catalog.ValidUUID(zoneID) || !catalog.ValidUUID(hostID) {
 		return "", catalog.ErrNotFound
 	}
 	var secret [32]byte
@@ -252,7 +365,7 @@ func (c *Catalog) IssueHostEnrollment(ctx context.Context, zoneID, hostID string
 	if err != nil {
 		return "", err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.Background())
 	var state string
 	err = tx.QueryRow(ctx, `SELECT h.state FROM latticeve.hosts h JOIN latticeve.zones z ON z.id=h.zone_id WHERE h.id=$1 AND h.zone_id=$2 AND z.state='enabled' FOR UPDATE OF h`, hostID, zoneID).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -295,14 +408,14 @@ func (c *Catalog) EnrollmentHost(ctx context.Context, token string) (string, err
 
 func (c *Catalog) ConsumeHostEnrollment(ctx context.Context, token, hostID string, fingerprint []byte, serial string, notAfter time.Time) error {
 	hash, err := enrollmentTokenHash(token)
-	if err != nil || !validUUIDString(hostID) || len(fingerprint) != sha256.Size || serial == "" || !notAfter.After(time.Now()) {
+	if err != nil || !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || serial == "" || !notAfter.After(time.Now()) {
 		return catalog.ErrNotFound
 	}
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.Background())
 	var registeredHost string
 	var state string
 	err = tx.QueryRow(ctx, `SELECT h.id::text,h.state FROM latticeve.host_enrollment_tokens t JOIN latticeve.hosts h ON h.id=t.host_id JOIN latticeve.zones z ON z.id=h.zone_id
@@ -313,7 +426,7 @@ func (c *Catalog) ConsumeHostEnrollment(ctx context.Context, token, hostID strin
 	if err != nil {
 		return err
 	}
-	if registeredHost != hostID || state != "discovered" {
+	if registeredHost != hostID && !strings.EqualFold(registeredHost, hostID) || state != "discovered" {
 		return catalog.ErrConflict
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint,host_id,serial_number,not_after) VALUES ($1,$2,$3,$4)`, fingerprint, hostID, serial, notAfter); err != nil {
@@ -326,14 +439,14 @@ func (c *Catalog) ConsumeHostEnrollment(ctx context.Context, token, hostID strin
 }
 
 func (c *Catalog) RegisterRenewedHostCertificate(ctx context.Context, hostID string, previousFingerprint, fingerprint []byte, serial string, notAfter time.Time) error {
-	if !validUUIDString(hostID) || len(previousFingerprint) != sha256.Size || len(fingerprint) != sha256.Size || subtle.ConstantTimeCompare(previousFingerprint, fingerprint) == 1 || serial == "" || len(serial) > 128 || !notAfter.After(time.Now()) {
+	if !catalog.ValidUUID(hostID) || len(previousFingerprint) != sha256.Size || len(fingerprint) != sha256.Size || subtle.ConstantTimeCompare(previousFingerprint, fingerprint) == 1 || serial == "" || len(serial) > 128 || !notAfter.After(time.Now()) {
 		return catalog.ErrInvalidSpecification
 	}
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.Background())
 	var state string
 	err = tx.QueryRow(ctx, `SELECT state FROM latticeve.hosts WHERE id=$1 FOR UPDATE`, hostID).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -360,16 +473,25 @@ func (c *Catalog) RegisterRenewedHostCertificate(ctx context.Context, hostID str
 }
 
 func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, fingerprint []byte, heartbeat catalog.HostHeartbeat) (catalog.Host, error) {
-	if !validUUIDString(hostID) || len(fingerprint) != sha256.Size || !utf8.ValidString(heartbeat.AgentVersion) || strings.TrimSpace(heartbeat.AgentVersion) == "" || strings.ContainsRune(heartbeat.AgentVersion, '\x00') || len([]rune(heartbeat.AgentVersion)) > 128 ||
+	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || !utf8.ValidString(heartbeat.AgentVersion) || strings.TrimSpace(heartbeat.AgentVersion) == "" || strings.ContainsRune(heartbeat.AgentVersion, '\x00') || len([]rune(heartbeat.AgentVersion)) > 128 ||
 		(heartbeat.Architecture != "amd64" && heartbeat.Architecture != "arm64") || heartbeat.CPUs < 1 || heartbeat.CPUs > 65536 || heartbeat.MemoryBytes < 1 ||
-		!utf8.ValidString(heartbeat.LibvirtVersion) || strings.ContainsRune(heartbeat.LibvirtVersion, '\x00') || len([]rune(heartbeat.LibvirtVersion)) > 128 || heartbeat.KVMAvailable && strings.TrimSpace(heartbeat.LibvirtVersion) == "" {
+		!utf8.ValidString(heartbeat.LibvirtVersion) || strings.ContainsRune(heartbeat.LibvirtVersion, '\x00') || len([]rune(heartbeat.LibvirtVersion)) > 128 {
 		return catalog.Host{}, catalog.ErrInvalidSpecification
+	}
+	if len(heartbeat.StoragePools) > 64 {
+		return catalog.Host{}, catalog.ErrInvalidSpecification
+	}
+	for _, report := range heartbeat.StoragePools {
+		if !catalog.ValidUUID(report.PoolID) || !filepath.IsAbs(report.LocalPath) || strings.ContainsRune(report.LocalPath, '\x00') || len(report.LocalPath) > 1024 ||
+			report.CapacityBytes <= 0 || report.AvailableBytes < 0 || report.AvailableBytes > report.CapacityBytes {
+			return catalog.Host{}, catalog.ErrInvalidSpecification
+		}
 	}
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
 		return catalog.Host{}, err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.Background())
 	var state string
 	err = tx.QueryRow(ctx, `SELECT state FROM latticeve.hosts WHERE id=$1 FOR UPDATE`, hostID).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -407,6 +529,37 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 	if err != nil {
 		return catalog.Host{}, err
 	}
+	for _, report := range heartbeat.StoragePools {
+		poolState := "unreachable"
+		if report.Reachable {
+			poolState = "enabled"
+		}
+		var updatedPoolID string
+		err := tx.QueryRow(ctx, `UPDATE latticeve.storage_pools
+			SET capacity_bytes=$3, available_bytes=$4,
+				state=CASE WHEN state='disabled' THEN 'disabled' WHEN $5 THEN 'enabled' ELSE 'unreachable' END,
+				last_reported_at=clock_timestamp(), updated_at=clock_timestamp()
+			WHERE id=$1 AND zone_id=$2
+			RETURNING id::text`, report.PoolID, host.ZoneID, report.CapacityBytes, report.AvailableBytes, report.Reachable).Scan(&updatedPoolID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return catalog.Host{}, err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_storage_pools
+			(host_id, storage_pool_id, local_path, capacity_bytes, available_bytes, state, last_reported_at)
+			VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp())
+			ON CONFLICT (host_id, storage_pool_id) DO UPDATE SET
+				local_path=EXCLUDED.local_path,
+				capacity_bytes=EXCLUDED.capacity_bytes,
+				available_bytes=EXCLUDED.available_bytes,
+				state=CASE WHEN latticeve.host_storage_pools.state='disabled' THEN 'disabled' ELSE EXCLUDED.state END,
+				last_reported_at=clock_timestamp()`,
+			host.ID, updatedPoolID, filepath.Clean(report.LocalPath), report.CapacityBytes, report.AvailableBytes, poolState); err != nil {
+			return catalog.Host{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Host{}, err
 	}
@@ -423,7 +576,7 @@ func enrollmentTokenHash(token string) ([32]byte, error) {
 }
 
 func (c *Catalog) ListStoragePools(ctx context.Context, zoneID string) ([]catalog.StoragePool, error) {
-	if !validUUIDString(zoneID) {
+	if !catalog.ValidUUID(zoneID) {
 		return nil, catalog.ErrNotFound
 	}
 	var exists bool
@@ -433,7 +586,7 @@ func (c *Catalog) ListStoragePools(ctx context.Context, zoneID string) ([]catalo
 	if !exists {
 		return nil, catalog.ErrNotFound
 	}
-	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, backend, capacity_bytes, available_bytes, state, created_at, updated_at
+	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, backend, shared, capacity_bytes, available_bytes, reserved_bytes, state, last_reported_at, created_at, updated_at
 		FROM latticeve.storage_pools WHERE zone_id = $1::uuid ORDER BY name, id`, zoneID)
 	if err != nil {
 		return nil, err
@@ -442,7 +595,7 @@ func (c *Catalog) ListStoragePools(ctx context.Context, zoneID string) ([]catalo
 	pools := make([]catalog.StoragePool, 0)
 	for rows.Next() {
 		var pool catalog.StoragePool
-		if err := rows.Scan(&pool.ID, &pool.ZoneID, &pool.Name, &pool.Backend, &pool.CapacityBytes, &pool.AvailableBytes, &pool.State, &pool.CreatedAt, &pool.UpdatedAt); err != nil {
+		if err := rows.Scan(&pool.ID, &pool.ZoneID, &pool.Name, &pool.Backend, &pool.Shared, &pool.CapacityBytes, &pool.AvailableBytes, &pool.ReservedBytes, &pool.State, &pool.LastReportedAt, &pool.CreatedAt, &pool.UpdatedAt); err != nil {
 			return nil, err
 		}
 		pools = append(pools, pool)
@@ -455,7 +608,7 @@ func (c *Catalog) ListStoragePools(ctx context.Context, zoneID string) ([]catalo
 
 func (c *Catalog) CreateStoragePool(ctx context.Context, spec catalog.StoragePoolSpec) (catalog.StoragePool, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
-	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.CapacityBytes <= 0 || (spec.Backend != "directory" && spec.Backend != "lvm" && spec.Backend != "ceph") {
+	if !catalog.ValidUUID(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.CapacityBytes <= 0 || (spec.Backend != "directory" && spec.Backend != "nfs" && spec.Backend != "lvm" && spec.Backend != "ceph") {
 		return catalog.StoragePool{}, errors.New("invalid storage pool specification")
 	}
 	id, err := newUUID()
@@ -463,10 +616,10 @@ func (c *Catalog) CreateStoragePool(ctx context.Context, spec catalog.StoragePoo
 		return catalog.StoragePool{}, err
 	}
 	var pool catalog.StoragePool
-	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.storage_pools (id, zone_id, name, backend, capacity_bytes, available_bytes, state)
-		SELECT $1, z.id, $3, $4, $5, 0, 'unreachable' FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
-		RETURNING id::text, zone_id::text, name, backend, capacity_bytes, available_bytes, state, created_at, updated_at`, id, spec.ZoneID, spec.Name, spec.Backend, spec.CapacityBytes).
-		Scan(&pool.ID, &pool.ZoneID, &pool.Name, &pool.Backend, &pool.CapacityBytes, &pool.AvailableBytes, &pool.State, &pool.CreatedAt, &pool.UpdatedAt)
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.storage_pools (id, zone_id, name, backend, shared, capacity_bytes, available_bytes, state)
+		SELECT $1, z.id, $3, $4, $5, $6, 0, 'unreachable' FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
+		RETURNING id::text, zone_id::text, name, backend, shared, capacity_bytes, available_bytes, reserved_bytes, state, last_reported_at, created_at, updated_at`, id, spec.ZoneID, spec.Name, spec.Backend, spec.Shared, spec.CapacityBytes).
+		Scan(&pool.ID, &pool.ZoneID, &pool.Name, &pool.Backend, &pool.Shared, &pool.CapacityBytes, &pool.AvailableBytes, &pool.ReservedBytes, &pool.State, &pool.LastReportedAt, &pool.CreatedAt, &pool.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.StoragePool{}, catalog.ErrNotFound
@@ -477,7 +630,7 @@ func (c *Catalog) CreateStoragePool(ctx context.Context, spec catalog.StoragePoo
 }
 
 func (c *Catalog) ListTemplates(ctx context.Context) ([]catalog.Template, error) {
-	rows, err := c.pool.Query(ctx, `SELECT id::text, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, state, created_at, updated_at
+	rows, err := c.pool.Query(ctx, `SELECT id::text, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at
 		FROM latticeve.templates ORDER BY name, id`)
 	if err != nil {
 		return nil, err
@@ -486,7 +639,7 @@ func (c *Catalog) ListTemplates(ctx context.Context) ([]catalog.Template, error)
 	items := make([]catalog.Template, 0)
 	for rows.Next() {
 		var item catalog.Template
-		if err := rows.Scan(&item.ID, &item.Name, &item.ImageRef, &item.OSType, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.ImageRef, &item.OSType, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -509,8 +662,8 @@ func (c *Catalog) CreateTemplate(ctx context.Context, spec catalog.TemplateSpec)
 	var item catalog.Template
 	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.templates (id, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, state)
 		VALUES ($1, $2, $3, $4, $5, $6, 'preparing')
-		RETURNING id::text, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, state, created_at, updated_at`, id, spec.Name, spec.ImageRef, spec.OSType, spec.MinimumCPUs, spec.MinimumMemoryBytes).
-		Scan(&item.ID, &item.Name, &item.ImageRef, &item.OSType, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.State, &item.CreatedAt, &item.UpdatedAt)
+		RETURNING id::text, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at`, id, spec.Name, spec.ImageRef, spec.OSType, spec.MinimumCPUs, spec.MinimumMemoryBytes).
+		Scan(&item.ID, &item.Name, &item.ImageRef, &item.OSType, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.State, &item.CreatedAt, &item.UpdatedAt)
 	if err != nil {
 		return catalog.Template{}, mapConflict(err)
 	}
@@ -579,6 +732,9 @@ func (c *Catalog) CreateNetwork(ctx context.Context, spec catalog.NetworkSpec) (
 		ID: id, ProjectID: spec.ProjectID, ZoneID: spec.ZoneID, OfferingID: spec.OfferingID, Name: spec.Name,
 		IPv4CIDR: spec.IPv4CIDR, IPv4Gateway: spec.IPv4Gateway, IPv6Prefix: spec.IPv6Prefix, IPv6Gateway: spec.IPv6Gateway, ProviderNetworkID: spec.ProviderNetworkID,
 	})
+	if errors.Is(err, networking.ErrInvalidSpecification) {
+		return catalog.Network{}, catalog.ErrInvalidSpecification
+	}
 	if errors.Is(err, networking.ErrNotFound) {
 		return catalog.Network{}, catalog.ErrNotFound
 	}
@@ -635,7 +791,7 @@ func (c *Catalog) CreateNetworkOffering(ctx context.Context, spec catalog.Networ
 }
 
 func (c *Catalog) ListProviderNetworks(ctx context.Context, zoneID string) ([]catalog.ProviderNetwork, error) {
-	if !validUUIDString(zoneID) {
+	if !catalog.ValidUUID(zoneID) {
 		return nil, catalog.ErrNotFound
 	}
 	var exists bool
@@ -666,7 +822,7 @@ func (c *Catalog) ListProviderNetworks(ctx context.Context, zoneID string) ([]ca
 
 func (c *Catalog) CreateProviderNetwork(ctx context.Context, spec catalog.ProviderNetworkSpec) (catalog.ProviderNetwork, error) {
 	spec.Name, spec.PhysicalNetwork = strings.TrimSpace(spec.Name), strings.TrimSpace(spec.PhysicalNetwork)
-	if !validUUIDString(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.PhysicalNetwork == "" || len([]rune(spec.PhysicalNetwork)) > 128 || spec.VLANID < 0 || spec.VLANID > 4094 || spec.MTU < 576 || spec.MTU > 9216 {
+	if !catalog.ValidUUID(spec.ZoneID) || spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.PhysicalNetwork == "" || len([]rune(spec.PhysicalNetwork)) > 128 || spec.VLANID < 0 || spec.VLANID > 4094 || spec.MTU < 576 || spec.MTU > 9216 {
 		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
 	}
 	v4, err := validateProviderIPv4(spec.IPv4CIDR, spec.IPv4Gateway, spec.IPv4AllocationStart, spec.IPv4AllocationEnd)
@@ -791,7 +947,7 @@ func (c *Catalog) CreateProject(ctx context.Context, accountID, name string, quo
 	if err != nil {
 		return catalog.Project{}, err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.Background())
 	var project catalog.Project
 	err = tx.QueryRow(ctx, `INSERT INTO latticeve.projects (id, account_id, name)
 		SELECT $1, id, $3 FROM latticeve.accounts WHERE id = $2::uuid AND state = 'enabled'
@@ -826,7 +982,7 @@ func mapConflict(err error) error {
 }
 
 func (c *Catalog) SetMembership(ctx context.Context, scopeType, scopeID string, actor, member catalog.Principal, role string) (catalog.Member, error) {
-	if !validIdentity(actor) || !validIdentity(member) || !validUUIDString(scopeID) {
+	if !validIdentity(actor) || !validIdentity(member) || !catalog.ValidUUID(scopeID) {
 		return catalog.Member{}, errors.New("valid actor and member identities are required")
 	}
 	if actor.Issuer != member.Issuer {
@@ -839,7 +995,7 @@ func (c *Catalog) SetMembership(ctx context.Context, scopeType, scopeID string, 
 	if err != nil {
 		return catalog.Member{}, err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.Background())
 	var actorID string
 	if err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.principals WHERE issuer=$1 AND subject=$2 AND state='active' FOR SHARE`, actor.Issuer, actor.Subject).Scan(&actorID); errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Member{}, catalog.ErrNotFound
@@ -861,12 +1017,13 @@ func (c *Catalog) SetMembership(ctx context.Context, scopeType, scopeID string, 
 		return catalog.Member{}, err
 	}
 	var principal catalog.Member
-	if err := tx.QueryRow(ctx, `SELECT id::text, issuer, subject, principal_type FROM latticeve.principals
+	var principalState string
+	if err := tx.QueryRow(ctx, `SELECT id::text, issuer, subject, principal_type, state FROM latticeve.principals
 		WHERE issuer=$1 AND subject=$2 FOR UPDATE`, member.Issuer, member.Subject).
-		Scan(&principal.ID, &principal.Issuer, &principal.Subject, &principal.PrincipalType); err != nil {
+		Scan(&principal.ID, &principal.Issuer, &principal.Subject, &principal.PrincipalType, &principalState); err != nil {
 		return catalog.Member{}, err
 	}
-	if principal.PrincipalType != member.Type {
+	if principal.PrincipalType != member.Type || principalState != "active" {
 		return catalog.Member{}, catalog.ErrConflict
 	}
 	var tag pgconn.CommandTag
@@ -897,7 +1054,7 @@ func (c *Catalog) SetMembership(ctx context.Context, scopeType, scopeID string, 
 }
 
 func (c *Catalog) ListMemberships(ctx context.Context, scopeType, scopeID string) ([]catalog.Member, error) {
-	if !validUUIDString(scopeID) || scopeType != "account" && scopeType != "project" {
+	if !catalog.ValidUUID(scopeID) || scopeType != "account" && scopeType != "project" {
 		return nil, errors.New("valid membership scope and UUID are required")
 	}
 	var scopeExists bool
@@ -941,7 +1098,7 @@ func (c *Catalog) ListMemberships(ctx context.Context, scopeType, scopeID string
 }
 
 func (c *Catalog) RevokeMembership(ctx context.Context, scopeType, scopeID string, actor catalog.Principal, memberID string) error {
-	if !validIdentity(actor) || !validUUIDString(scopeID) || !validUUIDString(memberID) {
+	if !validIdentity(actor) || !catalog.ValidUUID(scopeID) || !catalog.ValidUUID(memberID) {
 		return errors.New("valid actor identity and scope/member UUIDs are required")
 	}
 	if scopeType != "account" && scopeType != "project" {
@@ -951,7 +1108,7 @@ func (c *Catalog) RevokeMembership(ctx context.Context, scopeType, scopeID strin
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.Background())
 	var actorID string
 	if err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.principals WHERE issuer=$1 AND subject=$2 AND state='active' FOR SHARE`, actor.Issuer, actor.Subject).Scan(&actorID); errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrNotFound
@@ -1032,14 +1189,6 @@ func requireMembershipAdmin(ctx context.Context, tx pgx.Tx, actorID, scopeType, 
 func validIdentity(p catalog.Principal) bool {
 	return utf8.ValidString(p.Issuer) && utf8.ValidString(p.Subject) && !strings.ContainsRune(p.Issuer, '\x00') && !strings.ContainsRune(p.Subject, '\x00') &&
 		strings.TrimSpace(p.Issuer) != "" && len(p.Issuer) <= 2048 && strings.TrimSpace(p.Subject) != "" && len(p.Subject) <= 512 && (p.Type == "user" || p.Type == "service")
-}
-
-func validUUIDString(value string) bool {
-	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
-		return false
-	}
-	_, err := hex.DecodeString(strings.ReplaceAll(value, "-", ""))
-	return err == nil
 }
 
 func validRole(scopeType, role string) bool {

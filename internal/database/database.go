@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaVersion = 14
+const schemaVersion = 21
 
 // Migrate initializes only LatticeVE's namespace and serializes competing
 // migrations. Existing or unknown schema versions are never overwritten.
@@ -123,6 +123,41 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 				return fmt.Errorf("apply schema version 14: %w", err)
 			}
 			version = 14
+		case 14:
+			if _, err = tx.Exec(ctx, vmExecutionSchemaV15); err != nil {
+				return fmt.Errorf("apply schema version 15: %w", err)
+			}
+			version = 15
+		case 15:
+			if _, err = tx.Exec(ctx, authSessionsSchemaV16); err != nil {
+				return fmt.Errorf("apply schema version 16: %w", err)
+			}
+			version = 16
+		case 16:
+			if _, err = tx.Exec(ctx, ovnNetworkingSchemaV17); err != nil {
+				return fmt.Errorf("apply schema version 17: %w", err)
+			}
+			version = 17
+		case 17:
+			if _, err = tx.Exec(ctx, controlPlaneOpsSchemaV18); err != nil {
+				return fmt.Errorf("apply schema version 18: %w", err)
+			}
+			version = 18
+		case 18:
+			if _, err = tx.Exec(ctx, k3sLifecycleSchemaV19); err != nil {
+				return fmt.Errorf("apply schema version 19: %w", err)
+			}
+			version = 19
+		case 19:
+			if _, err = tx.Exec(ctx, vmBootstrapSchemaV20); err != nil {
+				return fmt.Errorf("apply schema version 20: %w", err)
+			}
+			version = 20
+		case 20:
+			if _, err = tx.Exec(ctx, sharedStorageSchemaV21); err != nil {
+				return fmt.Errorf("apply schema version 21: %w", err)
+			}
+			version = 21
 		default:
 			return fmt.Errorf("no migration path from LatticeVE schema version %d", version)
 		}

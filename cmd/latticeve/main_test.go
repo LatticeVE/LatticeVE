@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -14,6 +15,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/authn"
 )
 
 func TestLoopbackAddress(t *testing.T) {
@@ -116,5 +119,45 @@ func TestHostUnreachableAfterConfig(t *testing.T) {
 		if _, err := hostUnreachableAfter(value); err == nil {
 			t.Errorf("accepted timeout %q", value)
 		}
+	}
+}
+
+type stubOIDCStateStore struct{}
+
+func (stubOIDCStateStore) SaveOIDCState(context.Context, []byte, authn.OIDCState) error { return nil }
+func (stubOIDCStateStore) ConsumeOIDCState(context.Context, []byte) (authn.OIDCState, error) {
+	return authn.OIDCState{}, nil
+}
+
+func TestAuthFromEnvMultiProviderFile(t *testing.T) {
+	for _, key := range []string{
+		"LATTICEVE_OAUTH2_INTROSPECTION_URL", "LATTICEVE_OAUTH2_CLIENT_ID",
+		"LATTICEVE_OAUTH2_CLIENT_SECRET", "LATTICEVE_OAUTH2_ISSUER", "LATTICEVE_OAUTH2_AUDIENCE",
+	} {
+		t.Setenv(key, "")
+	}
+	cfgPath := filepath.Join(t.TempDir(), "providers.json")
+	cfg := `[
+		{"name":"api-jwt","type":"jwt","issuer":"https://jwt.example.test","audience":"latticeve-api","jwks_url":"https://jwt.example.test/jwks"},
+		{"name":"api-opaque","type":"introspection","issuer":"https://opaque.example.test","audience":"latticeve-api","endpoint":"https://opaque.example.test/introspect","client_id":"c","client_secret":"s"},
+		{"name":"browser-oidc","type":"oidc","issuer":"https://oidc.example.test","client_id":"ui","client_secret":"sec","redirect_url":"https://latticeve.example/auth/callback"}
+	]`
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LATTICEVE_AUTH_PROVIDERS_FILE", cfgPath)
+	auth, oidcMgr, err := authFromEnv(stubOIDCStateStore{})
+	if err != nil || auth == nil || oidcMgr == nil {
+		t.Fatalf("authFromEnv = auth=%v oidc=%v err=%v", auth, oidcMgr, err)
+	}
+	if len(oidcMgr.Providers()) != 1 || oidcMgr.Providers()[0] != "browser-oidc" {
+		t.Fatalf("OIDC providers = %v", oidcMgr.Providers())
+	}
+
+	if err := os.WriteFile(cfgPath, []byte(`[{"name":"bad","type":"saml"}]`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := authFromEnv(stubOIDCStateStore{}); err == nil {
+		t.Fatal("accepted unsupported provider type")
 	}
 }

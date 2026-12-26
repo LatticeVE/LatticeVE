@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/jobs"
@@ -55,11 +57,11 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 29 {
-		t.Fatalf("LatticeVE schema table count = %d, want 29: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 36 {
+		t.Fatalf("LatticeVE schema table count = %d, want 36: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
-	if err != nil || !validUUIDString(clusterID) {
+	if err != nil || !catalog.ValidUUID(clusterID) {
 		t.Fatalf("cluster id=%q err=%v", clusterID, err)
 	}
 	clusterIDAgain, err := NewCatalog(pool).ClusterID(ctx)
@@ -182,6 +184,12 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	heartbeatHost, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, newFingerprint[:], ineligibleHeartbeat)
 	if err != nil || heartbeatHost.State != "discovered" || heartbeatHost.KVMAvailable || heartbeatHost.LastHeartbeatAt == nil {
 		t.Fatalf("record ineligible host heartbeat: %#v, %v", heartbeatHost, err)
+	}
+	noLibvirtHeartbeat := validHeartbeat
+	noLibvirtHeartbeat.LibvirtVersion = ""
+	heartbeatHost, err = catalogStore.RecordHostHeartbeat(ctx, host.ID, newFingerprint[:], noLibvirtHeartbeat)
+	if err != nil || heartbeatHost.State != "discovered" || !heartbeatHost.KVMAvailable || heartbeatHost.LastHeartbeatAt == nil {
+		t.Fatalf("KVM without libvirt heartbeat: %#v, %v", heartbeatHost, err)
 	}
 	heartbeatHost, err = catalogStore.RecordHostHeartbeat(ctx, host.ID, newFingerprint[:], validHeartbeat)
 	if err != nil || heartbeatHost.State != "enabled" || heartbeatHost.AgentVersion != "0.1.1" || heartbeatHost.Architecture != "amd64" || !heartbeatHost.KVMAvailable || heartbeatHost.CPUs != 4 || heartbeatHost.MemoryBytes != 8<<30 || heartbeatHost.LastHeartbeatAt == nil {
@@ -352,6 +360,16 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if remaining, err := catalogStore.ListForPrincipal(ctx, issuer, "managed-member"); err != nil || len(remaining) != 0 {
 		t.Fatalf("revoked account membership remains visible: %#v err=%v", remaining, err)
 	}
+	disabledID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.principals (id, issuer, subject, principal_type, state) VALUES ($1, $2, 'disabled-member', 'user', 'disabled')", disabledID, issuer); err != nil {
+		t.Fatal("create disabled principal:", err)
+	}
+	if _, err := catalogStore.SetMembership(ctx, "account", accountID, adminIdentity, catalog.Principal{Issuer: issuer, Subject: "disabled-member", Type: "user"}, "account_reader"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("disabled principal membership error = %v, want ErrConflict", err)
+	}
 	projectMember, err := catalogStore.SetMembership(ctx, "project", projectID, adminIdentity, memberIdentity, "project_operator")
 	if err != nil || projectMember.Role != "project_operator" {
 		t.Fatalf("set project membership: %#v err=%v", projectMember, err)
@@ -403,6 +421,15 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if allowed, err := policy.SystemAccess(ctx, issuer, "system-reader", authz.Admin); err != nil || allowed {
 		t.Fatalf("system reader admin access: allowed=%t err=%v", allowed, err)
+	}
+	if allowed, err := policy.AccountAccess(ctx, issuer, "system-reader", accountID, authz.View); err != nil || !allowed {
+		t.Fatalf("system reader account view: allowed=%t err=%v", allowed, err)
+	}
+	if allowed, err := policy.AccountAccess(ctx, issuer, "system-reader", accountID, authz.Operate); err != nil || allowed {
+		t.Fatalf("system reader account operate: allowed=%t err=%v", allowed, err)
+	}
+	if allowed, err := policy.AccountAccess(ctx, issuer, "system-reader", accountID, authz.Admin); err != nil || allowed {
+		t.Fatalf("system reader account admin: allowed=%t err=%v", allowed, err)
 	}
 	systemProjects, err := NewCatalog(pool).ListForPrincipal(ctx, issuer, "system-reader")
 	if err != nil || len(systemProjects) != 3 {
@@ -734,6 +761,26 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := portStore.AllocateAddress(ctx, directPortID, "198.51.100.20", "private"); err != networking.ErrProviderAllocationUnsupported {
 		t.Fatalf("unimplemented provider IP allocation error = %v", err)
 	}
+	// Public IP allocation within provider range & public_ipv4 quota enforcement.
+	if _, err := portStore.AllocateAddress(ctx, directPortID, "198.51.100.5", "public"); err != networking.ErrAddressOutsideAllocationRange {
+		t.Fatalf("out-of-range public IP error = %v, want ErrAddressOutsideAllocationRange", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.project_quotas (project_id, resource, hard_limit) VALUES ($1, 'public_ipv4', 1) ON CONFLICT (project_id, resource) DO UPDATE SET hard_limit=1`, projectID); err != nil {
+		t.Fatal(err)
+	}
+	pubAlloc, err := portStore.AllocateNextPublicIPv4(ctx, directPortID)
+	if err != nil || pubAlloc.Address != "198.51.100.10" || pubAlloc.Type != "public" {
+		t.Fatalf("AllocateNextPublicIPv4 = %#v err=%v", pubAlloc, err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, directPortID, "198.51.100.11", "public"); err != networking.ErrQuotaExceeded {
+		t.Fatalf("public_ipv4 quota error = %v, want ErrQuotaExceeded", err)
+	}
+	if _, err := catalogStore.SetProviderNetworkState(ctx, zone.ID, providerID, "disabled"); err != nil {
+		t.Fatal("disable provider network:", err)
+	}
+	if _, err := catalogStore.SetProviderNetworkState(ctx, zone.ID, providerID, "enabled"); err != nil {
+		t.Fatal("re-enable provider network:", err)
+	}
 	vmID, err := newUUID()
 	if err != nil {
 		t.Fatal(err)
@@ -798,6 +845,11 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if _, err := portStore.AllocateAddress(ctx, portID, "10.21.1.10", "private"); err != networking.ErrAddressOutsideNetwork {
 		t.Fatalf("out-of-network allocation error = %v", err)
+	}
+	for _, reserved := range []string{"10.20.0.0", "10.20.0.1", "10.20.255.255", "fd12:3456:789a:1::", "fd12:3456:789a:1::1"} {
+		if _, err := portStore.AllocateAddress(ctx, portID, reserved, "private"); err != networking.ErrAddressReserved {
+			t.Fatalf("reserved address %s allocation error = %v, want ErrAddressReserved", reserved, err)
+		}
 	}
 	if _, err := portStore.AllocateAddress(ctx, portID, "10.20.1.11", "public_ipv6"); err == nil {
 		t.Fatal("IPv4 address was accepted as public IPv6")
@@ -1044,5 +1096,204 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if _, err := catalogStore.EnrollmentHost(ctx, joinToken); err != nil {
 		t.Fatalf("failed join transaction invalidated issued token: %v", err)
+	}
+
+	// Verify heartbeat storage pool capacity reporting, host VM task claim,
+	// storage reservation, and capacity release on delete.
+	execPool, err := catalogStore.CreateStoragePool(ctx, catalog.StoragePoolSpec{
+		ZoneID: zone.ID, Name: "exec-pool", Backend: "directory", CapacityBytes: 32 << 30,
+	})
+	if err != nil {
+		t.Fatal("create exec storage pool:", err)
+	}
+	execHeartbeat := validHeartbeat
+	execHeartbeat.StoragePools = []catalog.HostStoragePoolReport{{
+		PoolID: execPool.ID, LocalPath: "/var/lib/latticeve/pools/exec",
+		CapacityBytes: 32 << 30, AvailableBytes: 24 << 30, Reachable: true,
+	}}
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, renewedFingerprint[:], execHeartbeat); err != nil {
+		t.Fatal("record heartbeat with storage pool:", err)
+	}
+	poolsAfterHB, err := catalogStore.ListStoragePools(ctx, zone.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundExecPool catalog.StoragePool
+	for _, p := range poolsAfterHB {
+		if p.ID == execPool.ID {
+			foundExecPool = p
+		}
+	}
+	if foundExecPool.State != "enabled" || foundExecPool.AvailableBytes != 24<<30 || foundExecPool.LastReportedAt == nil {
+		t.Fatalf("reported storage pool = %#v, want enabled with 24GiB available", foundExecPool)
+	}
+
+	execVM, execCreateJobID, err := vmCatalog.CreateVM(ctx, adminIdentity, vmProjectID, catalog.VMCreateSpec{
+		Name: "exec-vm", TemplateID: vmTemplateID, OfferingID: vmOfferingID, IdempotencyKey: "exec-vm-create",
+	})
+	if err != nil {
+		t.Fatal("create exec VM:", err)
+	}
+	task, ok, err := catalogStore.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+	if err != nil || !ok || task.JobID != execCreateJobID || task.Action != "create" || task.StoragePoolID != execPool.ID || task.PoolPath != "/var/lib/latticeve/pools/exec" || task.TemplateID != vmTemplateID || task.RawSizeBytes != rawBytes {
+		t.Fatalf("ClaimHostVMTask create = %#v, ok=%t, err=%v", task, ok, err)
+	}
+	if err := catalogStore.RenewHostVMTask(ctx, host.ID, renewedFingerprint[:], task.JobID, task.FencingToken, time.Minute); err != nil {
+		t.Fatal("RenewHostVMTask:", err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, host.ID, renewedFingerprint[:], task.JobID, task.FencingToken); err != nil {
+		t.Fatal("CompleteHostVMTask create:", err)
+	}
+	var reservedAfterCreate int64
+	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, execPool.ID).Scan(&reservedAfterCreate); err != nil || reservedAfterCreate != execVM.RootDiskBytes {
+		t.Fatalf("reserved_bytes after create = %d, want %d (err=%v)", reservedAfterCreate, execVM.RootDiskBytes, err)
+	}
+	for _, action := range []string{"start", "stop", "delete"} {
+		if _, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, execVM.ID, action, "exec-vm-"+action); err != nil {
+			t.Fatalf("queue %s: %v", action, err)
+		}
+		actionTask, ok, err := catalogStore.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+		if err != nil || !ok || actionTask.Action != action || actionTask.DiskID != task.DiskID || actionTask.StoragePoolID != execPool.ID {
+			t.Fatalf("ClaimHostVMTask %s = %#v, ok=%t, err=%v", action, actionTask, ok, err)
+		}
+		if err := catalogStore.CompleteHostVMTask(ctx, host.ID, renewedFingerprint[:], actionTask.JobID, actionTask.FencingToken); err != nil {
+			t.Fatalf("CompleteHostVMTask %s: %v", action, err)
+		}
+	}
+	var reservedAfterDelete int64
+	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, execPool.ID).Scan(&reservedAfterDelete); err != nil || reservedAfterDelete != 0 {
+		t.Fatalf("reserved_bytes after delete = %d, want 0 (err=%v)", reservedAfterDelete, err)
+	}
+
+	// Verify OIDC single-use state and revocable browser sessions.
+	stateHash := sha256.Sum256([]byte("oidc-state-secret"))
+	if err := catalogStore.SaveOIDCState(ctx, stateHash[:], authn.OIDCState{
+		ProviderName: "corp", Issuer: issuer, Nonce: "nonce-value-12345678",
+		CodeVerifier: "verifier-value-12345678901234567890123456789012345",
+		RedirectPath: "/projects", ExpiresAt: time.Now().Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatal("SaveOIDCState:", err)
+	}
+	consumed, err := catalogStore.ConsumeOIDCState(ctx, stateHash[:])
+	if err != nil || consumed.ProviderName != "corp" || consumed.RedirectPath != "/projects" {
+		t.Fatalf("ConsumeOIDCState = %#v err=%v", consumed, err)
+	}
+	if _, err := catalogStore.ConsumeOIDCState(ctx, stateHash[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("replayed ConsumeOIDCState err = %v, want ErrNotFound", err)
+	}
+
+	sessHash := sha256.Sum256([]byte("session-token-secret"))
+	if err := catalogStore.CreateBrowserSession(ctx, sessHash[:], authn.BrowserSession{
+		Issuer: issuer, Subject: "browser-user", PrincipalType: "user",
+		CSRFToken: "csrf-token-12345678901234567890123456", ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal("CreateBrowserSession:", err)
+	}
+	gotSess, err := catalogStore.GetBrowserSession(ctx, sessHash[:])
+	if err != nil || gotSess.Subject != "browser-user" {
+		t.Fatalf("GetBrowserSession = %#v err=%v", gotSess, err)
+	}
+	if err := catalogStore.RevokeBrowserSession(ctx, sessHash[:]); err != nil {
+		t.Fatal("RevokeBrowserSession:", err)
+	}
+	if _, err := catalogStore.GetBrowserSession(ctx, sessHash[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("revoked GetBrowserSession err = %v, want ErrNotFound", err)
+	}
+
+	// Verify OVN reconciliation store queries and generation advancement.
+	ovnNets, err := catalogStore.ListNetworksToReconcile(ctx)
+	if err != nil || len(ovnNets) == 0 {
+		t.Fatalf("ListNetworksToReconcile = %d err=%v", len(ovnNets), err)
+	}
+	for _, n := range ovnNets {
+		if err := catalogStore.MarkNetworkReconciled(ctx, n.ID, n.Generation, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ovnPorts, err := catalogStore.ListPortsToReconcile(ctx)
+	if err != nil || len(ovnPorts) == 0 {
+		t.Fatalf("ListPortsToReconcile = %d err=%v", len(ovnPorts), err)
+	}
+	for _, p := range ovnPorts {
+		if err := catalogStore.MarkPortReconciled(ctx, p.ID, p.Generation, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ovnSGs, err := catalogStore.ListSecurityGroupsToReconcile(ctx)
+	if err != nil || len(ovnSGs) == 0 {
+		t.Fatalf("ListSecurityGroupsToReconcile = %d err=%v", len(ovnSGs), err)
+	}
+	for _, sg := range ovnSGs {
+		if err := catalogStore.MarkSecurityGroupReconciled(ctx, sg.ID, sg.Generation); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Verify controller leader election leases.
+	tokA, okA, err := catalogStore.AcquireOrRenewLease(ctx, "controller-loops", "ctrl-a", 10*time.Second)
+	if err != nil || !okA || tokA != 1 {
+		t.Fatalf("ctrl-a lease = (%d, %t, %v)", tokA, okA, err)
+	}
+	if _, okB, err := catalogStore.AcquireOrRenewLease(ctx, "controller-loops", "ctrl-b", 10*time.Second); err != nil || okB {
+		t.Fatalf("ctrl-b acquired active lease: ok=%t err=%v", okB, err)
+	}
+	if err := catalogStore.ReleaseLease(ctx, "controller-loops", "ctrl-a"); err != nil {
+		t.Fatal(err)
+	}
+	tokB, okB, err := catalogStore.AcquireOrRenewLease(ctx, "controller-loops", "ctrl-b", 10*time.Second)
+	if err != nil || !okB || tokB != 1 {
+		t.Fatalf("ctrl-b takeover after release = (%d, %t, %v)", tokB, okB, err)
+	}
+
+	// Verify in-place host-agent CA rotation lifecycle.
+	if err := SyncActiveHostAgentCA(ctx, pool, []byte("-----BEGIN CERTIFICATE-----\nACTIVE\n-----END CERTIFICATE-----\n"), agentCAFingerprint[:], time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal("SyncActiveHostAgentCA:", err)
+	}
+	newCAFP := sha256.Sum256([]byte("new-ca-der"))
+	if _, err := catalogStore.StageAgentCA(ctx, []byte("-----BEGIN CERTIFICATE-----\nSTAGED\n-----END CERTIFICATE-----\n"), newCAFP[:], time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal("StageAgentCA:", err)
+	}
+	bundle, err := catalogStore.TrustedAgentCABundle(ctx)
+	if err != nil || !strings.Contains(bundle.BundlePEM, "ACTIVE") || !strings.Contains(bundle.BundlePEM, "STAGED") {
+		t.Fatalf("TrustedAgentCABundle = %#v err=%v", bundle, err)
+	}
+	if _, err := catalogStore.PromoteAgentCA(ctx, newCAFP[:]); err != nil {
+		t.Fatal("PromoteAgentCA:", err)
+	}
+	if _, err := catalogStore.RetireAgentCA(ctx, newCAFP[:]); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("retiring active CA err = %v, want ErrConflict", err)
+	}
+	if retired, err := catalogStore.RetireAgentCA(ctx, agentCAFingerprint[:]); err != nil || retired.State != "retired" {
+		t.Fatalf("RetireAgentCA = %#v err=%v", retired, err)
+	}
+
+	// Verify k3s cluster creation, node provisioning, scaling, and deletion.
+	cluster, joinTok, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
+		ProjectID:              projectID,
+		NetworkID:              networkID,
+		Name:                   "k3s-dev",
+		K3sVersion:             "v1.31.4+k3s1",
+		TemplateID:             vmTemplateID,
+		ControlPlaneOfferingID: vmOfferingID,
+		WorkerOfferingID:       vmOfferingID,
+		ControlPlaneCount:      1,
+		WorkerCount:            1,
+	})
+	if err != nil || joinTok == "" || cluster.State != "creating" {
+		t.Fatalf("CreateK3sCluster = %#v token=%t err=%v", cluster, joinTok != "", err)
+	}
+	sNode, err := catalogStore.ProvisionK3sNode(ctx, cluster.ID, "server", 0)
+	if err != nil || sNode.NodeIP == "" || sNode.VMID == "" {
+		t.Fatalf("ProvisionK3sNode server = %#v err=%v", sNode, err)
+	}
+	aNode, err := catalogStore.ProvisionK3sNode(ctx, cluster.ID, "agent", 0)
+	if err != nil || aNode.NodeIP == "" || aNode.VMID == "" {
+		t.Fatalf("ProvisionK3sNode agent = %#v err=%v", aNode, err)
+	}
+	if _, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, cluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"}); err != nil {
+		t.Fatalf("ScaleOrUpgradeK3sCluster: %v", err)
+	}
+	if _, err := catalogStore.DeleteK3sCluster(ctx, adminIdentity, projectID, cluster.ID); err != nil {
+		t.Fatalf("DeleteK3sCluster: %v", err)
 	}
 }

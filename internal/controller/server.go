@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -37,11 +36,35 @@ type AccountAuthorizer interface {
 }
 
 func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Projects, accounts catalog.Accounts, memberships catalog.Memberships, authenticator TokenAuthenticator, authorizer SystemAuthorizer, accountAuthorizer AccountAuthorizer, enrollments ...HostEnrollment) http.Handler {
-	mux := http.NewServeMux()
 	var enrollment HostEnrollment
 	if len(enrollments) > 0 {
 		enrollment = enrollments[0]
 	}
+	return HandlerWithOptions(HandlerOptions{
+		Ready:             ready,
+		Zones:             zones,
+		Projects:          projects,
+		Accounts:          accounts,
+		Memberships:       memberships,
+		Authenticator:     authenticator,
+		Authorizer:        authorizer,
+		AccountAuthorizer: accountAuthorizer,
+		Enrollment:        enrollment,
+	})
+}
+
+func HandlerWithOptions(opts HandlerOptions) http.Handler {
+	mux := http.NewServeMux()
+	ready := opts.Ready
+	zones := opts.Zones
+	projects := opts.Projects
+	accounts := opts.Accounts
+	memberships := opts.Memberships
+	authenticator := opts.Authenticator
+	authorizer := opts.Authorizer
+	accountAuthorizer := opts.AccountAuthorizer
+	enrollment := opts.Enrollment
+	sessions := opts.Sessions
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
@@ -57,53 +80,84 @@ func Handler(ready Check, zones catalog.Infrastructure, projects catalog.Project
 		w.WriteHeader(http.StatusNoContent)
 	})
 	if zones != nil {
-		mux.Handle("GET /api/v1/zones", requireSystem(authenticator, authorizer, authz.View, listZones(zones)))
-		mux.Handle("POST /api/v1/zones", requireSystem(authenticator, authorizer, authz.Admin, createZone(zones)))
-		mux.Handle("GET /api/v1/zones/{zoneID}/hosts", requireSystem(authenticator, authorizer, authz.View, listHosts(zones)))
-		mux.Handle("POST /api/v1/zones/{zoneID}/hosts", requireSystem(authenticator, authorizer, authz.Admin, createHost(zones)))
-		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/join", requireSystem(authenticator, authorizer, authz.Admin, joinHost(enrollment)))
-		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/{hostID}/enrollment", requireSystem(authenticator, authorizer, authz.Admin, issueHostEnrollment(enrollment)))
-		mux.Handle("GET /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.View, listStoragePools(zones)))
-		mux.Handle("POST /api/v1/zones/{zoneID}/storage-pools", requireSystem(authenticator, authorizer, authz.Admin, createStoragePool(zones)))
-		mux.Handle("GET /api/v1/zones/{zoneID}/provider-networks", requireSystem(authenticator, authorizer, authz.View, listProviderNetworks(zones)))
-		mux.Handle("POST /api/v1/zones/{zoneID}/provider-networks", requireSystem(authenticator, authorizer, authz.Admin, createProviderNetwork(zones)))
-		mux.Handle("GET /api/v1/templates", requireSystem(authenticator, authorizer, authz.View, listTemplates(zones)))
-		mux.Handle("POST /api/v1/templates", requireSystem(authenticator, authorizer, authz.Admin, createTemplate(zones)))
-		mux.Handle("GET /api/v1/vm-offerings", requireSystem(authenticator, authorizer, authz.View, listVMOfferings(zones)))
-		mux.Handle("POST /api/v1/vm-offerings", requireSystem(authenticator, authorizer, authz.Admin, createVMOffering(zones)))
-		mux.Handle("GET /api/v1/network-offerings", requireSystem(authenticator, authorizer, authz.View, listNetworkOfferings(zones)))
-		mux.Handle("POST /api/v1/network-offerings", requireSystem(authenticator, authorizer, authz.Admin, createNetworkOffering(zones)))
+		mux.Handle("GET /api/v1/zones", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listZones(zones)))
+		mux.Handle("POST /api/v1/zones", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createZone(zones)))
+		mux.Handle("GET /api/v1/zones/{zoneID}/hosts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listHosts(zones)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/hosts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createHost(zones)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/join", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, joinHost(enrollment)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/{hostID}/enrollment", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, issueHostEnrollment(enrollment)))
+		mux.Handle("GET /api/v1/zones/{zoneID}/storage-pools", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listStoragePools(zones)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/storage-pools", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createStoragePool(zones)))
+		mux.Handle("GET /api/v1/zones/{zoneID}/provider-networks", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listProviderNetworks(zones)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/provider-networks", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createProviderNetwork(zones)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/provider-networks/{providerNetworkID}/state", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, setProviderNetworkState(zones)))
+		mux.Handle("GET /api/v1/templates", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listTemplates(zones)))
+		mux.Handle("POST /api/v1/templates", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createTemplate(zones)))
+		mux.Handle("POST /api/v1/templates/{templateID}/import", requireSystemStreamingWithSessions(authenticator, sessions, authorizer, authz.Admin, importRawTemplate(opts.TemplateStore, opts.TemplateRecorder, opts.MaxTemplateBytes)))
+		mux.Handle("GET /api/v1/vm-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listVMOfferings(zones)))
+		mux.Handle("POST /api/v1/vm-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createVMOffering(zones)))
+		mux.Handle("GET /api/v1/network-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listNetworkOfferings(zones)))
+		mux.Handle("POST /api/v1/network-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createNetworkOffering(zones)))
+		mux.Handle("GET /api/v1/cluster/agent-ca", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listAgentCAs(opts.AgentCARotation)))
+		mux.Handle("POST /api/v1/cluster/agent-ca/stage", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, stageAgentCA(opts.AgentCARotation)))
+		mux.Handle("POST /api/v1/cluster/agent-ca/promote", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, promoteAgentCA(opts.AgentCARotation)))
+		mux.Handle("POST /api/v1/cluster/agent-ca/retire", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, retireAgentCA(opts.AgentCARotation)))
 	}
 	if projects != nil {
-		mux.Handle("GET /api/v1/projects", requireAuthentication(authenticator, listProjects(projects)))
-		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
-		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProject(authenticator, accountAuthorizer, authz.Operate, createVM(projects)))
-		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/actions", requireProject(authenticator, accountAuthorizer, authz.Operate, queueVMAction(projects)))
-		mux.Handle("GET /api/v1/projects/{projectID}/networks", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listNetworks(projects)(w, r) }))
-		mux.Handle("POST /api/v1/projects/{projectID}/networks", requireProject(authenticator, accountAuthorizer, authz.Operate, createNetwork(projects)))
-		mux.Handle("GET /api/v1/projects/{projectID}/jobs/{jobID}", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { getJob(projects)(w, r) }))
+		mux.Handle("GET /api/v1/projects", requireAuthenticationWithSessions(authenticator, sessions, listProjects(projects)))
+		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVM(projects)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/actions", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, queueVMAction(projects)))
+		mux.Handle("GET /api/v1/projects/{projectID}/networks", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listNetworks(projects)(w, r) }))
+		mux.Handle("POST /api/v1/projects/{projectID}/networks", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createNetwork(projects)))
+		mux.Handle("GET /api/v1/projects/{projectID}/networks/{networkID}/ports", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listNetworkPorts(opts.NetworkPorts)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/networks/{networkID}/ports", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createNetworkPort(opts.NetworkPorts)))
+		mux.Handle("POST /api/v1/projects/{projectID}/ports/{portID}/allocations", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, allocatePortIP(opts.NetworkPorts)))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listK3sClusters(opts.K3sClusters)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createK3sCluster(opts.K3sClusters)))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			getK3sCluster(opts.K3sClusters)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, scaleK3sCluster(opts.K3sClusters)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/k3s-clusters/{clusterID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteK3sCluster(opts.K3sClusters)))
+		mux.Handle("GET /api/v1/projects/{projectID}/jobs/{jobID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { getJob(projects)(w, r) }))
 		if accounts != nil {
-			mux.Handle("POST /api/v1/accounts", requireSystem(authenticator, authorizer, authz.Admin, createAccount(accounts)))
-			mux.Handle("POST /api/v1/accounts/{accountID}/projects", requireAccount(authenticator, accountAuthorizer, authz.Admin, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { createProject(projects)(w, r) }))
+			mux.Handle("POST /api/v1/accounts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createAccount(accounts)))
+			mux.Handle("POST /api/v1/accounts/{accountID}/projects", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { createProject(projects)(w, r) }))
 			if memberships != nil {
-				mux.Handle("GET /api/v1/accounts/{accountID}/members", requireAccount(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+				mux.Handle("GET /api/v1/accounts/{accountID}/members", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 					listMemberships(memberships, "account")(w, r)
 				}))
-				mux.Handle("POST /api/v1/accounts/{accountID}/members", requireAccount(authenticator, accountAuthorizer, authz.Admin, setMembership(memberships, "account")))
-				mux.Handle("DELETE /api/v1/accounts/{accountID}/members/{memberID}", requireAccount(authenticator, accountAuthorizer, authz.Admin, revokeMembership(memberships, "account")))
+				mux.Handle("POST /api/v1/accounts/{accountID}/members", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, setMembership(memberships, "account")))
+				mux.Handle("DELETE /api/v1/accounts/{accountID}/members/{memberID}", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, revokeMembership(memberships, "account")))
 			}
 		}
 		if memberships != nil {
-			mux.Handle("GET /api/v1/projects/{projectID}/members", requireProject(authenticator, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			mux.Handle("GET /api/v1/projects/{projectID}/members", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 				listMemberships(memberships, "project")(w, r)
 			}))
-			mux.Handle("POST /api/v1/projects/{projectID}/members", requireProject(authenticator, accountAuthorizer, authz.Admin, setMembership(memberships, "project")))
-			mux.Handle("DELETE /api/v1/projects/{projectID}/members/{memberID}", requireProject(authenticator, accountAuthorizer, authz.Admin, revokeMembership(memberships, "project")))
+			mux.Handle("POST /api/v1/projects/{projectID}/members", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, setMembership(memberships, "project")))
+			mux.Handle("DELETE /api/v1/projects/{projectID}/members/{memberID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, revokeMembership(memberships, "project")))
 		}
 	}
+	mux.HandleFunc("GET /auth/providers", listAuthProviders(opts.OIDC))
+	mux.HandleFunc("GET /auth/login", beginOIDCLogin(opts.OIDC))
+	mux.HandleFunc("GET /auth/callback", completeOIDCCallback(opts.OIDC, sessions, opts.SessionTTL))
+	mux.HandleFunc("GET /auth/me", currentPrincipal(authenticator, sessions))
+	mux.HandleFunc("POST /auth/logout", logoutSession(sessions))
 	mux.HandleFunc("POST /api/agent/v1/enroll", redeemHostEnrollment(enrollment))
 	mux.HandleFunc("POST /api/agent/v1/renew", renewHostAgentCertificate(enrollment))
 	mux.HandleFunc("POST /api/agent/v1/heartbeat", hostAgentHeartbeat(enrollment))
+	mux.HandleFunc("GET /api/agent/v1/ca-bundle", getAgentCABundle(opts.HostTasks, opts.AgentCARotation))
+	mux.HandleFunc("GET /api/agent/v1/templates/{templateID}/raw", downloadRawTemplate(opts.HostTasks, opts.TemplateStore))
+	mux.HandleFunc("POST /api/agent/v1/tasks/claim", claimHostVMTask(opts.HostTasks))
+	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/renew", renewHostVMTask(opts.HostTasks))
+	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/complete", completeHostVMTask(opts.HostTasks))
+	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/fail", failHostVMTask(opts.HostTasks))
 	return mux
 }
 
@@ -127,7 +181,7 @@ func renewHostAgentCertificate(enrollment HostEnrollment) http.HandlerFunc {
 		var input struct {
 			CSR string `json:"csr_pem"`
 		}
-		if !decodeJSONBody(w, r, &input) {
+		if !decodeJSON(w, r, &input) {
 			return
 		}
 		if strings.TrimSpace(input.CSR) == "" || len(input.CSR) > 12*1024 || !utf8.ValidString(input.CSR) {
@@ -177,24 +231,26 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 			return
 		}
 		var input struct {
-			AgentVersion   string `json:"agent_version"`
-			Architecture   string `json:"architecture"`
-			CPUs           int    `json:"cpus"`
-			MemoryBytes    int64  `json:"memory_bytes"`
-			KVMAvailable   bool   `json:"kvm_available"`
-			LibvirtVersion string `json:"libvirt_version"`
+			AgentVersion   string                          `json:"agent_version"`
+			Architecture   string                          `json:"architecture"`
+			CPUs           int                             `json:"cpus"`
+			MemoryBytes    int64                           `json:"memory_bytes"`
+			KVMAvailable   bool                            `json:"kvm_available"`
+			LibvirtVersion string                          `json:"libvirt_version"`
+			StoragePools   []catalog.HostStoragePoolReport `json:"storage_pools"`
 		}
-		if !decodeJSONBody(w, r, &input) {
+		if !decodeJSON(w, r, &input) {
 			return
 		}
 		if !utf8.ValidString(input.AgentVersion) || strings.TrimSpace(input.AgentVersion) == "" || strings.ContainsRune(input.AgentVersion, '\x00') || len([]rune(input.AgentVersion)) > 128 ||
 			(input.Architecture != "amd64" && input.Architecture != "arm64") || input.CPUs < 1 || input.CPUs > 65536 || input.MemoryBytes < 1 ||
-			!utf8.ValidString(input.LibvirtVersion) || strings.ContainsRune(input.LibvirtVersion, '\x00') || len([]rune(input.LibvirtVersion)) > 128 || input.KVMAvailable && strings.TrimSpace(input.LibvirtVersion) == "" {
+			!utf8.ValidString(input.LibvirtVersion) || strings.ContainsRune(input.LibvirtVersion, '\x00') || len([]rune(input.LibvirtVersion)) > 128 ||
+			!validStoragePoolReports(input.StoragePools) {
 			writeProblem(w, "heartbeat requires valid host capabilities and agent version", http.StatusBadRequest)
 			return
 		}
 		fingerprint := sha256.Sum256(certificate.Raw)
-		heartbeat := catalog.HostHeartbeat{AgentVersion: input.AgentVersion, Architecture: input.Architecture, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, KVMAvailable: input.KVMAvailable, LibvirtVersion: input.LibvirtVersion}
+		heartbeat := catalog.HostHeartbeat{AgentVersion: input.AgentVersion, Architecture: input.Architecture, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, KVMAvailable: input.KVMAvailable, LibvirtVersion: input.LibvirtVersion, StoragePools: input.StoragePools}
 		host, err := enrollment.Heartbeat(r.Context(), hostID, fingerprint[:], heartbeat)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
@@ -225,7 +281,7 @@ func issueHostEnrollment(enrollment HostEnrollment) http.HandlerFunc {
 			return
 		}
 		zoneID, hostID := r.PathValue("zoneID"), r.PathValue("hostID")
-		if !validUUID(zoneID) || !validUUID(hostID) {
+		if !catalog.ValidUUID(zoneID) || !catalog.ValidUUID(hostID) {
 			writeProblem(w, "zoneID and hostID must be UUIDs", http.StatusBadRequest)
 			return
 		}
@@ -263,24 +319,11 @@ func redeemHostEnrollment(enrollment HostEnrollment) http.HandlerFunc {
 			writeProblem(w, "host enrollment requires HTTPS", http.StatusUpgradeRequired)
 			return
 		}
-		body := http.MaxBytesReader(w, r.Body, 96*1024)
-		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || mediaType != "application/json" {
-			writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
-			return
-		}
-		decoder := json.NewDecoder(body)
-		decoder.DisallowUnknownFields()
 		var input request
-		if err := decoder.Decode(&input); err != nil {
-			writeProblem(w, "invalid JSON body", http.StatusBadRequest)
+		if !decodeJSONWithLimit(w, r, 96*1024, &input) {
 			return
 		}
-		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			writeProblem(w, "request must contain one JSON object", http.StatusBadRequest)
-			return
-		}
-		if strings.TrimSpace(input.Token) == "" || len(input.CSR) == 0 || len(input.CSR) > 64*1024 {
+		if !validText(input.Token, 256, true) || len(input.CSR) == 0 || len(input.CSR) > 64*1024 || !utf8.ValidString(input.CSR) || strings.ContainsRune(input.CSR, '\x00') {
 			writeProblem(w, "token and bounded csr_pem are required", http.StatusBadRequest)
 			return
 		}
@@ -316,7 +359,7 @@ func queueVMAction(projects catalog.Projects) func(http.ResponseWriter, *http.Re
 			return
 		}
 		vmID := r.PathValue("vmID")
-		if !validUUID(vmID) || input.Action != "start" && input.Action != "stop" && input.Action != "delete" {
+		if !catalog.ValidUUID(vmID) || input.Action != "start" && input.Action != "stop" && input.Action != "delete" {
 			writeProblem(w, "vmID or action is invalid", http.StatusBadRequest)
 			return
 		}
@@ -356,7 +399,7 @@ func queueVMAction(projects catalog.Projects) func(http.ResponseWriter, *http.Re
 func listProviderNetworks(store catalog.ProviderNetworks) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		zoneID := r.PathValue("zoneID")
-		if !validUUID(zoneID) {
+		if !catalog.ValidUUID(zoneID) {
 			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
 			return
 		}
@@ -390,16 +433,16 @@ func createProviderNetwork(store catalog.ProviderNetworks) http.HandlerFunc {
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		zoneID := r.PathValue("zoneID")
-		if !validUUID(zoneID) {
+		if !catalog.ValidUUID(zoneID) {
 			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
 			return
 		}
 		var input request
-		if !decodeJSONBody(w, r, &input) {
+		if !decodeJSON(w, r, &input) {
 			return
 		}
 		input.Name, input.PhysicalNetwork = strings.TrimSpace(input.Name), strings.TrimSpace(input.PhysicalNetwork)
-		if input.Name == "" || len([]rune(input.Name)) > 128 || input.PhysicalNetwork == "" || len([]rune(input.PhysicalNetwork)) > 128 || input.VLANID < 0 || input.VLANID > 4094 || input.MTU < 576 || input.MTU > 9216 || input.IPv4CIDR == "" && input.IPv6Prefix == "" {
+		if !validText(input.Name, 128, true) || !validText(input.PhysicalNetwork, 128, true) || input.VLANID < 0 || input.VLANID > 4094 || input.MTU < 576 || input.MTU > 9216 || input.IPv4CIDR == "" && input.IPv6Prefix == "" {
 			writeProblem(w, "name, physical_network, valid VLAN/MTU, and at least one IP prefix are required", http.StatusBadRequest)
 			return
 		}
@@ -452,11 +495,11 @@ func createNetworkOffering(store catalog.NetworkOfferings) http.HandlerFunc {
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		var input request
-		if !decodeJSONBody(w, r, &input) {
+		if !decodeJSON(w, r, &input) {
 			return
 		}
 		input.Name = strings.TrimSpace(input.Name)
-		if len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || input.Topology != "l2" && input.Topology != "routed" || !input.IPv4Enabled && !input.IPv6Enabled || input.DHCP4Enabled && !input.IPv4Enabled || input.DHCP6Enabled && !input.IPv6Enabled || input.RAEnabled && !input.IPv6Enabled {
+		if !validText(input.Name, 128, true) || input.Topology != "l2" && input.Topology != "routed" || !input.IPv4Enabled && !input.IPv6Enabled || input.DHCP4Enabled && !input.IPv4Enabled || input.DHCP6Enabled && !input.IPv6Enabled || input.RAEnabled && !input.IPv6Enabled {
 			writeProblem(w, "name, topology, and compatible IP-family and DHCP/RA settings are required", http.StatusBadRequest)
 			return
 		}
@@ -505,8 +548,9 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 		if !decodeJSON(w, r, &input) {
 			return
 		}
-		input.Name, _ = validName(input.Name)
-		if input.Name == "" || !validUUID(input.ZoneID) || !validUUID(input.OfferingID) || input.ProviderNetworkID != "" && !validUUID(input.ProviderNetworkID) {
+		name, ok := validName(input.Name)
+		input.Name = name
+		if !ok || !catalog.ValidUUID(input.ZoneID) || !catalog.ValidUUID(input.OfferingID) || input.ProviderNetworkID != "" && !catalog.ValidUUID(input.ProviderNetworkID) {
 			writeProblem(w, "name, zone_id, offering_id, or provider_network_id is invalid", http.StatusBadRequest)
 			return
 		}
@@ -518,14 +562,14 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 				continue
 			}
 			prefix, err := netip.ParsePrefix(item.prefix)
-			if err != nil || prefix != prefix.Masked() || item.bits == 32 && !prefix.Addr().Is4() || item.bits == 128 && (!prefix.Addr().Is6() || prefix.Bits() != 64) {
+			if err != nil || prefix != prefix.Masked() || item.bits == 32 && !prefix.Addr().Is4() || item.bits == 128 && (!prefix.Addr().Is6() || prefix.Addr().Is4In6() || prefix.Bits() != 64) {
 				writeProblem(w, "IPv4 CIDR must be canonical and IPv6 prefix must be a canonical /64", http.StatusBadRequest)
 				return
 			}
 			if item.gateway != "" {
 				gateway, err := netip.ParseAddr(item.gateway)
-				if err != nil || !prefix.Contains(gateway) || gateway.Is4() != (item.bits == 32) {
-					writeProblem(w, "gateway must belong to its network prefix", http.StatusBadRequest)
+				if err != nil || gateway.Zone() != "" || gateway.IsUnspecified() || gateway.IsMulticast() || !prefix.Contains(gateway) || gateway.Is4() != (item.bits == 32) || (item.bits == 128 && gateway.Is4In6()) {
+					writeProblem(w, "gateway must be a unicast address inside its network prefix", http.StatusBadRequest)
 					return
 				}
 			}
@@ -535,6 +579,10 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 			return
 		}
 		item, err := projects.CreateNetwork(r.Context(), catalog.NetworkSpec{ProjectID: r.PathValue("projectID"), ZoneID: input.ZoneID, OfferingID: input.OfferingID, Name: input.Name, IPv4CIDR: input.IPv4CIDR, IPv4Gateway: input.IPv4Gateway, IPv6Prefix: input.IPv6Prefix, IPv6Gateway: input.IPv6Gateway, ProviderNetworkID: input.ProviderNetworkID})
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "network specification is invalid", http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "zone or network offering not found", http.StatusNotFound)
 			return
@@ -581,11 +629,11 @@ func createTemplate(store catalog.VMConfigurations) http.HandlerFunc {
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		var input request
-		if !decodeJSONBody(w, r, &input) {
+		if !decodeJSON(w, r, &input) {
 			return
 		}
 		input.Name, input.ImageRef, input.OSType = strings.TrimSpace(input.Name), strings.TrimSpace(input.ImageRef), strings.TrimSpace(input.OSType)
-		if len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || len([]rune(input.OSType)) < 1 || len([]rune(input.OSType)) > 128 || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
+		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
 			writeProblem(w, "valid name, image_ref, os_type, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
 			return
 		}
@@ -627,11 +675,11 @@ func createVMOffering(store catalog.VMConfigurations) http.HandlerFunc {
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		var input request
-		if !decodeJSONBody(w, r, &input) {
+		if !decodeJSON(w, r, &input) {
 			return
 		}
 		input.Name = strings.TrimSpace(input.Name)
-		if len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || input.CPUs <= 0 || input.MemoryBytes <= 0 || input.RootDiskBytes <= 0 {
+		if !validText(input.Name, 128, true) || input.CPUs <= 0 || input.MemoryBytes <= 0 || input.RootDiskBytes <= 0 {
 			writeProblem(w, "valid name and positive cpus, memory_bytes, and root_disk_bytes are required", http.StatusBadRequest)
 			return
 		}
@@ -651,30 +699,10 @@ func createVMOffering(store catalog.VMConfigurations) http.HandlerFunc {
 	}
 }
 
-func decodeJSONBody(w http.ResponseWriter, r *http.Request, destination any) bool {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
-		return false
-	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
-	decoder := json.NewDecoder(r.Body)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(destination); err != nil {
-		writeProblem(w, "invalid JSON body", http.StatusBadRequest)
-		return false
-	}
-	if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-		writeProblem(w, "request must contain one JSON object", http.StatusBadRequest)
-		return false
-	}
-	return true
-}
-
 func listStoragePools(inventory catalog.StoragePools) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		zoneID := r.PathValue("zoneID")
-		if !validUUID(zoneID) {
+		if !catalog.ValidUUID(zoneID) {
 			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
 			return
 		}
@@ -697,37 +725,29 @@ func createStoragePool(inventory catalog.StoragePools) http.HandlerFunc {
 	type request struct {
 		Name          string `json:"name"`
 		Backend       string `json:"backend"`
+		Shared        *bool  `json:"shared"`
 		CapacityBytes int64  `json:"capacity_bytes"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		zoneID := r.PathValue("zoneID")
-		if !validUUID(zoneID) {
+		if !catalog.ValidUUID(zoneID) {
 			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
 			return
 		}
-		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || mediaType != "application/json" {
-			writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
 		var input request
-		if err := decoder.Decode(&input); err != nil {
-			writeProblem(w, "invalid JSON body", http.StatusBadRequest)
-			return
-		}
-		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			writeProblem(w, "request must contain one JSON object", http.StatusBadRequest)
+		if !decodeJSON(w, r, &input) {
 			return
 		}
 		input.Name = strings.TrimSpace(input.Name)
-		if !utf8.ValidString(input.Name) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || (input.Backend != "directory" && input.Backend != "lvm" && input.Backend != "ceph") || input.CapacityBytes <= 0 {
+		if !validText(input.Name, 128, true) || (input.Backend != "directory" && input.Backend != "nfs" && input.Backend != "lvm" && input.Backend != "ceph") || input.CapacityBytes <= 0 {
 			writeProblem(w, "name, supported backend, and positive capacity_bytes are required", http.StatusBadRequest)
 			return
 		}
-		pool, err := inventory.CreateStoragePool(r.Context(), catalog.StoragePoolSpec{ZoneID: zoneID, Name: input.Name, Backend: input.Backend, CapacityBytes: input.CapacityBytes})
+		shared := input.Backend == "nfs" || input.Backend == "ceph"
+		if input.Shared != nil {
+			shared = *input.Shared
+		}
+		pool, err := inventory.CreateStoragePool(r.Context(), catalog.StoragePoolSpec{ZoneID: zoneID, Name: input.Name, Backend: input.Backend, Shared: shared, CapacityBytes: input.CapacityBytes})
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "enabled zone not found", http.StatusNotFound)
 			return
@@ -750,7 +770,7 @@ func createStoragePool(inventory catalog.StoragePools) http.HandlerFunc {
 func listHosts(inventory catalog.Hosts) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		zoneID := r.PathValue("zoneID")
-		if !validUUID(zoneID) {
+		if !catalog.ValidUUID(zoneID) {
 			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
 			return
 		}
@@ -776,30 +796,17 @@ func createHost(inventory catalog.Hosts) http.HandlerFunc {
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		zoneID := r.PathValue("zoneID")
-		if !validUUID(zoneID) {
+		if !catalog.ValidUUID(zoneID) {
 			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
 			return
 		}
-		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || mediaType != "application/json" {
-			writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
 		var input request
-		if err := decoder.Decode(&input); err != nil {
-			writeProblem(w, "invalid JSON body", http.StatusBadRequest)
-			return
-		}
-		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			writeProblem(w, "request must contain one JSON object", http.StatusBadRequest)
+		if !decodeJSON(w, r, &input) {
 			return
 		}
 		input.Name = strings.TrimSpace(input.Name)
 		address, parseErr := netip.ParseAddr(input.ManagementAddress)
-		if !utf8.ValidString(input.Name) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 253 || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
+		if !validText(input.Name, 253, true) || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
 			writeProblem(w, "name and unicast management_address are required", http.StatusBadRequest)
 			return
 		}
@@ -834,17 +841,17 @@ func joinHost(enrollment HostEnrollment) http.HandlerFunc {
 			return
 		}
 		zoneID := r.PathValue("zoneID")
-		if !validUUID(zoneID) {
+		if !catalog.ValidUUID(zoneID) {
 			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
 			return
 		}
 		var input request
-		if !decodeJSONBody(w, r, &input) {
+		if !decodeJSON(w, r, &input) {
 			return
 		}
 		input.Name = strings.TrimSpace(input.Name)
 		address, parseErr := netip.ParseAddr(input.ManagementAddress)
-		if !utf8.ValidString(input.Name) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 253 || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
+		if !validText(input.Name, 253, true) || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
 			writeProblem(w, "name and unicast management_address are required", http.StatusBadRequest)
 			return
 		}
@@ -892,7 +899,7 @@ func listVMs(projects catalog.Projects) http.HandlerFunc {
 func getJob(projects catalog.Projects) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		jobID := r.PathValue("jobID")
-		if !validUUID(jobID) {
+		if !catalog.ValidUUID(jobID) {
 			writeProblem(w, "jobID must be a UUID", http.StatusBadRequest)
 			return
 		}
@@ -914,16 +921,20 @@ func getJob(projects catalog.Projects) http.HandlerFunc {
 func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
 		var input struct {
-			Name       string `json:"name"`
-			TemplateID string `json:"template_id"`
-			OfferingID string `json:"offering_id"`
+			Name              string `json:"name"`
+			TemplateID        string `json:"template_id"`
+			OfferingID        string `json:"offering_id"`
+			NetworkID         string `json:"network_id"`
+			CloudInitUserData string `json:"cloud_init_user_data"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
 		}
 		name, ok := validName(input.Name)
-		if !ok || !validUUID(input.TemplateID) || !validUUID(input.OfferingID) {
-			writeProblem(w, "name, template_id, or offering_id is invalid", http.StatusBadRequest)
+		if !ok || !catalog.ValidUUID(input.TemplateID) || !catalog.ValidUUID(input.OfferingID) ||
+			(input.NetworkID != "" && !catalog.ValidUUID(input.NetworkID)) ||
+			!utf8.ValidString(input.CloudInitUserData) || strings.ContainsRune(input.CloudInitUserData, '\x00') || len(input.CloudInitUserData) > 32768 {
+			writeProblem(w, "name, template_id, offering_id, network_id, or cloud_init_user_data is invalid", http.StatusBadRequest)
 			return
 		}
 		key := r.Header.Get("Idempotency-Key")
@@ -932,7 +943,14 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			return
 		}
 		vm, jobID, err := projects.CreateVM(r.Context(), catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type},
-			r.PathValue("projectID"), catalog.VMCreateSpec{Name: name, TemplateID: input.TemplateID, OfferingID: input.OfferingID, IdempotencyKey: key})
+			r.PathValue("projectID"), catalog.VMCreateSpec{
+				Name:              name,
+				TemplateID:        input.TemplateID,
+				OfferingID:        input.OfferingID,
+				NetworkID:         input.NetworkID,
+				CloudInitUserData: input.CloudInitUserData,
+				IdempotencyKey:    key,
+			})
 		if errors.Is(err, catalog.ErrForbidden) {
 			writeProblem(w, "forbidden", http.StatusForbidden)
 			return
@@ -964,7 +982,7 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 	}
 }
 
-func requireAccount(authenticator TokenAuthenticator, authorizer AccountAuthorizer, permission authz.Permission, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
+func requireAccountWithSessions(authenticator TokenAuthenticator, sessions SessionStore, authorizer AccountAuthorizer, permission authz.Permission, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if authorizer == nil {
@@ -973,12 +991,12 @@ func requireAccount(authenticator TokenAuthenticator, authorizer AccountAuthoriz
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		principal, ok := authenticateRequest(w, r.WithContext(ctx), authenticator)
+		principal, _, ok := authenticateHTTPRequest(w, r.WithContext(ctx), authenticator, sessions)
 		if !ok {
 			return
 		}
 		accountID := r.PathValue("accountID")
-		if !validUUID(accountID) {
+		if !catalog.ValidUUID(accountID) {
 			writeProblem(w, "accountID must be a UUID", http.StatusBadRequest)
 			return
 		}
@@ -995,7 +1013,7 @@ func requireAccount(authenticator TokenAuthenticator, authorizer AccountAuthoriz
 	})
 }
 
-func requireProject(authenticator TokenAuthenticator, authorizer AccountAuthorizer, permission authz.Permission, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
+func requireProjectWithSessions(authenticator TokenAuthenticator, sessions SessionStore, authorizer AccountAuthorizer, permission authz.Permission, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if authorizer == nil {
@@ -1004,12 +1022,12 @@ func requireProject(authenticator TokenAuthenticator, authorizer AccountAuthoriz
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		principal, ok := authenticateRequest(w, r.WithContext(ctx), authenticator)
+		principal, _, ok := authenticateHTTPRequest(w, r.WithContext(ctx), authenticator, sessions)
 		if !ok {
 			return
 		}
 		projectID := r.PathValue("projectID")
-		if !validUUID(projectID) {
+		if !catalog.ValidUUID(projectID) {
 			writeProblem(w, "projectID must be a UUID", http.StatusBadRequest)
 			return
 		}
@@ -1097,7 +1115,7 @@ func revokeMembership(memberships catalog.Memberships, scope string) func(http.R
 		if scope == "project" {
 			scopeID = r.PathValue("projectID")
 		}
-		if !validUUID(memberID) {
+		if !catalog.ValidUUID(memberID) {
 			writeProblem(w, "memberID must be a UUID", http.StatusBadRequest)
 			return
 		}
@@ -1197,24 +1215,27 @@ func createProject(projects catalog.Projects) http.HandlerFunc {
 
 func validName(value string) (string, bool) {
 	value = strings.TrimSpace(value)
-	return value, utf8.ValidString(value) && len([]rune(value)) >= 1 && len([]rune(value)) <= 128
+	return value, validText(value, 128, true)
 }
 
-func validUUID(value string) bool {
-	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
+func validText(value string, maxRunes int, required bool) bool {
+	if !utf8.ValidString(value) || strings.ContainsRune(value, '\x00') || len([]rune(value)) > maxRunes {
 		return false
 	}
-	_, err := hex.DecodeString(strings.ReplaceAll(value, "-", ""))
-	return err == nil
+	return !required || strings.TrimSpace(value) != ""
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, value any) bool {
+	return decodeJSONWithLimit(w, r, 16*1024, value)
+}
+
+func decodeJSONWithLimit(w http.ResponseWriter, r *http.Request, limit int64, value any) bool {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {
 		writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
 		return false
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(value); err != nil {
@@ -1228,18 +1249,20 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, value any) bool {
 	return true
 }
 
-func requireAuthentication(authenticator TokenAuthenticator, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
+func requireAuthenticationWithSessions(authenticator TokenAuthenticator, sessions SessionStore, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		principal, ok := authenticateRequest(w, r, authenticator)
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		principal, _, ok := authenticateHTTPRequest(w, r.WithContext(ctx), authenticator, sessions)
 		if !ok {
 			return
 		}
-		next(w, r, principal)
+		next(w, r.WithContext(ctx), principal)
 	})
 }
 
-func requireSystem(authenticator TokenAuthenticator, authorizer SystemAuthorizer, permission authz.Permission, next http.Handler) http.Handler {
+func requireSystemWithSessions(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer, permission authz.Permission, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if authorizer == nil {
@@ -1248,11 +1271,38 @@ func requireSystem(authenticator TokenAuthenticator, authorizer SystemAuthorizer
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
-		principal, ok := authenticateRequest(w, r.WithContext(ctx), authenticator)
+		principal, _, ok := authenticateHTTPRequest(w, r.WithContext(ctx), authenticator, sessions)
 		if !ok {
 			return
 		}
 		allowed, err := authorizer.SystemAccess(ctx, principal.Issuer, principal.Subject, permission)
+		if err != nil {
+			writeProblem(w, "authorization service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !allowed {
+			writeProblem(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func requireSystemStreamingWithSessions(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer, permission authz.Permission, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if authorizer == nil {
+			writeProblem(w, "authentication is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		authCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		principal, _, ok := authenticateHTTPRequest(w, r.WithContext(authCtx), authenticator, sessions)
+		if !ok {
+			cancel()
+			return
+		}
+		allowed, err := authorizer.SystemAccess(authCtx, principal.Issuer, principal.Subject, permission)
+		cancel()
 		if err != nil {
 			writeProblem(w, "authorization service unavailable", http.StatusServiceUnavailable)
 			return
@@ -1315,25 +1365,12 @@ func createZone(zones catalog.Zones) http.HandlerFunc {
 		Description string `json:"description"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || mediaType != "application/json" {
-			writeProblem(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
-		decoder := json.NewDecoder(r.Body)
-		decoder.DisallowUnknownFields()
 		var input request
-		if err := decoder.Decode(&input); err != nil {
-			writeProblem(w, "invalid JSON body", http.StatusBadRequest)
-			return
-		}
-		if err := decoder.Decode(new(any)); !errors.Is(err, io.EOF) {
-			writeProblem(w, "request must contain one JSON object", http.StatusBadRequest)
+		if !decodeJSON(w, r, &input) {
 			return
 		}
 		input.Name = strings.TrimSpace(input.Name)
-		if !utf8.ValidString(input.Name) || !utf8.ValidString(input.Description) || len([]rune(input.Name)) < 1 || len([]rune(input.Name)) > 128 || len([]rune(input.Description)) > 1024 {
+		if !validText(input.Name, 128, true) || !validText(input.Description, 1024, false) {
 			writeProblem(w, "name must be 1-128 characters and description at most 1024 characters", http.StatusBadRequest)
 			return
 		}

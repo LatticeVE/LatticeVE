@@ -20,6 +20,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/catalog"
 )
 
 const (
@@ -194,6 +196,20 @@ func (ca *CertificateAuthority) CertificateFingerprint() ([32]byte, error) {
 	return sha256.Sum256(ca.certificate.Raw), nil
 }
 
+func (ca *CertificateAuthority) CertificatePEM() []byte {
+	if ca == nil || ca.certificate == nil {
+		return nil
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.certificate.Raw})
+}
+
+func (ca *CertificateAuthority) NotAfter() time.Time {
+	if ca == nil || ca.certificate == nil {
+		return time.Time{}
+	}
+	return ca.certificate.NotAfter
+}
+
 func HostIDFromCertificate(certificate *x509.Certificate) (string, error) {
 	if certificate == nil || len(certificate.URIs) != 1 {
 		return "", errors.New("host certificate must contain exactly one URI identity")
@@ -240,11 +256,7 @@ func validatePublicKey(key any) error {
 }
 
 func validUUID(value string) bool {
-	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
-		return false
-	}
-	decoded, err := hex.DecodeString(strings.ReplaceAll(value, "-", ""))
-	return err == nil && len(decoded) == 16
+	return catalog.ValidUUID(value)
 }
 
 func equalBytes(a, b []byte) bool {

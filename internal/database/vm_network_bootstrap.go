@@ -1,0 +1,185 @@
+package database
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+func allocateAutoPortIPInTx(ctx context.Context, tx pgx.Tx, projectID, networkID, portID string) (string, int, string, error) {
+	var ipv4Text, gw4Text, pnState, pnStartText, pnEndText pgtype.Text
+	var providerBound bool
+	if err := tx.QueryRow(ctx, `SELECT n.ipv4_cidr::text, host(n.ipv4_gateway),
+			b.provider_network_id IS NOT NULL, pn.state,
+			host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end)
+		FROM latticeve.networks n
+		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
+		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
+		WHERE n.id = $1 FOR UPDATE OF n`, networkID).
+		Scan(&ipv4Text, &gw4Text, &providerBound, &pnState, &pnStartText, &pnEndText); err != nil {
+		return "", 0, "", err
+	}
+	if !ipv4Text.Valid {
+		return "", 0, "", nil
+	}
+	prefix, err := netip.ParsePrefix(ipv4Text.String)
+	if err != nil {
+		return "", 0, "", err
+	}
+	used := make(map[netip.Addr]struct{})
+	var gateway string
+	if gw4Text.Valid {
+		if gw, err := netip.ParseAddr(gw4Text.String); err == nil {
+			used[gw] = struct{}{}
+			gateway = gw.String()
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT host(address) FROM latticeve.ip_allocations WHERE network_id = $1 AND family(address) = 4`, networkID)
+	if err != nil {
+		return "", 0, "", err
+	}
+	for rows.Next() {
+		var addrText string
+		if err := rows.Scan(&addrText); err != nil {
+			rows.Close()
+			return "", 0, "", err
+		}
+		if addr, err := netip.ParseAddr(addrText); err == nil {
+			used[addr] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return "", 0, "", err
+	}
+	rows.Close()
+
+	allocType := "private"
+	var start, end netip.Addr
+	if providerBound {
+		if !pnState.Valid || pnState.String != "enabled" || !pnStartText.Valid || !pnEndText.Valid {
+			return "", 0, "", catalog.ErrOfferingUnavailable
+		}
+		var err1, err2 error
+		start, err1 = netip.ParseAddr(pnStartText.String)
+		end, err2 = netip.ParseAddr(pnEndText.String)
+		if err1 != nil || err2 != nil || !start.Is4() || !end.Is4() || start.Compare(end) > 0 {
+			return "", 0, "", catalog.ErrOfferingUnavailable
+		}
+		if err := checkProjectPublicIPv4QuotaInTx(ctx, tx, projectID); err != nil {
+			return "", 0, "", err
+		}
+		allocType = "public"
+	} else {
+		start = prefix.Addr()
+		if prefix.Bits() < 31 {
+			start = start.Next()
+		}
+	}
+
+	var chosen netip.Addr
+	for cur := start; cur.IsValid() && prefix.Contains(cur); cur = cur.Next() {
+		if providerBound && cur.Compare(end) > 0 {
+			break
+		}
+		if prefix.Bits() < 31 && (cur == prefix.Addr() || !prefix.Contains(cur.Next())) {
+			continue
+		}
+		if _, taken := used[cur]; !taken {
+			chosen = cur
+			break
+		}
+	}
+	if !chosen.IsValid() {
+		return "", 0, "", catalog.ErrConflict
+	}
+
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.ip_allocations (network_id, project_id, port_id, address, allocation_type)
+		VALUES ($1, $2, $3, $4::inet, $5)`, networkID, projectID, portID, chosen.String(), allocType); err != nil {
+		return "", 0, "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET desired_generation = desired_generation + 1, updated_at = now() WHERE id = $1`, portID); err != nil {
+		return "", 0, "", err
+	}
+	return chosen.String(), prefix.Bits(), gateway, nil
+}
+
+func checkProjectPublicIPv4QuotaInTx(ctx context.Context, tx pgx.Tx, projectID string) error {
+	var locked string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.projects WHERE id = $1 FOR UPDATE`, projectID).Scan(&locked); err != nil {
+		return err
+	}
+	var hardLimit int64
+	err := tx.QueryRow(ctx, `SELECT hard_limit FROM latticeve.project_quotas WHERE project_id = $1 AND resource = 'public_ipv4'`, projectID).Scan(&hardLimit)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var used int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM latticeve.ip_allocations WHERE project_id = $1 AND allocation_type = 'public' AND family(address) = 4`, projectID).Scan(&used); err != nil {
+		return err
+	}
+	if used >= hardLimit {
+		return catalog.ErrQuotaExceeded
+	}
+	return nil
+}
+
+func renderCloudInitNetworkConfig(mac, ip string, prefixBits int, gateway string) string {
+	var b strings.Builder
+	b.WriteString("version: 2\nethernets:\n  eth0:\n    match:\n      macaddress: \"")
+	b.WriteString(strings.ToLower(mac))
+	b.WriteString("\"\n    set-name: eth0\n    addresses:\n      - ")
+	fmt.Fprintf(&b, "%s/%d\n", ip, prefixBits)
+	if gateway != "" {
+		b.WriteString("    routes:\n      - to: 0.0.0.0/0\n        via: ")
+		b.WriteString(gateway)
+		b.WriteByte('\n')
+	}
+	b.WriteString("    nameservers:\n      addresses:\n        - 1.1.1.1\n        - 8.8.8.8\n")
+	return b.String()
+}
+
+func deterministicPortMAC(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	b0 := (sum[0] & 0xfe) | 0x02
+	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", b0, sum[1], sum[2], sum[3], sum[4], sum[5])
+}
+
+func sanitizeCloudInitHostname(name, fallbackID string) string {
+	var b strings.Builder
+	lastHyphen := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			lastHyphen = false
+		case r == '-' || r == '_' || r == ' ' || r == '.':
+			if b.Len() > 0 && !lastHyphen {
+				b.WriteByte('-')
+				lastHyphen = true
+			}
+		}
+		if b.Len() >= 63 {
+			break
+		}
+	}
+	out := strings.Trim(b.String(), "-")
+	if out == "" {
+		prefix := strings.ToLower(fallbackID)
+		if len(prefix) > 8 {
+			prefix = prefix[:8]
+		}
+		return "vm-" + prefix
+	}
+	return out
+}

@@ -13,12 +13,14 @@ import (
 )
 
 const vmColumns = `id::text, project_id::text, name, template_id::text, offering_id::text,
-	state, cpus, memory_bytes, root_disk_bytes, desired_generation, observed_generation, created_at`
+	state, cpus, memory_bytes, root_disk_bytes, coalesce(host_id::text, ''), coalesce(storage_pool_id::text, ''), coalesce(root_disk_id::text, ''),
+	desired_generation, observed_generation, created_at`
 
 func scanVMRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
 	var vm catalog.VM
 	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.OfferingID,
-		&vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt)
+		&vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.HostID, &vm.StoragePoolID, &vm.RootDiskID,
+		&vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt)
 	if err != nil {
 		return catalog.VM{}, err
 	}
@@ -26,16 +28,20 @@ func scanVMRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
 }
 
 func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, projectID string, spec catalog.VMCreateSpec) (catalog.VM, string, error) {
-	if !validIdentity(actor) || !validUUIDString(projectID) || !validUUIDString(spec.TemplateID) || !validUUIDString(spec.OfferingID) ||
+	if !validIdentity(actor) || !catalog.ValidUUID(projectID) || !catalog.ValidUUID(spec.TemplateID) || !catalog.ValidUUID(spec.OfferingID) ||
+		(spec.NetworkID != "" && !catalog.ValidUUID(spec.NetworkID)) ||
+		!utf8.ValidString(spec.CloudInitUserData) || strings.ContainsRune(spec.CloudInitUserData, '\x00') || len(spec.CloudInitUserData) > 32768 ||
 		!utf8.ValidString(spec.Name) || strings.ContainsRune(spec.Name, '\x00') || strings.TrimSpace(spec.Name) == "" || len([]rune(spec.Name)) > 128 ||
 		!utf8.ValidString(spec.IdempotencyKey) || strings.ContainsRune(spec.IdempotencyKey, '\x00') || strings.TrimSpace(spec.IdempotencyKey) == "" || len([]rune(spec.IdempotencyKey)) > 200 {
 		return catalog.VM{}, "", errors.New("invalid VM identity, project, template, offering, or name")
 	}
 	request, err := json.Marshal(struct {
-		Name       string `json:"name"`
-		TemplateID string `json:"template_id"`
-		OfferingID string `json:"offering_id"`
-	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID})
+		Name              string `json:"name"`
+		TemplateID        string `json:"template_id"`
+		OfferingID        string `json:"offering_id"`
+		NetworkID         string `json:"network_id,omitempty"`
+		CloudInitUserData string `json:"cloud_init_user_data,omitempty"`
+	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, spec.NetworkID, spec.CloudInitUserData})
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
@@ -43,7 +49,7 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
-	defer tx.Rollback(ctx)
+	defer tx.Rollback(context.Background())
 	_, err = authorizeVMCreate(ctx, tx, actor, projectID)
 	if err != nil {
 		return catalog.VM{}, "", err
@@ -122,10 +128,48 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
-	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines (id,project_id,name,template_id,offering_id,cpus,memory_bytes,root_disk_bytes)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING `+vmColumns, vmID, projectID, strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, cpus, memoryBytes, diskBytes))
+	var netConfig string
+	var portID, portMAC string
+	if spec.NetworkID != "" {
+		var netState string
+		err = tx.QueryRow(ctx, `SELECT state FROM latticeve.networks WHERE id = $1 AND project_id = $2 FOR SHARE`, spec.NetworkID, projectID).Scan(&netState)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.VM{}, "", catalog.ErrNotFound
+		}
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		if netState == "deleting" || netState == "error" {
+			return catalog.VM{}, "", catalog.ErrConflict
+		}
+		portID, err = newUUID()
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		portMAC = deterministicPortMAC("latticeve-vm-" + vmID)
+	}
+	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
+		(id,project_id,name,template_id,offering_id,cpus,memory_bytes,root_disk_bytes,cloud_init_user_data,cloud_init_network_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING `+vmColumns,
+		vmID, projectID, strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, cpus, memoryBytes, diskBytes, spec.CloudInitUserData, netConfig))
 	if err != nil {
 		return catalog.VM{}, "", mapConflict(err)
+	}
+	if spec.NetworkID != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address)
+			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, portID, projectID, spec.NetworkID, vmID, portMAC); err != nil {
+			return catalog.VM{}, "", mapConflict(err)
+		}
+		ip, prefixBits, gw, err := allocateAutoPortIPInTx(ctx, tx, projectID, spec.NetworkID, portID)
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		if ip != "" {
+			netConfig = renderCloudInitNetworkConfig(portMAC, ip, prefixBits, gw)
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET cloud_init_network_config = $2 WHERE id = $1`, vmID, netConfig); err != nil {
+				return catalog.VM{}, "", err
+			}
+		}
 	}
 	job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vm.ID, Action: "create", IdempotencyKey: spec.IdempotencyKey, Request: request})
 	if err == nil {
@@ -141,7 +185,7 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 }
 
 func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, projectID, vmID, action, idempotencyKey string) (catalog.VM, string, error) {
-	if !validIdentity(actor) || !validUUIDString(projectID) || !validUUIDString(vmID) || action != "start" && action != "stop" && action != "delete" || !utf8.ValidString(idempotencyKey) || strings.TrimSpace(idempotencyKey) == "" || strings.ContainsRune(idempotencyKey, '\x00') || len([]rune(idempotencyKey)) > 200 {
+	if !validIdentity(actor) || !catalog.ValidUUID(projectID) || !catalog.ValidUUID(vmID) || action != "start" && action != "stop" && action != "delete" || !utf8.ValidString(idempotencyKey) || strings.TrimSpace(idempotencyKey) == "" || strings.ContainsRune(idempotencyKey, '\x00') || len([]rune(idempotencyKey)) > 200 {
 		return catalog.VM{}, "", errors.New("invalid VM action request")
 	}
 	request, err := json.Marshal(struct {
@@ -163,7 +207,7 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 	err = tx.QueryRow(ctx, `SELECT resource_id::text,id::text,action,resource_type='vm' AND request=$3::jsonb FROM latticeve.jobs WHERE project_id=$1 AND idempotency_key=$2`, projectID, idempotencyKey, string(request)).
 		Scan(&priorResource, &priorJob, &priorAction, &sameRequest)
 	if err == nil {
-		if !sameRequest || priorResource != vmID || priorAction != action {
+		if !sameRequest || !strings.EqualFold(priorResource, vmID) || priorAction != action {
 			return catalog.VM{}, "", jobs.ErrIdempotencyConflict
 		}
 		vm, err := scanVMRow(tx.QueryRow(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE project_id=$1 AND id=$2`, projectID, vmID))
@@ -204,8 +248,7 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 	if action == "delete" {
 		newState = "deleting"
 	}
-	err = tx.QueryRow(ctx, `UPDATE latticeve.virtual_machines SET state=$3,desired_generation=desired_generation+1,updated_at=now() WHERE id=$1 AND project_id=$2 RETURNING `+vmColumns, vmID, projectID, newState).
-		Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.OfferingID, &vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt)
+	vm, err = scanVMRow(tx.QueryRow(ctx, `UPDATE latticeve.virtual_machines SET state=$3,desired_generation=desired_generation+1,updated_at=now() WHERE id=$1 AND project_id=$2 RETURNING `+vmColumns, vmID, projectID, newState))
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
@@ -226,7 +269,7 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 }
 
 func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, error) {
-	if !validUUIDString(projectID) {
+	if !catalog.ValidUUID(projectID) {
 		return nil, errors.New("project ID must be a UUID")
 	}
 	rows, err := c.pool.Query(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE project_id=$1 ORDER BY name,id`, projectID)
@@ -249,7 +292,7 @@ func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, 
 }
 
 func (c *Catalog) GetJob(ctx context.Context, projectID, jobID string) (catalog.Job, error) {
-	if !validUUIDString(projectID) || !validUUIDString(jobID) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(jobID) {
 		return catalog.Job{}, errors.New("project and job IDs must be UUIDs")
 	}
 	var job catalog.Job

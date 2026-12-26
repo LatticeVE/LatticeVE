@@ -1,0 +1,470 @@
+package database
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/jobs"
+)
+
+func hostLeaseOwner(hostID string) string {
+	return "host:" + strings.ToLower(hostID)
+}
+
+func (c *Catalog) VerifyHostCertificate(ctx context.Context, hostID string, fingerprint []byte) error {
+	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size {
+		return catalog.ErrNotFound
+	}
+	var state string
+	err := c.pool.QueryRow(ctx, `SELECT h.state FROM latticeve.hosts h
+		JOIN latticeve.host_agent_certificates c ON c.host_id = h.id
+		WHERE h.id = $1 AND c.fingerprint = $2 AND c.revoked_at IS NULL AND c.not_after > clock_timestamp()`,
+		hostID, fingerprint).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if state != "discovered" && state != "enabled" && state != "unreachable" {
+		return catalog.ErrConflict
+	}
+	return nil
+}
+
+func verifyHostInTx(ctx context.Context, tx pgx.Tx, hostID string, fingerprint []byte, requireEnabled bool) (zoneID, arch string, err error) {
+	var state string
+	var hasHeartbeat bool
+	err = tx.QueryRow(ctx, `SELECT zone_id::text, state, architecture, last_heartbeat_at IS NOT NULL
+		FROM latticeve.hosts WHERE id = $1 FOR SHARE`, hostID).Scan(&zoneID, &state, &arch, &hasHeartbeat)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", catalog.ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if state != "discovered" && state != "enabled" && state != "unreachable" {
+		return "", "", catalog.ErrConflict
+	}
+	var certActive bool
+	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL AND not_after > clock_timestamp()
+		FROM latticeve.host_agent_certificates WHERE host_id = $1 AND fingerprint = $2 FOR SHARE`, hostID, fingerprint).Scan(&certActive)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !certActive) {
+		return "", "", catalog.ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if requireEnabled && (state != "enabled" || !hasHeartbeat) {
+		return "", "", catalog.ErrConflict
+	}
+	return zoneID, arch, nil
+}
+
+const markFailedHostVM = `
+	UPDATE latticeve.virtual_machines AS vm SET state='error', updated_at=now()
+	FROM finished AS j WHERE j.status='failed' AND vm.id=j.resource_id AND vm.project_id=j.project_id
+		AND vm.desired_generation=j.vm_generation AND vm.observed_generation<j.vm_generation
+		AND vm.state=CASE j.action WHEN 'create' THEN 'queued' WHEN 'delete' THEN 'deleting' ELSE 'provisioning' END
+`
+
+func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprint []byte, lease time.Duration) (catalog.HostVMTask, bool, error) {
+	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || lease < 5*time.Second || lease > time.Hour {
+		return catalog.HostVMTask{}, false, catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+	defer tx.Rollback(context.Background())
+
+	zoneID, arch, err := verifyHostInTx(ctx, tx, hostID, fingerprint, true)
+	if err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+	if _, err := tx.Exec(ctx, `WITH finished AS (
+		UPDATE latticeve.jobs SET status = 'failed', lease_owner = NULL,
+		lease_until = NULL, last_error = 'lease expired after maximum attempts', updated_at = now()
+		WHERE status = 'running' AND lease_until <= clock_timestamp() AND attempts >= max_attempts
+		RETURNING resource_id, project_id, vm_generation, action, status
+	)`+markFailedHostVM); err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+
+	var jobID, projectID, action, vmID, vmName, templateID string
+	var vmGen, fence, memoryBytes, rootDiskBytes int64
+	var cpus int
+	err = tx.QueryRow(ctx, `WITH candidate AS (
+		SELECT j.id AS candidate_id
+		FROM latticeve.jobs j
+		JOIN latticeve.virtual_machines vm ON vm.id = j.resource_id AND vm.project_id = j.project_id
+		LEFT JOIN latticeve.vm_root_disk_intents i ON i.vm_id = vm.id
+		WHERE j.resource_type = 'vm'
+			AND j.available_at <= clock_timestamp()
+			AND j.attempts < j.max_attempts
+			AND (j.status = 'queued' OR (j.status = 'running' AND j.lease_until <= clock_timestamp()))
+			AND j.vm_generation IS NOT NULL
+			AND vm.desired_generation = j.vm_generation
+			AND (
+				(j.action = 'create' AND vm.state = 'queued' AND (
+					(i.id IS NOT NULL AND i.host_id = $1::uuid)
+					OR (i.id IS NULL AND EXISTS (
+						SELECT 1 FROM latticeve.host_storage_pools hsp
+						JOIN latticeve.storage_pools sp ON sp.id = hsp.storage_pool_id
+						JOIN latticeve.zones z ON z.id = sp.zone_id
+						WHERE hsp.host_id = $1::uuid AND hsp.state = 'enabled'
+							AND sp.state = 'enabled' AND sp.zone_id = $2::uuid AND z.state = 'enabled'
+							AND hsp.available_bytes >= vm.root_disk_bytes
+							AND sp.capacity_bytes - sp.reserved_bytes >= vm.root_disk_bytes
+					) AND EXISTS (
+						SELECT 1 FROM latticeve.templates t
+						WHERE t.id = vm.template_id AND t.state = 'ready'
+							AND t.raw_size_bytes IS NOT NULL AND t.raw_size_bytes <= vm.root_disk_bytes
+							AND vm.root_disk_bytes % 512 = 0
+					))
+				))
+				OR (j.action IN ('start', 'stop', 'delete') AND COALESCE(vm.host_id, i.host_id) = $1::uuid)
+			)
+		ORDER BY j.available_at, j.created_at, j.id
+		FOR UPDATE OF j SKIP LOCKED LIMIT 1
+	)
+	UPDATE latticeve.jobs AS j SET status = 'running', lease_owner = $3,
+		lease_until = clock_timestamp() + make_interval(secs => $4::double precision),
+		attempts = j.attempts + 1, fencing_token = j.fencing_token + 1, updated_at = now()
+	FROM candidate WHERE j.id = candidate.candidate_id
+	RETURNING j.id::text, j.project_id::text, j.action, j.resource_id::text, j.vm_generation, j.fencing_token`,
+		hostID, zoneID, hostLeaseOwner(hostID), lease.Seconds()).Scan(&jobID, &projectID, &action, &vmID, &vmGen, &fence)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if err := tx.Commit(ctx); err != nil {
+			return catalog.HostVMTask{}, false, err
+		}
+		return catalog.HostVMTask{}, false, nil
+	}
+	if err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+
+	var vmPoolID, vmDiskID pgtype.Text
+	var cloudInitUserData, cloudInitNetCfg string
+	if err := tx.QueryRow(ctx, `SELECT name, template_id::text, cpus, memory_bytes, root_disk_bytes,
+			storage_pool_id::text, root_disk_id::text, cloud_init_user_data, cloud_init_network_config
+		FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 FOR UPDATE`,
+		vmID, projectID).Scan(&vmName, &templateID, &cpus, &memoryBytes, &rootDiskBytes, &vmPoolID, &vmDiskID, &cloudInitUserData, &cloudInitNetCfg); err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+
+	task := catalog.HostVMTask{
+		JobID:         jobID,
+		Action:        action,
+		VMID:          vmID,
+		VMName:        vmName,
+		Architecture:  arch,
+		CPUs:          cpus,
+		MemoryBytes:   memoryBytes,
+		RootDiskBytes: rootDiskBytes,
+		FencingToken:  fence,
+		VMGeneration:  vmGen,
+		LeaseSeconds:  int(lease.Seconds()),
+	}
+	if cloudInitUserData != "" || cloudInitNetCfg != "" {
+		task.CloudInit = &catalog.HostVMCloudInit{
+			InstanceID:    vmID,
+			Hostname:      sanitizeCloudInitHostname(vmName, vmID),
+			UserData:      cloudInitUserData,
+			NetworkConfig: cloudInitNetCfg,
+		}
+	}
+	pRows, err := tx.Query(ctx, `SELECT id::text, mac_address::text
+		FROM latticeve.network_ports
+		WHERE state <> 'deleting' AND (
+			(owner_type = 'vm' AND owner_id = $1)
+			OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
+		)
+		ORDER BY created_at, id`, vmID)
+	if err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+	for pRows.Next() {
+		var portID, mac string
+		if err := pRows.Scan(&portID, &mac); err != nil {
+			pRows.Close()
+			return catalog.HostVMTask{}, false, err
+		}
+		task.Interfaces = append(task.Interfaces, catalog.HostVMInterface{
+			PortID:     portID,
+			MACAddress: mac,
+			Bridge:     "br-int",
+			OVNPort:    strings.ToLower(portID),
+		})
+	}
+	if err := pRows.Err(); err != nil {
+		pRows.Close()
+		return catalog.HostVMTask{}, false, err
+	}
+	pRows.Close()
+
+	if action == "create" {
+		if err := c.prepareCreateTask(ctx, tx, hostID, zoneID, &task, templateID); err != nil {
+			return catalog.HostVMTask{}, false, err
+		}
+	} else {
+		if vmDiskID.Valid {
+			task.DiskID = vmDiskID.String
+		}
+		if vmPoolID.Valid {
+			task.StoragePoolID = vmPoolID.String
+		}
+		if task.DiskID == "" || task.StoragePoolID == "" || task.DiskGeneration == 0 || task.DiskHostID == "" {
+			var intentDisk, intentPool, intentHost pgtype.Text
+			var intentGen pgtype.Int8
+			err = tx.QueryRow(ctx, `SELECT id::text, storage_pool_id::text, host_id::text, vm_generation FROM latticeve.vm_root_disk_intents WHERE vm_id = $1`, vmID).
+				Scan(&intentDisk, &intentPool, &intentHost, &intentGen)
+			if err == nil {
+				if task.DiskID == "" && intentDisk.Valid {
+					task.DiskID = intentDisk.String
+				}
+				if task.StoragePoolID == "" && intentPool.Valid {
+					task.StoragePoolID = intentPool.String
+				}
+				if intentHost.Valid {
+					task.DiskHostID = intentHost.String
+				}
+				if intentGen.Valid {
+					task.DiskGeneration = intentGen.Int64
+				}
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return catalog.HostVMTask{}, false, err
+			}
+		}
+		if task.StoragePoolID != "" {
+			if err := tx.QueryRow(ctx, `SELECT local_path FROM latticeve.host_storage_pools
+				WHERE host_id = $1 AND storage_pool_id = $2`, hostID, task.StoragePoolID).Scan(&task.PoolPath); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return catalog.HostVMTask{}, false, err
+			}
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+	return task, true, nil
+}
+
+func (c *Catalog) prepareCreateTask(ctx context.Context, tx pgx.Tx, hostID, zoneID string, task *catalog.HostVMTask, templateID string) error {
+	var existingID, existingHost, existingPool, existingJob, existingTemplate string
+	var existingGen, existingSize, rawSize int64
+	var digest []byte
+	err := tx.QueryRow(ctx, `SELECT id::text, host_id::text, storage_pool_id::text, create_job_id::text, vm_generation, size_bytes,
+			coalesce(template_id::text,''), coalesce(raw_size_bytes,0), raw_sha256
+		FROM latticeve.vm_root_disk_intents WHERE vm_id = $1 FOR UPDATE`, task.VMID).
+		Scan(&existingID, &existingHost, &existingPool, &existingJob, &existingGen, &existingSize, &existingTemplate, &rawSize, &digest)
+	switch {
+	case err == nil:
+		if !strings.EqualFold(existingHost, hostID) || !strings.EqualFold(existingJob, task.JobID) ||
+			existingGen != task.VMGeneration || existingSize != task.RootDiskBytes ||
+			!strings.EqualFold(existingTemplate, templateID) || len(digest) != sha256.Size {
+			return catalog.ErrConflict
+		}
+		var localPath string
+		if err := tx.QueryRow(ctx, `SELECT local_path FROM latticeve.host_storage_pools
+			WHERE host_id = $1 AND storage_pool_id = $2 AND state = 'enabled'`, hostID, existingPool).Scan(&localPath); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return catalog.ErrInvalidState
+			}
+			return err
+		}
+		task.DiskID = existingID
+		task.StoragePoolID = existingPool
+		task.PoolPath = localPath
+		task.TemplateID = existingTemplate
+		task.RawSizeBytes = rawSize
+		task.RawSHA256 = hex.EncodeToString(digest)
+		task.DiskHostID = existingHost
+		return nil
+	case errors.Is(err, pgx.ErrNoRows):
+		var poolID, localPath string
+		err = tx.QueryRow(ctx, `SELECT sp.id::text, hsp.local_path
+			FROM latticeve.host_storage_pools hsp
+			JOIN latticeve.storage_pools sp ON sp.id = hsp.storage_pool_id
+			JOIN latticeve.zones z ON z.id = sp.zone_id
+			WHERE hsp.host_id = $1 AND hsp.state = 'enabled'
+				AND sp.state = 'enabled' AND sp.zone_id = $2 AND z.state = 'enabled'
+				AND hsp.available_bytes >= $3
+				AND sp.capacity_bytes - sp.reserved_bytes >= $3
+			ORDER BY hsp.available_bytes DESC, sp.id
+			FOR UPDATE OF sp, hsp LIMIT 1`, hostID, zoneID, task.RootDiskBytes).Scan(&poolID, &localPath)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.ErrInvalidState
+		}
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRow(ctx, `SELECT raw_size_bytes, raw_sha256 FROM latticeve.templates
+			WHERE id = $1 AND state = 'ready' AND raw_size_bytes IS NOT NULL AND raw_size_bytes <= $2 AND $2::bigint % 512 = 0
+			FOR SHARE`, templateID, task.RootDiskBytes).Scan(&rawSize, &digest)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.ErrOfferingUnavailable
+		}
+		if err != nil {
+			return err
+		}
+		diskID, err := newUUID()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.vm_root_disk_intents
+			(id, vm_id, create_job_id, vm_generation, host_id, storage_pool_id, size_bytes, template_id, raw_size_bytes, raw_sha256)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+			diskID, task.VMID, task.JobID, task.VMGeneration, hostID, poolID, task.RootDiskBytes, templateID, rawSize, digest); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.storage_pools SET reserved_bytes = reserved_bytes + $2, updated_at = clock_timestamp() WHERE id = $1`,
+			poolID, task.RootDiskBytes); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET host_id = $2, storage_pool_id = $3, root_disk_id = $4, updated_at = now() WHERE id = $1`,
+			task.VMID, hostID, poolID, diskID); err != nil {
+			return err
+		}
+		task.DiskID = diskID
+		task.StoragePoolID = poolID
+		task.PoolPath = localPath
+		task.TemplateID = templateID
+		task.RawSizeBytes = rawSize
+		task.RawSHA256 = hex.EncodeToString(digest)
+		task.DiskHostID = hostID
+		return nil
+	default:
+		return err
+	}
+}
+
+func (c *Catalog) RenewHostVMTask(ctx context.Context, hostID string, fingerprint []byte, jobID string, fencingToken int64, lease time.Duration) error {
+	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || !catalog.ValidUUID(jobID) || fencingToken <= 0 || lease < 5*time.Second || lease > time.Hour {
+		return catalog.ErrInvalidSpecification
+	}
+	if err := c.VerifyHostCertificate(ctx, hostID, fingerprint); err != nil {
+		return err
+	}
+	tag, err := c.pool.Exec(ctx, `UPDATE latticeve.jobs
+		SET lease_until = clock_timestamp() + make_interval(secs => $4::double precision), updated_at = now()
+		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND fencing_token = $3 AND lease_until > clock_timestamp()`,
+		jobID, hostLeaseOwner(hostID), fencingToken, lease.Seconds())
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return jobs.ErrStaleLease
+	}
+	return nil
+}
+
+func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerprint []byte, jobID string, fencingToken int64) error {
+	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || !catalog.ValidUUID(jobID) || fencingToken <= 0 {
+		return catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+
+	if _, _, err := verifyHostInTx(ctx, tx, hostID, fingerprint, false); err != nil {
+		return err
+	}
+	var projectID, vmID, action string
+	var generation pgtype.Int8
+	err = tx.QueryRow(ctx, `UPDATE latticeve.jobs SET status = 'succeeded', lease_owner = NULL,
+		lease_until = NULL, last_error = '', updated_at = now()
+		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND fencing_token = $3 AND lease_until > clock_timestamp()
+		RETURNING project_id::text, resource_id::text, action, vm_generation`,
+		jobID, hostLeaseOwner(hostID), fencingToken).Scan(&projectID, &vmID, &action, &generation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return jobs.ErrStaleLease
+	}
+	if err != nil {
+		return err
+	}
+	if !generation.Valid {
+		return jobs.ErrStaleLease
+	}
+	expected, target := "provisioning", "stopped"
+	switch action {
+	case "create":
+		expected = "queued"
+	case "start":
+		target = "running"
+	case "delete":
+		expected, target = "deleting", "deleted"
+	}
+	tag, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines
+		SET state = $4, observed_generation = $3, updated_at = now()
+		WHERE project_id = $1 AND id = $2 AND desired_generation = $3 AND state = $5 AND observed_generation < $3`,
+		projectID, vmID, generation.Int64, target, expected)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return jobs.ErrStaleLease
+	}
+	if action == "delete" {
+		var poolID string
+		var sizeBytes int64
+		err = tx.QueryRow(ctx, `UPDATE latticeve.vm_root_disk_intents
+			SET released_at = clock_timestamp()
+			WHERE vm_id = $1 AND released_at IS NULL
+			RETURNING storage_pool_id::text, size_bytes`, vmID).Scan(&poolID, &sizeBytes)
+		if err == nil {
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.storage_pools
+				SET reserved_bytes = GREATEST(0, reserved_bytes - $2), updated_at = clock_timestamp()
+				WHERE id = $1`, poolID, sizeBytes); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET state = 'deleting', updated_at = now()
+			WHERE owner_type = 'vm' AND owner_id = $1 AND state <> 'deleting'`, vmID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (c *Catalog) FailHostVMTask(ctx context.Context, hostID string, fingerprint []byte, jobID string, fencingToken int64, cause error, retryAfter time.Duration) error {
+	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || !catalog.ValidUUID(jobID) || fencingToken <= 0 || cause == nil || retryAfter < 0 || retryAfter > 24*time.Hour {
+		return catalog.ErrInvalidSpecification
+	}
+	if err := c.VerifyHostCertificate(ctx, hostID, fingerprint); err != nil {
+		return err
+	}
+	message := strings.ReplaceAll(strings.ToValidUTF8(cause.Error(), "?"), "\x00", "?")
+	if len(message) > 2048 {
+		message = message[:2048]
+		for !utf8.ValidString(message) {
+			message = message[:len(message)-1]
+		}
+	}
+	var count int
+	err := c.pool.QueryRow(ctx, `WITH finished AS (
+		UPDATE latticeve.jobs SET
+		status = CASE WHEN attempts < max_attempts THEN 'queued' ELSE 'failed' END,
+		available_at = clock_timestamp() + make_interval(secs => $5::double precision),
+		lease_owner = NULL, lease_until = NULL, last_error = $4, updated_at = now()
+		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND fencing_token = $3 AND lease_until > clock_timestamp()
+		RETURNING resource_id, project_id, vm_generation, action, status
+	), mark_vm AS (`+markFailedHostVM+`)
+	SELECT count(*) FROM finished`, jobID, hostLeaseOwner(hostID), fencingToken, message, retryAfter.Seconds()).Scan(&count)
+	if err == nil && count != 1 {
+		return jobs.ErrStaleLease
+	}
+	return err
+}

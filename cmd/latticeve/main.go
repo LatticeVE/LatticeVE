@@ -1,8 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -11,15 +18,21 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
+	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/controller"
 	"github.com/latticeve/latticeve/internal/database"
 	"github.com/latticeve/latticeve/internal/hostagent"
+	"github.com/latticeve/latticeve/internal/k3s"
+	"github.com/latticeve/latticeve/internal/ovn"
+	"github.com/latticeve/latticeve/internal/templates"
 )
 
 func main() {
@@ -30,11 +43,16 @@ func main() {
 }
 
 func run() error {
-	if len(os.Args) == 4 && os.Args[1] == "agent-ca" && os.Args[2] == "init" {
-		return initializeAgentCA(os.Args[3])
+	if len(os.Args) == 4 && os.Args[1] == "agent-ca" {
+		switch os.Args[2] {
+		case "init":
+			return initializeAgentCA(os.Args[3])
+		case "stage", "promote", "retire":
+			return runAgentCACommand(os.Args[2], os.Args[3])
+		}
 	}
 	if len(os.Args) != 2 || (os.Args[1] != "serve" && os.Args[1] != "migrate") {
-		return errors.New("usage: latticeve serve|migrate | latticeve agent-ca init <directory>")
+		return errors.New("usage: latticeve serve|migrate | latticeve agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
 	}
 	dsn := os.Getenv("LATTICEVE_DATABASE_URL")
 	if dsn == "" {
@@ -58,6 +76,7 @@ func run() error {
 	}
 	caCertFile, caKeyFile := os.Getenv("LATTICEVE_AGENT_CA_CERT_FILE"), os.Getenv("LATTICEVE_AGENT_CA_KEY_FILE")
 	var enrollment *controller.HostEnrollmentService
+	var loadedCA *hostagent.CertificateAuthority
 	var agentCAFingerprint []byte
 	if caCertFile != "" || caKeyFile != "" {
 		if caCertFile == "" || caKeyFile == "" || !useTLS {
@@ -67,6 +86,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		loadedCA = ca
 		fingerprint, err := ca.CertificateFingerprint()
 		if err != nil {
 			return err
@@ -92,27 +112,130 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("validate installation identity: %w", err)
 	}
-	authenticator, err := oauth2IntrospectorFromEnv()
+	catalogStore := database.NewCatalog(pool)
+	if loadedCA != nil {
+		syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+		err = database.SyncActiveHostAgentCA(syncCtx, pool, loadedCA.CertificatePEM(), agentCAFingerprint, loadedCA.NotAfter())
+		syncCancel()
+		if err != nil {
+			return fmt.Errorf("sync active host-agent CA: %w", err)
+		}
+		tlsConfig.GetConfigForClient = dynamicClientCAConfig(tlsConfig, loadedCA, catalogStore)
+	}
+	authenticator, oidcManager, err := authFromEnv(catalogStore)
 	if err != nil {
 		return err
 	}
-	if useTLS && authenticator == nil {
-		return errors.New("OAuth2 introspection must be configured before enabling a non-loopback TLS listener")
+	if useTLS && authenticator == nil && oidcManager == nil {
+		return errors.New("OAuth2/OIDC authentication must be configured before enabling a non-loopback TLS listener")
 	}
-	catalogStore := database.NewCatalog(pool)
 	unreachableAfter, err := hostUnreachableAfter(os.Getenv("LATTICEVE_HOST_UNREACHABLE_AFTER"))
 	if err != nil {
 		return err
 	}
-	go controller.RunHostLiveness(ctx, catalogStore, unreachableAfter, func(err error) {
-		log.Printf("host liveness sweep failed: %v", err)
-	})
-	policy := authz.New(pool)
-	apiHandler := controller.Handler(check, catalogStore, catalogStore, catalogStore, catalogStore, authenticator, policy, policy)
-	if enrollment != nil {
-		apiHandler = controller.Handler(check, catalogStore, catalogStore, catalogStore, catalogStore, authenticator, policy, policy, enrollment)
+	var ovnReconciler *ovn.Reconciler
+	if ovnDB := os.Getenv("LATTICEVE_OVN_NB_DB"); ovnDB != "" {
+		cli, err := ovn.NewCLI(ovnDB)
+		if err != nil {
+			return err
+		}
+		ovnClient, err := ovn.NewClient(cli)
+		if err != nil {
+			return err
+		}
+		ovnReconciler, err = ovn.NewReconciler(catalogStore, ovnClient)
+		if err != nil {
+			return err
+		}
 	}
-	srv := &http.Server{Addr: address, Handler: apiHandler, ReadHeaderTimeout: 5 * time.Second, TLSConfig: tlsConfig}
+	k3sReconciler, err := k3s.NewReconciler(catalogStore)
+	if err != nil {
+		return err
+	}
+	controllerID := controllerHolderID()
+	go func() {
+		err := controller.RunAsLeader(ctx, catalogStore, "controller-loops", controllerID, 15*time.Second, func(leadCtx context.Context) {
+			var loops sync.WaitGroup
+			loops.Add(1)
+			go func() {
+				defer loops.Done()
+				if err := controller.RunHostLiveness(leadCtx, catalogStore, unreachableAfter, func(err error) {
+					log.Printf("host liveness sweep failed: %v", err)
+				}); err != nil {
+					log.Printf("host liveness monitor stopped: %v", err)
+				}
+			}()
+			loops.Add(1)
+			go func() {
+				defer loops.Done()
+				if err := k3sReconciler.Run(leadCtx, 10*time.Second, func(err error) {
+					log.Printf("k3s reconciliation failed: %v", err)
+				}); err != nil {
+					log.Printf("k3s reconciler stopped: %v", err)
+				}
+			}()
+			if ovnReconciler != nil {
+				loops.Add(1)
+				go func() {
+					defer loops.Done()
+					if err := ovnReconciler.Run(leadCtx, 10*time.Second, func(err error) {
+						log.Printf("OVN reconciliation failed: %v", err)
+					}); err != nil {
+						log.Printf("OVN reconciler stopped: %v", err)
+					}
+				}()
+			}
+			loops.Wait()
+		}, func(err error) {
+			log.Printf("controller leader election error: %v", err)
+		})
+		if err != nil {
+			log.Printf("controller leader election stopped: %v", err)
+		}
+	}()
+	var templateStore controller.TemplateContentStore
+	if templateDir := os.Getenv("LATTICEVE_TEMPLATE_STORE_DIR"); templateDir != "" {
+		opened, err := templates.OpenStore(templateDir)
+		if err != nil {
+			return err
+		}
+		defer opened.Close()
+		templateStore = opened
+	}
+	policy := authz.New(pool)
+	opts := controller.HandlerOptions{
+		Ready:             check,
+		Zones:             catalogStore,
+		Projects:          catalogStore,
+		Accounts:          catalogStore,
+		Memberships:       catalogStore,
+		Authenticator:     authenticator,
+		Authorizer:        policy,
+		AccountAuthorizer: policy,
+		HostTasks:         catalogStore,
+		TemplateStore:     templateStore,
+		TemplateRecorder:  catalogStore,
+		NetworkPorts:      catalogStore,
+		AgentCARotation:   catalogStore,
+		K3sClusters:       catalogStore,
+	}
+	if enrollment != nil {
+		opts.Enrollment = enrollment
+	}
+	if oidcManager != nil {
+		opts.OIDC = oidcManager
+		opts.Sessions = catalogStore
+	}
+	apiHandler := controller.HandlerWithOptions(opts)
+	srv := &http.Server{
+		Addr:              address,
+		Handler:           apiHandler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		TLSConfig:         tlsConfig,
+	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
@@ -162,6 +285,112 @@ func initializeAgentCA(directory string) error {
 	return nil
 }
 
+func runAgentCACommand(action, arg string) error {
+	dsn := os.Getenv("LATTICEVE_DATABASE_URL")
+	if dsn == "" {
+		return errors.New("LATTICEVE_DATABASE_URL is required")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return errors.New("invalid PostgreSQL configuration")
+	}
+	defer pool.Close()
+	if err := database.Ready(ctx, pool); err != nil {
+		return errors.New("LatticeVE database is unavailable or not migrated")
+	}
+	store := database.NewCatalog(pool)
+	switch action {
+	case "stage":
+		pemBytes, err := os.ReadFile(arg)
+		if err != nil {
+			return err
+		}
+		block, rest := pem.Decode(pemBytes)
+		if block == nil || block.Type != "CERTIFICATE" || len(bytes.TrimSpace(rest)) != 0 {
+			return errors.New("CA certificate file must contain one PEM certificate")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !cert.IsCA || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+			return errors.New("certificate must be a CA with certificate-signing usage")
+		}
+		fp := sha256.Sum256(cert.Raw)
+		rec, err := store.StageAgentCA(ctx, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), fp[:], cert.NotAfter)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Staged host-agent CA %s (%s)\n", rec.Fingerprint, rec.State)
+		return nil
+	case "promote", "retire":
+		fp, err := hex.DecodeString(strings.TrimSpace(arg))
+		if err != nil || len(fp) != sha256.Size {
+			return errors.New("fingerprint must be a 64-character SHA-256 hex string")
+		}
+		if action == "promote" {
+			rec, err := store.PromoteAgentCA(ctx, fp)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("Promoted host-agent CA %s (%s)\n", rec.Fingerprint, rec.State)
+			return nil
+		}
+		rec, err := store.RetireAgentCA(ctx, fp)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Retired host-agent CA %s (%s)\n", rec.Fingerprint, rec.State)
+		return nil
+	default:
+		return errors.New("unsupported agent-ca action")
+	}
+}
+
+func dynamicClientCAConfig(base *tls.Config, fallbackCA *hostagent.CertificateAuthority, rotation catalog.AgentCARotation) func(*tls.ClientHelloInfo) (*tls.Config, error) {
+	var mu sync.Mutex
+	var cachedPool *x509.CertPool
+	var cachedAt time.Time
+	return func(_ *tls.ClientHelloInfo) (*tls.Config, error) {
+		mu.Lock()
+		pool := cachedPool
+		fresh := pool != nil && time.Since(cachedAt) < 30*time.Second
+		mu.Unlock()
+		if !fresh {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			bundle, err := rotation.TrustedAgentCABundle(ctx)
+			cancel()
+			if err == nil && bundle.BundlePEM != "" {
+				if parsed, parseErr := hostagent.ParseCABundle([]byte(bundle.BundlePEM)); parseErr == nil {
+					pool = parsed
+					mu.Lock()
+					cachedPool = pool
+					cachedAt = time.Now()
+					mu.Unlock()
+				}
+			}
+		}
+		if pool == nil {
+			pool = fallbackCA.CertPool()
+		}
+		cloned := base.Clone()
+		cloned.ClientCAs = pool
+		return cloned, nil
+	}
+}
+
+func controllerHolderID() string {
+	if id := strings.TrimSpace(os.Getenv("LATTICEVE_CONTROLLER_ID")); id != "" {
+		return id
+	}
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		host = "controller"
+	}
+	var suffix [6]byte
+	_, _ = rand.Read(suffix[:])
+	return fmt.Sprintf("%s-%x", host, suffix)
+}
+
 func hostUnreachableAfter(raw string) (time.Duration, error) {
 	if raw == "" {
 		return 3 * time.Minute, nil
@@ -185,10 +414,116 @@ func httpListenerConfig(address, certFile, keyFile string) (string, *tls.Config,
 	if err != nil || endpoint.Addr().Zone() != "" || endpoint.Port() == 0 {
 		return "", nil, false, errors.New("TLS LATTICEVE_LISTEN must be an explicit IP address and nonzero port")
 	}
-	if _, err := tls.LoadX509KeyPair(certFile, keyFile); err != nil {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
 		return "", nil, false, errors.New("invalid TLS certificate or key pair")
 	}
-	return address, &tls.Config{MinVersion: tls.VersionTLS13}, true, nil
+	return address, &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{cert},
+	}, true, nil
+}
+
+type authProviderEntry struct {
+	Name         string   `json:"name"`
+	Type         string   `json:"type"`
+	Issuer       string   `json:"issuer"`
+	Audience     string   `json:"audience"`
+	Endpoint     string   `json:"endpoint"`
+	JWKSURL      string   `json:"jwks_url"`
+	AuthURL      string   `json:"auth_url"`
+	TokenURL     string   `json:"token_url"`
+	ClientID     string   `json:"client_id"`
+	ClientSecret string   `json:"client_secret"`
+	RedirectURL  string   `json:"redirect_url"`
+	Scopes       []string `json:"scopes"`
+}
+
+func authFromEnv(stateStore authn.OIDCStateStore) (controller.TokenAuthenticator, *authn.OIDCManager, error) {
+	multi := authn.NewMultiAuthenticator()
+	configuredAuth := 0
+
+	legacy, err := oauth2IntrospectorFromEnv()
+	if err != nil {
+		return nil, nil, err
+	}
+	if legacy != nil {
+		if err := multi.Register(os.Getenv("LATTICEVE_OAUTH2_ISSUER"), legacy, true); err != nil {
+			return nil, nil, err
+		}
+		configuredAuth++
+	}
+
+	var oidcConfigs []authn.OIDCProviderConfig
+	if providersFile := os.Getenv("LATTICEVE_AUTH_PROVIDERS_FILE"); providersFile != "" {
+		raw, err := os.ReadFile(providersFile)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read LATTICEVE_AUTH_PROVIDERS_FILE: %w", err)
+		}
+		var entries []authProviderEntry
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return nil, nil, fmt.Errorf("parse LATTICEVE_AUTH_PROVIDERS_FILE: %w", err)
+		}
+		for _, entry := range entries {
+			switch entry.Type {
+			case "introspection":
+				introspector, err := authn.NewIntrospector(authn.IntrospectionConfig{
+					Endpoint:     entry.Endpoint,
+					ClientID:     entry.ClientID,
+					ClientSecret: entry.ClientSecret,
+					Issuer:       entry.Issuer,
+					Audience:     entry.Audience,
+				})
+				if err != nil {
+					return nil, nil, fmt.Errorf("provider %q: %w", entry.Name, err)
+				}
+				if err := multi.Register(entry.Issuer, introspector, true); err != nil {
+					return nil, nil, fmt.Errorf("provider %q: %w", entry.Name, err)
+				}
+				configuredAuth++
+			case "jwt":
+				jwtAuth, err := authn.NewJWTAuthenticator(authn.JWTConfig{
+					Issuer:   entry.Issuer,
+					Audience: entry.Audience,
+					JWKSURL:  entry.JWKSURL,
+				})
+				if err != nil {
+					return nil, nil, fmt.Errorf("provider %q: %w", entry.Name, err)
+				}
+				if err := multi.Register(entry.Issuer, jwtAuth, false); err != nil {
+					return nil, nil, fmt.Errorf("provider %q: %w", entry.Name, err)
+				}
+				configuredAuth++
+			case "oidc":
+				oidcConfigs = append(oidcConfigs, authn.OIDCProviderConfig{
+					Name:         entry.Name,
+					Issuer:       entry.Issuer,
+					ClientID:     entry.ClientID,
+					ClientSecret: entry.ClientSecret,
+					RedirectURL:  entry.RedirectURL,
+					AuthURL:      entry.AuthURL,
+					TokenURL:     entry.TokenURL,
+					JWKSURL:      entry.JWKSURL,
+					Scopes:       entry.Scopes,
+				})
+			default:
+				return nil, nil, fmt.Errorf("provider %q: unsupported type %q", entry.Name, entry.Type)
+			}
+		}
+	}
+
+	var auth controller.TokenAuthenticator
+	if configuredAuth > 0 {
+		auth = multi
+	}
+	var oidcMgr *authn.OIDCManager
+	if len(oidcConfigs) > 0 {
+		oidcMgr, err = authn.NewOIDCManager(oidcConfigs, stateStore)
+		if err != nil {
+			return nil, nil, fmt.Errorf("invalid OIDC configuration: %w", err)
+		}
+	}
+	return auth, oidcMgr, nil
 }
 
 func oauth2IntrospectorFromEnv() (*authn.Introspector, error) {

@@ -1,0 +1,355 @@
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/hostagent"
+	"github.com/latticeve/latticeve/internal/jobs"
+)
+
+const defaultMaxTemplateBytes int64 = 32 << 30 // 32 GiB
+
+type TemplateContentStore interface {
+	ImportRaw(ctx context.Context, templateID string, src io.Reader, maxBytes int64) (int64, [sha256.Size]byte, bool, error)
+	OpenRaw(templateID string) (*os.File, int64, error)
+	Delete(templateID string) error
+}
+
+type HandlerOptions struct {
+	Ready             Check
+	Zones             catalog.Infrastructure
+	Projects          catalog.Projects
+	Accounts          catalog.Accounts
+	Memberships       catalog.Memberships
+	Authenticator     TokenAuthenticator
+	Authorizer        SystemAuthorizer
+	AccountAuthorizer AccountAuthorizer
+	Enrollment        HostEnrollment
+	HostTasks         catalog.HostTasks
+	TemplateStore     TemplateContentStore
+	TemplateRecorder  catalog.RawTemplateRecorder
+	MaxTemplateBytes  int64
+	Sessions          SessionStore
+	OIDC              OIDCAuthenticator
+	SessionTTL        time.Duration
+	NetworkPorts      catalog.NetworkPorts
+	AgentCARotation   catalog.AgentCARotation
+	K3sClusters       catalog.K3sClusters
+}
+
+func requireHostCertificate(w http.ResponseWriter, r *http.Request) (string, []byte, bool) {
+	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || len(r.TLS.VerifiedChains) == 0 {
+		w.Header().Set("WWW-Authenticate", `Mutual realm="latticeve-host-agent"`)
+		writeProblem(w, "verified host-agent client certificate required", http.StatusUnauthorized)
+		return "", nil, false
+	}
+	certificate := r.TLS.PeerCertificates[0]
+	hostID, err := hostagent.HostIDFromCertificate(certificate)
+	if err != nil {
+		writeProblem(w, "client certificate host identity is invalid", http.StatusUnauthorized)
+		return "", nil, false
+	}
+	fingerprint := sha256.Sum256(certificate.Raw)
+	return hostID, fingerprint[:], true
+}
+
+func importRawTemplate(store TemplateContentStore, recorder catalog.RawTemplateRecorder, maxBytes int64) http.HandlerFunc {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxTemplateBytes
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if store == nil || recorder == nil {
+			writeProblem(w, "template content store is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		templateID := r.PathValue("templateID")
+		if !catalog.ValidUUID(templateID) {
+			writeProblem(w, "templateID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/octet-stream" {
+			writeProblem(w, "Content-Type must be application/octet-stream", http.StatusUnsupportedMediaType)
+			return
+		}
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Minute))
+		_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Minute))
+		sizeBytes, digest, created, err := store.ImportRaw(r.Context(), templateID, r.Body, maxBytes)
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "raw template must be non-empty, sector-aligned, and within size limits", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "template image already exists with different content", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "raw template could not be staged", http.StatusInternalServerError)
+			return
+		}
+		dbCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		err = recorder.RecordVerifiedRawTemplate(dbCtx, templateID, sizeBytes, digest)
+		cancel()
+		if err != nil {
+			if created {
+				_ = store.Delete(templateID)
+			}
+			if errors.Is(err, catalog.ErrInvalidState) {
+				writeProblem(w, "template is not in preparing state or has conflicting metadata", http.StatusConflict)
+				return
+			}
+			if errors.Is(err, catalog.ErrInvalidSpecification) {
+				writeProblem(w, "template specification is invalid", http.StatusBadRequest)
+				return
+			}
+			writeProblem(w, "template metadata could not be updated", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			TemplateID   string `json:"template_id"`
+			RawSizeBytes int64  `json:"raw_size_bytes"`
+			RawSHA256    string `json:"raw_sha256"`
+			State        string `json:"state"`
+		}{templateID, sizeBytes, hex.EncodeToString(digest[:]), "ready"})
+	}
+}
+
+func downloadRawTemplate(tasks catalog.HostTasks, store TemplateContentStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if tasks == nil || store == nil {
+			writeProblem(w, "host template distribution is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		hostID, fingerprint, ok := requireHostCertificate(w, r)
+		if !ok {
+			return
+		}
+		templateID := r.PathValue("templateID")
+		if !catalog.ValidUUID(templateID) {
+			writeProblem(w, "templateID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		err := tasks.VerifyHostCertificate(r.Context(), hostID, fingerprint)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "host is disabled or in maintenance", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "host verification failed", http.StatusInternalServerError)
+			return
+		}
+		file, sizeBytes, err := store.OpenRaw(templateID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "template raw image not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "template raw image unavailable", http.StatusInternalServerError)
+			return
+		}
+		defer file.Close()
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Minute))
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", strconv.FormatInt(sizeBytes, 10))
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(w, file)
+	}
+}
+
+func claimHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if tasks == nil {
+			writeProblem(w, "host task execution is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		hostID, fingerprint, ok := requireHostCertificate(w, r)
+		if !ok {
+			return
+		}
+		var input struct {
+			LeaseSeconds int `json:"lease_seconds"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		if input.LeaseSeconds == 0 {
+			input.LeaseSeconds = 60
+		}
+		if input.LeaseSeconds < 10 || input.LeaseSeconds > 600 {
+			writeProblem(w, "lease_seconds must be between 10 and 600", http.StatusBadRequest)
+			return
+		}
+		task, claimed, err := tasks.ClaimHostVMTask(r.Context(), hostID, fingerprint, time.Duration(input.LeaseSeconds)*time.Second)
+		if mapHostTaskError(w, err) {
+			return
+		}
+		if !claimed {
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Task catalog.HostVMTask `json:"task"`
+		}{task})
+	}
+}
+
+func renewHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if tasks == nil {
+			writeProblem(w, "host task execution is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		hostID, fingerprint, ok := requireHostCertificate(w, r)
+		if !ok {
+			return
+		}
+		jobID := r.PathValue("jobID")
+		if !catalog.ValidUUID(jobID) {
+			writeProblem(w, "jobID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			FencingToken int64 `json:"fencing_token"`
+			LeaseSeconds int   `json:"lease_seconds"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		if input.LeaseSeconds == 0 {
+			input.LeaseSeconds = 60
+		}
+		if input.FencingToken <= 0 || input.LeaseSeconds < 10 || input.LeaseSeconds > 600 {
+			writeProblem(w, "valid fencing_token and lease_seconds (10-600) are required", http.StatusBadRequest)
+			return
+		}
+		err := tasks.RenewHostVMTask(r.Context(), hostID, fingerprint, jobID, input.FencingToken, time.Duration(input.LeaseSeconds)*time.Second)
+		if mapHostTaskError(w, err) {
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func completeHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if tasks == nil {
+			writeProblem(w, "host task execution is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		hostID, fingerprint, ok := requireHostCertificate(w, r)
+		if !ok {
+			return
+		}
+		jobID := r.PathValue("jobID")
+		if !catalog.ValidUUID(jobID) {
+			writeProblem(w, "jobID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			FencingToken int64 `json:"fencing_token"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		if input.FencingToken <= 0 {
+			writeProblem(w, "fencing_token must be positive", http.StatusBadRequest)
+			return
+		}
+		err := tasks.CompleteHostVMTask(r.Context(), hostID, fingerprint, jobID, input.FencingToken)
+		if mapHostTaskError(w, err) {
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func failHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if tasks == nil {
+			writeProblem(w, "host task execution is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		hostID, fingerprint, ok := requireHostCertificate(w, r)
+		if !ok {
+			return
+		}
+		jobID := r.PathValue("jobID")
+		if !catalog.ValidUUID(jobID) {
+			writeProblem(w, "jobID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			FencingToken      int64  `json:"fencing_token"`
+			Error             string `json:"error"`
+			RetryAfterSeconds int    `json:"retry_after_seconds"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		if input.FencingToken <= 0 || !utf8.ValidString(input.Error) || strings.TrimSpace(input.Error) == "" || input.RetryAfterSeconds < 0 || input.RetryAfterSeconds > 86400 {
+			writeProblem(w, "valid fencing_token, error, and retry_after_seconds (0-86400) are required", http.StatusBadRequest)
+			return
+		}
+		err := tasks.FailHostVMTask(r.Context(), hostID, fingerprint, jobID, input.FencingToken, errors.New(input.Error), time.Duration(input.RetryAfterSeconds)*time.Second)
+		if mapHostTaskError(w, err) {
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func mapHostTaskError(w http.ResponseWriter, err error) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, catalog.ErrNotFound):
+		writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
+	case errors.Is(err, catalog.ErrConflict):
+		writeProblem(w, "host is not eligible for task execution", http.StatusConflict)
+	case errors.Is(err, jobs.ErrStaleLease):
+		writeProblem(w, "task lease is stale or owned by another worker", http.StatusConflict)
+	case errors.Is(err, catalog.ErrInvalidSpecification):
+		writeProblem(w, "host task request is invalid", http.StatusBadRequest)
+	default:
+		writeProblem(w, "host task operation failed", http.StatusInternalServerError)
+	}
+	return true
+}
+
+func validStoragePoolReports(reports []catalog.HostStoragePoolReport) bool {
+	if len(reports) > 64 {
+		return false
+	}
+	for _, r := range reports {
+		if !catalog.ValidUUID(r.PoolID) || !filepath.IsAbs(r.LocalPath) || strings.ContainsRune(r.LocalPath, '\x00') || len(r.LocalPath) > 1024 ||
+			r.CapacityBytes <= 0 || r.AvailableBytes < 0 || r.AvailableBytes > r.CapacityBytes {
+			return false
+		}
+	}
+	return true
+}

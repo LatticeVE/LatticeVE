@@ -1,23 +1,28 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/jobs"
+	"github.com/latticeve/latticeve/internal/templates"
 )
 
 func TestHealthAndReadiness(t *testing.T) {
@@ -266,6 +271,12 @@ func (s *zoneStore) CreateProviderNetwork(_ context.Context, spec catalog.Provid
 	s.providerNetwork = catalog.ProviderNetwork{ID: "provider-id", ZoneID: spec.ZoneID, Name: spec.Name, PhysicalNetwork: spec.PhysicalNetwork, VLANID: spec.VLANID, MTU: spec.MTU, IPv4CIDR: spec.IPv4CIDR, State: "disabled"}
 	return s.providerNetwork, nil
 }
+func (s *zoneStore) SetProviderNetworkState(_ context.Context, zoneID, providerID, state string) (catalog.ProviderNetwork, error) {
+	if s.err != nil {
+		return catalog.ProviderNetwork{}, s.err
+	}
+	return catalog.ProviderNetwork{ID: providerID, ZoneID: zoneID, Name: "uplink", State: state}, nil
+}
 
 func TestProviderNetworkRegistrationDefaultsDisabled(t *testing.T) {
 	store := &zoneStore{}
@@ -423,7 +434,6 @@ func TestHostHeartbeatRequiresVerifiedHostBoundCertificate(t *testing.T) {
 	for _, invalid := range []string{
 		`{"agent_version":"0.1.0","architecture":"mips","cpus":4,"memory_bytes":1024,"kvm_available":false,"libvirt_version":""}`,
 		`{"agent_version":"0.1.0","architecture":"amd64","cpus":0,"memory_bytes":1024,"kvm_available":false,"libvirt_version":""}`,
-		`{"agent_version":"0.1.0","architecture":"amd64","cpus":4,"memory_bytes":1024,"kvm_available":true,"libvirt_version":""}`,
 	} {
 		request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(invalid))
 		request.Header.Set("Content-Type", "application/json")
@@ -433,6 +443,14 @@ func TestHostHeartbeatRequiresVerifiedHostBoundCertificate(t *testing.T) {
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("invalid heartbeat %s: status=%d body=%s", invalid, w.Code, w.Body.String())
 		}
+	}
+	request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(`{"agent_version":"0.1.0","architecture":"amd64","cpus":4,"memory_bytes":1024,"kvm_available":true,"libvirt_version":""}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	w = httptest.NewRecorder()
+	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+	if w.Code != http.StatusOK {
+		t.Fatalf("KVM without libvirt should be accepted as discovered: status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 
@@ -844,5 +862,744 @@ func TestZoneRoutesRequireAuthenticationAndSystemRole(t *testing.T) {
 				t.Fatalf("got %d, want %d: %s", w.Code, tc.want, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestControllerRejectsExtraHyphenUUIDsAndNULBytesAndInvalidGateways(t *testing.T) {
+	auth := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin", Type: "user"}}
+	sysAuth := &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.View: true, authz.Admin: true}}
+	store := &projectStore{}
+	handler := Handler(nil, &zoneStore{}, store, accountStore{}, store, auth, sysAuth, accountRoleAuthorizer{true})
+
+	// Extra-hyphen 36-char UUID must be rejected as 400.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/zones/12345678-1234-1234-1234-1234567890--/hosts", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("malformed UUID: status=%d want 400 body=%s", w.Code, w.Body.String())
+	}
+
+	// NUL bytes in zone, host, and account names must be rejected as 400.
+	for _, tc := range []struct{ path, body string }{
+		{"/api/v1/zones", `{"name":"west\u00001","description":"ok"}`},
+		{"/api/v1/zones/00000000-0000-4000-8000-000000000001/hosts", `{"name":"kvm\u00001","management_address":"192.0.2.10"}`},
+		{"/api/v1/accounts", `{"name":"team\u00001"}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer good")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("NUL byte at %s: status=%d want 400 body=%s", tc.path, w.Code, w.Body.String())
+		}
+	}
+
+	// Unspecified/multicast/IPv4-mapped IPv6 gateways and ErrInvalidSpecification -> 400.
+	projectID := "00000000-0000-4000-8000-000000000003"
+	for _, body := range []string{
+		`{"zone_id":"00000000-0000-4000-8000-000000000001","offering_id":"00000000-0000-4000-8000-000000000002","name":"bad-gw","ipv4_cidr":"0.0.0.0/8","ipv4_gateway":"0.0.0.0"}`,
+		`{"zone_id":"00000000-0000-4000-8000-000000000001","offering_id":"00000000-0000-4000-8000-000000000002","name":"bad-gw","ipv4_cidr":"224.0.0.0/24","ipv4_gateway":"224.0.0.1"}`,
+		`{"zone_id":"00000000-0000-4000-8000-000000000001","offering_id":"00000000-0000-4000-8000-000000000002","name":"bad-v6","ipv6_prefix":"::ffff:10.0.0.0/64"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/networks", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer good")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid network %s: status=%d want 400 body=%s", body, w.Code, w.Body.String())
+		}
+	}
+
+	store.err = catalog.ErrInvalidSpecification
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/networks", strings.NewReader(`{"zone_id":"00000000-0000-4000-8000-000000000001","offering_id":"00000000-0000-4000-8000-000000000002","name":"n1","ipv4_cidr":"10.8.0.0/16"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("ErrInvalidSpecification mapping: status=%d want 400 body=%s", w.Code, w.Body.String())
+	}
+}
+
+type deadlineCheckZones struct {
+	zoneStore
+	hasDeadline bool
+}
+
+func (z *deadlineCheckZones) ListZones(ctx context.Context) ([]catalog.Zone, error) {
+	_, z.hasDeadline = ctx.Deadline()
+	return nil, nil
+}
+
+func TestRequireSystemPropagatesTimeoutContext(t *testing.T) {
+	zones := &deadlineCheckZones{}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/zones", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	authorizedHandler(zones, nil, true).ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !zones.hasDeadline {
+		t.Fatalf("expected downstream handler to receive deadline context: status=%d hasDeadline=%t", w.Code, zones.hasDeadline)
+	}
+}
+
+type fakeTemplateRecorder struct {
+	err    error
+	calls  int
+	lastID string
+	size   int64
+	digest [32]byte
+}
+
+func (r *fakeTemplateRecorder) RecordVerifiedRawTemplate(_ context.Context, id string, size int64, digest [32]byte) error {
+	r.calls++
+	r.lastID, r.size, r.digest = id, size, digest
+	return r.err
+}
+
+type fakeHostTasks struct {
+	verifyErr   error
+	claimTask   catalog.HostVMTask
+	claimed     bool
+	claimErr    error
+	renewErr    error
+	completeErr error
+	failErr     error
+	failedMsg   string
+}
+
+func (f *fakeHostTasks) VerifyHostCertificate(context.Context, string, []byte) error {
+	return f.verifyErr
+}
+func (f *fakeHostTasks) ClaimHostVMTask(context.Context, string, []byte, time.Duration) (catalog.HostVMTask, bool, error) {
+	return f.claimTask, f.claimed, f.claimErr
+}
+func (f *fakeHostTasks) RenewHostVMTask(context.Context, string, []byte, string, int64, time.Duration) error {
+	return f.renewErr
+}
+func (f *fakeHostTasks) CompleteHostVMTask(context.Context, string, []byte, string, int64) error {
+	return f.completeErr
+}
+func (f *fakeHostTasks) FailHostVMTask(_ context.Context, _ string, _ []byte, _ string, _ int64, err error, _ time.Duration) error {
+	f.failedMsg = err.Error()
+	return f.failErr
+}
+
+func TestTemplateImportAndHostTaskEndpoints(t *testing.T) {
+	tplStore, err := templates.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tplStore.Close()
+	recorder := &fakeTemplateRecorder{}
+	tasks := &fakeHostTasks{}
+	auth := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin", Type: "user"}}
+	sysAuth := &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.View: true, authz.Admin: true}}
+	handler := HandlerWithOptions(HandlerOptions{
+		Zones:            &zoneStore{},
+		Authenticator:    auth,
+		Authorizer:       sysAuth,
+		HostTasks:        tasks,
+		TemplateStore:    tplStore,
+		TemplateRecorder: recorder,
+		MaxTemplateBytes: 1024 * 1024,
+	})
+
+	templateID := "00000000-0000-4000-8000-000000000010"
+	rawPayload := strings.Repeat("A", 1024)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/templates/"+templateID+"/import", strings.NewReader(rawPayload))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/octet-stream")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || recorder.calls != 1 || recorder.size != 1024 || !strings.Contains(w.Body.String(), `"state":"ready"`) {
+		t.Fatalf("import template: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// DB failure rolls back newly staged raw file.
+	recorder.err = catalog.ErrInvalidState
+	badID := "00000000-0000-4000-8000-000000000011"
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/templates/"+badID+"/import", strings.NewReader(rawPayload))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/octet-stream")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("import DB conflict: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if _, _, err := tplStore.OpenRaw(badID); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected rolled back blob to be deleted, got %v", err)
+	}
+
+	// Agent raw template download requires mTLS.
+	req = httptest.NewRequest(http.MethodGet, "/api/agent/v1/templates/"+templateID+"/raw", nil)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated template download: status=%d", w.Code)
+	}
+
+	hostID := "00000000-0000-4000-8000-000000000001"
+	identity, _ := url.Parse("spiffe://latticeve/host/" + hostID)
+	leaf := &x509.Certificate{Raw: []byte("verified-certificate"), URIs: []*url.URL{identity}}
+	tlsState := &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/agent/v1/templates/"+templateID+"/raw", nil)
+	req.TLS = tlsState
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Body.String() != rawPayload {
+		t.Fatalf("agent template download: status=%d len=%d", w.Code, w.Body.Len())
+	}
+
+	// Claim: 204 when empty, 200 when claimed.
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/tasks/claim", strings.NewReader(`{"lease_seconds":60}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.TLS = tlsState
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("empty claim: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	jobID := "00000000-0000-4000-8000-000000000020"
+	tasks.claimed = true
+	tasks.claimTask = catalog.HostVMTask{JobID: jobID, Action: "create", VMID: "00000000-0000-4000-8000-000000000021", FencingToken: 1}
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/tasks/claim", strings.NewReader(`{"lease_seconds":60}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.TLS = tlsState
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), jobID) {
+		t.Fatalf("claimed task: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Renew, complete, fail, and stale-lease 409.
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/tasks/"+jobID+"/renew", strings.NewReader(`{"fencing_token":1,"lease_seconds":60}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.TLS = tlsState
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("renew task: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	tasks.completeErr = jobs.ErrStaleLease
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/tasks/"+jobID+"/complete", strings.NewReader(`{"fencing_token":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.TLS = tlsState
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale complete: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	tasks.completeErr = nil
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/tasks/"+jobID+"/complete", strings.NewReader(`{"fencing_token":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.TLS = tlsState
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("complete task: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/tasks/"+jobID+"/fail", strings.NewReader(`{"fencing_token":1,"error":"disk full","retry_after_seconds":5}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.TLS = tlsState
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent || tasks.failedMsg != "disk full" {
+		t.Fatalf("fail task: status=%d msg=%q body=%s", w.Code, tasks.failedMsg, w.Body.String())
+	}
+}
+
+type fakeSessionStore struct {
+	mu       sync.Mutex
+	sessions map[string]authn.BrowserSession
+}
+
+func newFakeSessionStore() *fakeSessionStore {
+	return &fakeSessionStore{sessions: make(map[string]authn.BrowserSession)}
+}
+
+func (s *fakeSessionStore) CreateBrowserSession(_ context.Context, tokenHash []byte, session authn.BrowserSession) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions[string(tokenHash)] = session
+	return nil
+}
+
+func (s *fakeSessionStore) GetBrowserSession(_ context.Context, tokenHash []byte) (authn.BrowserSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sess, ok := s.sessions[string(tokenHash)]
+	if !ok {
+		return authn.BrowserSession{}, catalog.ErrNotFound
+	}
+	return sess, nil
+}
+
+func (s *fakeSessionStore) RevokeBrowserSession(_ context.Context, tokenHash []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sessions, string(tokenHash))
+	return nil
+}
+
+type fakeOIDCAuth struct{}
+
+func (fakeOIDCAuth) Providers() []string { return []string{"corp"} }
+func (fakeOIDCAuth) BeginLogin(_ context.Context, provider, redirect string) (string, string, error) {
+	return "https://idp.example/authorize?state=oidc-state-123&redirect=" + redirect + "&provider=" + provider, "oidc-state-123", nil
+}
+func (fakeOIDCAuth) CompleteLogin(_ context.Context, state, code string) (authn.Principal, string, error) {
+	if state != "oidc-state-123" || code != "good-code" {
+		return authn.Principal{}, "", authn.ErrUnauthenticated
+	}
+	return authn.Principal{Issuer: "https://idp.example", Subject: "alice", Type: "user"}, "/projects", nil
+}
+
+func TestBrowserOIDCSessionCSRFAndLogout(t *testing.T) {
+	sessions := newFakeSessionStore()
+	handler := HandlerWithOptions(HandlerOptions{
+		Zones:         &zoneStore{},
+		Projects:      &projectStore{projects: []catalog.Project{{ID: "p1", Name: "dev"}}},
+		Authenticator: fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "api-user", Type: "user"}},
+		Authorizer:    &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.View: true, authz.Admin: true}},
+		Sessions:      sessions,
+		OIDC:          fakeOIDCAuth{},
+	})
+
+	// List providers.
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/auth/providers", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"corp"`) {
+		t.Fatalf("/auth/providers = %d %s", w.Code, w.Body.String())
+	}
+
+	// Begin login sets state cookie and redirects.
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/auth/login?redirect=/projects", nil))
+	if w.Code != http.StatusFound {
+		t.Fatalf("/auth/login = %d %s", w.Code, w.Body.String())
+	}
+	var stateCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == oidcStateCookieName {
+			stateCookie = c
+		}
+	}
+	if stateCookie == nil || stateCookie.Value != "oidc-state-123" || !stateCookie.HttpOnly {
+		t.Fatalf("missing/invalid OIDC state cookie: %#v", stateCookie)
+	}
+
+	// Mismatched state cookie is rejected.
+	badCB := httptest.NewRequest(http.MethodGet, "/auth/callback?state=oidc-state-123&code=good-code", nil)
+	badCB.AddCookie(&http.Cookie{Name: oidcStateCookieName, Value: "wrong"})
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, badCB)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("mismatched state cookie: status=%d", w.Code)
+	}
+
+	// Valid callback sets HttpOnly session cookie and redirects to /projects.
+	cbReq := httptest.NewRequest(http.MethodGet, "/auth/callback?state=oidc-state-123&code=good-code", nil)
+	cbReq.AddCookie(stateCookie)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, cbReq)
+	if w.Code != http.StatusFound || w.Header().Get("Location") != "/projects" {
+		t.Fatalf("/auth/callback = %d loc=%q body=%s", w.Code, w.Header().Get("Location"), w.Body.String())
+	}
+	var sessCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil || !sessCookie.HttpOnly {
+		t.Fatalf("missing HttpOnly session cookie: %#v", sessCookie)
+	}
+
+	// /auth/me returns principal and CSRF token.
+	meReq := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	meReq.AddCookie(sessCookie)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, meReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("/auth/me = %d %s", w.Code, w.Body.String())
+	}
+	var me struct {
+		Subject   string `json:"subject"`
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &me); err != nil || me.Subject != "alice" || me.CSRFToken == "" {
+		t.Fatalf("invalid /auth/me response: %s (%v)", w.Body.String(), err)
+	}
+
+	// Cookie GET /api/v1/projects succeeds.
+	projReq := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+	projReq.AddCookie(sessCookie)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, projReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("cookie GET /api/v1/projects = %d %s", w.Code, w.Body.String())
+	}
+
+	// Invalid Authorization Bearer header does not fall back to session cookie.
+	badAuthReq := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+	badAuthReq.Header.Set("Authorization", "Bearer bad-token")
+	badAuthReq.AddCookie(sessCookie)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, badAuthReq)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("bad bearer with valid cookie = %d, want 401", w.Code)
+	}
+
+	// Cookie POST without X-CSRF-Token is rejected with 403.
+	noCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/zones", strings.NewReader(`{"name":"west"}`))
+	noCSRF.Header.Set("Content-Type", "application/json")
+	noCSRF.AddCookie(sessCookie)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, noCSRF)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("cookie POST without CSRF = %d, want 403", w.Code)
+	}
+
+	// Cookie POST with valid X-CSRF-Token succeeds.
+	withCSRF := httptest.NewRequest(http.MethodPost, "/api/v1/zones", strings.NewReader(`{"name":"west"}`))
+	withCSRF.Header.Set("Content-Type", "application/json")
+	withCSRF.Header.Set("X-CSRF-Token", me.CSRFToken)
+	withCSRF.AddCookie(sessCookie)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, withCSRF)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("cookie POST with CSRF = %d %s", w.Code, w.Body.String())
+	}
+
+	// Logout requires CSRF, then revokes session.
+	logoutReq := httptest.NewRequest(http.MethodPost, "/auth/logout", nil)
+	logoutReq.Header.Set("X-CSRF-Token", me.CSRFToken)
+	logoutReq.AddCookie(sessCookie)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, logoutReq)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("/auth/logout = %d %s", w.Code, w.Body.String())
+	}
+	afterLogout := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	afterLogout.AddCookie(sessCookie)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, afterLogout)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("/auth/me after logout = %d, want 401", w.Code)
+	}
+}
+
+type fakeNetworkPorts struct {
+	ports []catalog.Port
+	alloc catalog.IPAllocation
+	err   error
+}
+
+func (f *fakeNetworkPorts) ListPorts(context.Context, string, string) ([]catalog.Port, error) {
+	return f.ports, f.err
+}
+func (f *fakeNetworkPorts) CreatePort(_ context.Context, spec catalog.PortSpec) (catalog.Port, error) {
+	if f.err != nil {
+		return catalog.Port{}, f.err
+	}
+	return catalog.Port{ID: "00000000-0000-4000-8000-000000000099", ProjectID: spec.ProjectID, NetworkID: spec.NetworkID, OwnerType: spec.OwnerType, OwnerID: spec.OwnerID, MAC: spec.MAC, State: "pending"}, nil
+}
+func (f *fakeNetworkPorts) AllocateIP(_ context.Context, projectID, portID, address, allocType string) (catalog.IPAllocation, error) {
+	if f.err != nil {
+		return catalog.IPAllocation{}, f.err
+	}
+	if address == "" {
+		address = "198.51.100.10"
+	}
+	return catalog.IPAllocation{ProjectID: projectID, PortID: portID, Address: address, Type: allocType}, nil
+}
+
+func TestProviderStateAndPortAllocationRoutes(t *testing.T) {
+	zones := &zoneStore{}
+	ports := &fakeNetworkPorts{ports: []catalog.Port{{ID: "00000000-0000-4000-8000-000000000099"}}}
+	auth := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin", Type: "user"}}
+	handler := HandlerWithOptions(HandlerOptions{
+		Zones:             zones,
+		Projects:          &projectStore{},
+		Authenticator:     auth,
+		Authorizer:        &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.Admin: true}},
+		AccountAuthorizer: accountRoleAuthorizer{true},
+		NetworkPorts:      ports,
+	})
+
+	zoneID := "00000000-0000-4000-8000-000000000001"
+	providerID := "00000000-0000-4000-8000-000000000002"
+	projectID := "00000000-0000-4000-8000-000000000003"
+	networkID := "00000000-0000-4000-8000-000000000004"
+	portID := "00000000-0000-4000-8000-000000000099"
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/zones/"+zoneID+"/provider-networks/"+providerID+"/state", strings.NewReader(`{"state":"enabled"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"enabled"`) {
+		t.Fatalf("set provider state: %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/networks/"+networkID+"/ports", strings.NewReader(`{"owner_type":"vm","owner_id":"00000000-0000-4000-8000-000000000005","mac_address":"02:00:00:00:00:01"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create port: %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/networks/"+networkID+"/ports", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), portID) {
+		t.Fatalf("list ports: %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/ports/"+portID+"/allocations", strings.NewReader(`{"allocation_type":"public"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"198.51.100.10"`) {
+		t.Fatalf("allocate public IP: %d %s", w.Code, w.Body.String())
+	}
+
+	ports.err = catalog.ErrQuotaExceeded
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/ports/"+portID+"/allocations", strings.NewReader(`{"allocation_type":"public"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("quota exceeded: %d %s", w.Code, w.Body.String())
+	}
+}
+
+type fakeCARotation struct {
+	records []catalog.AgentCARecord
+	bundle  catalog.AgentCABundle
+	err     error
+}
+
+func (f *fakeCARotation) ListAgentCAs(context.Context) ([]catalog.AgentCARecord, error) {
+	return f.records, f.err
+}
+func (f *fakeCARotation) StageAgentCA(_ context.Context, certPEM, fp []byte, notAfter time.Time) (catalog.AgentCARecord, error) {
+	if f.err != nil {
+		return catalog.AgentCARecord{}, f.err
+	}
+	rec := catalog.AgentCARecord{Fingerprint: fmt.Sprintf("%x", fp), CertificatePEM: string(certPEM), State: "staged", NotAfter: notAfter}
+	f.records = append(f.records, rec)
+	return rec, nil
+}
+func (f *fakeCARotation) PromoteAgentCA(_ context.Context, fp []byte) (catalog.AgentCARecord, error) {
+	if f.err != nil {
+		return catalog.AgentCARecord{}, f.err
+	}
+	return catalog.AgentCARecord{Fingerprint: fmt.Sprintf("%x", fp), State: "active"}, nil
+}
+func (f *fakeCARotation) RetireAgentCA(_ context.Context, fp []byte) (catalog.AgentCARecord, error) {
+	if f.err != nil {
+		return catalog.AgentCARecord{}, f.err
+	}
+	return catalog.AgentCARecord{Fingerprint: fmt.Sprintf("%x", fp), State: "retired"}, nil
+}
+func (f *fakeCARotation) TrustedAgentCABundle(context.Context) (catalog.AgentCABundle, error) {
+	return f.bundle, f.err
+}
+
+func TestAgentCARotationEndpoints(t *testing.T) {
+	caCertPEM, _, err := hostagent.GenerateCertificateAuthority()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rot := &fakeCARotation{bundle: catalog.AgentCABundle{ActiveFingerprint: strings.Repeat("a", 64), BundlePEM: string(caCertPEM)}}
+	tasks := &fakeHostTasks{}
+	handler := HandlerWithOptions(HandlerOptions{
+		Zones:           &zoneStore{},
+		Authenticator:   fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin", Type: "user"}},
+		Authorizer:      &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.View: true, authz.Admin: true}},
+		HostTasks:       tasks,
+		AgentCARotation: rot,
+	})
+
+	stageBody, _ := json.Marshal(map[string]string{"certificate_pem": string(caCertPEM)})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cluster/agent-ca/stage", bytes.NewReader(stageBody))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated || len(rot.records) != 1 {
+		t.Fatalf("stage CA: %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/cluster/agent-ca", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"staged"`) {
+		t.Fatalf("list CAs: %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cluster/agent-ca/promote", strings.NewReader(`{"fingerprint":"`+rot.records[0].Fingerprint+`"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"active"`) {
+		t.Fatalf("promote CA: %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cluster/agent-ca/retire", strings.NewReader(`{"fingerprint":"`+rot.records[0].Fingerprint+`"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"retired"`) {
+		t.Fatalf("retire CA: %d %s", w.Code, w.Body.String())
+	}
+
+	// Agent CA bundle requires mTLS.
+	req = httptest.NewRequest(http.MethodGet, "/api/agent/v1/ca-bundle", nil)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated ca-bundle: %d", w.Code)
+	}
+
+	hostID := "00000000-0000-4000-8000-000000000001"
+	identity, _ := url.Parse("spiffe://latticeve/host/" + hostID)
+	leaf := &x509.Certificate{Raw: []byte("verified-certificate"), URIs: []*url.URL{identity}}
+	req = httptest.NewRequest(http.MethodGet, "/api/agent/v1/ca-bundle", nil)
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"bundle_pem"`) {
+		t.Fatalf("agent ca-bundle: %d %s", w.Code, w.Body.String())
+	}
+}
+
+type fakeK3sClusters struct {
+	cluster catalog.K3sCluster
+	nodes   []catalog.K3sNode
+	err     error
+}
+
+func (f *fakeK3sClusters) ListK3sClusters(context.Context, string) ([]catalog.K3sCluster, error) {
+	return []catalog.K3sCluster{f.cluster}, f.err
+}
+func (f *fakeK3sClusters) GetK3sCluster(context.Context, string, string) (catalog.K3sCluster, error) {
+	return f.cluster, f.err
+}
+func (f *fakeK3sClusters) CreateK3sCluster(_ context.Context, _ catalog.Principal, spec catalog.K3sClusterCreateSpec) (catalog.K3sCluster, string, error) {
+	if f.err != nil {
+		return catalog.K3sCluster{}, "", f.err
+	}
+	f.cluster = catalog.K3sCluster{
+		ID:                "00000000-0000-4000-8000-000000000050",
+		ProjectID:         spec.ProjectID,
+		NetworkID:         spec.NetworkID,
+		Name:              spec.Name,
+		K3sVersion:        spec.K3sVersion,
+		ControlPlaneCount: spec.ControlPlaneCount,
+		WorkerCount:       spec.WorkerCount,
+		State:             "creating",
+	}
+	return f.cluster, "k3s-join-secret", nil
+}
+func (f *fakeK3sClusters) ScaleOrUpgradeK3sCluster(_ context.Context, _ catalog.Principal, _, _ string, spec catalog.K3sClusterScaleSpec) (catalog.K3sCluster, error) {
+	if f.err != nil {
+		return catalog.K3sCluster{}, f.err
+	}
+	if spec.WorkerCount != nil {
+		f.cluster.WorkerCount = *spec.WorkerCount
+	}
+	if spec.K3sVersion != "" {
+		f.cluster.K3sVersion = spec.K3sVersion
+		f.cluster.State = "upgrading"
+	}
+	return f.cluster, nil
+}
+func (f *fakeK3sClusters) DeleteK3sCluster(context.Context, catalog.Principal, string, string) (catalog.K3sCluster, error) {
+	f.cluster.State = "deleting"
+	return f.cluster, f.err
+}
+func (f *fakeK3sClusters) ListK3sNodes(context.Context, string, string) ([]catalog.K3sNode, error) {
+	return f.nodes, f.err
+}
+
+func TestK3sClusterRoutes(t *testing.T) {
+	k3sStore := &fakeK3sClusters{
+		nodes: []catalog.K3sNode{{ID: "n1", Role: "server", Ordinal: 0, State: "ready"}},
+	}
+	handler := HandlerWithOptions(HandlerOptions{
+		Projects:          &projectStore{},
+		Authenticator:     fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "op", Type: "user"}},
+		AccountAuthorizer: accountRoleAuthorizer{true},
+		K3sClusters:       k3sStore,
+	})
+
+	projectID := "00000000-0000-4000-8000-000000000003"
+	body := `{"name":"prod","network_id":"00000000-0000-4000-8000-000000000001","k3s_version":"v1.31.4+k3s1","template_id":"00000000-0000-4000-8000-000000000002","control_plane_offering_id":"00000000-0000-4000-8000-000000000004","worker_offering_id":"00000000-0000-4000-8000-000000000004","control_plane_count":1,"worker_count":2}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/k3s-clusters", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), `"join_token":"k3s-join-secret"`) {
+		t.Fatalf("create k3s cluster: %d %s", w.Code, w.Body.String())
+	}
+
+	// Reject invalid control_plane_count=2 and invalid k3s_version.
+	for _, bad := range []string{
+		`{"name":"bad","network_id":"00000000-0000-4000-8000-000000000001","k3s_version":"v1.31.4+k3s1","template_id":"00000000-0000-4000-8000-000000000002","control_plane_offering_id":"00000000-0000-4000-8000-000000000004","worker_offering_id":"00000000-0000-4000-8000-000000000004","control_plane_count":2}`,
+		`{"name":"bad","network_id":"00000000-0000-4000-8000-000000000001","k3s_version":"bad","template_id":"00000000-0000-4000-8000-000000000002","control_plane_offering_id":"00000000-0000-4000-8000-000000000004","worker_offering_id":"00000000-0000-4000-8000-000000000004","control_plane_count":1}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/k3s-clusters", strings.NewReader(bad))
+		req.Header.Set("Authorization", "Bearer good")
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid k3s spec %s: %d", bad, w.Code)
+		}
+	}
+
+	clusterID := "00000000-0000-4000-8000-000000000050"
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID, nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"nodes":[`) {
+		t.Fatalf("get k3s cluster: %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/scale", strings.NewReader(`{"worker_count":5,"k3s_version":"v1.31.5+k3s1"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"upgrading"`) {
+		t.Fatalf("scale k3s cluster: %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID, nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"state":"deleting"`) {
+		t.Fatalf("delete k3s cluster: %d %s", w.Code, w.Body.String())
 	}
 }
