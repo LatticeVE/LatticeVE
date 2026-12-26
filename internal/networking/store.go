@@ -14,18 +14,23 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/latticeve/latticeve/internal/catalog"
 )
 
 var (
 	ErrConflict                      = errors.New("network resource conflicts with existing state")
 	ErrNotFound                      = errors.New("network resource not found")
+	ErrInvalidSpecification          = errors.New("invalid network specification")
 	ErrAddressOutsideNetwork         = errors.New("address is outside the network prefixes")
+	ErrAddressReserved               = errors.New("address is reserved by the network")
 	ErrAddressInUse                  = errors.New("address is already allocated")
 	ErrPortDeleting                  = errors.New("port is not accepting new allocations")
 	ErrCIDROverlap                   = errors.New("network CIDR overlaps an existing routed network")
 	ErrOfferingUnavailable           = errors.New("network offering is unavailable or incompatible")
 	ErrProviderUnavailable           = errors.New("provider network is unavailable or incompatible")
 	ErrProviderAllocationUnsupported = errors.New("provider-network IP allocation is not implemented")
+	ErrQuotaExceeded                 = errors.New("project public IPv4 quota exceeded")
+	ErrAddressOutsideAllocationRange = errors.New("address is outside provider allocation range")
 )
 
 type NetworkSpec struct {
@@ -92,7 +97,7 @@ type Store struct{ pool *pgxpool.Pool }
 func NewStore(pool *pgxpool.Pool) *Store { return &Store{pool: pool} }
 
 func (s *Store) ListNetworks(ctx context.Context, projectID string) ([]Network, error) {
-	if !validUUID(projectID) {
+	if !catalog.ValidUUID(projectID) {
 		return nil, errors.New("project ID must be a UUID")
 	}
 	rows, err := s.pool.Query(ctx, `SELECT n.id::text, n.project_id::text, n.zone_id::text, n.offering_id::text, n.name,
@@ -119,25 +124,25 @@ func (s *Store) ListNetworks(ctx context.Context, projectID string) ([]Network, 
 }
 
 func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, error) {
-	if !validUUID(spec.ID) || !validUUID(spec.ProjectID) || !validUUID(spec.ZoneID) || !validUUID(spec.OfferingID) {
-		return Network{}, errors.New("network, project, zone, and offering IDs must be UUIDs")
+	if !catalog.ValidUUID(spec.ID) || !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.ZoneID) || !catalog.ValidUUID(spec.OfferingID) {
+		return Network{}, fmt.Errorf("%w: network, project, zone, and offering IDs must be UUIDs", ErrInvalidSpecification)
 	}
-	if spec.ProviderNetworkID != "" && !validUUID(spec.ProviderNetworkID) {
-		return Network{}, errors.New("provider network ID must be a UUID")
+	if spec.ProviderNetworkID != "" && !catalog.ValidUUID(spec.ProviderNetworkID) {
+		return Network{}, fmt.Errorf("%w: provider network ID must be a UUID", ErrInvalidSpecification)
 	}
 	if !utf8ValidName(spec.Name, 128) {
-		return Network{}, errors.New("network name must be 1-128 non-whitespace characters")
+		return Network{}, fmt.Errorf("%w: network name must be 1-128 non-whitespace characters", ErrInvalidSpecification)
 	}
 	ipv4, gateway4, err := parseNetworkPrefix(spec.IPv4CIDR, spec.IPv4Gateway, 4)
 	if err != nil {
-		return Network{}, err
+		return Network{}, fmt.Errorf("%w: %v", ErrInvalidSpecification, err)
 	}
 	ipv6, gateway6, err := parseNetworkPrefix(spec.IPv6Prefix, spec.IPv6Gateway, 6)
 	if err != nil {
-		return Network{}, err
+		return Network{}, fmt.Errorf("%w: %v", ErrInvalidSpecification, err)
 	}
 	if ipv4 == nil && ipv6 == nil {
-		return Network{}, errors.New("at least one IP family is required")
+		return Network{}, fmt.Errorf("%w: at least one IP family is required", ErrInvalidSpecification)
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -145,7 +150,15 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 	}
 	defer tx.Rollback(context.Background())
 	var lockedZone string
-	if err := tx.QueryRow(ctx, "SELECT id::text FROM latticeve.zones WHERE id = $1 FOR UPDATE", spec.ZoneID).Scan(&lockedZone); errors.Is(err, pgx.ErrNoRows) {
+	if err := tx.QueryRow(ctx, "SELECT id::text FROM latticeve.zones WHERE id = $1 AND state = 'enabled' FOR UPDATE", spec.ZoneID).Scan(&lockedZone); errors.Is(err, pgx.ErrNoRows) {
+		return Network{}, ErrNotFound
+	} else if err != nil {
+		return Network{}, err
+	}
+	var lockedProject string
+	if err := tx.QueryRow(ctx, `SELECT p.id::text FROM latticeve.projects p
+		JOIN latticeve.accounts a ON a.id = p.account_id
+		WHERE p.id = $1 AND p.state = 'enabled' AND a.state = 'enabled' FOR SHARE OF p, a`, spec.ProjectID).Scan(&lockedProject); errors.Is(err, pgx.ErrNoRows) {
 		return Network{}, ErrNotFound
 	} else if err != nil {
 		return Network{}, err
@@ -216,7 +229,7 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return Network{}, err
 		}
-		if providerID.Valid != (spec.ProviderNetworkID != "") || providerID.Valid && providerID.String != spec.ProviderNetworkID {
+		if providerID.Valid != (spec.ProviderNetworkID != "") || providerID.Valid && !strings.EqualFold(providerID.String, spec.ProviderNetworkID) {
 			return Network{}, ErrConflict
 		}
 		if providerID.Valid {
@@ -239,7 +252,7 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 }
 
 func (s *Store) CreatePort(ctx context.Context, spec PortSpec) (Port, error) {
-	if !validUUID(spec.ID) || !validUUID(spec.ProjectID) || !validUUID(spec.NetworkID) || !validUUID(spec.OwnerID) {
+	if !catalog.ValidUUID(spec.ID) || !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.NetworkID) || !catalog.ValidUUID(spec.OwnerID) {
 		return Port{}, errors.New("port, project, network, and owner IDs must be UUIDs")
 	}
 	if spec.OwnerType != "vm" && spec.OwnerType != "k3s_node" && spec.OwnerType != "load_balancer" {
@@ -289,7 +302,7 @@ func (s *Store) CreatePort(ctx context.Context, spec PortSpec) (Port, error) {
 	if err != nil {
 		return Port{}, err
 	}
-	if port.ProjectID != spec.ProjectID || port.NetworkID != spec.NetworkID || port.OwnerType != spec.OwnerType || port.OwnerID != spec.OwnerID || !strings.EqualFold(port.MAC, mac.String()) {
+	if !strings.EqualFold(port.ProjectID, spec.ProjectID) || !strings.EqualFold(port.NetworkID, spec.NetworkID) || port.OwnerType != spec.OwnerType || !strings.EqualFold(port.OwnerID, spec.OwnerID) || !strings.EqualFold(port.MAC, mac.String()) {
 		return Port{}, ErrConflict
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -298,16 +311,41 @@ func (s *Store) CreatePort(ctx context.Context, spec PortSpec) (Port, error) {
 	return port, nil
 }
 
+func (s *Store) ListPorts(ctx context.Context, projectID, networkID string) ([]Port, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(networkID) {
+		return nil, fmt.Errorf("%w: project and network IDs must be UUIDs", ErrInvalidSpecification)
+	}
+	rows, err := s.pool.Query(ctx, `SELECT id::text, project_id::text, network_id::text, owner_type, owner_id::text,
+		mac_address::text, state, desired_generation, created_at
+		FROM latticeve.network_ports WHERE project_id = $1 AND network_id = $2 ORDER BY created_at, id`, projectID, networkID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]Port, 0)
+	for rows.Next() {
+		item, err := scanPort(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 func (s *Store) AllocateAddress(ctx context.Context, portID, addressText, allocationType string) (Allocation, error) {
-	if !validUUID(portID) {
-		return Allocation{}, errors.New("port ID must be a UUID")
+	if !catalog.ValidUUID(portID) {
+		return Allocation{}, fmt.Errorf("%w: port ID must be a UUID", ErrInvalidSpecification)
 	}
 	address, err := netip.ParseAddr(addressText)
 	if err != nil || !address.IsValid() || address.Zone() != "" || address.IsUnspecified() || address.IsMulticast() || address.Is4In6() {
-		return Allocation{}, errors.New("address must be a valid unicast IPv4 or IPv6 host address")
+		return Allocation{}, fmt.Errorf("%w: address must be a valid unicast IPv4 or IPv6 host address", ErrInvalidSpecification)
 	}
-	if allocationType != "private" {
-		return Allocation{}, errors.New("public allocation requires provider-network binding, which is not implemented")
+	if allocationType != "private" && allocationType != "public" {
+		return Allocation{}, fmt.Errorf("%w: allocation_type must be private or public", ErrInvalidSpecification)
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -316,48 +354,80 @@ func (s *Store) AllocateAddress(ctx context.Context, portID, addressText, alloca
 	defer tx.Rollback(context.Background())
 	var networkID, projectID, state, networkState string
 	var providerBound bool
-	var ipv4, ipv6 pgtype.Text
+	var ipv4, gw4, ipv6, gw6, pnState, pnStart, pnEnd pgtype.Text
 	err = tx.QueryRow(ctx, `SELECT p.network_id::text, p.project_id::text, p.state,
-		n.ipv4_cidr::text, n.ipv6_prefix::text, n.state,
-		EXISTS (SELECT 1 FROM latticeve.network_provider_bindings b WHERE b.network_id = n.id)
-		FROM latticeve.network_ports p JOIN latticeve.networks n ON n.id = p.network_id
-		WHERE p.id = $1 FOR UPDATE OF p, n`, portID).Scan(&networkID, &projectID, &state, &ipv4, &ipv6, &networkState, &providerBound)
+		n.ipv4_cidr::text, host(n.ipv4_gateway), n.ipv6_prefix::text, host(n.ipv6_gateway), n.state,
+		b.provider_network_id IS NOT NULL, pn.state, host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end)
+		FROM latticeve.network_ports p
+		JOIN latticeve.networks n ON n.id = p.network_id
+		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
+		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
+		WHERE p.id = $1 FOR UPDATE OF p, n`, portID).
+		Scan(&networkID, &projectID, &state, &ipv4, &gw4, &ipv6, &gw6, &networkState, &providerBound, &pnState, &pnStart, &pnEnd)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Allocation{}, ErrNotFound
 	}
 	if err != nil {
 		return Allocation{}, err
 	}
-	if state == "deleting" || state == "error" {
-		return Allocation{}, ErrPortDeleting
-	}
-	if networkState == "deleting" || networkState == "error" {
+	if state == "deleting" || state == "error" || networkState == "deleting" || networkState == "error" {
 		return Allocation{}, ErrPortDeleting
 	}
 	if providerBound {
-		return Allocation{}, ErrProviderAllocationUnsupported
+		if allocationType != "public" {
+			return Allocation{}, ErrProviderAllocationUnsupported
+		}
+		if !pnState.Valid || pnState.String != "enabled" {
+			return Allocation{}, ErrProviderUnavailable
+		}
+	} else if allocationType != "private" {
+		return Allocation{}, ErrProviderUnavailable
 	}
 	if !prefixContains(ipv4, ipv6, address) {
 		return Allocation{}, ErrAddressOutsideNetwork
 	}
+	if isReservedAddress(ipv4, gw4, ipv6, gw6, address) {
+		return Allocation{}, ErrAddressReserved
+	}
+	if providerBound && address.Is4() && pnStart.Valid && pnEnd.Valid {
+		if !withinIPv4Range(address, pnStart.String, pnEnd.String) {
+			return Allocation{}, ErrAddressOutsideAllocationRange
+		}
+	}
+
+	// Check idempotency before enforcing public_ipv4 quota.
+	existing, err := scanAllocation(tx.QueryRow(ctx, `SELECT network_id::text, project_id::text, port_id::text,
+		host(address), allocation_type, created_at FROM latticeve.ip_allocations
+		WHERE network_id = $1 AND address = $2::inet`, networkID, address.String()))
+	if err == nil {
+		if !strings.EqualFold(existing.PortID, portID) || existing.Type != allocationType {
+			return Allocation{}, ErrAddressInUse
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Allocation{}, err
+		}
+		return existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return Allocation{}, err
+	}
+
+	if allocationType == "public" && address.Is4() {
+		if err := checkPublicIPv4Quota(ctx, tx, projectID); err != nil {
+			return Allocation{}, err
+		}
+	}
+
 	allocation, err := scanAllocation(tx.QueryRow(ctx, `INSERT INTO latticeve.ip_allocations
 		(network_id, project_id, port_id, address, allocation_type)
 		VALUES ($1, $2, $3, $4::inet, $5)
-		ON CONFLICT (network_id, address) DO NOTHING
 		RETURNING network_id::text, project_id::text, port_id::text, host(address), allocation_type, created_at`,
 		networkID, projectID, portID, address.String(), allocationType))
-	if errors.Is(err, pgx.ErrNoRows) {
-		allocation, err = scanAllocation(tx.QueryRow(ctx, `SELECT network_id::text, project_id::text, port_id::text,
-			host(address), allocation_type, created_at FROM latticeve.ip_allocations
-			WHERE network_id = $1 AND address = $2::inet`, networkID, address.String()))
-		if err != nil {
-			return Allocation{}, err
-		}
-		if allocation.PortID != portID || allocation.Type != allocationType {
-			return Allocation{}, ErrAddressInUse
-		}
-	} else if err != nil {
+	if err != nil {
 		return Allocation{}, mapConflict(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET desired_generation = desired_generation + 1, updated_at = now() WHERE id = $1`, portID); err != nil {
+		return Allocation{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Allocation{}, err
@@ -365,21 +435,152 @@ func (s *Store) AllocateAddress(ctx context.Context, portID, addressText, alloca
 	return allocation, nil
 }
 
+func (s *Store) AllocateNextPublicIPv4(ctx context.Context, portID string) (Allocation, error) {
+	if !catalog.ValidUUID(portID) {
+		return Allocation{}, fmt.Errorf("%w: port ID must be a UUID", ErrInvalidSpecification)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Allocation{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var networkID, projectID, state, networkState string
+	var providerBound bool
+	var ipv4, gw4, ipv6, gw6, pnState, pnStart, pnEnd pgtype.Text
+	err = tx.QueryRow(ctx, `SELECT p.network_id::text, p.project_id::text, p.state,
+		n.ipv4_cidr::text, host(n.ipv4_gateway), n.ipv6_prefix::text, host(n.ipv6_gateway), n.state,
+		b.provider_network_id IS NOT NULL, pn.state, host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end)
+		FROM latticeve.network_ports p
+		JOIN latticeve.networks n ON n.id = p.network_id
+		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
+		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
+		WHERE p.id = $1 FOR UPDATE OF p, n`, portID).
+		Scan(&networkID, &projectID, &state, &ipv4, &gw4, &ipv6, &gw6, &networkState, &providerBound, &pnState, &pnStart, &pnEnd)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Allocation{}, ErrNotFound
+	}
+	if err != nil {
+		return Allocation{}, err
+	}
+	if state == "deleting" || state == "error" || networkState == "deleting" || networkState == "error" {
+		return Allocation{}, ErrPortDeleting
+	}
+	if !providerBound || !pnState.Valid || pnState.String != "enabled" || !pnStart.Valid || !pnEnd.Valid || !ipv4.Valid {
+		return Allocation{}, ErrProviderUnavailable
+	}
+	if err := checkPublicIPv4Quota(ctx, tx, projectID); err != nil {
+		return Allocation{}, err
+	}
+
+	rows, err := tx.Query(ctx, `SELECT host(address) FROM latticeve.ip_allocations WHERE network_id = $1 AND family(address) = 4`, networkID)
+	if err != nil {
+		return Allocation{}, err
+	}
+	used := make(map[netip.Addr]struct{})
+	for rows.Next() {
+		var text string
+		if err := rows.Scan(&text); err != nil {
+			rows.Close()
+			return Allocation{}, err
+		}
+		if addr, err := netip.ParseAddr(text); err == nil {
+			used[addr] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Allocation{}, err
+	}
+	rows.Close()
+
+	start, err1 := netip.ParseAddr(pnStart.String)
+	end, err2 := netip.ParseAddr(pnEnd.String)
+	if err1 != nil || err2 != nil {
+		return Allocation{}, ErrProviderUnavailable
+	}
+	var chosen netip.Addr
+	for cur := start; cur.IsValid() && cur.Compare(end) <= 0; cur = cur.Next() {
+		if _, taken := used[cur]; taken {
+			continue
+		}
+		if !prefixContains(ipv4, ipv6, cur) || isReservedAddress(ipv4, gw4, ipv6, gw6, cur) {
+			continue
+		}
+		chosen = cur
+		break
+	}
+	if !chosen.IsValid() {
+		return Allocation{}, ErrAddressInUse
+	}
+
+	allocation, err := scanAllocation(tx.QueryRow(ctx, `INSERT INTO latticeve.ip_allocations
+		(network_id, project_id, port_id, address, allocation_type)
+		VALUES ($1, $2, $3, $4::inet, 'public')
+		RETURNING network_id::text, project_id::text, port_id::text, host(address), allocation_type, created_at`,
+		networkID, projectID, portID, chosen.String()))
+	if err != nil {
+		return Allocation{}, mapConflict(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET desired_generation = desired_generation + 1, updated_at = now() WHERE id = $1`, portID); err != nil {
+		return Allocation{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Allocation{}, err
+	}
+	return allocation, nil
+}
+
+func checkPublicIPv4Quota(ctx context.Context, tx pgx.Tx, projectID string) error {
+	var lockedProject string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.projects WHERE id = $1 FOR UPDATE`, projectID).Scan(&lockedProject); err != nil {
+		return err
+	}
+	var hardLimit int64
+	err := tx.QueryRow(ctx, `SELECT hard_limit FROM latticeve.project_quotas WHERE project_id = $1 AND resource = 'public_ipv4'`, projectID).Scan(&hardLimit)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var used int64
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM latticeve.ip_allocations WHERE project_id = $1 AND allocation_type = 'public' AND family(address) = 4`, projectID).Scan(&used); err != nil {
+		return err
+	}
+	if used >= hardLimit {
+		return ErrQuotaExceeded
+	}
+	return nil
+}
+
+func withinIPv4Range(addr netip.Addr, startText, endText string) bool {
+	start, err1 := netip.ParseAddr(startText)
+	end, err2 := netip.ParseAddr(endText)
+	if err1 != nil || err2 != nil || !addr.Is4() || !start.Is4() || !end.Is4() {
+		return false
+	}
+	return addr.Compare(start) >= 0 && addr.Compare(end) <= 0
+}
+
 // ReleaseAddress is idempotent and can only delete the specified port's row.
 func (s *Store) ReleaseAddress(ctx context.Context, portID, addressText string) error {
-	if !validUUID(portID) {
+	if !catalog.ValidUUID(portID) {
 		return errors.New("port ID must be a UUID")
 	}
 	address, err := netip.ParseAddr(addressText)
 	if err != nil || !address.IsValid() || address.Zone() != "" || address.Is4In6() {
 		return errors.New("invalid IP address")
 	}
-	_, err = s.pool.Exec(ctx, `DELETE FROM latticeve.ip_allocations WHERE port_id = $1 AND address = $2::inet`, portID, address.String())
+	tag, err := s.pool.Exec(ctx, `DELETE FROM latticeve.ip_allocations WHERE port_id = $1 AND address = $2::inet`, portID, address.String())
+	if err == nil && tag.RowsAffected() > 0 {
+		_, _ = s.pool.Exec(ctx, `UPDATE latticeve.network_ports SET desired_generation = desired_generation + 1, updated_at = now() WHERE id = $1`, portID)
+	}
 	return err
 }
 
 func (s *Store) MarkPortDeleting(ctx context.Context, portID, ownerType, ownerID string) error {
-	if !validUUID(portID) || !validUUID(ownerID) || (ownerType != "vm" && ownerType != "k3s_node" && ownerType != "load_balancer") {
+	if !catalog.ValidUUID(portID) || !catalog.ValidUUID(ownerID) || (ownerType != "vm" && ownerType != "k3s_node" && ownerType != "load_balancer") {
 		return errors.New("valid port ownership is required")
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE latticeve.network_ports SET state = 'deleting', updated_at = now()
@@ -407,7 +608,7 @@ func (s *Store) MarkPortDeleting(ctx context.Context, portID, ownerType, ownerID
 // FinalizePortDeletion must only be called after dataplane cleanup is verified.
 // Ownership is checked so stale lifecycle cleanup cannot remove another owner's port.
 func (s *Store) FinalizePortDeletion(ctx context.Context, portID, ownerType, ownerID string) error {
-	if !validUUID(portID) || !validUUID(ownerID) || (ownerType != "vm" && ownerType != "k3s_node" && ownerType != "load_balancer") {
+	if !catalog.ValidUUID(portID) || !catalog.ValidUUID(ownerID) || (ownerType != "vm" && ownerType != "k3s_node" && ownerType != "load_balancer") {
 		return errors.New("valid port ownership is required")
 	}
 	tag, err := s.pool.Exec(ctx, `DELETE FROM latticeve.network_ports
@@ -446,8 +647,8 @@ func scanNetwork(row rowScanner) (Network, error) {
 }
 
 func networkMatches(network Network, spec NetworkSpec, ipv4, gateway4, ipv6, gateway6 any) bool {
-	return network.ProjectID == spec.ProjectID && network.ZoneID == spec.ZoneID &&
-		network.OfferingID == spec.OfferingID && network.Name == spec.Name &&
+	return strings.EqualFold(network.ProjectID, spec.ProjectID) && strings.EqualFold(network.ZoneID, spec.ZoneID) &&
+		strings.EqualFold(network.OfferingID, spec.OfferingID) && network.Name == spec.Name &&
 		network.IPv4CIDR == stringValue(ipv4) && network.IPv4Gateway == stringValue(gateway4) &&
 		network.IPv6Prefix == stringValue(ipv6) && network.IPv6Gateway == stringValue(gateway6)
 }
@@ -595,6 +796,41 @@ func prefixContains(ipv4, ipv6 pgtype.Text, address netip.Addr) bool {
 	return false
 }
 
+func isReservedAddress(ipv4, gw4, ipv6, gw6 pgtype.Text, address netip.Addr) bool {
+	value := address.Unmap()
+	if value.Is4() && ipv4.Valid {
+		if gw4.Valid {
+			if gw, err := netip.ParseAddr(gw4.String); err == nil && gw == value {
+				return true
+			}
+		}
+		prefix, err := netip.ParsePrefix(ipv4.String)
+		if err == nil && prefix.Bits() < 31 {
+			return value == prefix.Addr() || value == lastIPv4Addr(prefix)
+		}
+	}
+	if value.Is6() && ipv6.Valid {
+		if gw6.Valid {
+			if gw, err := netip.ParseAddr(gw6.String); err == nil && gw == value {
+				return true
+			}
+		}
+		prefix, err := netip.ParsePrefix(ipv6.String)
+		if err == nil {
+			return value == prefix.Addr()
+		}
+	}
+	return false
+}
+
+func lastIPv4Addr(prefix netip.Prefix) netip.Addr {
+	addr := prefix.Addr().As4()
+	for bit := prefix.Bits(); bit < 32; bit++ {
+		addr[bit/8] |= 1 << (7 - bit%8)
+	}
+	return netip.AddrFrom4(addr)
+}
+
 func mapConflict(err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
@@ -611,21 +847,6 @@ func mapConflict(err error) error {
 func isZeroMAC(mac net.HardwareAddr) bool {
 	for _, b := range mac {
 		if b != 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func validUUID(value string) bool {
-	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
-		return false
-	}
-	for i, r := range value {
-		if i == 8 || i == 13 || i == 18 || i == 23 {
-			continue
-		}
-		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
 			return false
 		}
 	}
