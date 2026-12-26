@@ -6,13 +6,15 @@ remaining authentication workflows are implemented and tested.
 
 ## Implemented So Far
 
-The API currently accepts OAuth2 bearer access tokens through a configured
-RFC 7662-style introspection endpoint. It requires an active token with exact
-issuer and API audience matches, a future expiry, and either a subject or
-client ID. User principals use `(issuer, sub)`; client-credentials principals
-use `(issuer, client_id)`. Introspection uses HTTP Basic client authentication
-over HTTPS and does not follow redirects. Invalid tokens return 401; provider
-failures fail closed with 503.
+The API accepts OAuth2 bearer access tokens via:
+- **RFC 7662 token introspection** (`introspection` provider or `LATTICEVE_OAUTH2_*` env vars),
+- **Local JWT/JWKS validation** (`jwt` provider, supporting `RS256`/`RS384`/`RS512`, `ES256`/`ES384`/`ES512`, and `EdDSA`, with bounded JWKS caching, key rotation refresh, last-known-good key fallback, and strict rejection of `id+jwt` / `nonce`-bearing ID tokens), and
+- **Multi-issuer routing** (`LATTICEVE_AUTH_PROVIDERS_FILE` JSON array), routing JWTs by `iss` claim and opaque tokens to configured introspection providers while failing closed for unknown issuers.
+
+For browser clients, **OIDC Authorization Code + PKCE (`S256`)** is implemented via `/auth/providers`, `/auth/login`, `/auth/callback`, `/auth/me`, and `/auth/logout`:
+- Single-use OIDC `state`, `nonce`, and `code_verifier` are persisted in PostgreSQL (`latticeve.oidc_auth_states`) and bound to an `HttpOnly`, `SameSite=Lax` state cookie.
+- ID tokens are verified against the provider's JWKS for signature, `iss`, `aud`, `azp`, `exp`, `nbf`, and `nonce`.
+- Verified logins create a revocable PostgreSQL session (`latticeve.browser_sessions`) delivered via an `HttpOnly`, `SameSite=Lax` `latticeve_session` cookie. Mutating requests authenticated by session cookie require a matching `X-CSRF-Token` header.
 
 `GET /api/v1/projects` filters projects inside PostgreSQL using the principal's
 active project, account, and system role bindings. The zones endpoints require

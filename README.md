@@ -2,8 +2,13 @@
 
 LatticeVE is an early-stage, fresh-install-only private cloud control plane. The
 initial target is a single controller, PostgreSQL, OVN networking and QEMU/KVM
-hosts. The controller does not yet execute guest lifecycle, reconcile OVN, or
-manage k3s.
+hosts. The controller supports pull-based mTLS VM lifecycle execution on Linux
+KVM/libvirt hosts, raw template import/distribution, storage capacity
+tracking/reservation, OVN northbound reconciliation + public IP allocation
+when `LATTICEVE_OVN_NB_DB` is configured, PostgreSQL-backed controller leader
+election (`LATTICEVE_CONTROLLER_ID`), zero-downtime in-place host-agent CA
+rotation (`agent-ca stage|promote|retire`), and k3s cluster lifecycle
+orchestration.
 
 ## Controller foundation
 
@@ -40,8 +45,13 @@ seconds by default;
 1 minute. The controller marks an enabled host unreachable after 3 minutes
 without a heartbeat by default; `LATTICEVE_HOST_UNREACHABLE_AFTER` accepts
 30 seconds to 1 hour and should be set to more than twice the agent interval.
-The agent requires `/dev/kvm` and `virsh` for a host to become compute-enabled;
-it does not execute VM operations.
+The agent requires `/dev/kvm` and `virsh` for a host to become compute-enabled.
+Configure `LATTICEVE_TEMPLATE_STORE_DIR` on the controller to enable raw
+template uploads (`POST /api/v1/templates/{templateID}/import`) and agent
+streaming downloads (`GET /api/agent/v1/templates/{templateID}/raw`). Configure
+`LATTICEVE_AGENT_STORAGE_POOLS` (`<pool-uuid>=<abs-path>,...`) on the host
+agent to report real filesystem capacity in heartbeats and run the mTLS VM task
+worker (`create`, `start`, `stop`, `delete` via `qemu-img` and `virsh`).
 
 `migrate` creates the `latticeve` schema and advances its versioned catalog
 tables for zones, hosts, one-time enrollment tokens and agent certificate
@@ -91,9 +101,10 @@ or VM executor using these helpers yet; neither helper adopts leftover images.
 Networking catalog tables include network
 offerings, explicit provider networks and bindings, tenant networks, durable
 ports/IP allocations, and ordered security-group rules attached to ports.
-Private dual-stack address reservations are transactional; public address
-allocation and OVN reconciliation are not implemented. These are desired-state
-records only. The controller does not provision hosts or adopt any existing
+Private dual-stack and public provider-network IP allocations (enforcing
+`public_ipv4` project quotas) are transactional; configuring `LATTICEVE_OVN_NB_DB`
+runs the `ovn-nbctl` desired-state reconciler for logical switches, zone routers,
+localnet provider ports, port security, and port-group ACLs. The controller does not provision hosts or adopt any existing
 application schema. The database user must be authorized to create a schema.
 `serve` refuses a missing or unexpected schema version and exposes health and
 readiness endpoints, authenticated project listing, account/project and
@@ -111,7 +122,9 @@ host-agent CA issues host-bound client certificates. Nodes joining an existing
 installation trust that installation's CA; they do not create a separate CA.
 The installation UUID and CA certificate fingerprint are persisted; controllers
 must present the pinned CA to serve host-agent endpoints. In-place CA rotation
-is not implemented. Hosts remain `discovered` until a verified mTLS heartbeat matches the
+is supported via `latticeve agent-ca stage|promote|retire` and `/api/v1/cluster/agent-ca/*`,
+with agents automatically fetching `/api/agent/v1/ca-bundle` and renewing
+certificates onto the newly promoted CA. Hosts remain `discovered` until a verified mTLS heartbeat matches the
 certificate fingerprint and host URI. Host CPU and memory start at zero and are
 populated only by that authenticated heartbeat, not by admin-provided estimates.
 Hosts without usable KVM/libvirt remain discovered; disabled and maintenance
@@ -133,10 +146,15 @@ confirms Linux architecture, usable KVM, and libvirt.
 Do not point this early-stage controller at an existing application database
 or infrastructure installation.
 
-OpenID Connect browser login and full OAuth2 support are still in progress.
-Schema v14 includes issuer/subject principals, scoped role bindings, one-time
-host enrollment tokens, and agent certificate identities, plus an
-immutable membership audit log. Account and project administrators can manage
+OpenID Connect browser login (Authorization Code + PKCE `S256` with PostgreSQL-backed
+`HttpOnly`/`SameSite=Lax` sessions and `X-CSRF-Token` protection), local JWT/JWKS
+validation (`RS*`/`ES*`/`EdDSA`), and multi-issuer authentication via
+`LATTICEVE_AUTH_PROVIDERS_FILE` are implemented alongside RFC 7662 introspection.
+Schema v19 includes issuer/subject principals, scoped role bindings, one-time
+host enrollment tokens, agent certificate identities, immutable membership audit
+logs, host storage pool capacity tracking, VM placement/reservation state,
+OIDC auth states / browser sessions, OVN reconciliation / public IP state,
+controller leader leases, installation CA rotation state, and k3s clusters/nodes. Account and project administrators can manage
 members through scope-checked APIs; the zone catalog enforces system roles
 using introspected OAuth2 access tokens. See
 [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md).
