@@ -46,6 +46,8 @@ export class Catalog {
   private version: Partial<Record<Kind, number>> = {};
   private tracked = new Map<string, Set<string>>();
   private networkSelections = new Map<string, string>();
+  private savedProjectID = '';
+  private savedZoneID = '';
   private closed = false;
   private client: Client;
   private systemView: boolean;
@@ -61,6 +63,8 @@ export class Catalog {
       const raw = localStorage.getItem('lattice-scope');
       if (raw) saved = JSON.parse(raw) as Partial<Scope>;
     } catch { /* Browser storage may be blocked. */ }
+    if (!urlScope.projectID && saved.projectID) this.savedProjectID = saved.projectID;
+    if (!urlScope.zoneID && saved.zoneID) this.savedZoneID = saved.zoneID;
     void this.selectScope({
       ...urlScope,
       projectID: urlScope.projectID || saved.projectID,
@@ -90,6 +94,15 @@ export class Catalog {
     const health = this.checkHealth();
     await Promise.all(catalogs.map(k => this.load(k)));
     if (version !== this.sequence || this.closed) return;
+
+    if (this.savedProjectID && this.scope.projectID === this.savedProjectID && !this.errors.projects) {
+      if (!this.project) this.changeProject(this.data.projects[0]?.id ?? '');
+      this.savedProjectID = '';
+    }
+    if (this.savedZoneID && this.scope.zoneID === this.savedZoneID && !this.errors.zones) {
+      if (!this.zone) this.changeZone(this.data.zones[0]?.id ?? '');
+      this.savedZoneID = '';
+    }
 
     // Defaults are for an unselected context only, never a replacement for an
     // explicit or previously verified selection.

@@ -64,6 +64,23 @@
   }
 
   const canViewSystem = $derived(!me.capabilities || me.capabilities.system_view);
+  let welcomeDismissed = $state(
+    (() => {
+      try { return localStorage.getItem('lattice-welcome-dismissed') === '1'; }
+      catch { return false; }
+    })()
+  );
+  function dismissWelcome() {
+    welcomeDismissed = true;
+    try { localStorage.setItem('lattice-welcome-dismissed', '1'); }
+    catch { /* ignore storage errors */ }
+  }
+  const showWelcome = $derived(
+    !setup && !current && !resourceID && canViewSystem &&
+    Boolean(catalog.updated) && !catalog.busy.zones && !catalog.errors.zones &&
+    catalog.data.zones.length === 0 && !welcomeDismissed
+  );
+  const focusedMode = $derived(setup || showWelcome);
   const activeRow = $derived(current && resourceID ? catalog.data[current].find(r => keyOf(r) === resourceID) : undefined);
   const healthy = $derived(catalog.health.controller === '' && catalog.health.database === '');
   const healthLabel = $derived(
@@ -177,11 +194,26 @@
   }
 </script>
 <svelte:window onkeydown={shortcut}/>
-<div class={['shell', { collapsed }]}>
-  <Navigation {current} {catalog} {me} {collapsed} onToggleCollapsed={toggleCollapsed} onSelectScope={selectScope} signOut={()=>signOut().catch(e=>notify(message(e)))} search={()=>palette=true}/>
+<div class={['shell', { collapsed, focused: focusedMode }]}>
+  {#if !focusedMode}
+    <Navigation {current} {catalog} {me} {collapsed} onToggleCollapsed={toggleCollapsed} onSelectScope={selectScope} signOut={()=>signOut().catch(e=>notify(message(e)))} search={()=>palette=true}/>
+  {/if}
   <main>
     {#if setup}
-      <SetupWizard {catalog} {client} {upload} scope={catalog.scope} back={() => goto(scopedHref('/', catalog.scope))} {notify}/>
+      <SetupWizard {catalog} {client} {upload} scope={catalog.scope} back={() => { dismissWelcome(); void goto(scopedHref('/', catalog.scope)); }} {notify}/>
+    {:else if showWelcome}
+      <section class="welcome-gate" aria-labelledby="welcome-heading">
+        <div class="welcome-card panel">
+          <img class="welcome-mark" src="/mark.svg" width="44" height="44" alt=""/>
+          <h1 id="welcome-heading">Welcome to LatticeVE</h1>
+          <p class="welcome-subtitle">No compute zones are configured yet. Follow the guided setup wizard to create your workspace, configure networking, register your first compute host and storage, and launch everything in one step.</p>
+          <p class="welcome-note">Default VM offerings (<code>small</code>, <code>medium</code>, <code>large</code>) and network offerings (<code>default-routed</code>, <code>default-l2</code>) are already ready.</p>
+          <div class="welcome-actions">
+            <a class="welcome-primary" href={scopedHref('/setup', catalog.scope)}>Continue with Initial Setup</a>
+            <button type="button" class="welcome-secondary" onclick={dismissWelcome}>I have used LatticeVE before, skip to Overview</button>
+          </div>
+        </div>
+      </section>
     {:else if current === 'vms' && resourceID === 'new'}
       <DeployInstanceWizard {catalog} {client} scope={catalog.scope} back={() => goto(scopedHref('/vms', catalog.scope))} track={(id: string) => catalog.track(catalog.scope.projectID, id)} {notify}/>
     {:else if current === 'clusters' && resourceID === 'new'}
@@ -370,6 +402,7 @@
 <style>
   .shell{--rail:256px;--gutter:clamp(18px,2vw,28px);padding-left:var(--rail);transition:padding-left .16s ease}
   .shell.collapsed{--rail:64px}
+  .shell.focused{--rail:0px}
   main{max-width:1720px;margin:auto;padding:20px var(--gutter) 36px}
   .heading,.heading-title,.actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
   .heading{justify-content:space-between;margin-bottom:18px;padding:14px 20px}
@@ -402,7 +435,16 @@
   .toast{position:fixed;right:18px;bottom:20px;padding:8px 9px 8px 16px;max-width:min(500px,90vw);overflow-wrap:anywhere}
   .toast .icon{flex:none}
   @media(pointer:coarse){.refresh,.toast .icon{width:40px;min-height:40px}}
-  @media(max-width:1200px){.shell{--rail:208px}}
-  @media(max-width:1050px){.shell,.shell.collapsed{--rail:0px}}
+  @media(max-width:1200px){.shell{--rail:208px}.shell.focused{--rail:0px}}
+  @media(max-width:1050px){.shell,.shell.collapsed,.shell.focused{--rail:0px}}
   @media(max-width:760px){.shell{--gutter:16px}main{padding-top:20px}.heading{margin-bottom:16px}.updated{display:none}h1{font-size:22px}.heading-title{gap:8px}.health{padding-inline:7px;font-size:11px}.actions{gap:6px}.actions .btn{font-size:12px;padding-inline:9px}}
+  .welcome-gate{min-height:calc(100vh - 80px);display:grid;place-items:center;padding:24px 0}
+  .welcome-card{max-width:560px;width:100%;padding:32px;display:grid;gap:14px;justify-items:start}
+  .welcome-mark{display:block}
+  .welcome-card h1{margin:0;font-size:1.5rem;color:var(--fg)}
+  .welcome-subtitle,.welcome-note{margin:0;color:var(--muted);font-size:0.92rem;line-height:1.55}
+  .welcome-note{padding:10px 12px;border-radius:8px;background:var(--raised);border:1px solid var(--line);width:100%}
+  .welcome-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px}
+  .welcome-primary{display:inline-flex;align-items:center;padding:9px 16px;border-radius:6px;background:var(--accent);color:#fff;font-size:0.9rem;font-weight:550;text-decoration:none}
+  .welcome-secondary{display:inline-flex;align-items:center;padding:9px 14px;border-radius:6px;border:1px solid var(--line);background:var(--panel);color:var(--fg);font-size:0.875rem;cursor:pointer}
 </style>
