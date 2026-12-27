@@ -16,6 +16,11 @@ for (const [path, { post }] of Object.entries(api.paths)) {
       for (const key of rule.propertyNames.enum) {
         fields[key] = { ...rule.additionalProperties, group: name };
       }
+    } else if (name === 'backend_config') {
+      for (const [key, prop] of Object.entries(rule.properties)) {
+        const { description: _desc, ...propRule } = resolve(prop);
+        fields[key] = { ...propRule, group: name };
+      }
     } else {
       fields[name] = required.includes(name) ? { ...rule, required: true } : rule;
     }

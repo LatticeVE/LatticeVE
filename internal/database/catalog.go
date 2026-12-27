@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -606,7 +607,7 @@ func (c *Catalog) ListStoragePools(ctx context.Context, zoneID string) ([]catalo
 	if !exists {
 		return nil, catalog.ErrNotFound
 	}
-	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, backend, shared, capacity_bytes, available_bytes, reserved_bytes, state, last_reported_at, created_at, updated_at
+	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, backend, shared, backend_config, coalesce(octet_length(backend_secret_enc), 0) > 0, capacity_bytes, available_bytes, reserved_bytes, state, last_reported_at, created_at, updated_at
 		FROM latticeve.storage_pools WHERE zone_id = $1::uuid ORDER BY name, id`, zoneID)
 	if err != nil {
 		return nil, err
@@ -615,9 +616,15 @@ func (c *Catalog) ListStoragePools(ctx context.Context, zoneID string) ([]catalo
 	pools := make([]catalog.StoragePool, 0)
 	for rows.Next() {
 		var pool catalog.StoragePool
-		if err := rows.Scan(&pool.ID, &pool.ZoneID, &pool.Name, &pool.Backend, &pool.Shared, &pool.CapacityBytes, &pool.AvailableBytes, &pool.ReservedBytes, &pool.State, &pool.LastReportedAt, &pool.CreatedAt, &pool.UpdatedAt); err != nil {
+		var rawConfig []byte
+		if err := rows.Scan(&pool.ID, &pool.ZoneID, &pool.Name, &pool.Backend, &pool.Shared, &rawConfig, &pool.HasSecret, &pool.CapacityBytes, &pool.AvailableBytes, &pool.ReservedBytes, &pool.State, &pool.LastReportedAt, &pool.CreatedAt, &pool.UpdatedAt); err != nil {
 			return nil, err
 		}
+		cfg, err := decodeStoragePoolBackendConfig(rawConfig)
+		if err != nil {
+			return nil, err
+		}
+		pool.BackendConfig = cfg
 		pools = append(pools, pool)
 	}
 	if err := rows.Err(); err != nil {
@@ -635,18 +642,69 @@ func (c *Catalog) CreateStoragePool(ctx context.Context, spec catalog.StoragePoo
 	if err != nil {
 		return catalog.StoragePool{}, err
 	}
+	configJSON := []byte("{}")
+	if spec.BackendConfig != nil {
+		encoded, err := json.Marshal(spec.BackendConfig)
+		if err != nil {
+			return catalog.StoragePool{}, err
+		}
+		configJSON = encoded
+	}
+	var secretEnc []byte
+	if spec.BackendSecret != "" {
+		key, err := c.storageSecretKey(ctx)
+		if err != nil {
+			return catalog.StoragePool{}, err
+		}
+		secretEnc, err = encryptSecret(key, spec.BackendSecret)
+		if err != nil {
+			return catalog.StoragePool{}, err
+		}
+	}
 	var pool catalog.StoragePool
-	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.storage_pools (id, zone_id, name, backend, shared, capacity_bytes, available_bytes, state)
-		SELECT $1, z.id, $3, $4, $5, $6, 0, 'unreachable' FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
-		RETURNING id::text, zone_id::text, name, backend, shared, capacity_bytes, available_bytes, reserved_bytes, state, last_reported_at, created_at, updated_at`, id, spec.ZoneID, spec.Name, spec.Backend, spec.Shared, spec.CapacityBytes).
-		Scan(&pool.ID, &pool.ZoneID, &pool.Name, &pool.Backend, &pool.Shared, &pool.CapacityBytes, &pool.AvailableBytes, &pool.ReservedBytes, &pool.State, &pool.LastReportedAt, &pool.CreatedAt, &pool.UpdatedAt)
+	var rawConfig []byte
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.storage_pools (id, zone_id, name, backend, shared, backend_config, backend_secret_enc, capacity_bytes, available_bytes, state)
+		SELECT $1, z.id, $3, $4, $5, $6::jsonb, $7, $8, 0, 'unreachable' FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
+		RETURNING id::text, zone_id::text, name, backend, shared, backend_config, coalesce(octet_length(backend_secret_enc), 0) > 0, capacity_bytes, available_bytes, reserved_bytes, state, last_reported_at, created_at, updated_at`, id, spec.ZoneID, spec.Name, spec.Backend, spec.Shared, configJSON, secretEnc, spec.CapacityBytes).
+		Scan(&pool.ID, &pool.ZoneID, &pool.Name, &pool.Backend, &pool.Shared, &rawConfig, &pool.HasSecret, &pool.CapacityBytes, &pool.AvailableBytes, &pool.ReservedBytes, &pool.State, &pool.LastReportedAt, &pool.CreatedAt, &pool.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.StoragePool{}, catalog.ErrNotFound
 		}
 		return catalog.StoragePool{}, mapConflict(err)
 	}
+	cfg, err := decodeStoragePoolBackendConfig(rawConfig)
+	if err != nil {
+		return catalog.StoragePool{}, err
+	}
+	pool.BackendConfig = cfg
 	return pool, nil
+}
+
+func (c *Catalog) storageSecretKey(ctx context.Context) ([32]byte, error) {
+	if envKey := os.Getenv("LATTICEVE_SECRET_KEY"); envKey != "" {
+		return sha256.Sum256([]byte(envKey)), nil
+	}
+	var clusterID string
+	err := c.pool.QueryRow(ctx, `SELECT cluster_id::text FROM latticeve.installation_identity WHERE singleton = true`).Scan(&clusterID)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256([]byte("latticeve-storage-secret-v1:" + clusterID)), nil
+}
+
+func decodeStoragePoolBackendConfig(raw []byte) (*catalog.StoragePoolBackendConfig, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var cfg catalog.StoragePoolBackendConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return nil, err
+	}
+	if cfg == (catalog.StoragePoolBackendConfig{}) {
+		return nil, nil
+	}
+	return &cfg, nil
 }
 
 func (c *Catalog) ListTemplates(ctx context.Context) ([]catalog.Template, error) {

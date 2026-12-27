@@ -156,19 +156,34 @@ type Hosts interface {
 	RecordHostHeartbeat(context.Context, string, []byte, HostHeartbeat) (Host, error)
 }
 
+type StoragePoolBackendConfig struct {
+	Path         string `json:"path,omitempty"`
+	Server       string `json:"server,omitempty"`
+	ExportPath   string `json:"export_path,omitempty"`
+	MountOptions string `json:"mount_options,omitempty"`
+	VolumeGroup  string `json:"volume_group,omitempty"`
+	ThinPool     string `json:"thin_pool,omitempty"`
+	Monitors     string `json:"monitors,omitempty"`
+	CephPool     string `json:"ceph_pool,omitempty"`
+	CephUser     string `json:"ceph_user,omitempty"`
+	SecretUUID   string `json:"secret_uuid,omitempty"`
+}
+
 type StoragePool struct {
-	ID             string     `json:"id"`
-	ZoneID         string     `json:"zone_id"`
-	Name           string     `json:"name"`
-	Backend        string     `json:"backend"`
-	Shared         bool       `json:"shared"`
-	CapacityBytes  int64      `json:"capacity_bytes"`
-	AvailableBytes int64      `json:"available_bytes"`
-	ReservedBytes  int64      `json:"reserved_bytes"`
-	State          string     `json:"state"`
-	LastReportedAt *time.Time `json:"last_reported_at,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID             string                    `json:"id"`
+	ZoneID         string                    `json:"zone_id"`
+	Name           string                    `json:"name"`
+	Backend        string                    `json:"backend"`
+	Shared         bool                      `json:"shared"`
+	BackendConfig  *StoragePoolBackendConfig `json:"backend_config,omitempty"`
+	HasSecret      bool                      `json:"has_secret,omitempty"`
+	CapacityBytes  int64                     `json:"capacity_bytes"`
+	AvailableBytes int64                     `json:"available_bytes"`
+	ReservedBytes  int64                     `json:"reserved_bytes"`
+	State          string                    `json:"state"`
+	LastReportedAt *time.Time                `json:"last_reported_at,omitempty"`
+	CreatedAt      time.Time                 `json:"created_at"`
+	UpdatedAt      time.Time                 `json:"updated_at"`
 }
 
 type StoragePoolSpec struct {
@@ -176,6 +191,8 @@ type StoragePoolSpec struct {
 	Name          string
 	Backend       string
 	Shared        bool
+	BackendConfig *StoragePoolBackendConfig
+	BackendSecret string
 	CapacityBytes int64
 }
 

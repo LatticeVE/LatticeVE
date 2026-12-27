@@ -234,6 +234,7 @@ export function preview(field: Field, kind: Kind, data: Data, values: Values) {
     return 'Not set';
   }
   if (key === 'cloud_init_user_data') return 'Provided';
+  if (key === 'ceph_secret') return '•••••••• (encrypted)';
   if (Array.isArray(value)) return `${value.length} public keys`;
   if (typeof value === 'number' && key.endsWith('_bytes')) return bytes(value);
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
@@ -255,13 +256,16 @@ type Body<K extends Inputs> = operations[K]['requestBody']['content']['applicati
 export function body<K extends Inputs>(operation: K, values: Values, previous?: Row): Body<K> {
   const output: Record<string, unknown> = {};
   const quotas: Record<string, number> = {};
+  const backendConfig: Record<string, unknown> = {};
   const fields: Record<string, Rule> = schemas[operation];
   for (const [key, rule] of Object.entries(fields)) {
     const value = parseValue(key, rule, values);
     if (value === undefined || value === previous?.[key]) continue;
     if (rule.group === 'quotas' && typeof value === 'number') quotas[key] = value;
+    else if (rule.group === 'backend_config') backendConfig[key] = value;
     else output[key] = value;
   }
   if (Object.keys(quotas).length) output.quotas = quotas;
+  if (Object.keys(backendConfig).length) output.backend_config = backendConfig;
   return output as Body<K>;
 }

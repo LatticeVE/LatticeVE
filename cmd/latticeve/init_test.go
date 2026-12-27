@@ -58,6 +58,7 @@ func TestWriteStarterEnvFilePermissionsAndNoOverwrite(t *testing.T) {
 	for _, want := range []string{
 		"LATTICEVE_DATABASE_URL=" + opts.databaseURL,
 		"LATTICEVE_LISTEN=127.0.0.1:8080",
+		"LATTICEVE_SECRET_KEY=",
 		"LATTICEVE_AGENT_CA_CERT_FILE=/var/lib/latticeve/agent-ca/host-agent-ca.crt",
 		"LATTICEVE_AGENT_CA_KEY_FILE=/var/lib/latticeve/agent-ca/host-agent-ca.key",
 	} {

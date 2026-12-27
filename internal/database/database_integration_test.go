@@ -277,6 +277,27 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || len(storagePools) != 1 || storagePools[0].ID != poolRecord.ID {
 		t.Fatalf("list storage pools: %#v, %v", storagePools, err)
 	}
+	const cephSecret = "AQBtestCephXKey123456=="
+	cephPoolRecord, err := catalogStore.CreateStoragePool(ctx, catalog.StoragePoolSpec{
+		ZoneID: zone.ID, Name: "ceph-rbd", Backend: "ceph", Shared: true,
+		BackendConfig: &catalog.StoragePoolBackendConfig{Monitors: "10.88.0.21:6789", CephPool: "latticeve", CephUser: "latticeve"},
+		BackendSecret: cephSecret,
+		CapacityBytes: 200 << 30,
+	})
+	if err != nil || !cephPoolRecord.HasSecret || !cephPoolRecord.Shared || cephPoolRecord.BackendConfig == nil || cephPoolRecord.BackendConfig.CephPool != "latticeve" {
+		t.Fatalf("register ceph storage pool: %#v, %v", cephPoolRecord, err)
+	}
+	var encSecret []byte
+	if err := pool.QueryRow(ctx, `SELECT backend_secret_enc FROM latticeve.storage_pools WHERE id = $1::uuid`, cephPoolRecord.ID).Scan(&encSecret); err != nil {
+		t.Fatalf("query encrypted storage secret: %v", err)
+	}
+	if len(encSecret) == 0 || strings.Contains(string(encSecret), cephSecret) {
+		t.Fatalf("expected encrypted backend_secret_enc without plaintext, got %d bytes", len(encSecret))
+	}
+	storagePoolsAfterCeph, err := catalogStore.ListStoragePools(ctx, zone.ID)
+	if err != nil || len(storagePoolsAfterCeph) != 2 {
+		t.Fatalf("list storage pools after ceph: %#v, %v", storagePoolsAfterCeph, err)
+	}
 	templateRecord, err := catalogStore.CreateTemplate(ctx, catalog.TemplateSpec{Name: "ubuntu-image", ImageRef: "sha256:abc", OSType: "linux", MinimumCPUs: 1, MinimumMemoryBytes: 1 << 30})
 	if err != nil || templateRecord.State != "preparing" {
 		t.Fatalf("create template: %#v, %v", templateRecord, err)

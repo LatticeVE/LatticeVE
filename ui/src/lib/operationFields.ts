@@ -61,8 +61,29 @@ const labels: Values = {
   bootable: 'Bootable', url: 'ISO URL', type: 'Affinity policy',
   floating_ip_id: 'Floating IP', public_port: 'Public port', target_ip: 'Target private IP', private_port: 'Private port',
   peer_gateway_ip: 'Remote gateway IP', peer_cidr: 'Remote CIDR', ike_policy: 'IKE policy', esp_policy: 'ESP policy', pre_shared_key: 'Pre-shared key',
-  local_asn: 'Local ASN', peer_asn: 'Peer ASN', peer_ip: 'Peer IP', hold_time_seconds: 'Hold time (seconds)', advertise_subnets: 'Advertise VPC subnets'
+  local_asn: 'Local ASN', peer_asn: 'Peer ASN', peer_ip: 'Peer IP', hold_time_seconds: 'Hold time (seconds)', advertise_subnets: 'Advertise VPC subnets',
+  path: 'Host mount path', server: 'NFS server', export_path: 'NFS export path', mount_options: 'Mount options',
+  volume_group: 'LVM volume group', thin_pool: 'LVM thin pool (optional)',
+  monitors: 'Ceph monitors', ceph_pool: 'Ceph RBD pool', ceph_user: 'Ceph client user', secret_uuid: 'Libvirt secret UUID',
+  ceph_secret: 'CephX secret (encrypted)'
 };
+
+export function storagePoolFieldVisible(key: string, backend: string): boolean {
+  switch (key) {
+    case 'path': return backend === 'directory' || backend === 'nfs';
+    case 'server':
+    case 'export_path':
+    case 'mount_options': return backend === 'nfs';
+    case 'volume_group':
+    case 'thin_pool': return backend === 'lvm';
+    case 'monitors':
+    case 'ceph_pool':
+    case 'ceph_user':
+    case 'secret_uuid':
+    case 'ceph_secret': return backend === 'ceph';
+    default: return true;
+  }
+}
 
 function form(heading: string, description: string, schema: Fields = {}, groups?: Record<string, string[]>): Plan {
   const steps = Object.entries(groups ?? { Details: Object.keys(schema) }).map(([name, keys]) => ({

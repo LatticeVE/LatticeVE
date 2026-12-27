@@ -5082,6 +5082,21 @@ components:
         last_heartbeat_at: { type: string, format: date-time, nullable: true }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    StoragePoolBackendConfig:
+      type: object
+      additionalProperties: false
+      properties:
+        path: { type: string, minLength: 1, maxLength: 512 }
+        server: { type: string, minLength: 1, maxLength: 255 }
+        export_path: { type: string, minLength: 1, maxLength: 512 }
+        mount_options: { type: string, minLength: 1, maxLength: 512 }
+        volume_group: { type: string, minLength: 1, maxLength: 128 }
+        thin_pool: { type: string, minLength: 1, maxLength: 128 }
+        monitors: { type: string, minLength: 1, maxLength: 512 }
+        ceph_pool: { type: string, minLength: 1, maxLength: 128 }
+        ceph_user: { type: string, minLength: 1, maxLength: 128 }
+        secret_uuid: { type: string, format: uuid }
+        ceph_secret: { type: string, format: password, minLength: 1, maxLength: 512, writeOnly: true }
     CreateStoragePoolInput:
       type: object
       additionalProperties: false
@@ -5090,6 +5105,8 @@ components:
         name: { type: string, minLength: 1, maxLength: 128 }
         backend: { type: string, enum: [directory, nfs, lvm, ceph] }
         shared: { type: boolean }
+        backend_config: { $ref: '#/components/schemas/StoragePoolBackendConfig' }
+        has_secret: { type: boolean }
         capacity_bytes: { type: integer, format: int64, minimum: 1 }
     StoragePool:
       type: object
@@ -5100,6 +5117,8 @@ components:
         name: { type: string }
         backend: { type: string, enum: [directory, nfs, lvm, ceph] }
         shared: { type: boolean }
+        backend_config: { $ref: '#/components/schemas/StoragePoolBackendConfig' }
+        has_secret: { type: boolean }
         capacity_bytes: { type: integer, format: int64, minimum: 1 }
         available_bytes: { type: integer, format: int64, minimum: 0 }
         reserved_bytes: { type: integer, format: int64, minimum: 0 }

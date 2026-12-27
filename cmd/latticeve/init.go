@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -110,10 +112,15 @@ func writeStarterEnvFile(path string, opts initOptions) error {
 			return err
 		}
 	}
+	secretBytes := make([]byte, 32)
+	if _, err := rand.Read(secretBytes); err != nil {
+		return err
+	}
 	var b strings.Builder
 	b.WriteString("# LatticeVE controller environment\n")
 	fmt.Fprintf(&b, "LATTICEVE_DATABASE_URL=%s\n", opts.databaseURL)
 	fmt.Fprintf(&b, "LATTICEVE_LISTEN=%s\n", opts.listen)
+	fmt.Fprintf(&b, "LATTICEVE_SECRET_KEY=%s\n", hex.EncodeToString(secretBytes))
 	if opts.agentCADir != "" {
 		b.WriteString("# Enable with LATTICEVE_TLS_CERT_FILE and LATTICEVE_TLS_KEY_FILE for HTTPS + agent mTLS:\n")
 		fmt.Fprintf(&b, "# LATTICEVE_AGENT_CA_CERT_FILE=%s\n", filepath.Join(opts.agentCADir, "host-agent-ca.crt"))

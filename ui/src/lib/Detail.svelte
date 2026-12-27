@@ -70,7 +70,16 @@
   const relatedEvents = $derived(catalog.data.events.filter(e => e.resource_id === row.id).sort((a, b) => b.created_at.localeCompare(a.created_at)));
   const Icon = $derived(views[kind][1]);
   const sectionName = $derived(sectionOf(kind));
-  const fields = $derived(Object.entries(row).filter(([key]) => kind !== 'vms' || !disk.includes(key)));
+  const fields = $derived(
+    Object.entries(row)
+      .filter(([key]) => kind !== 'vms' || !disk.includes(key))
+      .flatMap(([key, value]): [string, unknown][] => {
+        if (key === 'backend_config' && value && typeof value === 'object' && !Array.isArray(value)) {
+          return Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== '' && v != null);
+        }
+        return [[key, value]];
+      })
+  );
   const busy = $derived(row.desired_generation !== row.observed_generation || related.some(j => ['queued', 'running'].includes(j.status)));
   const statusValue = $derived(row.state ?? row.status);
   const primaryKey = $derived(keyOf(row));
@@ -944,7 +953,7 @@
   .console-reason { max-width: 40ch; }
   .refresh { padding: 0; width: 34px; background: var(--panel); color: var(--soft); }
   .danger-outline { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--border-strong)); }
-  .danger-outline:enabled:hover { background: color-mix(in srgb, var(--danger) 12%, var(--raised)); color: var(--danger); }
+  .danger-outline:enabled:hover { background: color-mix(in srgb, var(--danger) 12%, var(--raised)); border-color: var(--danger); color: var(--danger); }
 
   .detail-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; align-items: start; }
   .info-head { padding: 18px 18px 14px; border-bottom: 1px solid var(--line); display: grid; gap: 12px; }

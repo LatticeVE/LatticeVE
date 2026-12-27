@@ -949,11 +949,16 @@ func listStoragePools(inventory catalog.StoragePools) http.HandlerFunc {
 }
 
 func createStoragePool(inventory catalog.StoragePools) http.HandlerFunc {
+	type backendConfigInput struct {
+		catalog.StoragePoolBackendConfig
+		CephSecret string `json:"ceph_secret"`
+	}
 	type request struct {
-		Name          string `json:"name"`
-		Backend       string `json:"backend"`
-		Shared        *bool  `json:"shared"`
-		CapacityBytes int64  `json:"capacity_bytes"`
+		Name          string              `json:"name"`
+		Backend       string              `json:"backend"`
+		Shared        *bool               `json:"shared"`
+		BackendConfig *backendConfigInput `json:"backend_config"`
+		CapacityBytes int64               `json:"capacity_bytes"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		zoneID := r.PathValue("zoneID")
@@ -970,11 +975,26 @@ func createStoragePool(inventory catalog.StoragePools) http.HandlerFunc {
 			writeProblem(w, "name, supported backend, and positive capacity_bytes are required", http.StatusBadRequest)
 			return
 		}
+		var rawCfg *catalog.StoragePoolBackendConfig
+		var backendSecret string
+		if input.BackendConfig != nil {
+			rawCfg = &input.BackendConfig.StoragePoolBackendConfig
+			backendSecret = strings.TrimSpace(input.BackendConfig.CephSecret)
+			if backendSecret != "" && !validText(backendSecret, 512, false) {
+				writeProblem(w, "backend_config.ceph_secret must be at most 512 characters", http.StatusBadRequest)
+				return
+			}
+		}
+		cfg, errMsg := sanitizeStoragePoolBackendConfig(rawCfg)
+		if errMsg != "" {
+			writeProblem(w, errMsg, http.StatusBadRequest)
+			return
+		}
 		shared := input.Backend == "nfs" || input.Backend == "ceph"
 		if input.Shared != nil {
 			shared = *input.Shared
 		}
-		pool, err := inventory.CreateStoragePool(r.Context(), catalog.StoragePoolSpec{ZoneID: zoneID, Name: input.Name, Backend: input.Backend, Shared: shared, CapacityBytes: input.CapacityBytes})
+		pool, err := inventory.CreateStoragePool(r.Context(), catalog.StoragePoolSpec{ZoneID: zoneID, Name: input.Name, Backend: input.Backend, Shared: shared, BackendConfig: cfg, BackendSecret: backendSecret, CapacityBytes: input.CapacityBytes})
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "enabled zone not found", http.StatusNotFound)
 			return
@@ -992,6 +1012,56 @@ func createStoragePool(inventory catalog.StoragePools) http.HandlerFunc {
 			StoragePool catalog.StoragePool `json:"storage_pool"`
 		}{pool})
 	}
+}
+
+func sanitizeStoragePoolBackendConfig(in *catalog.StoragePoolBackendConfig) (*catalog.StoragePoolBackendConfig, string) {
+	if in == nil {
+		return nil, ""
+	}
+	cfg := catalog.StoragePoolBackendConfig{
+		Path:         strings.TrimSpace(in.Path),
+		Server:       strings.TrimSpace(in.Server),
+		ExportPath:   strings.TrimSpace(in.ExportPath),
+		MountOptions: strings.TrimSpace(in.MountOptions),
+		VolumeGroup:  strings.TrimSpace(in.VolumeGroup),
+		ThinPool:     strings.TrimSpace(in.ThinPool),
+		Monitors:     strings.TrimSpace(in.Monitors),
+		CephPool:     strings.TrimSpace(in.CephPool),
+		CephUser:     strings.TrimSpace(in.CephUser),
+		SecretUUID:   strings.TrimSpace(in.SecretUUID),
+	}
+	if cfg.Path != "" && (!strings.HasPrefix(cfg.Path, "/") || !validText(cfg.Path, 512, false)) {
+		return nil, "backend_config.path must be an absolute path up to 512 characters"
+	}
+	if cfg.ExportPath != "" && (!strings.HasPrefix(cfg.ExportPath, "/") || !validText(cfg.ExportPath, 512, false)) {
+		return nil, "backend_config.export_path must be an absolute path up to 512 characters"
+	}
+	if cfg.Server != "" && !validText(cfg.Server, 255, false) {
+		return nil, "backend_config.server must be at most 255 characters"
+	}
+	if cfg.MountOptions != "" && !validText(cfg.MountOptions, 512, false) {
+		return nil, "backend_config.mount_options must be at most 512 characters"
+	}
+	if cfg.Monitors != "" && !validText(cfg.Monitors, 512, false) {
+		return nil, "backend_config.monitors must be at most 512 characters"
+	}
+	for name, val := range map[string]string{
+		"volume_group": cfg.VolumeGroup,
+		"thin_pool":    cfg.ThinPool,
+		"ceph_pool":    cfg.CephPool,
+		"ceph_user":    cfg.CephUser,
+	} {
+		if val != "" && !validText(val, 128, false) {
+			return nil, "backend_config." + name + " must be at most 128 characters"
+		}
+	}
+	if cfg.SecretUUID != "" && !catalog.ValidUUID(cfg.SecretUUID) {
+		return nil, "backend_config.secret_uuid must be a UUID"
+	}
+	if cfg == (catalog.StoragePoolBackendConfig{}) {
+		return nil, ""
+	}
+	return &cfg, ""
 }
 
 func listHosts(inventory catalog.Hosts) http.HandlerFunc {

@@ -4,7 +4,7 @@
   import { ArrowLeft, ArrowRight, Check, CircleCheck, LoaderCircle, TriangleAlert, X } from '@lucide/svelte';
   import { bytes, keyOf, nameOf, projectKinds, views, zoneKinds, type Action, type Data, type Kind, type Row, type Scope } from './model';
   import type { Client } from './api';
-  import { allNetworkRuleWarning, initialValues, workflow } from './operationFields';
+  import { allNetworkRuleWarning, initialValues, storagePoolFieldVisible, workflow } from './operationFields';
   import { preview, validationError, type InputContext } from './operationInput';
   import { queueVMAction, submit, type Receipt, type Track } from './operations';
   import { scopedHref } from './scopeLinks';
@@ -30,7 +30,14 @@
 
   const plan = $derived(workflow(kind, action, rows, scope));
   const Icon = $derived(views[kind][1]);
-  const values = $state(untrack(() => ({ ...initialValues(plan, action, scope, rows[0], issuer), ...prefill })));
+  const values = $state(untrack(() => {
+    const init = { ...initialValues(plan, action, scope, rows[0], issuer), ...prefill };
+    if (kind === 'storage-pools' && action === 'create' && !init.shared) {
+      const backend = init.backend || 'directory';
+      init.shared = (backend === 'nfs' || backend === 'ceph') ? 'true' : 'false';
+    }
+    return init;
+  }));
   let step = $state(0);
   let attempted = $state(false);
   let busy = $state(false);
@@ -62,10 +69,23 @@
     return views[kind][0];
   });
 
+  function fieldVisible(field: { key: string }) {
+    if (kind === 'storage-pools' && action === 'create') {
+      return storagePoolFieldVisible(field.key, values.backend || 'directory');
+    }
+    return true;
+  }
+
   function change(key: string, value: string) {
     if (values[key] === value) return;
     values[key] = value;
     if (key === 'owner_type') values.owner_id = '';
+    if (kind === 'storage-pools' && action === 'create' && key === 'backend') {
+      values.shared = (value === 'nfs' || value === 'ceph') ? 'true' : 'false';
+      for (const k of ['path', 'server', 'export_path', 'mount_options', 'volume_group', 'thin_pool', 'monitors', 'ceph_pool', 'ceph_user', 'secret_uuid', 'ceph_secret']) {
+        if (!storagePoolFieldVisible(k, value)) values[k] = '';
+      }
+    }
     if (key === 'zone_id') {
       values.provider_network_id = '';
       values.external_provider_network_id = '';
@@ -117,7 +137,7 @@
     if (busy || receipt) return;
     // Revalidate earlier steps on submit: a poll can change catalog availability.
     for (let index = last ? 0 : step; index <= step; index++) {
-      if (plan.steps[index].fields.some(field => validationError(field, context))) {
+      if (plan.steps[index].fields.filter(fieldVisible).some(field => validationError(field, context))) {
         await go(index, true);
         return;
       }
@@ -273,7 +293,7 @@
               {/each}
             {:else if current.fields.length}
               <fieldset disabled={busy} aria-label={current.name}>
-                {#each current.fields as field (field.key)}
+                {#each current.fields.filter(fieldVisible) as field (field.key)}
                   <Field {field} ctx={context} {attempted} {change} chooseFile={value => { file = value; error = ''; }} />
                 {/each}
               </fieldset>
