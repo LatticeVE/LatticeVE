@@ -45,6 +45,9 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) >= 2 && os.Args[1] == "init" {
+		return runInit(os.Args[2:])
+	}
 	if len(os.Args) == 4 && os.Args[1] == "agent-ca" {
 		switch os.Args[2] {
 		case "init":
@@ -54,7 +57,7 @@ func run() error {
 		}
 	}
 	if len(os.Args) != 2 || (os.Args[1] != "serve" && os.Args[1] != "migrate" && os.Args[1] != "setup-token" && os.Args[1] != "login-token") {
-		return errors.New("usage: latticeve serve|migrate|setup-token|login-token | latticeve agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
+		return errors.New("usage: latticeve init [flags] | serve | migrate | setup-token | login-token | agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
 	}
 	dsn := os.Getenv("LATTICEVE_DATABASE_URL")
 	if dsn == "" {

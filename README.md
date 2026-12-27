@@ -86,27 +86,29 @@ flowchart LR
 
 ## Quick Start (Local Development)
 
-### 1. Migrate and Start the Controller
+### 1. Initialize, Migrate, and Start the Controller
+
+For a single-command bootstrap (database migration, optional host-agent CA initialization, optional starter `.env` file, and a one-time setup token):
 
 ```sh
 export LATTICEVE_DATABASE_URL="postgres://latticeve:password@127.0.0.1:5432/latticeve?sslmode=disable"
 export LATTICEVE_LISTEN="127.0.0.1:8080"
 
-go run ./cmd/latticeve migrate
+go run ./cmd/latticeve init --agent-ca-dir /etc/latticeve/pki --env-file ./controller.env
 go run ./cmd/latticeve serve
 ```
 
-`migrate` initializes the `latticeve` schema and seeds three global VM offerings when unused: `small` (1 vCPU, 2 GiB RAM, 20 GiB disk), `medium` (2 vCPU, 4 GiB RAM, 40 GiB disk), and `large` (4 vCPU, 8 GiB RAM, 80 GiB disk).
+Or run `go run ./cmd/latticeve migrate` and `go run ./cmd/latticeve serve` separately. `migrate` initializes the `latticeve` schema and seeds default global VM offerings (`small`, `medium`, `large`) and network offerings (`default-routed`, `default-l2`).
 
-### 2. First-Time Local Administrator Setup
+### 2. First-Time Local Administrator & Guided Setup
 
-Open `http://127.0.0.1:8080/` and generate a one-time 10-minute setup code:
+If you skipped `init`, generate a one-time 10-minute setup code:
 
 ```sh
 go run ./cmd/latticeve setup-token
 ```
 
-Paste the token into **Set up LatticeVE** to bootstrap the initial local administrator. For subsequent local sign-ins on loopback (or when `LATTICEVE_LOCAL_ADMIN=true`), run:
+Open `http://127.0.0.1:8080/`, paste the token into **Set up LatticeVE** to bootstrap the initial local administrator, and then open `http://127.0.0.1:8080/#/setup` (or click **Open Setup Wizard** on the Overview) to walk through workspace creation, host enrollment, storage pools, networking, and your first boot image. For subsequent local sign-ins on loopback (or when `LATTICEVE_LOCAL_ADMIN=true`), run:
 
 ```sh
 go run ./cmd/latticeve login-token

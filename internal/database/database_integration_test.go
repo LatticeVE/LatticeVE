@@ -132,8 +132,17 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("create network offering: %#v, %v", networkOfferingRecord, err)
 	}
 	networkOfferings, err := catalogStore.ListNetworkOfferings(ctx)
-	if err != nil || len(networkOfferings) != 1 || networkOfferings[0].ID != networkOfferingRecord.ID {
+	if err != nil || len(networkOfferings) != 3 {
 		t.Fatalf("list network offerings: %#v, %v", networkOfferings, err)
+	}
+	foundCreatedOffering := false
+	for _, off := range networkOfferings {
+		if off.ID == networkOfferingRecord.ID {
+			foundCreatedOffering = true
+		}
+	}
+	if !foundCreatedOffering {
+		t.Fatalf("created network offering %q missing from %#v", networkOfferingRecord.ID, networkOfferings)
 	}
 	zone, err := catalogStore.CreateZone(ctx, "test-zone", "isolated integration fixture")
 	if err != nil || zone.ID == "" || zone.State != "enabled" {

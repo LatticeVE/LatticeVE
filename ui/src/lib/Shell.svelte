@@ -16,12 +16,13 @@
   import Detail from './Detail.svelte';
   import DeployInstanceWizard from './DeployInstanceWizard.svelte';
   import DeployClusterWizard from './DeployClusterWizard.svelte';
+  import SetupWizard from './SetupWizard.svelte';
   import OIDCSettings from './OIDCSettings.svelte';
   import Roles from './Roles.svelte';
   import Operation from './Operation.svelte';
 
-  let { current, resourceID, routeScope, initialTab, catalog, client, upload, consoleClient, me, signOut }: {
-    current?: Kind; resourceID?: string; routeScope?: Partial<Scope>; initialTab?: string;
+  let { current, setup = false, resourceID, routeScope, initialTab, catalog, client, upload, consoleClient, me, signOut }: {
+    current?: Kind; setup?: boolean; resourceID?: string; routeScope?: Partial<Scope>; initialTab?: string;
     catalog: Catalog; client: Client;
     upload: (path: string, file: File, onProgress?: (loaded: number, total: number) => void) => Promise<Record<string, unknown>>;
     consoleClient: ConsoleClient; me: Principal; signOut: () => Promise<void>;
@@ -179,7 +180,9 @@
 <div class={['shell', { collapsed }]}>
   <Navigation {current} {catalog} {me} {collapsed} onToggleCollapsed={toggleCollapsed} onSelectScope={selectScope} signOut={()=>signOut().catch(e=>notify(message(e)))} search={()=>palette=true}/>
   <main>
-    {#if current === 'vms' && resourceID === 'new'}
+    {#if setup}
+      <SetupWizard {catalog} {client} {upload} scope={catalog.scope} back={() => goto(scopedHref('/', catalog.scope))} {notify}/>
+    {:else if current === 'vms' && resourceID === 'new'}
       <DeployInstanceWizard {catalog} {client} scope={catalog.scope} back={() => goto(scopedHref('/vms', catalog.scope))} track={(id: string) => catalog.track(catalog.scope.projectID, id)} {notify}/>
     {:else if current === 'clusters' && resourceID === 'new'}
       <DeployClusterWizard {catalog} {client} scope={catalog.scope} back={() => goto(scopedHref('/clusters', catalog.scope))} {notify}/>

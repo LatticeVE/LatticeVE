@@ -192,7 +192,12 @@
 <div class="dashboard">
   {#if needsFirstResources}
     <section class="panel" aria-labelledby="first-run-heading">
-      <div class="panel-heading"><h2 id="first-run-heading">Get started</h2></div>
+      <div class="panel-heading">
+        <h2 id="first-run-heading">Get started</h2>
+        {#if canViewSystem}
+          <a class="setup-wizard-btn" href={scopedHref('/setup', catalog.scope)}>Open Setup Wizard</a>
+        {/if}
+      </div>
       <ul class="first-run">
         {#each firstRunSteps as { kind, name, detail } (kind)}
           {#if loaded(kind)}
@@ -217,6 +222,12 @@
   {/if}
 
   {#if checks && launchBlocked}
+    {#if !needsFirstResources && canViewSystem}
+      <div class="setup-banner">
+        <span>Complete initial infrastructure setup to unblock instance and cluster launches.</span>
+        <a class="setup-wizard-btn" href={scopedHref('/setup', catalog.scope)}>Open Setup Wizard</a>
+      </div>
+    {/if}
     <LaunchReadiness {catalog} {canViewSystem} {checks}/>
   {/if}
 
@@ -487,4 +498,6 @@
   @container overview (width < 300px){
     .infra-grid{grid-template-columns:minmax(0,1fr)}
   }
+  .setup-banner{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 18px;border:1px solid var(--line);border-radius:8px;background:var(--surface)}
+  .setup-wizard-btn{display:inline-flex;align-items:center;padding:6px 12px;border-radius:6px;background:var(--accent);color:#fff;font-size:12.5px;font-weight:550;text-decoration:none}
 </style>
