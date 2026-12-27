@@ -353,8 +353,8 @@ func issueConsoleTicket(projects catalog.Projects, hub *ConsoleHub) func(http.Re
 			writeProblem(w, "VM catalog unavailable", http.StatusInternalServerError)
 			return
 		}
-		if vm.Runtime != "libvirt" {
-			writeProblem(w, "VM runtime does not support a graphical console", http.StatusUnprocessableEntity)
+		if vm.Runtime != "libvirt" && vm.Runtime != "firecracker" {
+			writeProblem(w, "VM runtime does not support a console", http.StatusUnprocessableEntity)
 			return
 		}
 		if vm.State != "running" {
@@ -374,14 +374,20 @@ func issueConsoleTicket(projects catalog.Projects, hub *ConsoleHub) func(http.Re
 			writeProblem(w, "console ticket could not be issued", http.StatusInternalServerError)
 			return
 		}
+		protocol := "vnc"
+		if vm.Runtime == "firecracker" {
+			protocol = "serial"
+		}
 		writeJSON(w, http.StatusOK, struct {
 			WSURL     string `json:"wsUrl"`
 			Token     string `json:"token"`
 			ExpiresAt string `json:"expiresAt"`
+			Protocol  string `json:"protocol"`
 		}{
 			WSURL:     "/api/v1/projects/" + projectID + "/vms/" + vm.ID + "/console/ws",
 			Token:     token,
 			ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
+			Protocol:  protocol,
 		})
 	}
 }
@@ -431,8 +437,8 @@ func consoleWebSocket(projects catalog.Projects, authorizer AccountAuthorizer, h
 			writeProblem(w, "VM catalog unavailable", http.StatusInternalServerError)
 			return
 		}
-		if vm.Runtime != "libvirt" {
-			writeProblem(w, "VM runtime does not support a graphical console", http.StatusUnprocessableEntity)
+		if vm.Runtime != "libvirt" && vm.Runtime != "firecracker" {
+			writeProblem(w, "VM runtime does not support a console", http.StatusUnprocessableEntity)
 			return
 		}
 		if vm.State != "running" {

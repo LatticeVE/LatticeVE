@@ -75,10 +75,21 @@ func (c *HeartbeatClient) httpClient() *http.Client {
 	return c.client
 }
 
+type HeartbeatResponse struct {
+	Host                 catalog.Host `json:"host"`
+	AssignedVMIDs        []string     `json:"assigned_vm_ids,omitempty"`
+	FailoverDelaySeconds int          `json:"failover_delay_seconds,omitempty"`
+}
+
 func (c *HeartbeatClient) Send(ctx context.Context, version string, capabilities Capabilities) error {
+	_, err := c.SendWithResponse(ctx, version, capabilities)
+	return err
+}
+
+func (c *HeartbeatClient) SendWithResponse(ctx context.Context, version string, capabilities Capabilities) (HeartbeatResponse, error) {
 	httpClient := c.httpClient()
 	if c == nil || httpClient == nil || !validHeartbeatText(version, true) || (capabilities.Architecture != "amd64" && capabilities.Architecture != "arm64") || capabilities.CPUs < 1 || capabilities.CPUs > 65536 || capabilities.MemoryBytes < 1 || !validHeartbeatText(capabilities.LibvirtVersion, false) {
-		return errors.New("invalid host-agent heartbeat")
+		return HeartbeatResponse{}, errors.New("invalid host-agent heartbeat")
 	}
 	body, err := json.Marshal(struct {
 		AgentVersion   string                          `json:"agent_version"`
@@ -91,36 +102,34 @@ func (c *HeartbeatClient) Send(ctx context.Context, version string, capabilities
 		VMMetrics      []catalog.HostVMMetricReport    `json:"vm_metrics,omitempty"`
 	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.KVMAvailable, capabilities.LibvirtVersion, capabilities.StoragePools, capabilities.VMMetrics})
 	if err != nil {
-		return err
+		return HeartbeatResponse{}, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return HeartbeatResponse{}, err
 	}
 	request.Header.Set("Content-Type", "application/json")
 	response, err := httpClient.Do(request)
 	if err != nil {
-		return err
+		return HeartbeatResponse{}, err
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
-		return fmt.Errorf("controller heartbeat returned HTTP %d", response.StatusCode)
+		return HeartbeatResponse{}, fmt.Errorf("controller heartbeat returned HTTP %d", response.StatusCode)
 	}
-	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 4097))
+	responseBody, err := io.ReadAll(io.LimitReader(response.Body, 64*1024+1))
 	if err != nil {
-		return err
+		return HeartbeatResponse{}, err
 	}
-	if len(responseBody) > 4096 {
-		return errors.New("controller heartbeat response is too large")
+	if len(responseBody) > 64*1024 {
+		return HeartbeatResponse{}, errors.New("controller heartbeat response is too large")
 	}
-	var result struct {
-		Host catalog.Host `json:"host"`
-	}
+	var result HeartbeatResponse
 	if err := json.Unmarshal(responseBody, &result); err != nil || result.Host.ID != c.hostID {
-		return errors.New("controller heartbeat response has invalid host identity")
+		return HeartbeatResponse{}, errors.New("controller heartbeat response has invalid host identity")
 	}
-	return nil
+	return result, nil
 }
 
 func (c *HeartbeatClient) Renew(ctx context.Context, certificateFile string, privateKey crypto.Signer, agentRoots *x509.CertPool) error {

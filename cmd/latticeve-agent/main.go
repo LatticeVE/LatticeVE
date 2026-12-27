@@ -25,13 +25,23 @@ func main() {
 		err = run()
 	case len(os.Args) == 2 && os.Args[1] == "enroll":
 		err = enroll()
+	case len(os.Args) >= 5 && os.Args[1] == "fc-console" && os.Args[2] == "--socket" && os.Args[4] == "--":
+		err = runFCConsole(os.Args[3], "", os.Args[5:])
+	case len(os.Args) >= 7 && os.Args[1] == "fc-console" && os.Args[2] == "--socket" && os.Args[4] == "--lock" && os.Args[6] == "--":
+		err = runFCConsole(os.Args[3], os.Args[5], os.Args[7:])
 	default:
-		err = errors.New("usage: latticeve-agent [enroll]")
+		err = errors.New("usage: latticeve-agent [enroll | fc-console --socket <path> [--lock <path>] -- <cmd...>]")
 	}
 	if err != nil {
 		log.Print(err)
 		os.Exit(1)
 	}
+}
+
+func runFCConsole(sockPath, lockPath string, command []string) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	return hostagent.RunFirecrackerConsoleWrapperWithLock(ctx, sockPath, lockPath, command)
 }
 
 func enroll() error {
@@ -136,20 +146,39 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	selfFenceAfter := 60 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_SELF_FENCE_AFTER")); raw != "" {
+		parsed, err := time.ParseDuration(raw)
+		if err != nil || parsed < 0 {
+			return errors.New("LATTICEVE_AGENT_SELF_FENCE_AFTER must be a non-negative duration")
+		}
+		selfFenceAfter = parsed
+	}
+
 	metricsCollector := hostagent.NewVMMetricsCollector()
 	var wg sync.WaitGroup
+	var fcMgr *hostagent.FirecrackerManager
+	var libvirtMgr *hostagent.LibvirtManager
+	var vmReconciler *hostagent.HostVMReconciler
 	if len(configuredPools) > 0 {
 		taskClient, err := hostagent.NewTaskClient(client)
 		if err != nil {
 			return err
 		}
-		var fcMgr *hostagent.FirecrackerManager
 		if fcKernel := os.Getenv("LATTICEVE_FIRECRACKER_KERNEL"); fcKernel != "" {
 			fcMgr = hostagent.NewFirecrackerManager(os.Getenv("LATTICEVE_FIRECRACKER_BIN"), fcKernel, "")
 			fcMgr.JailerPath = strings.TrimSpace(os.Getenv("LATTICEVE_FIRECRACKER_JAILER_BIN"))
 			fcMgr.ChrootBaseDir = strings.TrimSpace(os.Getenv("LATTICEVE_FIRECRACKER_CHROOT_BASE"))
+			if exe, exeErr := os.Executable(); exeErr == nil {
+				fcMgr.ConsoleWrapperPath = exe
+			}
 		}
-		libvirtMgr := hostagent.NewLibvirtManager(nil)
+		libvirtMgr = hostagent.NewLibvirtManager(nil)
+		vmReconciler = &hostagent.HostVMReconciler{
+			Libvirt:     libvirtMgr,
+			Firecracker: fcMgr,
+			Logf:        log.Printf,
+		}
 		executor := &hostagent.VMExecutor{
 			HostID:      client.HostID(),
 			Pools:       poolRoots,
@@ -168,12 +197,15 @@ func run() error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hostagent.RunConsoleLoop(ctx, client, libvirtMgr, func(format string, args ...any) {
+			opener := &hostagent.CompositeConsoleOpener{Firecracker: fcMgr, Libvirt: libvirtMgr}
+			hostagent.RunConsoleLoop(ctx, client, opener, func(format string, args ...any) {
 				log.Printf(format, args...)
 			})
 		}()
 	}
 
+	var lastHeartbeatOK time.Time
+	var fenced bool
 	for {
 		var forceRenew bool
 		bundleCtx, bundleStop := context.WithTimeout(ctx, 5*time.Second)
@@ -205,11 +237,28 @@ func run() error {
 			capabilities.VMMetrics = metricsCollector.Collect(metricsCtx)
 			metricsStop()
 			heartbeatCtx, stop := context.WithTimeout(ctx, 12*time.Second)
-			probeErr = client.Send(heartbeatCtx, version, capabilities)
+			resp, hbErr := client.SendWithResponse(heartbeatCtx, version, capabilities)
 			stop()
+			probeErr = hbErr
+			if hbErr == nil {
+				lastHeartbeatOK = time.Now()
+				fenced = false
+				if vmReconciler != nil && resp.AssignedVMIDs != nil {
+					reconcileCtx, reconcileStop := context.WithTimeout(ctx, 15*time.Second)
+					vmReconciler.ReconcileAssigned(reconcileCtx, resp.AssignedVMIDs)
+					reconcileStop()
+				}
+			}
 		}
 		if probeErr != nil && ctx.Err() == nil {
 			log.Printf("host heartbeat failed: %v", probeErr)
+			if vmReconciler != nil && selfFenceAfter > 0 && !lastHeartbeatOK.IsZero() && !fenced && time.Since(lastHeartbeatOK) >= selfFenceAfter {
+				log.Printf("controller heartbeat lost for %s; self-fencing local VMs", time.Since(lastHeartbeatOK).Round(time.Second))
+				fenceCtx, fenceStop := context.WithTimeout(ctx, 20*time.Second)
+				vmReconciler.FenceAllRunning(fenceCtx)
+				fenceStop()
+				fenced = true
+			}
 		}
 		timer := time.NewTimer(interval)
 		select {

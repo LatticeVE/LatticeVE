@@ -52,13 +52,15 @@ type FirecrackerSpec struct {
 }
 
 type FirecrackerManager struct {
-	BinaryPath        string
-	JailerPath        string
-	ChrootBaseDir     string
-	KernelPath        string
-	RunDir            string
-	Runner            CmdRunner
-	HTTPClientFactory func(sockPath string) *http.Client
+	BinaryPath         string
+	JailerPath         string
+	ChrootBaseDir      string
+	KernelPath         string
+	RunDir             string
+	ConsoleWrapperPath string
+	Runner             CmdRunner
+	AcquireLock        func(string) (*os.File, error)
+	HTTPClientFactory  func(sockPath string) *http.Client
 	WaitForSocket     func(ctx context.Context, sockPath string) error
 	PrepareJail       func(ctx context.Context, spec FirecrackerSpec, uid, gid int) error
 	CleanupJail       func(ctx context.Context, vmID string) error
@@ -154,6 +156,25 @@ func (m *FirecrackerManager) SocketPath(vmID string) string {
 		return filepath.Join(m.JailRoot(vmID), "firecracker.socket")
 	}
 	return filepath.Join(m.RunDir, strings.ToLower(vmID)+".sock")
+}
+
+func (m *FirecrackerManager) VMLockPath(rootfsPath string) string {
+	return filepath.Join(filepath.Dir(rootfsPath), "vm.lock")
+}
+
+func (m *FirecrackerManager) HasRunningUnit(ctx context.Context, vmID string) bool {
+	if m == nil || !validUUID(vmID) {
+		return false
+	}
+	if _, err := os.Stat(m.SocketPath(vmID)); err == nil {
+		return true
+	}
+	if m.Runner != nil {
+		if _, err := m.Runner.Run(ctx, "systemctl", "is-active", "--quiet", FirecrackerUnitName(vmID)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *FirecrackerManager) EnsureOVSTAP(ctx context.Context, iface DomainInterface) (string, error) {
@@ -303,17 +324,36 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 		return nil
 	}
 
+	lockPath := m.VMLockPath(spec.RootfsPath)
+	if m.AcquireLock != nil {
+		f, err := m.AcquireLock(lockPath)
+		if err != nil {
+			return err
+		}
+		if f != nil {
+			_ = f.Close()
+		}
+	} else if _, statErr := os.Stat(filepath.Dir(spec.RootfsPath)); statErr == nil {
+		f, err := AcquireExclusiveVMLock(lockPath)
+		if err != nil {
+			return err
+		}
+		_ = f.Close()
+	}
+
 	jailed := m.UseJailer()
 	uid, gid := 0, 0
 	if jailed {
 		uid, gid = DeterministicJailUID(spec.VMID)
-	} else {
+	}
+	if !jailed || strings.TrimSpace(m.ConsoleWrapperPath) != "" {
 		if err := os.MkdirAll(m.RunDir, 0755); err != nil {
 			return err
 		}
 	}
 	sockPath := m.SocketPath(spec.VMID)
 	_ = os.Remove(sockPath)
+	_ = os.Remove(m.ConsoleSocketPath(spec.VMID))
 
 	tapNames := make([]string, 0, len(spec.Interfaces))
 	for _, iface := range spec.Interfaces {
@@ -333,6 +373,7 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 
 	kernelImagePath := m.KernelPath
 	drivePath := spec.RootfsPath
+	var childCmd []string
 	if jailed {
 		if err := m.prepareJail(ctx, spec, uid, gid); err != nil {
 			_ = m.cleanupJail(ctx, spec.VMID)
@@ -340,30 +381,32 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 		}
 		kernelImagePath = "/vmlinux"
 		drivePath = "/rootfs.ext4"
-		if out, err := m.Runner.Run(ctx, "systemd-run",
-			"--unit="+unit,
-			"--description=LatticeVE Firecracker "+strings.ToLower(spec.VMID),
-			"--collect",
-			"--property=KillMode=process",
+		childCmd = []string{
 			m.JailerPath,
 			"--id", strings.ToLower(spec.VMID),
 			"--exec-file", m.BinaryPath,
 			"--uid", strconv.Itoa(uid),
 			"--gid", strconv.Itoa(gid),
 			"--chroot-base-dir", m.chrootBaseDir(),
-			"--", "--api-sock", "/firecracker.socket"); err != nil {
-			_ = m.cleanupJail(ctx, spec.VMID)
-			return fmt.Errorf("start jailed firecracker unit %s: %w (%s)", unit, err, strings.TrimSpace(string(out)))
+			"--", "--api-sock", "/firecracker.socket",
 		}
 	} else {
-		if out, err := m.Runner.Run(ctx, "systemd-run",
-			"--unit="+unit,
-			"--description=LatticeVE Firecracker "+strings.ToLower(spec.VMID),
-			"--collect",
-			"--property=KillMode=process",
-			m.BinaryPath, "--api-sock", sockPath); err != nil {
-			return fmt.Errorf("start firecracker unit %s: %w (%s)", unit, err, strings.TrimSpace(string(out)))
+		childCmd = []string{m.BinaryPath, "--api-sock", sockPath}
+	}
+	if wrapper := strings.TrimSpace(m.ConsoleWrapperPath); wrapper != "" {
+		childCmd = append([]string{wrapper, "fc-console", "--socket", m.ConsoleSocketPath(spec.VMID), "--lock", lockPath, "--"}, childCmd...)
+	}
+	runArgs := append([]string{
+		"--unit=" + unit,
+		"--description=LatticeVE Firecracker " + strings.ToLower(spec.VMID),
+		"--collect",
+		"--property=KillMode=control-group",
+	}, childCmd...)
+	if out, err := m.Runner.Run(ctx, "systemd-run", runArgs...); err != nil {
+		if jailed {
+			_ = m.cleanupJail(ctx, spec.VMID)
 		}
+		return fmt.Errorf("start firecracker unit %s: %w (%s)", unit, err, strings.TrimSpace(string(out)))
 	}
 
 	waitFn := m.WaitForSocket
@@ -475,6 +518,7 @@ func (m *FirecrackerManager) StopMicroVM(ctx context.Context, vmID string, inter
 	unit := FirecrackerUnitName(vmID)
 	_, _ = m.Runner.Run(ctx, "systemctl", "stop", unit)
 	_ = os.Remove(sockPath)
+	_ = os.Remove(m.ConsoleSocketPath(vmID))
 	if m.UseJailer() {
 		_ = os.Remove(legacySockPath)
 	}
@@ -727,6 +771,7 @@ func (e *VMExecutor) executeFirecracker(ctx context.Context, pool *os.Root, pool
 			}
 			_ = dir.Remove("rootfs.ext4")
 			_ = dir.Remove("owner.json")
+			_ = dir.Remove("vm.lock")
 			_ = dir.Close()
 			if err := pool.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
