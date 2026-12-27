@@ -1,0 +1,127 @@
+import { Activity, ArrowLeftRight, Bell, Boxes, Building2, Cable, Camera, CircuitBoard, Cloud, Disc, Disc3, FolderKanban, Gauge, GitBranch, Globe, HardDrive, History, KeyRound, KeySquare, Layers3, Lock, Mail, MapPin, Monitor, Network, Router, Scale, Scaling, ScrollText, Server, Share2, Shield, ShieldCheck, SlidersHorizontal, Split, Tags, Users } from '@lucide/svelte';
+
+export const sections = {
+  Compute: {
+    vms: ['Instances', Monitor, 'Create instance'],
+    clusters: ['Kubernetes', Boxes, 'Create cluster'],
+    'instance-groups': ['Instance groups', Tags, 'Create group'],
+    'affinity-groups': ['Affinity groups', Split, 'Create affinity group'],
+    'autoscale-groups': ['AutoScale groups', Scaling, 'Create AutoScale group'],
+    'ssh-keys': ['SSH keys', KeyRound, 'Create SSH key']
+  },
+  Storage: {
+    volumes: ['Volumes', HardDrive, 'Create volume'],
+    'volume-snapshots': ['Snapshots', Camera, 'Create snapshot'],
+    'vm-snapshots': ['Instance snapshots', History, 'Create snapshot']
+  },
+  Network: {
+    vpcs: ['VPCs', Cloud, 'Create VPC'],
+    networks: ['Networks', Network, 'Create network'],
+    ports: ['Ports', Cable, 'Create port'],
+    'security-groups': ['Security groups', Shield, 'Create security group'],
+    'floating-ips': ['Floating IPs', Globe, 'Allocate floating IP'],
+    'load-balancers': ['Load balancers', Scale, 'Create load balancer'],
+    'port-forwarding': ['Port forwarding', Share2, 'Create rule'],
+    'vpn-tunnels': ['Site-to-site VPN', Lock, 'Create VPN tunnel'],
+    'bgp-peers': ['BGP peers', GitBranch, 'Add BGP peer'],
+    'vpc-peerings': ['VPC peerings', ArrowLeftRight, 'Create peering']
+  },
+  Images: {
+    templates: ['Templates', Disc3, 'Register template'],
+    isos: ['ISOs', Disc, 'Register ISO']
+  },
+  Events: {
+    events: ['Events', ScrollText, ''],
+    alerts: ['Alerts', Bell, 'Create alert'],
+    jobs: ['Jobs', Activity, 'Track job'],
+    usage: ['Usage', Gauge, 'Capture snapshot']
+  },
+  Projects: {
+    projects: ['Projects', FolderKanban, 'Create project']
+  },
+  Accounts: {
+    accounts: ['Tenant accounts', Building2, 'Create account'],
+    members: ['Members', Users, 'Assign role'],
+    invites: ['Invites', Mail, 'Create invite'],
+    roles: ['Roles', Shield, ''],
+    'api-keys': ['API keys', KeySquare, 'Create API key']
+  },
+  Offerings: {
+    'vm-offerings': ['Compute offerings', CircuitBoard, 'Create offering'],
+    'network-offerings': ['Network offerings', Layers3, 'Create offering']
+  },
+  Infrastructure: {
+    zones: ['Zones', MapPin, 'Create zone'],
+    hosts: ['Hosts', Server, 'Register host'],
+    'storage-pools': ['Storage pools', HardDrive, 'Register pool'],
+    'provider-networks': ['Provider networks', Router, 'Register mapping'],
+    'agent-ca': ['Agent CAs', ShieldCheck, 'Stage CA']
+  },
+  Configuration: {
+    'oidc-providers': ['SSO / OIDC', SlidersHorizontal, 'Add provider']
+  }
+} as const;
+export const views = {
+  ...sections.Compute,
+  ...sections.Storage,
+  ...sections.Network,
+  ...sections.Images,
+  ...sections.Events,
+  ...sections.Projects,
+  ...sections.Accounts,
+  ...sections.Offerings,
+  ...sections.Infrastructure,
+  ...sections.Configuration
+};
+export type Kind = keyof typeof views;
+export const kinds = Object.keys(views) as Kind[];
+export const sectionIcons: Record<keyof typeof sections, typeof Monitor> = {
+  Compute: Monitor,
+  Storage: HardDrive,
+  Network: Network,
+  Images: Disc3,
+  Events: Activity,
+  Projects: FolderKanban,
+  Accounts: Users,
+  Offerings: Layers3,
+  Infrastructure: Server,
+  Configuration: SlidersHorizontal
+};
+export const systemOnlyKinds = new Set<Kind>(['hosts', 'zones', 'storage-pools', 'provider-networks', 'agent-ca', 'accounts', 'oidc-providers', 'alerts']);
+export const teamAccessKinds: Kind[] = ['members', 'invites', 'roles'];
+export function sectionOf(kind?: Kind): keyof typeof sections | undefined {
+  if (!kind) return undefined;
+  for (const [group, items] of Object.entries(sections) as [keyof typeof sections, Record<string, unknown>][]) {
+    if (kind in items) return group;
+  }
+  return undefined;
+}
+export type Row = Record<string, any>;
+export type Data = Record<Kind, Row[]>;
+export type Scope = { projectID: string; zoneID: string; accountID: string; networkID: string; memberScope: 'project' | 'account' };
+export type Action = 'create' | 'create-global' | 'account' | 'start' | 'stop' | 'delete' | 'join' | 'enrollment' | 'import' | 'scale' | 'kubeconfig' | 'allocate' | 'add-rule' | 'attach-sg' | 'associate' | 'disassociate' | 'add-route' | 'update-backends' | 'accept-invite' | 'acknowledge' | 'resolve' | 'attach' | 'detach' | 'resize' | 'revert' | 'enable' | 'disable' | 'promote' | 'retire' | 'revoke' | 'edit' | 'track';
+export type RequestAction = (action: Action, rows?: Row[], prefill?: Record<string, string>) => void;
+export const projectKinds: Kind[] = ['vpcs', 'vms', 'clusters', 'instance-groups', 'affinity-groups', 'autoscale-groups', 'ssh-keys', 'volumes', 'volume-snapshots', 'vm-snapshots', 'isos', 'networks', 'ports', 'security-groups', 'floating-ips', 'load-balancers', 'port-forwarding', 'vpn-tunnels', 'bgp-peers', 'vpc-peerings', 'members', 'invites', 'jobs', 'events', 'usage'];
+export const zoneKinds: Kind[] = ['hosts', 'provider-networks', 'storage-pools'];
+export const keyOf = (row: Row): string => row.id ?? row.fingerprint;
+export const nameOf = (row: Row): string => row.name ?? row.title ?? row.address ?? row.email ?? row.subject ?? row.mac_address ?? row.action ?? keyOf(row);
+export const title = (s: string) => s.charAt(0).toUpperCase() + s.slice(1).replaceAll('_', ' ');
+export function bytes(n: number): string {
+  if (!Number.isFinite(n)) return '—';
+  const i = n > 0 ? Math.min(5, Math.floor(Math.log2(n) / 10)) : 0;
+  return `${+(n / 1024 ** i).toFixed(2)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][i]}`;
+}
+const date = new Intl.DateTimeFormat('en-GB', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+export const time = (iso: string) => iso ? date.format(new Date(iso)) : '—';
+export function tone(s: string) {
+  switch (s) {
+    case 'ready': case 'running': case 'active': case 'enabled': case 'succeeded': case 'resolved': case 'available': case 'attached': return 'success';
+    case 'error': case 'failed': case 'unreachable': case 'critical': return 'danger';
+    case 'maintenance': case 'retiring': case 'deleting': case 'open': case 'warning': case 'down': return 'warning';
+    case 'disabled': case 'stopped': case 'deleted': case 'retired': case 'revoked': return 'neutral';
+    case 'system_admin': case 'account_admin': case 'project_admin': return 'pending';
+    case 'project_operator': return 'success';
+    case 'system_reader': case 'account_reader': case 'project_reader': return 'neutral';
+    default: return 'pending';
+  }
+}

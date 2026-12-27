@@ -1,0 +1,364 @@
+<script lang="ts">
+  import { tick, untrack } from 'svelte';
+  import { Dialog } from 'bits-ui';
+  import { ArrowLeft, ArrowRight, Check, CircleCheck, LoaderCircle, TriangleAlert, X } from '@lucide/svelte';
+  import { bytes, keyOf, nameOf, projectKinds, views, zoneKinds, type Action, type Data, type Kind, type Row, type Scope } from './model';
+  import type { Client } from './api';
+  import { allNetworkRuleWarning, initialValues, workflow } from './operationFields';
+  import { preview, validationError, type InputContext } from './operationInput';
+  import { queueVMAction, submit, type Receipt, type Track } from './operations';
+  import { scopedHref } from './scopeLinks';
+  import Field from './Field.svelte';
+  import Copy from './Copy.svelte';
+  import Badge from './Badge.svelte';
+
+  let { kind, action, rows, prefill, data, scope, client, upload, issuer, close, refresh, track, notify }: {
+    kind: Kind;
+    action: Action;
+    rows: Row[];
+    prefill?: Record<string, string>;
+    data: Data;
+    scope: Scope;
+    client: Client;
+    upload: (path: string, file: File, onProgress?: (loaded: number, total: number) => void) => Promise<Record<string, unknown>>;
+    issuer: string;
+    close: () => void;
+    refresh: () => void;
+    track: Track;
+    notify: (message: string) => void;
+  } = $props();
+
+  const plan = $derived(workflow(kind, action, rows, scope));
+  const Icon = $derived(views[kind][1]);
+  const values = $state(untrack(() => ({ ...initialValues(plan, action, scope, rows[0], issuer), ...prefill })));
+  let step = $state(0);
+  let attempted = $state(false);
+  let busy = $state(false);
+  let error = $state('');
+  let file = $state<File>();
+  let progress = $state<{ loaded: number; total: number }>();
+  let receipt = $state<Receipt>();
+  let content: HTMLDivElement;
+  const keys = new Map<string, string>();
+  const queued = $state<Record<string, boolean>>({});
+  const failures = $state<Record<string, string>>({});
+  const count = $derived(Object.keys(queued).length);
+  const batch = $derived(rows.length > 1 && (action === 'start' || action === 'stop') ? action : undefined);
+  const current = $derived(plan.steps[step]);
+  const last = $derived(step === plan.steps.length - 1);
+  const review = $derived(last && step > 0);
+  const ruleWarning = $derived(action === 'add-rule' && review ? allNetworkRuleWarning(values) : undefined);
+  const context: InputContext = $derived({ kind, action, values, data, issuer, row: rows[0], file, confirm: plan.confirm });
+  const scopeLabel = $derived.by(() => {
+    if (action === 'create-global') return views[kind][0];
+    if ((kind === 'members' || kind === 'invites') && scope.memberScope === 'account') {
+      return `Account · ${data.accounts.find(row => row.id === scope.accountID)?.name ?? scope.accountID}`;
+    }
+    if (zoneKinds.includes(kind)) return `Zone · ${data.zones.find(row => row.id === scope.zoneID)?.name ?? scope.zoneID}`;
+    if (kind === 'ports' && action === 'create') return `Network · ${data.networks.find(row => row.id === scope.networkID)?.name ?? scope.networkID}`;
+    if ((projectKinds.includes(kind) || (['templates', 'vm-offerings', 'network-offerings'].includes(kind) && scope.projectID && action === 'create')) && scope.projectID) {
+      return `Project · ${data.projects.find(row => row.id === scope.projectID)?.name ?? scope.projectID}`;
+    }
+    return views[kind][0];
+  });
+
+  function change(key: string, value: string) {
+    if (values[key] === value) return;
+    values[key] = value;
+    if (key === 'owner_type') values.owner_id = '';
+    if (key === 'zone_id') {
+      values.provider_network_id = '';
+      values.external_provider_network_id = '';
+      values.vpc_id = '';
+      values.vpc_a_id = '';
+      values.vpc_b_id = '';
+    }
+    if (action === 'create') keys.clear();
+    error = '';
+  }
+
+  // Retries of the same intent reuse the key, including failures with no response.
+  function requestKey(id: string) {
+    let key = keys.get(id);
+    if (!key) {
+      key = crypto.getRandomValues(new Uint32Array(4)).join('-');
+      keys.set(id, key);
+    }
+    return key;
+  }
+
+  function focusEditor() {
+    const field = content?.querySelector<HTMLElement>('[aria-invalid="true"], input:not([readonly]), textarea, select:not([disabled])');
+    (field ?? content)?.focus();
+  }
+
+  async function go(index: number, invalid = false) {
+    error = '';
+    step = index;
+    attempted = invalid;
+    await tick();
+    content.scrollTop = 0;
+    if (invalid) content.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
+    else focusEditor();
+  }
+
+  function message(err: unknown) {
+    return err instanceof Error ? err.message : String(err);
+  }
+
+  async function showReceipt(result: Receipt) {
+    receipt = result;
+    await tick();
+    content.scrollTop = 0;
+    content.focus();
+  }
+
+  async function run() {
+    if (busy || receipt) return;
+    // Revalidate earlier steps on submit: a poll can change catalog availability.
+    for (let index = last ? 0 : step; index <= step; index++) {
+      if (plan.steps[index].fields.some(field => validationError(field, context))) {
+        await go(index, true);
+        return;
+      }
+    }
+    if (!last) {
+      await go(step + 1);
+      return;
+    }
+    busy = true;
+    error = '';
+    try {
+      if (batch) {
+        const previous = count;
+        for (const row of rows) {
+          const id = keyOf(row);
+          if (queued[id]) continue;
+          delete failures[id];
+          try {
+            await queueVMAction(client, scope.projectID, row.id, batch, requestKey(id), track);
+            queued[id] = true;
+          } catch (err) {
+            failures[id] = message(err);
+          }
+        }
+        if (count > previous) refresh();
+        if (count < rows.length) {
+          error = `${count} of ${rows.length} jobs queued. Retry submits only the failed requests.`;
+          return;
+        }
+        await showReceipt({
+          title: `${count} VM ${batch} jobs queued`,
+          description: 'The controller accepted all requests. Follow their progress in Jobs.',
+          link: { label: 'View jobs', href: scopedHref('/jobs', scope) }
+        });
+        return;
+      }
+      const row = rows[0];
+      const result = await submit({
+        ...context, client, upload, scope, track,
+        onProgress: (loaded, total) => { progress = { loaded, total }; },
+        requestKey: () => requestKey(row ? keyOf(row) : 'create')
+      });
+      if (action !== 'track' && action !== 'kubeconfig' && kind !== 'jobs') refresh();
+      if (typeof result === 'string') {
+        notify(result);
+        close();
+      } else {
+        await showReceipt(result);
+      }
+    } catch (err) {
+      error = message(err);
+    } finally {
+      busy = false;
+      progress = undefined;
+    }
+  }
+</script>
+
+<Dialog.Root open={true} onOpenChange={open => { if (!open) close(); }}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay operation-overlay" />
+    <Dialog.Content class="floating operation-modal"
+      escapeKeydownBehavior={busy || receipt ? 'ignore' : 'close'}
+      interactOutsideBehavior={busy || receipt ? 'ignore' : 'close'}
+      onOpenAutoFocus={event => { event.preventDefault(); focusEditor(); }}>
+      <header>
+        <div class="row context muted">
+          {#if receipt}<CircleCheck class="success-mark" size={16} />{:else}<Icon size={16} />{/if}
+          <span>{scopeLabel}</span>
+          <div class="spacer"></div>
+          {#if !receipt}<button type="button" class="icon" aria-label="Close" disabled={busy} onclick={close}><X size={17} /></button>{/if}
+        </div>
+        <Dialog.Title class="operation-heading">{receipt?.title ?? plan.title}</Dialog.Title>
+        <Dialog.Description class="muted operation-description">{receipt?.description ?? plan.description}</Dialog.Description>
+      </header>
+      {#if plan.steps.length > 1 && !receipt}
+        <ol aria-label="Steps">
+          {#each plan.steps as s, index}
+            <li aria-current={step === index ? 'step' : undefined} class={{complete:index < step}}>
+              <button type="button" disabled={busy || index >= step} onclick={() => go(index)}>
+                <span class="marker mono">{#if index < step}<Check size={12} />{:else}{index + 1}{/if}</span>
+                {s.name}
+              </button>
+            </li>
+          {/each}
+        </ol>
+      {/if}
+      <form novalidate autocomplete="off" aria-busy={busy} onsubmit={event => { event.preventDefault(); void run(); }}>
+        <div class="body" tabindex="-1" bind:this={content}>
+          {#if receipt}
+            {#if receipt.fields}
+              <div class="stack">
+                {#each Object.entries(receipt.fields) as [label, value]}
+                  <div>
+                    <div class="label mb-1">{label}</div>
+                    <div class="receipt row"><code>{value}</code><Copy {value} /></div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          {:else}
+            {#if rows.length}
+              <ul class="targets panel">
+                {#each rows as row (keyOf(row))}
+                  {const id = $derived(keyOf(row))}
+                  <li>
+                    <div class="row">
+                      <strong>{nameOf(row)}</strong><div class="spacer"></div>
+                      {#if queued[id]}<Badge value="queued" />
+                      {:else if row.state}<Badge value={row.state} />{/if}
+                    </div>
+                    {#if nameOf(row) !== id}<div class="muted mono text-xs">{id}</div>{/if}
+                    {#if row.issuer}<div class="muted text-xs">{row.issuer} · {row.principal_type}</div>{/if}
+                    {#if failures[id]}<div class="failed">{failures[id]}</div>{/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if plan.warning}
+              <div class={['warning', {destructive:plan.danger}]}>
+                <TriangleAlert size={16} />{plan.warning}
+              </div>
+            {/if}
+            {#if ruleWarning}
+              <div class="warning" role="alert"><TriangleAlert size={16} />{ruleWarning}</div>
+            {/if}
+            {#if plan.confirm}
+              <div class="confirmation">Type <code>{plan.confirm}</code> to continue.</div>
+            {/if}
+            {#if progress && progress.total > 0}
+              {const pct = $derived(Math.min(100, Math.round(progress.loaded / progress.total * 100)))}
+              <div class="stack" role="status" aria-live="polite">
+                <div class="row text-xs"><span class="muted">Uploading image…</span><span class="spacer"></span><span class="mono">{bytes(progress.loaded)} / {bytes(progress.total)} ({pct}%)</span></div>
+                <div class="h-2 rounded bg-[var(--line)] overflow-hidden"><div class="h-full bg-[var(--accent)] transition-[width]" style:width={pct + '%'}></div></div>
+              </div>
+            {/if}
+            {#if review}
+              {#each plan.steps.slice(0, -1) as section, index}
+                <section>
+                  <div class="row mb-2">
+                    <h3>{section.name}</h3><div class="spacer"></div>
+                    <button type="button" class="link" disabled={busy} aria-label={`Edit ${section.name}`} onclick={() => go(index)}>Edit</button>
+                  </div>
+                  <dl>
+                    {#each section.fields as field}
+                      <div>
+                        <dt class="muted">{field.label}</dt>
+                        <dd>{preview(field, kind, data, values)}</dd>
+                      </div>
+                    {/each}
+                  </dl>
+                </section>
+              {/each}
+            {:else if current.fields.length}
+              <fieldset disabled={busy} aria-label={current.name}>
+                {#each current.fields as field (field.key)}
+                  <Field {field} ctx={context} {attempted} {change} chooseFile={value => { file = value; error = ''; }} />
+                {/each}
+              </fieldset>
+            {/if}
+          {/if}
+        </div>
+        {#if error}<div role="alert" class="error">{error}</div>{/if}
+        <footer class="row">
+          {#if receipt}
+            <div class="spacer"></div>
+            <button type="button" class={['btn', {primary: !receipt.link}]} onclick={close}>{receipt.secret ? 'I’ve saved the token' : 'Done'}</button>
+            {#if receipt.link}
+              <a class="btn primary" href={receipt.link.href} onclick={close}>{receipt.link.label} <ArrowRight size={14} /></a>
+            {/if}
+          {:else}
+            {#if step > 0}
+              <button type="button" class="btn back" disabled={busy} onclick={() => go(step - 1)}><ArrowLeft size={14} /> Back</button>
+            {/if}
+            <div class="spacer"></div>
+            <button type="button" class="btn" disabled={busy} onclick={close}>Cancel</button>
+            <button type="submit" class={['btn', plan.danger ? 'danger' : 'primary']} disabled={busy || (!!plan.confirm && values.confirm !== plan.confirm)}>
+              {#if busy}
+                <LoaderCircle class="animate-spin" size={15} />
+                {batch ? `${count} / ${rows.length} queued` : action === 'import' ? 'Uploading…' : 'Submitting…'}
+              {:else if !last}Continue <ArrowRight size={14} />
+              {:else if batch && error}Retry failed
+              {:else}{plan.title}{/if}
+            </button>
+          {/if}
+        </footer>
+      </form>
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
+
+<style>
+  :global(.operation-overlay) { z-index: 90; }
+  :global(.operation-modal) {
+    --gutter: 22px;
+    position: fixed; z-index: 91; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: min(552px, calc(100vw - 24px)); max-height: calc(100dvh - 32px);
+    display: flex; flex-direction: column; overflow: hidden; outline: none;
+  }
+  header { padding: 13px var(--gutter) 0; }
+  .context { min-height: 32px; font-size: 12px; font-weight: 520; }
+  .context span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .context .icon { margin-right: -7px; flex-shrink: 0; }
+  :global(.operation-modal .success-mark) { color: var(--success); }
+  :global(.operation-heading) { margin: 5px 0; font-size: 20px; letter-spacing: -.025em; }
+  :global(.operation-description) { font-size: 12.5px; line-height: 1.5; }
+  ol { display: flex; flex-wrap: wrap; gap: 4px 18px; border-bottom: 1px solid var(--line); margin: 12px var(--gutter) 0; }
+  ol button { display: flex; align-items: center; gap: 7px; padding: 8px 0 11px; font-size: 12px; font-weight: 520; color: var(--muted); }
+  ol button:disabled { opacity: 1; cursor: default; }
+  .marker { display: grid; place-items: center; font-size: 11px; border: 1px solid var(--border-strong); border-radius: 50%; width: 19px; height: 19px; }
+  li[aria-current] button { color: var(--fg); box-shadow: 0 1px var(--accent); }
+  li[aria-current] .marker { background: var(--primary); color: white; border-color: transparent; }
+  .complete .marker { background: var(--active); color: var(--accent); border-color: transparent; }
+  .complete button:hover { color: var(--fg); }
+  form { display: flex; flex-direction: column; min-height: 0; }
+  .body { overflow-y: auto; padding: 20px var(--gutter) 22px; outline: none; overscroll-behavior: contain; }
+  .body > * + * { margin-top: 16px; }
+  fieldset { display: grid; grid-template-columns: 1fr 1fr; align-items: start; gap: 14px 16px; }
+  .targets { max-height: 28dvh; overflow: auto; }
+  .targets li { padding: 9px 12px; overflow-wrap: anywhere; }
+  .targets li + li { border-top: 1px solid var(--line); }
+  strong, h3 { font-weight: 580; }
+  .failed { color: var(--danger); margin-top: 4px; }
+  .warning { display: flex; gap: 9px; padding: 11px 12px; border-radius: 7px; font-size: 12.5px; line-height: 1.5; color: var(--warning); background: color-mix(in srgb, currentColor 8%, transparent); }
+  .warning :global(svg) { margin-top: 2px; }
+  .destructive { color: var(--danger); }
+  .confirmation code, .receipt code { overflow-wrap: anywhere; user-select: all; font-size: 12px; }
+  .confirmation code { color: var(--fg); background: var(--raised); padding: 2px 5px; border-radius: 4px; white-space: pre-wrap; }
+  .receipt { justify-content: space-between; border: 1px solid var(--line); background: var(--bg); padding: 6px 10px; border-radius: 6px; }
+  section + section { border-top: 1px solid var(--line); padding-top: 12px; }
+  dl > div { display: grid; grid-template-columns: 36% 1fr; gap: 12px; padding: 3px 0; font-size: 12.5px; }
+  dd { text-align: right; overflow-wrap: anywhere; }
+  .error { margin: 0 var(--gutter) 14px; max-height: 20dvh; overflow-y: auto; }
+  footer { flex-shrink: 0; padding: 15px var(--gutter); border-top: 1px solid var(--line); background: var(--side); }
+  .back { background: transparent; border-color: transparent; padding-left: 0; }
+  @media (max-width: 500px) {
+    :global(.operation-modal) { --gutter: 15px; }
+    ol { column-gap: 11px; }
+    ol button { font-size: 11px; gap: 4px; }
+    .marker { width: 16px; height: 16px; }
+    footer { flex-wrap: wrap; }
+    footer .btn { padding: 0 9px; font-size: 12px; }
+  }
+</style>

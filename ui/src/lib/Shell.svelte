@@ -1,0 +1,405 @@
+<script lang="ts">
+  import { afterNavigate, goto } from '$app/navigation';
+  import { untrack } from 'svelte';
+  import { ArrowLeft, ChevronRight, Home, LoaderCircle, Plus, RefreshCw, X } from '@lucide/svelte';
+  import type { Client, Principal } from './api';
+  import type { ConsoleClient } from './consoleClient';
+  import type { Catalog } from './catalog.svelte';
+  import { message } from './catalog.svelte';
+  import { keyOf, projectKinds, sectionOf, teamAccessKinds, zoneKinds, views } from './model';
+  import type { Action, Kind, Row, Scope } from './model';
+  import { scopedHref } from './scopeLinks';
+  import Navigation from './Navigation.svelte';
+  import Overview from './Overview.svelte';
+  import Inventory, { type InventoryMemory } from './Inventory.svelte';
+  import Palette from './Palette.svelte';
+  import Detail from './Detail.svelte';
+  import DeployInstanceWizard from './DeployInstanceWizard.svelte';
+  import DeployClusterWizard from './DeployClusterWizard.svelte';
+  import OIDCSettings from './OIDCSettings.svelte';
+  import Roles from './Roles.svelte';
+  import Operation from './Operation.svelte';
+
+  let { current, resourceID, routeScope, initialTab, catalog, client, upload, consoleClient, me, signOut }: {
+    current?: Kind; resourceID?: string; routeScope?: Partial<Scope>; initialTab?: string;
+    catalog: Catalog; client: Client;
+    upload: (path: string, file: File, onProgress?: (loaded: number, total: number) => void) => Promise<Record<string, unknown>>;
+    consoleClient: ConsoleClient; me: Principal; signOut: () => Promise<void>;
+  } = $props();
+
+  let palette = $state(false);
+  let operation = $state<{ kind: Kind; action: Action; rows: Row[]; prefill?: Record<string, string>; scope: Scope }>();
+  let toast = $state('');
+  let timer: ReturnType<typeof setTimeout>;
+  let detailTick = $state(0);
+  let openOIDCCreate = $state(false);
+  const inventories = new Map<string, InventoryMemory>();
+  const scopedOfferings: Kind[] = ['templates', 'vm-offerings', 'network-offerings'];
+
+  function inventoryMemory(kind: Kind, scope: Scope): InventoryMemory {
+    const key = JSON.stringify([
+      kind,
+      (kind === 'members' || kind === 'invites') && scope.memberScope === 'account'
+        ? ['account', scope.accountID]
+        : projectKinds.includes(kind) || scopedOfferings.includes(kind)
+          ? ['project', scope.projectID, ...(kind === 'ports' ? [scope.networkID] : [])]
+          : zoneKinds.includes(kind) ? ['zone', scope.zoneID] : []
+    ]);
+    let memory = inventories.get(key);
+    if (!memory) inventories.set(key, memory = {});
+    return memory;
+  }
+
+  let collapsed = $state(
+    (() => {
+      try { return localStorage.getItem('lattice-sidebar-collapsed') === '1'; }
+      catch { return false; }
+    })()
+  );
+  function toggleCollapsed() {
+    collapsed = !collapsed;
+    try { localStorage.setItem('lattice-sidebar-collapsed', collapsed ? '1' : '0'); }
+    catch { /* ignore storage errors */ }
+  }
+
+  const canViewSystem = $derived(!me.capabilities || me.capabilities.system_view);
+  const activeRow = $derived(current && resourceID ? catalog.data[current].find(r => keyOf(r) === resourceID) : undefined);
+  const healthy = $derived(catalog.health.controller === '' && catalog.health.database === '');
+  const healthLabel = $derived(
+    catalog.health.controller === undefined ? 'Checking controller…'
+      : healthy ? 'Controller ready'
+        : catalog.health.controller === '' ? 'Database not ready'
+          : 'Controller unreachable'
+  );
+  const healthTitle = $derived(
+    catalog.health.controller === undefined ? 'Checking controller liveness and database readiness'
+      : healthy ? 'Controller liveness (/healthz) and database readiness (/readyz) passed.'
+        : catalog.health.controller === '' ? `Database readiness (/readyz) failed: ${catalog.health.database}`
+          : `Controller liveness (/healthz) failed: ${catalog.health.controller}`
+  );
+  const unavailable = $derived(current && catalog.missing(current));
+  const pageLabel = $derived(current ? views[current][0] : 'Dashboard');
+  const sectionLabel = $derived(current ? sectionOf(current) : undefined);
+  const accountLabel = $derived(catalog.data.accounts.find(a => a.id === catalog.scope.accountID)?.name ?? (catalog.scope.accountID || 'None selected'));
+  const context = $derived.by(() => {
+    if (!current) return '';
+    if (current === 'members' || current === 'invites') {
+      return catalog.scope.memberScope === 'account'
+        ? `Account · ${accountLabel}`
+        : `Project · ${catalog.project?.name ?? 'None selected'}`;
+    }
+    if (projectKinds.includes(current)) return `Project · ${catalog.project?.name ?? 'None selected'}`;
+    if (zoneKinds.includes(current)) return `Zone · ${catalog.zone?.name ?? 'None selected'}`;
+    if (current === 'projects' || current === 'accounts') return 'Tenancy';
+    if (current === 'oidc-providers') return 'Cluster';
+    if (current === 'roles') return 'Access control';
+    if (current === 'api-keys') return 'Personal';
+    return 'Infrastructure';
+  });
+
+  afterNavigate(() => { palette = false; });
+
+  $effect(() => {
+    const next = routeScope;
+    if (next) untrack(() => void catalog.selectScope(next));
+  });
+
+  $effect(() => {
+    if (current === 'jobs' && resourceID && !activeRow) {
+      void catalog.lookupJob(resourceID);
+    }
+  });
+
+  function navigateAccess(kind: 'members' | 'invites', memberScope: Scope['memberScope'], accountID?: string) {
+    void goto(scopedHref(`/${kind}`, { ...catalog.scope, memberScope, accountID }), { keepFocus: true, noScroll: true });
+  }
+
+  function switchMemberScope(kind: 'members' | 'invites', next: Scope['memberScope']) {
+    if (catalog.scope.memberScope === next) return;
+    const accountID = next === 'account'
+      ? catalog.scope.accountID || catalog.project?.account_id || catalog.data.accounts[0]?.id
+      : undefined;
+    navigateAccess(kind, next, accountID);
+  }
+
+  function selectScope(next: Partial<Scope>) {
+    void catalog.selectScope(next);
+    const path = current
+      ? (resourceID ? `/${current}/${encodeURIComponent(resourceID)}` : `/${current}`)
+      : '/';
+    void goto(scopedHref(path, { ...catalog.scope, ...next }, initialTab), {
+      replaceState: true, keepFocus: true, noScroll: true
+    });
+  }
+
+  function notify(value: string) {
+    toast = value;
+    clearTimeout(timer);
+    timer = setTimeout(() => toast = '', 6500);
+  }
+
+  function inspect(kind: Kind, item: Row, tab?: 'Console') {
+    const itemScope: Partial<Scope> = {
+      ...catalog.scope,
+      ...(item.project_id ? { projectID: item.project_id } : {}),
+      ...(item.zone_id ? { zoneID: item.zone_id } : {}),
+      ...(item.network_id ? { networkID: item.network_id } : {})
+    };
+    void goto(scopedHref(`/${kind}/${encodeURIComponent(keyOf(item))}`, itemScope, tab));
+  }
+
+  function request(action: Action, rows: Row[] = [], prefill?: Record<string, string>) {
+    // A background refresh must never retarget a pending write to another tenant.
+    operation = { kind: current ?? 'vms', action, rows, prefill, scope: { ...catalog.scope } };
+  }
+
+  function requestKind(kind: Kind, action: Action, rows: Row[] = [], prefill?: Record<string, string>) {
+    operation = { kind, action, rows, prefill, scope: { ...catalog.scope } };
+  }
+
+  function handleOperationRefresh() {
+    void catalog.refresh();
+    detailTick++;
+    if (
+      current && resourceID && operation &&
+      (operation.action === 'delete' || operation.action === 'revoke') &&
+      operation.rows.some(r => keyOf(r) === resourceID)
+    ) {
+      void goto(scopedHref(`/${current}`, catalog.scope));
+    }
+  }
+
+  function shortcut(e: KeyboardEvent) {
+    if (operation || !(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'k') return;
+    e.preventDefault();
+    if (!e.repeat) palette = !palette;
+  }
+</script>
+<svelte:window onkeydown={shortcut}/>
+<div class={['shell', { collapsed }]}>
+  <Navigation {current} {catalog} {me} {collapsed} onToggleCollapsed={toggleCollapsed} onSelectScope={selectScope} signOut={()=>signOut().catch(e=>notify(message(e)))} search={()=>palette=true}/>
+  <main>
+    {#if current === 'vms' && resourceID === 'new'}
+      <DeployInstanceWizard {catalog} {client} scope={catalog.scope} back={() => goto(scopedHref('/vms', catalog.scope))} track={(id: string) => catalog.track(catalog.scope.projectID, id)} {notify}/>
+    {:else if current === 'clusters' && resourceID === 'new'}
+      <DeployClusterWizard {catalog} {client} scope={catalog.scope} back={() => goto(scopedHref('/clusters', catalog.scope))} {notify}/>
+    {:else if current && resourceID}
+      {#if activeRow}
+        <Detail
+          kind={current}
+          row={activeRow}
+          {initialTab}
+          refreshTick={detailTick}
+          {canViewSystem}
+          {catalog}
+          {client}
+          {consoleClient}
+          {request}
+          createResource={(targetKind, prefill) => requestKind(targetKind, 'create', [], prefill)}
+          {notify}
+          back={() => goto(scopedHref(`/${current}`, catalog.scope))}
+        />
+      {:else if catalog.busy[current] || !catalog.updated || (current === 'jobs' && catalog.jobBusy[resourceID])}
+        <div class="panel row p-8 justify-center muted" role="status"><LoaderCircle size={16} class="animate-spin"/>Loading {views[current][0]}…</div>
+      {:else}
+        <div class="panel p-8 stack justify-items-center text-center">
+          {#if current === 'jobs' && catalog.jobErrors[resourceID]}
+            <p class="error" role="alert">{catalog.jobErrors[resourceID]}</p>
+          {:else if catalog.errors[current]}<p class="error" role="alert">{catalog.errors[current]}</p>
+          {:else if unavailable}<p class="muted">{unavailable}</p>
+          {:else}<p class="muted wrap-anywhere">Resource <span class="mono">{resourceID}</span> was not found in the current scope.</p>{/if}
+          <div class="row flex-wrap justify-center">
+            {#if current === 'jobs' && catalog.jobErrors[resourceID]}
+              <button class="btn primary" type="button" onclick={() => catalog.lookupJob(resourceID, true)}>Retry</button>
+            {/if}
+            <button class="btn" type="button" onclick={() => goto(scopedHref(`/${current}`, catalog.scope))}><ArrowLeft size={14}/>Back to {views[current][0]}</button>
+          </div>
+        </div>
+      {/if}
+    {:else}
+      <div class={['heading', 'panel', { 'dashboard-heading': !current }]}>
+        <div class="heading-left">
+          {#if current}
+            <nav class="crumbs page-crumbs muted text-xs" aria-label="Breadcrumb">
+              <a href={scopedHref('/', catalog.scope)} class="crumb-home"><Home size={12}/>Dashboard</a>
+              {#if sectionLabel && sectionLabel !== pageLabel}
+                <ChevronRight size={12}/>
+                <span>{sectionLabel}</span>
+              {/if}
+              <ChevronRight size={12}/>
+              <span class="crumb-current">{pageLabel}</span>
+            </nav>
+          {/if}
+          <div class="heading-title">
+            <h1>{pageLabel}</h1>
+            {#if !current}
+              <span class={['health', {healthy, unhealthy:catalog.health.controller !== undefined && !healthy}]} title={healthTitle}>
+                <span class="dot"></span>{healthLabel}
+              </span>
+            {:else}<span class="context muted text-xs">{context}</span>{/if}
+          </div>
+        </div>
+        <div class="actions">
+          {#if !current && catalog.updated}<span class="updated muted text-xs">Updated <span class="mono">{catalog.updated.toLocaleTimeString('en-GB')}</span></span>{/if}
+          <button class="btn refresh" disabled={catalog.loading} aria-label="Refresh resources" title="Refresh resources" onclick={()=>catalog.refresh()}><RefreshCw size={15} class={catalog.loading ? 'animate-spin' : ''}/>{#if !current}<span>Fetch latest</span>{/if}</button>
+          {#if current==='hosts'}<button class="btn" disabled={!!unavailable} onclick={()=>request('join')}>Join host</button>{/if}
+          {#if current==='projects' && (!me.capabilities || me.capabilities.system_admin)}<button class="btn" onclick={()=>request('account')}>Create account</button>{/if}
+          {#if current==='invites'}<button class="btn" onclick={()=>request('accept-invite')}>Accept invite</button>{/if}
+          {#if current && scopedOfferings.includes(current) && catalog.project && (!me.capabilities || me.capabilities.system_admin)}
+            <button class="btn" onclick={()=>request('create-global')}>Create global</button>
+          {/if}
+          {#if current === 'oidc-providers'}
+            {#if !me.capabilities || me.capabilities.system_admin}
+              <button class="btn primary" onclick={()=>openOIDCCreate=true}><Plus size={16}/>{views['oidc-providers'][2]}</button>
+            {/if}
+          {:else if current === 'roles'}
+            <a class="btn primary" href={scopedHref('/members', catalog.scope)}>Manage members</a>
+          {:else if current === 'events'}
+            <!-- Events are read-only audit records -->
+          {:else if current === 'alerts'}
+            {#if !me.capabilities || me.capabilities.system_admin}
+              <button class="btn primary" onclick={()=>request('create')}><Plus size={16}/>{views.alerts[2]}</button>
+            {/if}
+          {:else if !current || current === 'vms'}
+            <button class="btn primary" disabled={current ? !!unavailable : !catalog.project} onclick={() => goto(scopedHref('/vms/new', catalog.scope))}><Plus size={16}/>{views.vms[2]}</button>
+          {:else if current === 'clusters'}
+            <button class="btn primary" disabled={!!unavailable} onclick={() => goto(scopedHref('/clusters/new', catalog.scope))}><Plus size={16}/>{views.clusters[2]}</button>
+          {:else}
+            <button class="btn primary" disabled={current ? !!unavailable : !catalog.project} onclick={()=>request(current==='jobs'?'track':'create')}><Plus size={16}/>{views[current ?? 'vms'][2]}</button>
+          {/if}
+        </div>
+      </div>
+      {#if !current}
+        {#if !healthy && catalog.health.controller !== undefined}
+          <div class="error mb-4" role="alert">{catalog.health.controller ? `Controller liveness (/healthz) failed: ${catalog.health.controller}` : `Controller is reachable, but database readiness (/readyz) failed: ${catalog.health.database}`}</div>
+        {/if}
+        <Overview {catalog} {canViewSystem} createFirstResource={me.capabilities?.system_admin ? kind=>requestKind(kind, 'create') : undefined}/>
+      {:else if current === 'oidc-providers'}
+        <OIDCSettings {catalog} {client} {me} {notify} bind:openCreate={openOIDCCreate}/>
+      {:else}
+        {#if teamAccessKinds.includes(current)}
+          <nav class="access-tabs" aria-label="Team and access sections">
+            <a href={scopedHref('/members', catalog.scope)} class={['access-tab', { active: current === 'members' }]}>Members <span class="tab-count">{catalog.data.members.length}</span></a>
+            <a href={scopedHref('/invites', catalog.scope)} class={['access-tab', { active: current === 'invites' }]}>Invites <span class="tab-count">{catalog.data.invites.filter(i => i.state === 'pending').length}</span></a>
+            <a href={scopedHref('/roles', catalog.scope)} class={['access-tab', { active: current === 'roles' }]}>Role catalog</a>
+          </nav>
+        {/if}
+        {#if current === 'roles'}
+          <Roles/>
+        {:else}
+          {const kind = $derived(current)}
+          {#if kind === 'members' || kind === 'invites'}
+            <div class="panel scope-bar">
+              <span class="text-xs muted font-medium">Managing access for</span>
+              <div class="scope-switch" role="group" aria-label="Assignment scope">
+                <button type="button" class={['scope-option', { active: catalog.scope.memberScope === 'project' }]}
+                  aria-pressed={catalog.scope.memberScope === 'project'} onclick={() => switchMemberScope(kind, 'project')}>Project</button>
+                <button type="button" class={['scope-option', { active: catalog.scope.memberScope === 'account' }]}
+                  aria-pressed={catalog.scope.memberScope === 'account'} onclick={() => switchMemberScope(kind, 'account')}>Account</button>
+              </div>
+              {#if catalog.scope.memberScope === 'project'}
+                <span class="scope-pill">{catalog.project?.name ?? 'No project selected'}</span>
+              {:else if catalog.data.accounts.length}
+                <select class="input scope-select" aria-label="Account" value={catalog.scope.accountID} onchange={e => navigateAccess(kind, 'account', e.currentTarget.value)}>
+                  <option value="" disabled>Select account</option>
+                  {#each catalog.data.accounts as acc (acc.id)}
+                    <option value={acc.id}>{acc.name}</option>
+                  {/each}
+                </select>
+              {:else}
+                {#key catalog.scope.accountID}
+                  <form class="row flex-wrap" onsubmit={e => { e.preventDefault(); navigateAccess(kind, 'account', String(new FormData(e.currentTarget).get('accountID'))); }}>
+                    <input class="input mono scope-select sm:!w-72" name="accountID" aria-label="Account ID" placeholder="Account UUID" value={catalog.scope.accountID} required pattern="[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"/>
+                    <button class="btn small">Load</button>
+                  </form>
+                {/key}
+              {/if}
+              <span class="spacer"></span>
+              <span class="text-xs muted">
+                {kind === 'members'
+                  ? 'Assigning a role replaces any existing role for the same principal.'
+                  : 'One-time tokens — no email is sent; share through a trusted channel.'}
+              </span>
+            </div>
+          {:else if kind === 'api-keys'}
+            <div class="panel scope-bar">
+              <span class="text-xs muted">Personal API keys for <strong class="text-ink">{me.subject}</strong> — authenticate automation via <code class="mono">X-API-Key</code> or <code class="mono">Authorization: Bearer</code>.</span>
+            </div>
+          {:else if kind === 'jobs'}
+            <p class="text-xs muted mb-4">Recent operations in this project (persisted on the controller).</p>
+          {/if}
+          {#if catalog.errors[kind]}
+            {#if catalog.stale[kind] && catalog.data[kind].length}
+              <div role="status" class="panel p-3 mb-4 text-xs text-warning">Showing last reported {views[kind][0].toLowerCase()}. Refresh failed: {catalog.errors[kind]}</div>
+            {:else}
+              <div role="alert" class="error mb-4">{catalog.errors[kind]}</div>
+            {/if}
+          {/if}
+          {#if !catalog.data[kind].length && (catalog.busy[kind] || !catalog.updated)}
+            <div class="panel row p-8 justify-center muted" role="status"><LoaderCircle size={16} class="animate-spin"/>Loading {views[kind][0]}…</div>
+          {:else if unavailable}<div class="panel p-8 text-center muted">{unavailable}</div>
+          {:else if !catalog.errors[kind] || catalog.data[kind].length}
+            {const memory = $derived(inventoryMemory(kind, catalog.scope))}
+            {#key memory}
+              {#snippet scopedToolbar()}
+                {#if kind === 'ports'}
+                  <label class="row muted text-xs">Network
+                    <select class="input scope-select" value={catalog.scope.networkID} onchange={e=>selectScope({ networkID: e.currentTarget.value })}>
+                      {#each catalog.data.networks as network}<option value={network.id}>{network.name}</option>{/each}
+                    </select>
+                  </label>
+                {/if}
+              {/snippet}
+              <Inventory {kind} {memory} rows={catalog.data[kind]} data={catalog.data} toolbar={kind === 'ports' ? scopedToolbar : undefined} {request} inspect={(item,tab)=>inspect(kind,item,tab)}/>
+            {/key}
+          {/if}
+        {/if}
+      {/if}
+    {/if}
+  </main>
+</div>
+{#if palette}<Palette data={catalog.data} scope={catalog.scope} {canViewSystem} {inspect} close={()=>palette=false}/>{/if}
+{#if operation}
+  {const target = $derived(operation.scope.projectID)}
+  <Operation {...operation} data={catalog.data} {client} {upload} issuer={me.issuer} close={()=>operation=undefined} refresh={handleOperationRefresh} track={(id,job)=>catalog.track(target,id,job)} {notify}/>
+{/if}
+{#if toast}<div class="floating toast row" role="status">{toast}<button class="icon" aria-label="Dismiss notification" onclick={()=>toast=''}><X size={15}/></button></div>{/if}
+<style>
+  .shell{--rail:256px;--gutter:clamp(18px,2vw,28px);padding-left:var(--rail);transition:padding-left .16s ease}
+  .shell.collapsed{--rail:64px}
+  main{max-width:1720px;margin:auto;padding:20px var(--gutter) 36px}
+  .heading,.heading-title,.actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+  .heading{justify-content:space-between;margin-bottom:18px;padding:14px 20px}
+  .heading.dashboard-heading{background:transparent;border-color:transparent;box-shadow:none;padding:0}
+  .heading-left{display:grid;gap:4px;min-width:0}
+  .crumbs{display:flex;align-items:center;flex-wrap:wrap;gap:5px}
+  .crumb-home{display:inline-flex;align-items:center;gap:4px;color:var(--muted)}
+  .crumb-home:hover{color:var(--accent)}
+  .crumb-current{color:var(--soft);font-weight:500}
+  .heading-title{min-width:0}
+  .context{max-width:min(100%,32rem);overflow-wrap:anywhere;border-left:1px solid var(--line);padding-left:12px}
+  .actions{gap:9px}
+  .health{display:flex;align-items:center;gap:6px;border:1px solid color-mix(in srgb,currentColor 17%,transparent);border-radius:999px;font-size:11.5px;font-weight:500;padding:2px 9px;background:color-mix(in srgb,currentColor 7%,transparent);color:var(--muted)}
+  .health.healthy{color:var(--success)}.health.unhealthy{color:var(--danger)}
+  .updated{margin-right:5px}
+  .refresh{padding:0;width:34px;background:var(--panel);color:var(--soft)}
+  .dashboard-heading .refresh{width:auto;padding:0 12px;gap:7px}
+  .scope-select{min-height:36px;padding-block:4px;font-size:13px;max-width:min(15rem,65vw)}
+  .access-tabs{display:flex;align-items:center;gap:4px;border-bottom:1px solid var(--line);margin-bottom:14px}
+  .access-tab{display:inline-flex;align-items:center;gap:7px;padding:9px 14px;color:var(--muted);font-weight:520;border-bottom:2px solid transparent;margin-bottom:-1px}
+  .access-tab:hover{color:var(--fg)}
+  .access-tab.active{color:var(--accent);border-color:var(--accent)}
+  .tab-count{font:11px/16px var(--mono);padding:0 6px;border-radius:999px;background:var(--raised);color:var(--muted);border:1px solid var(--line)}
+  .scope-bar{display:flex;align-items:center;flex-wrap:wrap;gap:10px 12px;padding:11px 16px;margin-bottom:14px}
+  .scope-pill{font-size:13px;font-weight:550;color:var(--fg);padding:3px 10px;border-radius:4px;background:var(--raised);border:1px solid var(--line)}
+  .scope-switch{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--line);border-radius:6px;background:var(--raised)}
+  .scope-option{min-height:28px;padding:4px 11px;border-radius:4px;font-size:12.5px;font-weight:500;color:var(--muted);background:transparent}
+  .scope-option:hover{color:var(--fg)}
+  .scope-option.active{background:var(--panel);color:var(--accent);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+  .toast{position:fixed;right:18px;bottom:20px;padding:8px 9px 8px 16px;max-width:min(500px,90vw);overflow-wrap:anywhere}
+  .toast .icon{flex:none}
+  @media(pointer:coarse){.refresh,.toast .icon{width:40px;min-height:40px}}
+  @media(max-width:1200px){.shell{--rail:208px}}
+  @media(max-width:1050px){.shell,.shell.collapsed{--rail:0px}}
+  @media(max-width:760px){.shell{--gutter:16px}main{padding-top:20px}.heading{margin-bottom:16px}.updated{display:none}h1{font-size:22px}.heading-title{gap:8px}.health{padding-inline:7px;font-size:11px}.actions{gap:6px}.actions .btn{font-size:12px;padding-inline:9px}}
+</style>

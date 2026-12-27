@@ -1,0 +1,312 @@
+<script lang="ts">
+  import '../app.css';
+  import { onMount } from 'svelte';
+  import type { Snippet } from 'svelte';
+  import { LoaderCircle, LogIn } from '@lucide/svelte';
+  import { APIError, connect, unwrap } from '$lib/api';
+  import type { Principal, Client } from '$lib/api';
+  import { Catalog, message } from '$lib/catalog.svelte';
+  import type { ConsoleClient } from './consoleClient';
+  import Copy from './Copy.svelte';
+
+  type Session = {
+    me: Principal; catalog: Catalog; client: Client; bearer: boolean;
+    upload: ReturnType<typeof connect>['upload'];
+    consoleClient: ConsoleClient; signOut: () => Promise<void>;
+  };
+  let { children, standalone = false }: { children: Snippet<[Session]>; standalone?: boolean } = $props();
+  let session = $state.raw<Session>();
+  let setup = $state.raw<{ setup_required: boolean; local_sign_in: boolean }>();
+  let providers = $state.raw<string[]>([]);
+  let busy = $state('Connecting to LatticeVE…');
+  let error = $state('');
+  let notice = $state('');
+  let setupError = $state('');
+  let providersError = $state('');
+  let code = $state('');
+  let token = $state('');
+  let triedBearer = $state(false);
+  let triedLocalCode = $state(false);
+  let retrySession = $state(false);
+  let stop: (() => void) | undefined;
+  let mounted = false;
+
+  function reset() {
+    stop?.();
+    stop = undefined;
+    session = undefined;
+    code = '';
+    token = '';
+    triedBearer = false;
+    triedLocalCode = false;
+    retrySession = false;
+  }
+
+  function makeAuth(bearer = '') {
+    const auth = connect(bearer, () => {
+      if (session?.client !== auth.client) return;
+      reset();
+      void showSignIn('Session expired. Sign in to continue.');
+    });
+    return auth;
+  }
+
+  async function openSession(auth: ReturnType<typeof connect>, bearer: boolean) {
+    const me = await auth.identify();
+    if (!mounted) return;
+    const catalog = new Catalog(auth.client, !!(me.capabilities?.system_view || me.capabilities?.system_admin));
+    setup = undefined;
+    session = {
+      me, catalog, client: auth.client, bearer, upload: auth.upload, signOut,
+      consoleClient: auth.consoleClient
+    };
+    if (!standalone) stop = catalog.start();
+  }
+
+  async function loadSetup(client: Client) {
+    setupError = '';
+    try {
+      const { response, data } = await client.GET('/auth/setup', { redirect: 'error' });
+      if (response.status === 404) {
+        setup = undefined;
+        return;
+      }
+      if (response.ok && data) {
+        if (setup?.setup_required && !data.setup_required) notice = 'Controller setup is complete. Sign in to continue.';
+        setup = data;
+        return;
+      }
+    } catch { /* Keep the last known state when discovery is unavailable. */ }
+    setupError = 'Could not check controller setup.';
+  }
+
+  async function loadProviders(client: Client) {
+    providersError = '';
+    try {
+      providers = (await unwrap(client.GET('/auth/providers'))).providers;
+    } catch {
+      providers = [];
+      providersError = 'Could not load identity providers.';
+    }
+  }
+
+  async function loadSignIn(client: Client) {
+    await loadSetup(client);
+    if (!setup?.setup_required) await loadProviders(client);
+  }
+
+  async function showSignIn(reason = '') {
+    busy = 'Loading sign-in options…';
+    error = reason;
+    notice = '';
+    try { await loadSignIn(makeAuth().client); }
+    finally { busy = ''; }
+  }
+
+  async function login(bearer = '') {
+    error = '';
+    notice = '';
+    token = '';
+    code = '';
+    retrySession = false;
+    if (bearer) triedBearer = true;
+    busy = bearer ? 'Signing in…' : 'Connecting to LatticeVE…';
+    const browser = makeAuth();
+    try {
+      if (bearer) {
+        const resp = await fetch(location.origin + '/auth/session', {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: { Authorization: `Bearer ${bearer}` }
+        });
+        if (resp.ok) {
+          // Verify cookie persistence before dropping the in-memory bearer.
+          try {
+            await openSession(browser, false);
+            return;
+          } catch { /* Some browsers block the cookie. */ }
+        } else if (resp.status !== 404 && resp.status !== 503) {
+          let parsed: { title?: string; detail?: string } = {};
+          try { parsed = await resp.json(); } catch {}
+          const heading = parsed.title || (resp.status === 401 ? 'Sign in required' : resp.statusText);
+          throw new Error(`${resp.status} · ${heading}${parsed.detail ? ': ' + parsed.detail : ''}`);
+        }
+      }
+      await openSession(bearer ? makeAuth(bearer) : browser, !!bearer);
+    } catch (e) {
+      retrySession = e instanceof TypeError || (e instanceof APIError && e.status >= 500);
+      if (bearer || !(e instanceof APIError && e.status === 401)) {
+        error = e instanceof TypeError ? 'Could not reach the controller. Check your connection and try again.' : message(e);
+      }
+      await loadSignIn(browser.client);
+    } finally { busy = ''; }
+  }
+
+  function codeError(status: number, setupMode: boolean) {
+    const label = setupMode ? 'setup code' : 'sign-in code';
+    switch (status) {
+      case 400:
+      case 401: return `This ${label} is invalid, expired, or already used. Generate a new code on the controller.`;
+      case 403: return 'The controller refused this request. Open LatticeVE from its controller URL and try again.';
+      case 404:
+      case 409: return setupMode ? 'Controller setup is no longer available.' : 'Sign-in with a controller code is no longer available.';
+      case 503: return 'The controller could not accept the code right now. Check controller availability and try again.';
+      default: return `The controller could not accept the ${label} (HTTP ${status}).`;
+    }
+  }
+
+  async function redeemCode(setupMode: boolean) {
+    const value = code.trim();
+    code = '';
+    if (!value || busy) return;
+    if (!setupMode) triedLocalCode = true;
+    error = '';
+    notice = '';
+    retrySession = false;
+    busy = setupMode ? 'Setting up LatticeVE…' : 'Signing in…';
+    const auth = makeAuth();
+    try {
+      let status: number | undefined;
+      try {
+        const { response } = await auth.client.POST(setupMode ? '/auth/setup' : '/auth/local-login', {
+          body: { code: value }, redirect: 'error'
+        });
+        status = response.status;
+        if (status === 204) {
+          await openSession(auth, false);
+          return;
+        }
+        retrySession = status >= 500;
+        error = codeError(status, setupMode);
+      } catch (e) {
+        retrySession = true;
+        error = status === 204
+          ? (e instanceof APIError && e.status === 401
+            ? 'The code was accepted, but the browser session is missing. Enable cookies for the controller and sign in again.'
+            : 'The code was accepted, but the browser session could not be verified. Use Retry browser session before requesting a new code.')
+          : 'Could not reach the controller to submit the code. Use Retry browser session before requesting a new code.';
+      }
+      if (setupMode || status === 404 || status === 409 || status === 503 || status === undefined) {
+        await loadSetup(auth.client);
+        if (setupMode && !setup?.setup_required) {
+          if (setup && status !== 204) {
+            // Another tab (or a response that was interrupted) may already have set the cookie.
+            try {
+              await openSession(auth, false);
+              return;
+            } catch { error = ''; }
+          }
+          await loadProviders(auth.client);
+        }
+      }
+    } finally { busy = ''; }
+  }
+
+  async function signOut() {
+    if (session && !session.bearer) await unwrap(session.client.POST('/auth/logout'));
+    reset();
+    await showSignIn();
+  }
+
+  onMount(() => {
+    mounted = true;
+    let theme = 'light';
+    try { theme = localStorage.getItem('lattice-theme') ?? theme; } catch { /* Browser storage may be blocked. */ }
+    document.documentElement.dataset.theme = theme;
+    void login();
+    return () => { mounted = false; stop?.(); };
+  });
+</script>
+
+{#snippet codeForm(setupMode: boolean, primary: boolean)}
+  <form class="stack" onsubmit={e=>{e.preventDefault();void redeemCode(setupMode)}}>
+    <label class="label">{setupMode ? 'Setup code' : 'Sign-in code'}
+      <input class="input mt-1" type="password" bind:value={code} required autocomplete="one-time-code" spellcheck="false" autocapitalize="none"/>
+    </label>
+    <button class={['btn', {primary}]} disabled={!code.trim()}>{setupMode ? 'Complete setup' : 'Sign in with code'}</button>
+  </form>
+{/snippet}
+
+{#snippet controllerCommand(command: string)}
+  <span class="command"><code>{command}</code><Copy value={command}/></span>
+{/snippet}
+
+{#snippet controllerSignIn(primary: boolean)}
+  <p class="muted">Run {@render controllerCommand('latticeve login-token')} on the controller. The code expires in 10 minutes.</p>
+  {@render codeForm(false, primary)}
+{/snippet}
+
+{#snippet bearerSignIn(primary: boolean)}
+  <form class="stack" onsubmit={e=>{e.preventDefault();void login(token.trim())}}>
+    <label class="label">OAuth2 access token<input class="input mt-1" type="password" bind:value={token} required autocomplete="off" spellcheck="false"/></label>
+    <button class={['btn', {primary}]} disabled={!token.trim()}>Connect with token</button>
+  </form>
+{/snippet}
+
+{#if session}
+  {@render children(session)}
+{:else if busy}
+  <div class="h-dvh flex items-center justify-center muted gap-3" role="status"><LoaderCircle class="animate-spin" size={20}/>{busy}</div>
+{:else}
+  {const setupRequired = $derived(setup?.setup_required)}
+  <main class="min-h-dvh flex items-center justify-center p-4">
+    <section class={['panel login-card stack w-full p-7', setupRequired ? 'max-w-md' : 'max-w-sm']}>
+      <h1 class="row"><img src="/mark.svg" alt="" width="32"/>LatticeVE</h1>
+      <h2>{setupRequired ? 'Set up LatticeVE' : 'Sign in to LatticeVE'}</h2>
+      {#if notice}<p class="muted" role="status">{notice}</p>{/if}
+      {#if error}<p class="error" role="alert">{error}</p>{/if}
+      {#if setupError}<p class="error" role="alert">{setupError}</p>{/if}
+      {#if setupRequired}
+        <p class="muted">Welcome to LatticeVE. Set up the first system administrator to manage accounts, projects, zones, infrastructure, and access across this controller.</p>
+        <ol class="setup-steps muted">
+          <li>On the controller shell, run {@render controllerCommand('latticeve setup-token')}.</li>
+          <li>Paste the one-time code below. It expires in 10 minutes.</li>
+        </ol>
+        {@render codeForm(true, true)}
+      {:else}
+        {#if providersError}<p class="error" role="alert">{providersError}</p>{/if}
+        {#if providers.length}
+          <div class="providers">
+            {#each providers as provider (provider)}
+              <a class={['btn provider', {primary: providers.length === 1}]} data-sveltekit-reload href={'/auth/login?'+new URLSearchParams({ provider, redirect: location.pathname + location.search + location.hash })}><LogIn size={15}/><span>Sign in with {provider}</span></a>
+            {/each}
+          </div>
+          {#if setup?.local_sign_in}
+            <details class="alternate" open={triedLocalCode}>
+              <summary>Use a controller code</summary>
+              <div class="stack">{@render controllerSignIn(false)}</div>
+            </details>
+          {/if}
+        {:else if setup?.local_sign_in}
+          {@render controllerSignIn(true)}
+        {/if}
+        {#if providers.length || setup?.local_sign_in}
+          <details class="alternate" open={triedBearer}>
+            <summary>Advanced: OAuth2 access token</summary>
+            <div class="stack">{@render bearerSignIn(false)}</div>
+          </details>
+        {:else}
+          {@render bearerSignIn(true)}
+        {/if}
+      {/if}
+      {#if retrySession || setupError || providersError}
+        <button class="btn" type="button" onclick={()=>login()}>Retry browser session</button>
+      {/if}
+    </section>
+  </main>
+{/if}
+
+<style>
+  .login-card{box-shadow:0 6px 28px rgba(0, 21, 41, 0.08);border-top:3px solid var(--primary)}
+  .setup-steps{list-style:decimal;padding-inline-start:1.4em}
+  .setup-steps li + li{margin-top:4px}
+  .command{display:inline-flex;align-items:center;gap:4px;max-width:100%;vertical-align:middle;color:var(--fg);background:var(--raised);padding-inline:4px;border-radius:4px}
+  .command code{min-width:0;overflow-wrap:anywhere}
+  .providers{display:grid;gap:8px}
+  .provider{min-width:0;justify-content:flex-start;text-align:left;white-space:normal;overflow-wrap:anywhere;padding-block:6px}
+  .provider span{min-width:0}
+  .alternate{border-top:1px solid var(--line)}
+  .alternate summary{padding:8px 0;color:var(--accent);cursor:pointer}
+  .alternate > div{padding-top:4px}
+</style>

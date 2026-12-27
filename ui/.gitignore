@@ -1,0 +1,5 @@
+node_modules/
+.svelte-kit/
+build/
+src/lib/schema.d.ts
+src/lib/operationSchemas.ts

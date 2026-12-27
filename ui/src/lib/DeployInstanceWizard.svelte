@@ -1,0 +1,463 @@
+<script lang="ts">
+  import {
+    ArrowLeft, ArrowRight, Check, ChevronDown, ChevronRight, CircleCheck,
+    Cpu, Disc3, KeyRound, LoaderCircle, Monitor, Network, Plus, Search, TriangleAlert
+  } from '@lucide/svelte';
+  import { unwrap, type Client } from './api';
+  import type { Catalog } from './catalog.svelte';
+  import { message } from './catalog.svelte';
+  import { bytes, type Scope } from './model';
+  import { scopedHref } from './scopeLinks';
+  import type { components } from './schema';
+  import Badge from './Badge.svelte';
+  import Copy from './Copy.svelte';
+
+  type Template = components['schemas']['Template'];
+  type VMOffer = components['schemas']['VMOffering'];
+  type Net = components['schemas']['Network'];
+  type SSHKey = components['schemas']['SSHKey'];
+  type VPC = components['schemas']['VPC'];
+  type StoragePool = components['schemas']['StoragePool'];
+
+  let { catalog, client, scope, back, track, notify }: {
+    catalog: Catalog;
+    client: Client;
+    scope: Scope;
+    back: () => void;
+    track: (jobID: string) => void;
+    notify: (msg: string) => void;
+  } = $props();
+
+  const templates = $derived((catalog.data.templates as Template[]).filter(t => t.state === 'ready'));
+  const offerings = $derived((catalog.data['vm-offerings'] as VMOffer[]).filter(o => o.state === 'enabled'));
+  const networks = $derived((catalog.data.networks as Net[]).filter(n => n.state === 'ready'));
+  const sshKeys = $derived(catalog.data['ssh-keys'] as SSHKey[]);
+  const vpcMap = $derived(new Map((catalog.data.vpcs as VPC[]).map(v => [v.id, v.name])));
+  const storagePools = $derived((catalog.data['storage-pools'] as StoragePool[]).filter(p => p.state === 'enabled' && (!scope.zoneID || p.zone_id === scope.zoneID)));
+
+  let templateSearch = $state('');
+  let name = $state('');
+  let templateID = $state('');
+  let offeringID = $state('');
+  // undefined allows an initial default; an empty string is an explicit isolated launch.
+  let networkID = $state<string>();
+  let storagePoolID = $state('');
+  let selectedKeys = $state<string[]>([]);
+  let showCloudInit = $state(false);
+  let cloudInit = $state('');
+  let busy = $state(false);
+  let error = $state('');
+  let receipt = $state<{ jobID: string; vmName: string }>();
+  let idempotencyKey = $state(newKey());
+
+  function newKey() {
+    return crypto.getRandomValues(new Uint32Array(4)).join('-');
+  }
+
+  function incompatibleReason(o: VMOffer, t: Template | undefined): string | undefined {
+    if (!t) return undefined;
+    if (o.cpus < t.minimum_cpus) return `Needs ${t.minimum_cpus} vCPU`;
+    if (o.memory_bytes < t.minimum_memory_bytes) return `Needs ${bytes(t.minimum_memory_bytes)} RAM`;
+    const rawSize = t.raw_size_bytes ?? 0;
+    if (o.root_disk_bytes < rawSize) return `Needs ${bytes(rawSize)} disk`;
+    if (o.root_disk_bytes % 512 !== 0) return 'Disk not 512B-aligned';
+    return undefined;
+  }
+
+  const filteredTemplates = $derived.by(() => {
+    const q = templateSearch.trim().toLowerCase();
+    if (!q) return templates;
+    return templates.filter(t => [t.name, t.os_type, t.format].some(v => v?.toLowerCase().includes(q)));
+  });
+
+  const selectedTemplate = $derived(templates.find(t => t.id === templateID));
+  const selectedOffering = $derived(offerings.find(o => o.id === offeringID));
+  const selectedNetwork = $derived(networkID ? networks.find(n => n.id === networkID) : undefined);
+  const networkUnavailable = $derived(!!networkID && !selectedNetwork);
+
+  // Auto-select first ready template & compatible offering when catalog loads
+  $effect(() => {
+    if (!templateID && templates.length) {
+      templateID = templates[0].id;
+    }
+  });
+
+  $effect(() => {
+    const t = selectedTemplate;
+    const current = offerings.find(o => o.id === offeringID);
+    if (!current || incompatibleReason(current, t)) {
+      const compat = offerings.find(o => !incompatibleReason(o, t));
+      offeringID = compat?.id ?? '';
+    }
+  });
+
+  $effect(() => {
+    if (networkID === undefined && networks.length) {
+      networkID = networks.find(n => n.id === scope.networkID)?.id ?? networks[0].id;
+    }
+  });
+
+  const quotaImpact = $derived.by(() => {
+    if (catalog.quota.status !== 'ready' || !selectedOffering) return [];
+    const deltaMap: Record<string, number> = {
+      instances: 1,
+      vcpus: selectedOffering.cpus,
+      memory_bytes: selectedOffering.memory_bytes,
+      storage_bytes: selectedOffering.root_disk_bytes,
+      public_ipv4: 0
+    };
+    const labels: Record<string, string> = {
+      instances: 'Instances', vcpus: 'vCPUs', memory_bytes: 'Memory', storage_bytes: 'Storage', public_ipv4: 'Public IPv4'
+    };
+    return catalog.quota.rows
+      .filter(q => deltaMap[q.resource] > 0)
+      .map(q => {
+        const delta = deltaMap[q.resource];
+        const next = q.used + delta;
+        const over = q.limit !== undefined && next > q.limit;
+        const pct = q.limit ? Math.min(100, Math.round((next / q.limit) * 100)) : 0;
+        const fmt = (n: number) => q.resource.endsWith('_bytes') ? bytes(n) : String(n);
+        return { resource: q.resource, label: labels[q.resource] ?? q.resource, used: q.used, delta, next, limit: q.limit, over, pct, fmt };
+      });
+  });
+
+  const quotaExceeded = $derived(quotaImpact.some(q => q.over));
+  const canSubmit = $derived(
+    !!scope.projectID && !!name.trim() && name.trim().length <= 128 &&
+    !!selectedTemplate && !!selectedOffering && !incompatibleReason(selectedOffering, selectedTemplate) &&
+    !networkUnavailable && !busy
+  );
+
+  function toggleKey(id: string) {
+    selectedKeys = selectedKeys.includes(id) ? selectedKeys.filter(k => k !== id) : [...selectedKeys, id];
+    idempotencyKey = newKey();
+  }
+
+  function insertSkeleton() {
+    cloudInit = `#cloud-config\npackage_update: true\npackages:\n  - curl\n  - htop\n`;
+    showCloudInit = true;
+    idempotencyKey = newKey();
+  }
+
+  async function submit(e: SubmitEvent) {
+    e.preventDefault();
+    if (!canSubmit || !selectedTemplate || !selectedOffering) return;
+    busy = true;
+    error = '';
+    try {
+      const body = {
+        name: name.trim(),
+        template_id: selectedTemplate.id,
+        offering_id: selectedOffering.id,
+        ...(selectedNetwork ? { network_id: selectedNetwork.id } : {}),
+        ...(storagePoolID ? { storage_pool_id: storagePoolID } : {}),
+        ...(selectedKeys.length ? { ssh_key_ids: selectedKeys } : {}),
+        ...(cloudInit.trim() ? { cloud_init_user_data: cloudInit } : {})
+      };
+      const res = await unwrap(client.POST('/api/v1/projects/{projectID}/vms', {
+        params: { path: { projectID: scope.projectID }, header: { 'Idempotency-Key': idempotencyKey } },
+        body
+      }));
+      track(res.job_id);
+      notify(`Instance ${name.trim()} queued`);
+      receipt = { jobID: res.job_id, vmName: name.trim() };
+      void catalog.refresh();
+    } catch (err) {
+      error = message(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  function resetAnother() {
+    name = '';
+    cloudInit = '';
+    receipt = undefined;
+    error = '';
+    idempotencyKey = newKey();
+  }
+</script>
+
+<div class="wizard-page">
+  <div class="wizard-header">
+    <nav class="breadcrumb" aria-label="Breadcrumb">
+      <a href={scopedHref('/', scope)}>Overview</a>
+      <ChevronRight size={13}/><span>Compute</span>
+      <ChevronRight size={13}/><a href={scopedHref('/vms', scope)}>Instances</a>
+      <ChevronRight size={13}/><strong>Launch instance</strong>
+    </nav>
+    <button class="btn" type="button" onclick={back}><ArrowLeft size={14}/>Back to Instances</button>
+  </div>
+
+  {#if receipt}
+    <section class="panel p-7 max-w-xl grid gap-5">
+      <div class="row gap-3">
+        <span class="receipt-icon"><CircleCheck size={22}/></span>
+        <div>
+          <h2>Instance creation queued</h2>
+          <p class="text-xs muted">Instance <strong class="text-ink">{receipt.vmName}</strong> has been submitted to the controller scheduler.</p>
+        </div>
+      </div>
+      <div class="panel p-4 bg-(--raised) grid gap-2">
+        <span class="text-xs muted">Job ID</span>
+        <div class="row"><code class="mono text-sm flex-1 break-all">{receipt.jobID}</code><Copy value={receipt.jobID}/></div>
+      </div>
+      <div class="row flex-wrap gap-2">
+        <a class="btn primary" href={scopedHref(`/jobs/${encodeURIComponent(receipt.jobID)}`, scope)}>View job <ArrowRight size={14}/></a>
+        <button class="btn" type="button" onclick={resetAnother}><Plus size={14}/>Launch another</button>
+        <button class="btn" type="button" onclick={back}>Back to Instances</button>
+      </div>
+    </section>
+  {:else}
+    <form class="wizard-layout" onsubmit={submit}>
+      <div class="wizard-steps">
+        <!-- 1. Boot Image -->
+        <section class="panel p-5 grid gap-4">
+          <div class="row flex-wrap justify-between gap-2">
+            <div class="row gap-2.5">
+              <span class="step-num">1</span>
+              <div><h2>Boot image</h2><p class="text-xs muted">Select a verified template for the root disk</p></div>
+            </div>
+            <div class="search-box">
+              <Search size={14}/>
+              <input class="input search-input" type="search" placeholder="Filter templates…" bind:value={templateSearch}/>
+            </div>
+          </div>
+          {#if !templates.length}
+            <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
+              <span class="text-sm muted">No ready templates available in this project.</span>
+              <a class="btn small" href={scopedHref('/templates', scope)}>Manage templates <ArrowRight size={13}/></a>
+            </div>
+          {:else}
+            <div class="card-grid">
+              {#each filteredTemplates as t (t.id)}
+                {const selected = $derived(templateID === t.id)}
+                <button type="button" class={['pick-card', { selected }]} onclick={() => { templateID = t.id; idempotencyKey = newKey(); }}>
+                  <div class="row justify-between gap-2">
+                    <span class="row font-medium truncate"><Disc3 size={15} class="muted shrink-0"/>{t.name}</span>
+                    {#if selected}<Check size={15} color="var(--accent)"/>{/if}
+                  </div>
+                  <div class="row flex-wrap gap-1.5 text-xs muted mt-1">
+                    <span class="pill">{t.os_type}</span>
+                    <span class="pill mono">{t.format}</span>
+                    <span class="mono">{t.raw_size_bytes ? bytes(t.raw_size_bytes) : '—'}</span>
+                  </div>
+                  <div class="text-xs muted mt-1">Min {t.minimum_cpus} vCPU · {bytes(t.minimum_memory_bytes)} · {t.project_id ? 'Project' : 'Global'}</div>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </section>
+
+        <!-- 2. Compute Offering -->
+        <section class="panel p-5 grid gap-4">
+          <div class="row gap-2.5">
+            <span class="step-num">2</span>
+            <div><h2>Compute offering</h2><p class="text-xs muted">CPU, memory, and root disk allocation</p></div>
+          </div>
+          {#if !offerings.length}
+            <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
+              <span class="text-sm muted">No enabled offerings found.</span>
+              <a class="btn small" href={scopedHref('/vm-offerings', scope)}>View offerings <ArrowRight size={13}/></a>
+            </div>
+          {:else}
+            <div class="card-grid">
+              {#each offerings as o (o.id)}
+                {const selected = $derived(offeringID === o.id)}
+                {const bad = $derived(incompatibleReason(o, selectedTemplate))}
+                <button type="button" class={['pick-card', { selected, disabled: !!bad }]} disabled={!!bad} onclick={() => { offeringID = o.id; idempotencyKey = newKey(); }}>
+                  <div class="row justify-between gap-2">
+                    <span class="row font-medium truncate"><Cpu size={15} class="muted shrink-0"/>{o.name}</span>
+                    {#if selected}<Check size={15} color="var(--accent)"/>{/if}
+                  </div>
+                  <div class="mono text-sm mt-1">{o.cpus} vCPU · {bytes(o.memory_bytes)}</div>
+                  <div class="text-xs muted mt-0.5">Root disk: <span class="mono">{bytes(o.root_disk_bytes)}</span></div>
+                  {#if bad}<div class="text-xs text-error mt-1">{bad}</div>{/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </section>
+
+        <!-- 3. Network -->
+        <section class="panel p-5 grid gap-4">
+          <div class="row gap-2.5">
+            <span class="step-num">3</span>
+            <div><h2>Network</h2><p class="text-xs muted">Attach an OVN subnet or launch isolated</p></div>
+          </div>
+          <div class="card-grid">
+            <button type="button" class={['pick-card', { selected: !networkID }]} aria-pressed={!networkID} onclick={() => { networkID = ''; idempotencyKey = newKey(); }}>
+              <div class="row justify-between gap-2">
+                <span class="row font-medium"><Network size={15} class="muted"/>No network (isolated)</span>
+                {#if !networkID}<Check size={15} color="var(--accent)"/>{/if}
+              </div>
+              <div class="text-xs muted mt-1">Launch without a network interface</div>
+            </button>
+            {#each networks as n (n.id)}
+              {const selected = $derived(networkID === n.id)}
+              {const vpcName = $derived(n.vpc_id ? vpcMap.get(n.vpc_id) : undefined)}
+              <button type="button" class={['pick-card', { selected }]} aria-pressed={selected} onclick={() => { networkID = n.id; idempotencyKey = newKey(); }}>
+                <div class="row justify-between gap-2">
+                  <span class="row font-medium truncate"><Network size={15} class="muted shrink-0"/>{n.name}</span>
+                  {#if selected}<Check size={15} color="var(--accent)"/>{/if}
+                </div>
+                <div class="mono text-xs muted mt-1">{n.ipv4_cidr || 'L2 / Dual-stack'}</div>
+                <div class="text-xs muted mt-0.5">{vpcName ? `VPC: ${vpcName}` : 'Standalone network'}{n.snat_ip ? ` · SNAT ${n.snat_ip}` : ''}</div>
+              </button>
+            {/each}
+          </div>
+          {#if networkUnavailable}
+            <p class="error text-xs" role="alert">The selected network is no longer ready in this project. Select another network or launch without one.</p>
+          {/if}
+        </section>
+
+        <!-- 4. SSH Keypairs -->
+        <section class="panel p-5 grid gap-4">
+          <div class="row justify-between gap-2 flex-wrap">
+            <div class="row gap-2.5">
+              <span class="step-num">4</span>
+              <div><h2>SSH keypairs</h2><p class="text-xs muted">Optional keys injected via cloud-init</p></div>
+            </div>
+            <a class="link" href={scopedHref('/ssh-keys', scope)}>Manage SSH keys <ArrowRight size={13}/></a>
+          </div>
+          {#if !sshKeys.length}
+            <p class="text-xs muted">No SSH keypairs in this project yet.</p>
+          {:else}
+            <div class="card-grid">
+              {#each sshKeys as k (k.id)}
+                {const active = $derived(selectedKeys.includes(k.id))}
+                <button type="button" class={['pick-card', { selected: active }]} onclick={() => toggleKey(k.id)}>
+                  <div class="row justify-between gap-2">
+                    <span class="row font-medium truncate"><KeyRound size={14} class="muted shrink-0"/>{k.name}</span>
+                    {#if active}<Check size={15} color="var(--accent)"/>{/if}
+                  </div>
+                  <div class="mono text-xs muted truncate mt-1">{k.fingerprint}</div>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </section>
+
+        <!-- 5. Instance Details -->
+        <section class="panel p-5 grid gap-4">
+          <div class="row gap-2.5">
+            <span class="step-num">5</span>
+            <div><h2>Instance details</h2><p class="text-xs muted">Name and optional cloud-init user data</p></div>
+          </div>
+          <label class="grid gap-1.5 max-w-md">
+            <span class="label">Instance name</span>
+            <input class="input" bind:value={name} required maxlength="128" placeholder="web-01" oninput={() => idempotencyKey = newKey()}/>
+          </label>
+          {#if storagePools.length}
+            <label class="grid gap-1.5 max-w-md">
+              <span class="label">Storage pool (optional)</span>
+              <select class="input" bind:value={storagePoolID} onchange={() => idempotencyKey = newKey()}>
+                <option value="">Auto (most free space)</option>
+                {#each storagePools as sp (sp.id)}
+                  <option value={sp.id}>{sp.name} · {sp.backend} ({bytes(sp.available_bytes)} free)</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
+          <div class="grid gap-2">
+            <div class="row gap-3">
+              <button type="button" class="link" onclick={() => showCloudInit = !showCloudInit}>
+                {#if showCloudInit}<ChevronDown size={14}/>{:else}<ChevronRight size={14}/>{/if}
+                Cloud-init user data (optional)
+              </button>
+              <button type="button" class="btn small" onclick={insertSkeleton}>Insert #cloud-config</button>
+            </div>
+            {#if showCloudInit}
+              <textarea class="input mono text-xs" rows="6" maxlength="32768" bind:value={cloudInit} placeholder="#cloud-config" oninput={() => idempotencyKey = newKey()}></textarea>
+            {/if}
+          </div>
+        </section>
+      </div>
+
+      <!-- Sticky Summary Card -->
+      <aside class="panel summary-card p-5 grid gap-4">
+        <div class="row gap-2.5">
+          <span class="summary-icon"><Monitor size={17}/></span>
+          <div>
+            <h2>Launch summary</h2>
+            <p class="text-xs muted">{catalog.project?.name ?? 'No project selected'}</p>
+          </div>
+        </div>
+
+        <dl class="summary-list">
+          <div><dt>Name</dt><dd class="mono">{name.trim() || '—'}</dd></div>
+          <div><dt>Template</dt><dd>{selectedTemplate?.name ?? '—'}</dd></div>
+          <div><dt>Offering</dt><dd>{selectedOffering ? `${selectedOffering.name} (${selectedOffering.cpus}c / ${bytes(selectedOffering.memory_bytes)})` : '—'}</dd></div>
+          <div><dt>Root disk</dt><dd class="mono">{selectedOffering ? bytes(selectedOffering.root_disk_bytes) : '—'}</dd></div>
+          <div><dt>Network</dt><dd>{selectedNetwork?.name ?? (networkUnavailable ? 'Selection unavailable' : 'Isolated (no NIC)')}</dd></div>
+          <div><dt>SSH keys</dt><dd>{selectedKeys.length ? `${selectedKeys.length} selected` : 'None'}</dd></div>
+        </dl>
+
+        {#if quotaImpact.length}
+          <div class="grid gap-2.5 pt-2 border-t border-border">
+            <span class="text-xs font-medium muted uppercase tracking-wider">Quota impact</span>
+            {#each quotaImpact as q (q.resource)}
+              <div class="grid gap-1 text-xs">
+                <div class="row justify-between">
+                  <span>{q.label}</span>
+                  <span class={['mono', { 'text-error': q.over }]}>
+                    {q.fmt(q.used)} + {q.fmt(q.delta)}{#if q.limit !== undefined} / {q.fmt(q.limit)}{/if}
+                  </span>
+                </div>
+                {#if q.limit !== undefined}
+                  <div class="h-1.5 rounded bg-border overflow-hidden">
+                    <div class={['h-full', q.over ? 'bg-error' : 'bg-primary']} style:width={q.pct + '%'}></div>
+                  </div>
+                {/if}
+              </div>
+            {/each}
+            {#if quotaExceeded}
+              <p class="text-xs text-error row gap-1.5"><TriangleAlert size={13}/>This launch exceeds a project quota.</p>
+            {/if}
+          </div>
+        {/if}
+
+        {#if error}<div class="error text-xs" role="alert">{error}</div>{/if}
+
+        <div class="grid gap-2 pt-2">
+          <button class="btn primary w-full" type="submit" disabled={!canSubmit}>
+            {#if busy}<LoaderCircle size={15} class="animate-spin"/>Launching…{:else}Launch instance{/if}
+          </button>
+          <button class="btn w-full" type="button" disabled={busy} onclick={back}>Cancel</button>
+        </div>
+      </aside>
+    </form>
+  {/if}
+</div>
+
+<style>
+  .wizard-page { display: grid; gap: 18px; }
+  .wizard-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+  .breadcrumb { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13px; color: var(--muted); }
+  .breadcrumb a { color: var(--soft); text-decoration: underline; text-underline-offset: 3px; }
+  .breadcrumb strong { color: var(--fg); font-weight: 590; }
+  .wizard-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(290px, 340px); gap: 18px; align-items: start; }
+  .wizard-steps { display: grid; gap: 16px; min-width: 0; }
+  .step-num { width: 26px; height: 26px; border-radius: 50%; background: var(--active); color: var(--accent); display: grid; place-items: center; font-size: 12px; font-weight: 650; flex: none; }
+  .search-box { position: relative; color: var(--muted); width: min(240px, 100%); }
+  .search-box :global(svg) { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); pointer-events: none; }
+  .search-input { padding-left: 30px; height: 32px; font-size: 12.5px; }
+  .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
+  .pick-card { text-align: left; padding: 12px 13px; border-radius: 8px; border: 1px solid var(--line); background: var(--raised); transition: border-color .13s, background .13s; display: grid; gap: 2px; align-content: start; }
+  .pick-card:hover:not(:disabled) { border-color: var(--border-strong); background: var(--hover); }
+  .pick-card.selected { border-color: var(--accent); background: color-mix(in srgb, var(--active) 65%, var(--panel)); }
+  .pick-card.disabled { opacity: .52; cursor: not-allowed; }
+  .pill { padding: 1px 6px; border-radius: 4px; background: var(--panel); border: 1px solid var(--line); }
+  .summary-card { position: sticky; top: 80px; }
+  .summary-icon, .receipt-icon { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; background: var(--active); color: var(--accent); flex: none; }
+  .receipt-icon { color: var(--success); background: color-mix(in srgb, var(--success) 14%, transparent); }
+  .summary-list { display: grid; gap: 8px; font-size: 12.5px; }
+  .summary-list div { display: flex; justify-content: space-between; gap: 10px; padding-bottom: 7px; border-bottom: 1px solid var(--line); }
+  .summary-list div:last-child { border-bottom: none; padding-bottom: 0; }
+  .summary-list dt { color: var(--muted); }
+  .summary-list dd { text-align: right; font-weight: 510; overflow-wrap: anywhere; }
+  @media (max-width: 1040px) {
+    .wizard-layout { grid-template-columns: minmax(0, 1fr); }
+    .summary-card { position: static; }
+  }
+</style>
