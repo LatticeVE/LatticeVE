@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/latticeve/latticeve/internal/catalog"
@@ -72,8 +74,45 @@ func (SystemCloudInitBuilder) BuildNoCloudISO(ctx context.Context, destPath stri
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("build cloud-init ISO: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
-	if err := os.Chmod(tmpISO, 0644); err != nil {
+	if err := restrictCloudInitISO(tmpISO); err != nil {
 		return err
 	}
 	return os.Rename(tmpISO, destPath)
+}
+
+// restrictCloudInitISO keeps cloud-init metadata readable by the libvirt QEMU
+// user without exposing user-data (which may contain credentials) to every
+// local account. When running as root, hand the ISO to the QEMU user or its
+// group so the domain can still attach it.
+func restrictCloudInitISO(path string) error {
+	if err := os.Chmod(path, 0640); err != nil {
+		return err
+	}
+	if os.Geteuid() != 0 {
+		return nil
+	}
+	for _, name := range []string{"libvirt-qemu", "qemu"} {
+		u, err := user.Lookup(name)
+		if err != nil {
+			continue
+		}
+		uid, uidErr := strconv.Atoi(u.Uid)
+		gid, gidErr := strconv.Atoi(u.Gid)
+		if uidErr != nil || gidErr != nil {
+			continue
+		}
+		return os.Chown(path, uid, gid)
+	}
+	for _, name := range []string{"kvm", "libvirt"} {
+		g, err := user.LookupGroup(name)
+		if err != nil {
+			continue
+		}
+		gid, gidErr := strconv.Atoi(g.Gid)
+		if gidErr != nil {
+			continue
+		}
+		return os.Chown(path, -1, gid)
+	}
+	return nil
 }

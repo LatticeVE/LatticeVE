@@ -13,6 +13,17 @@ import (
 	"time"
 )
 
+func TestFirecrackerConsoleWrapperReportsSocketBindError(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := RunFirecrackerConsoleWrapper(context.Background(), filepath.Join(blocker, "console.sock"), []string{"/bin/sh", "-c", "exit 0"})
+	if err == nil {
+		t.Fatal("expected socket bind error from console wrapper")
+	}
+}
+
 func TestSerialConsoleHubScrollbackAndReconnect(t *testing.T) {
 	dir, err := os.MkdirTemp("/tmp", "fc-hub-*")
 	if err != nil {

@@ -5,11 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"io/fs"
 	"net"
@@ -110,11 +110,24 @@ func defaultWaitForSocket(ctx context.Context, sockPath string) error {
 }
 
 func TAPName(portID string) string {
+	// Linux interface names are limited to 15 characters (IFNAMSIZ-1).
+	// Use 12 hex characters so UUID-backed port IDs retain 48 bits of
+	// uniqueness while staying within that limit.
 	clean := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(portID)), "-", "")
-	if len(clean) > 8 {
-		clean = clean[:8]
+	hexOnly := len(clean) >= 12
+	if hexOnly {
+		for _, r := range clean[:12] {
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+				hexOnly = false
+				break
+			}
+		}
 	}
-	return "tap" + clean
+	if hexOnly {
+		return "tap" + clean[:12]
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(portID))))
+	return "tap" + hex.EncodeToString(sum[:6])
 }
 
 func FirecrackerUnitName(vmID string) string {
@@ -122,9 +135,11 @@ func FirecrackerUnitName(vmID string) string {
 }
 
 func DeterministicJailUID(vmID string) (int, int) {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(strings.ToLower(vmID)))
-	uid := 300000 + int(h.Sum32()%100000)
+	// Keep jailer UIDs in a high, otherwise-unused range and spread them over
+	// a much larger space than the old 100k modulus to make collisions between
+	// concurrent microVMs negligible. Stay below 2^31-1 for portability.
+	sum := sha256.Sum256([]byte(strings.ToLower(vmID)))
+	uid := 300000 + int(binary.BigEndian.Uint32(sum[:4])%2_000_000_000)
 	return uid, uid
 }
 
@@ -183,8 +198,22 @@ func (m *FirecrackerManager) EnsureOVSTAP(ctx context.Context, iface DomainInter
 
 func (m *FirecrackerManager) EnsureOVSTAPForUID(ctx context.Context, iface DomainInterface, uid, gid int) (string, error) {
 	tap := TAPName(iface.OVNPort)
+	checkOwner := func() error {
+		out, err := m.Runner.Run(ctx, "ovs-vsctl", "--if-exists", "get", "Interface", tap, "external_ids:iface-id")
+		if err != nil {
+			return nil
+		}
+		owner := strings.Trim(strings.TrimSpace(string(out)), `"`)
+		if owner != "" && !strings.EqualFold(owner, iface.OVNPort) {
+			return fmt.Errorf("tap %s is already assigned to OVN port %s", tap, owner)
+		}
+		return nil
+	}
 	if uid > 0 {
 		if _, err := m.Runner.Run(ctx, "ip", "link", "show", tap); err == nil {
+			if err := checkOwner(); err != nil {
+				return "", err
+			}
 			_, _ = m.Runner.Run(ctx, "ovs-vsctl", "--if-exists", "del-port", iface.Bridge, tap)
 			_, _ = m.Runner.Run(ctx, "ip", "link", "del", tap)
 		}
@@ -197,6 +226,8 @@ func (m *FirecrackerManager) EnsureOVSTAPForUID(ctx context.Context, iface Domai
 			if out, err := m.Runner.Run(ctx, "ip", "tuntap", "add", "dev", tap, "mode", "tap"); err != nil {
 				return "", fmt.Errorf("create tap %s: %w (%s)", tap, err, strings.TrimSpace(string(out)))
 			}
+		} else if err := checkOwner(); err != nil {
+			return "", err
 		}
 	}
 	if out, err := m.Runner.Run(ctx, "ip", "link", "set", tap, "up"); err != nil {

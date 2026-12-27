@@ -248,8 +248,14 @@ func RunFirecrackerConsoleWrapperWithLock(ctx context.Context, sockPath, lockPat
 	_ = stdinW.Close()
 	waitErr := cmd.Wait()
 	stopServe()
-	<-errCh
-	return waitErr
+	serveErr := <-errCh
+	if waitErr != nil {
+		if serveErr != nil {
+			return errors.Join(waitErr, serveErr)
+		}
+		return waitErr
+	}
+	return serveErr
 }
 
 func (m *FirecrackerManager) ConsoleSocketPath(vmID string) string {

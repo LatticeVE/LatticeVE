@@ -32,8 +32,14 @@ func (f *fakeCmdRunner) Run(_ context.Context, name string, args ...string) ([]b
 }
 
 func TestTAPName(t *testing.T) {
-	if got := TAPName("D5597F42-1270-4af9-bd08-0737c1c3ed54"); got != "tapd5597f42" {
-		t.Fatalf("TAPName = %q, want tapd5597f42", got)
+	if got := TAPName("D5597F42-1270-4af9-bd08-0737c1c3ed54"); got != "tapd5597f421270" {
+		t.Fatalf("TAPName = %q, want tapd5597f421270", got)
+	}
+	if got := TAPName("D5597F42-1270-4af9-bd08-0737c1c3ed54"); len(got) > 15 {
+		t.Fatalf("TAPName length = %d, want <= 15", len(got))
+	}
+	if got := TAPName("not-a-port"); len(got) != 15 || !strings.HasPrefix(got, "tap") {
+		t.Fatalf("TAPName fallback = %q", got)
 	}
 }
 
@@ -159,8 +165,8 @@ func TestDeterministicJailUIDAndJailedLifecycle(t *testing.T) {
 	if uid1 != uid2 || gid1 != gid2 || uid1 != gid1 {
 		t.Fatalf("DeterministicJailUID not deterministic: (%d,%d) vs (%d,%d)", uid1, gid1, uid2, gid2)
 	}
-	if uid1 < 300000 || uid1 >= 400000 {
-		t.Fatalf("DeterministicJailUID out of range [300000,399999]: %d", uid1)
+	if uid1 < 300000 || uid1 >= 2_000_300_000 {
+		t.Fatalf("DeterministicJailUID out of range [300000,2000299999]: %d", uid1)
 	}
 
 	chrootBase := t.TempDir()
@@ -229,7 +235,7 @@ func TestDeterministicJailUIDAndJailedLifecycle(t *testing.T) {
 	var sawTuntap, sawJailer bool
 	for _, call := range runner.calls {
 		joined := strings.Join(call, " ")
-		if strings.Contains(joined, "ip tuntap add dev tap00000000 mode tap user ") {
+		if strings.Contains(joined, "ip tuntap add dev tap000000000000 mode tap user ") {
 			sawTuntap = true
 		}
 		if strings.Contains(joined, "/usr/local/bin/jailer --id "+vmID+" --exec-file /usr/local/bin/firecracker --uid ") &&
