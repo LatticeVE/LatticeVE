@@ -182,7 +182,7 @@ func (r *Reconciler) reconcileAutoUpgrade(ctx context.Context) error {
 	}
 	for _, c := range clusters {
 		if target, reason, ok := EvaluateAutoUpgrade(c, channels); ok {
-			if err := r.autoUpgradeStore.ApplyK3sAutoUpgrade(ctx, c.ID, target, reason); err != nil {
+			if err := r.autoUpgradeStore.ApplyK3sAutoUpgrade(ctx, c.ID, c.K3sVersion, target, reason); err != nil {
 				return err
 			}
 		}
@@ -224,13 +224,23 @@ func (r *Reconciler) isReplacementReady(ctx context.Context, cluster ClusterStat
 	if node.VMState != "running" {
 		return false, nil
 	}
-	if cluster.KubeconfigYAML != "" && r.upgradeClient != nil {
-		return r.upgradeClient.IsNodeReadyAtVersion(ctx, cluster.KubeconfigYAML, node.NodeIP, node.NodeName, cluster.K3sVersion)
+	if cluster.KubeconfigYAML == "" || r.upgradeClient == nil {
+		return false, errors.New("k3s kubeconfig and upgrade client are required to verify replacement readiness")
 	}
-	return node.State == "ready", nil
+	return r.upgradeClient.IsNodeReadyAtVersion(ctx, cluster.KubeconfigYAML, node.NodeIP, node.NodeName, cluster.K3sVersion)
+}
+
+func (r *Reconciler) requireUpgradeVerification(cluster ClusterState) error {
+	if cluster.KubeconfigYAML == "" || r.upgradeClient == nil {
+		return errors.New("k3s kubeconfig and upgrade client are required for rolling upgrades")
+	}
+	return nil
 }
 
 func (r *Reconciler) drainAndDelete(ctx context.Context, cluster ClusterState, node NodeState, survivingServerIP string) error {
+	if node.Role == "server" && survivingServerIP == "" {
+		return errors.New("k3s server deletion requires a surviving server IP")
+	}
 	if cluster.KubeconfigYAML != "" && r.upgradeClient != nil {
 		drained, err := r.upgradeClient.CordonAndDrainNode(ctx, cluster.KubeconfigYAML, node.NodeIP, node.NodeName)
 		if err != nil || !drained {
@@ -259,6 +269,16 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 			}
 		}
 		return r.store.SyncK3sClusterState(ctx, cluster.ID)
+	}
+
+	// Retry deletion for nodes whose VM was still provisioning or had an active
+	// job when deletion was first requested.
+	for _, node := range cluster.Nodes {
+		if node.State == "deleting" && node.VMState != "deleted" {
+			if err := r.store.DeleteK3sNode(ctx, node.ID); err != nil {
+				return err
+			}
+		}
 	}
 
 	// Auto-start stopped node VMs so existing and surged replacement nodes boot.
@@ -312,6 +332,9 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 
 	// Phase 1: Zero-downtime control-plane rolling upgrade (maxSurge=1, maxUnavailable=0).
 	if len(outdatedServers) > 0 {
+		if err := r.requireUpgradeVerification(cluster); err != nil {
+			return err
+		}
 		if len(deletingServers) > 0 {
 			return r.store.SyncK3sClusterState(ctx, cluster.ID)
 		}
@@ -350,6 +373,9 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 
 	// Phase 2: Zero-downtime worker rolling upgrade (maxSurge=1, maxUnavailable=0).
 	if len(outdatedAgents) > 0 {
+		if err := r.requireUpgradeVerification(cluster); err != nil {
+			return err
+		}
 		for _, srv := range activeServers {
 			if srv.VMState != "running" {
 				return r.store.SyncK3sClusterState(ctx, cluster.ID)
@@ -362,6 +388,14 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 			nextOrd := nextSurgeOrdinal(activeAgents, deletingAgents)
 			if _, err := r.store.ProvisionK3sNode(ctx, cluster.ID, "agent", nextOrd); err != nil {
 				return err
+			}
+			return r.store.SyncK3sClusterState(ctx, cluster.ID)
+		}
+		if len(updatedAgents) == 0 {
+			if len(activeAgents) > 0 {
+				if err := r.drainAndDelete(ctx, cluster, outdatedAgents[len(outdatedAgents)-1], ""); err != nil {
+					return err
+				}
 			}
 			return r.store.SyncK3sClusterState(ctx, cluster.ID)
 		}

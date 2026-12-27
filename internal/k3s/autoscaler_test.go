@@ -27,6 +27,32 @@ users:
 	}
 }
 
+func TestValidateKubeconfigForCluster(t *testing.T) {
+	allowed := []string{"10.20.0.10"}
+	kc := "server: https://10.20.0.10:6443"
+	got, err := ValidateKubeconfigForCluster(kc, allowed)
+	if err != nil || got != "https://10.20.0.10:6443" {
+		t.Fatalf("valid kubeconfig = %q, %v", got, err)
+	}
+	localhost := "server: https://127.0.0.1:6443"
+	got, err = ValidateKubeconfigForCluster(localhost, allowed)
+	if err != nil || got != "https://10.20.0.10:6443" {
+		t.Fatalf("localhost kubeconfig = %q, %v", got, err)
+	}
+	if _, err := ValidateKubeconfigForCluster("server: https://10.20.0.99:6443", allowed); err == nil {
+		t.Fatal("accepted kubeconfig for a non-cluster server")
+	}
+	if _, err := ValidateKubeconfigForCluster("server: https://127.0.0.1:6443", nil); err == nil {
+		t.Fatal("accepted localhost kubeconfig without a cluster server IP")
+	}
+	if _, err := ValidateKubeconfigForCluster("server: http://10.20.0.10:6443", allowed); err == nil {
+		t.Fatal("accepted non-HTTPS kubeconfig server")
+	}
+	if _, err := ValidateKubeconfigForCluster("server: https://10.20.0.10:6443\ncertificate-authority-data: not-base64", allowed); err == nil {
+		t.Fatal("accepted malformed CA data")
+	}
+}
+
 func TestEvaluateAutoscale(t *testing.T) {
 	now := time.Unix(5000, 0)
 	base := AutoscaleClusterState{

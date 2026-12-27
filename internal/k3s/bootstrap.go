@@ -11,15 +11,8 @@ import (
 )
 
 func ValidK3sVersion(v string) bool {
-	if len(v) < 8 || len(v) > 64 || v[0] != 'v' || !strings.Contains(v, "+k3s") {
-		return false
-	}
-	for _, r := range v {
-		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '.' || r == '+' || r == '-' || r == '_') {
-			return false
-		}
-	}
-	return true
+	_, err := parseK3sVersion(v)
+	return err == nil
 }
 
 type NodeBootstrapSpec struct {

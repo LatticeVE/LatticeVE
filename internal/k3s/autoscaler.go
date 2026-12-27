@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -78,6 +80,11 @@ func ParseKubeconfigClient(kubeconfigYAML string) (string, *http.Client, string,
 	if server == "" {
 		return "", nil, "", fmt.Errorf("kubeconfig missing server URL")
 	}
+	parsedServer, err := url.Parse(server)
+	if err != nil || parsedServer.Scheme != "https" || parsedServer.Host == "" || parsedServer.User != nil ||
+		parsedServer.RawQuery != "" || parsedServer.Fragment != "" || (parsedServer.Path != "" && parsedServer.Path != "/") {
+		return "", nil, "", fmt.Errorf("kubeconfig server must be an HTTPS URL without credentials, path, query, or fragment")
+	}
 
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
 	if caB64 != "" {
@@ -86,9 +93,10 @@ func ParseKubeconfigClient(kubeconfigYAML string) (string, *http.Client, string,
 			return "", nil, "", fmt.Errorf("decode kubeconfig CA: %w", err)
 		}
 		pool := x509.NewCertPool()
-		if pool.AppendCertsFromPEM(caPEM) {
-			tlsCfg.RootCAs = pool
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return "", nil, "", fmt.Errorf("kubeconfig CA data is not valid PEM")
 		}
+		tlsCfg.RootCAs = pool
 	}
 	if certB64 != "" && keyB64 != "" {
 		certPEM, err := base64.StdEncoding.DecodeString(certB64)
@@ -110,6 +118,33 @@ func ParseKubeconfigClient(kubeconfigYAML string) (string, *http.Client, string,
 		Transport: &http.Transport{TLSClientConfig: tlsCfg},
 	}
 	return server, client, token, nil
+}
+
+// ValidateKubeconfigForCluster requires the kubeconfig server to be an HTTPS
+// k3s API endpoint on port 6443 belonging to one of the cluster's server IPs.
+// A localhost server URL is rewritten to the first known server IP.
+func ValidateKubeconfigForCluster(kubeconfigYAML string, serverIPs []string) (string, error) {
+	server, _, _, err := ParseKubeconfigClient(kubeconfigYAML)
+	if err != nil {
+		return "", err
+	}
+	parsed, err := url.Parse(server)
+	if err != nil || parsed.Port() != "6443" {
+		return "", fmt.Errorf("kubeconfig server must use port 6443")
+	}
+	host := parsed.Hostname()
+	if host == "127.0.0.1" || host == "::1" {
+		if len(serverIPs) == 0 {
+			return "", fmt.Errorf("cluster has no server IP for localhost kubeconfig")
+		}
+		return "https://" + net.JoinHostPort(serverIPs[0], "6443"), nil
+	}
+	for _, ip := range serverIPs {
+		if host == ip {
+			return server, nil
+		}
+	}
+	return "", fmt.Errorf("kubeconfig server %q does not belong to this cluster", host)
 }
 
 // CountUnschedulablePendingPods queries the Kubernetes API for Pending pods with reason=Unschedulable.

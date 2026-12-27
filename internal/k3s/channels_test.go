@@ -134,7 +134,7 @@ func (s *autoUpgradeFakeStore) ListK3sClustersToReconcile(context.Context) ([]Cl
 func (s *autoUpgradeFakeStore) ListK3sClustersForAutoUpgrade(context.Context) ([]AutoUpgradeClusterState, error) {
 	return s.clusters, nil
 }
-func (s *autoUpgradeFakeStore) ApplyK3sAutoUpgrade(_ context.Context, clusterID, targetVersion, _ string) error {
+func (s *autoUpgradeFakeStore) ApplyK3sAutoUpgrade(_ context.Context, clusterID, _, targetVersion, _ string) error {
 	s.appliedID = clusterID
 	s.appliedVersion = targetVersion
 	return nil

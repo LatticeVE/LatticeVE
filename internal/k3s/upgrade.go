@@ -69,7 +69,7 @@ func (HTTPUpgradeClient) IsNodeReadyAtVersion(ctx context.Context, kubeconfigYAM
 	if wantVersion == "" {
 		return true, nil
 	}
-	return kubeletVersion == wantVersion || strings.HasPrefix(kubeletVersion, wantVersion), nil
+	return kubeletVersion == wantVersion, nil
 }
 
 func (HTTPUpgradeClient) CordonAndDrainNode(ctx context.Context, kubeconfigYAML, nodeIP, nodeName string) (bool, error) {
@@ -115,12 +115,13 @@ func (HTTPUpgradeClient) CordonAndDrainNode(ctx context.Context, kubeconfigYAML,
 		return false, nil
 	}
 
-	// 3. Delete the drained Kubernetes Node object, then wait one tick for
-	// findK8sNode to confirm it is gone (and K3s finished etcd member removal).
+	// 3. Delete the drained Kubernetes Node object, then report drained so the
+	// reconciler proceeds to delete the VM instead of waiting for a still-running
+	// kubelet to re-register the Node.
 	if err := k8sDeleteNode(ctx, server, client, token, k8sName); err != nil {
 		return false, err
 	}
-	return false, nil
+	return true, nil
 }
 
 func k8sRequest(ctx context.Context, client *http.Client, method, rawURL, token, contentType string, body []byte) (int, []byte, error) {

@@ -336,12 +336,62 @@ func (c *Catalog) CreateAutoScaleGroup(ctx context.Context, spec catalog.AutoSca
 		p := spec.StoragePoolID
 		poolPtr = &p
 	}
+	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return catalog.AutoScaleGroup{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var cpus, minCPUs int
+	var memoryBytes, diskBytes, minMemoryBytes int64
+	err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes
+		FROM latticeve.vm_offerings o CROSS JOIN latticeve.templates t
+		WHERE o.id = $1 AND o.state = 'enabled' AND (o.project_id IS NULL OR o.project_id = $3)
+			AND t.id = $2 AND t.state = 'ready' AND (t.project_id IS NULL OR t.project_id = $3)
+		FOR SHARE OF o, t`, spec.OfferingID, spec.TemplateID, spec.ProjectID).
+		Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.AutoScaleGroup{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.AutoScaleGroup{}, err
+	}
+	if cpus < minCPUs || memoryBytes < minMemoryBytes {
+		return catalog.AutoScaleGroup{}, catalog.ErrOfferingUnavailable
+	}
+	if netPtr != nil {
+		var netState string
+		err = tx.QueryRow(ctx, `SELECT state FROM latticeve.networks WHERE id = $1 AND project_id = $2 FOR SHARE`, *netPtr, spec.ProjectID).Scan(&netState)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.AutoScaleGroup{}, catalog.ErrNotFound
+		}
+		if err != nil {
+			return catalog.AutoScaleGroup{}, err
+		}
+		if netState == "deleting" || netState == "error" {
+			return catalog.AutoScaleGroup{}, catalog.ErrConflict
+		}
+	}
+	if poolPtr != nil {
+		var poolState string
+		err = tx.QueryRow(ctx, `SELECT state FROM latticeve.storage_pools WHERE id = $1 FOR SHARE`, *poolPtr).Scan(&poolState)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.AutoScaleGroup{}, catalog.ErrNotFound
+		}
+		if err != nil {
+			return catalog.AutoScaleGroup{}, err
+		}
+		if poolState != "enabled" {
+			return catalog.AutoScaleGroup{}, catalog.ErrConflict
+		}
+	}
+
 	id, err := newUUID()
 	if err != nil {
 		return catalog.AutoScaleGroup{}, err
 	}
 	var item catalog.AutoScaleGroup
-	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.autoscale_groups
+	err = tx.QueryRow(ctx, `INSERT INTO latticeve.autoscale_groups
 		(id, project_id, name, template_id, offering_id, network_id, storage_pool_id, min_members, max_members, desired_members, cooldown_seconds, scale_up_cpu_percent, scale_down_cpu_percent, state)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'enabled')
 		RETURNING id, project_id, name, template_id, offering_id, COALESCE(network_id::text, ''), COALESCE(storage_pool_id::text, ''), min_members, max_members, desired_members, cooldown_seconds, scale_up_cpu_percent, scale_down_cpu_percent, last_avg_cpu_percent, last_scaled_at, last_scale_action, state, created_at, updated_at`,
@@ -359,6 +409,9 @@ func (c *Catalog) CreateAutoScaleGroup(ctx context.Context, spec catalog.AutoSca
 				return catalog.AutoScaleGroup{}, catalog.ErrNotFound
 			}
 		}
+		return catalog.AutoScaleGroup{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return catalog.AutoScaleGroup{}, err
 	}
 	item.VMIDs = []string{}
@@ -546,6 +599,11 @@ func (c *Catalog) ProvisionAutoScaleMember(ctx context.Context, group autoscale.
 		Scan(&usedInstances, &usedCPUs, &usedMemory, &usedDisk); err != nil {
 		return "", err
 	}
+	var usedTemplateDisk int64
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(raw_size_bytes),0) FROM latticeve.templates WHERE project_id=$1::uuid AND raw_size_bytes IS NOT NULL`, group.ProjectID).Scan(&usedTemplateDisk); err != nil {
+		return "", err
+	}
+	usedDisk += usedTemplateDisk
 	limits := make(map[string]int64)
 	qRows, err := tx.Query(ctx, `SELECT resource, hard_limit FROM latticeve.project_quotas WHERE project_id=$1::uuid`, group.ProjectID)
 	if err != nil {

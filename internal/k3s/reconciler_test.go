@@ -11,7 +11,12 @@ func TestValidK3sVersionAndCloudInit(t *testing.T) {
 	if !ValidK3sVersion("v1.31.4+k3s1") {
 		t.Fatal("rejected valid k3s version")
 	}
-	for _, bad := range []string{"1.31.4+k3s1", "v1.31.4", "v1.31.4+k3s1;rm -rf /"} {
+	for _, bad := range []string{
+		"1.31.4+k3s1", "v1.31.4", "v1.31.4+k3s1;rm -rf /",
+		"v1.31+k3s1", "v1.31.4+k3s", "v1.31.4+k3s1abc", "v1.31.4.1+k3s1",
+		"v1.31.4+k3s1+extra", "v1.31.4+k3s-1", "v1.31.4+k3s1 ",
+		"v1.31.4+k3s999999999999999999999",
+	} {
 		if ValidK3sVersion(bad) {
 			t.Errorf("accepted invalid k3s version %q", bad)
 		}

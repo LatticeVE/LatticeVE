@@ -118,9 +118,9 @@ func TestHTTPUpgradeClientReadinessAndPDBDrain(t *testing.T) {
 	if err != nil || drained || deletedNode {
 		t.Fatalf("pass 2: drained=%t err=%v deleted=%t", drained, err, deletedNode)
 	}
-	// Pass 3: only DaemonSet pod remains -> deletes node and waits one tick (drained=false).
+	// Pass 3: only DaemonSet pod remains -> deletes node and reports drained.
 	drained, err = client.CordonAndDrainNode(context.Background(), kc, "10.20.0.10", "node-1")
-	if err != nil || drained || !deletedNode {
+	if err != nil || !drained || !deletedNode {
 		t.Fatalf("pass 3: drained=%t err=%v deleted=%t", drained, err, deletedNode)
 	}
 	// Pass 4: node is gone from /api/v1/nodes -> drained=true.
@@ -284,6 +284,96 @@ func TestZeroDowntimeSurgeRollingUpgrade(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(up.cordoned, ","), "server-0") || !strings.Contains(strings.Join(up.cordoned, ","), "agent-1") {
 		t.Fatalf("expected all old nodes to be cordoned/drained, got %v", up.cordoned)
+	}
+}
+
+func TestUpgradeRequiresKubeconfigBeforeDeletingNodes(t *testing.T) {
+	store := &rollingStore{
+		cluster: ClusterState{
+			ID:                "c-no-kubeconfig",
+			K3sVersion:        "v1.32.2+k3s1",
+			ControlPlaneCount: 1,
+			State:             "upgrading",
+			Nodes: []NodeState{
+				{ID: "s0", Role: "server", Ordinal: 0, NodeName: "server-0", NodeIP: "10.20.0.1", VMState: "running", K3sVersion: "v1.31.4+k3s1", State: "ready"},
+			},
+		},
+	}
+	up := &fakeUpgradeClient{readyVersions: map[string]string{}}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetUpgradeClient(up)
+
+	if err := rec.ReconcileOnce(context.Background()); err == nil {
+		t.Fatal("expected rolling upgrade without kubeconfig to fail safely")
+	}
+	if store.cluster.Nodes[0].State == "deleted" {
+		t.Fatal("node was deleted without kubeconfig verification")
+	}
+	if len(up.cordoned) != 0 {
+		t.Fatalf("unexpected cordon/drain calls: %v", up.cordoned)
+	}
+}
+
+func TestUpgradeScaleDownWithVersionBumpCompletes(t *testing.T) {
+	store := &rollingStore{
+		cluster: ClusterState{
+			ID:                "c-scale-upgrade",
+			K3sVersion:        "v1.32.2+k3s1",
+			ControlPlaneCount: 1,
+			WorkerCount:       1,
+			State:             "upgrading",
+			KubeconfigYAML:    "server: https://10.20.0.1:6443",
+			Nodes: []NodeState{
+				{ID: "s0", Role: "server", Ordinal: 0, NodeName: "server-0", NodeIP: "10.20.0.1", VMState: "running", K3sVersion: "v1.31.4+k3s1", State: "ready"},
+				{ID: "s1", Role: "server", Ordinal: 1, NodeName: "server-1", NodeIP: "10.20.0.2", VMState: "running", K3sVersion: "v1.31.4+k3s1", State: "ready"},
+				{ID: "s2", Role: "server", Ordinal: 2, NodeName: "server-2", NodeIP: "10.20.0.3", VMState: "running", K3sVersion: "v1.31.4+k3s1", State: "ready"},
+				{ID: "a0", Role: "agent", Ordinal: 0, NodeName: "agent-0", NodeIP: "10.20.0.4", VMState: "running", K3sVersion: "v1.31.4+k3s1", State: "ready"},
+				{ID: "a1", Role: "agent", Ordinal: 1, NodeName: "agent-1", NodeIP: "10.20.0.5", VMState: "running", K3sVersion: "v1.31.4+k3s1", State: "ready"},
+			},
+		},
+	}
+	up := &fakeUpgradeClient{readyVersions: map[string]string{}}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetUpgradeClient(up)
+
+	for tick := 0; tick < 40 && store.cluster.State != "ready"; tick++ {
+		if err := rec.ReconcileOnce(context.Background()); err != nil {
+			t.Fatalf("tick %d: %v", tick, err)
+		}
+		for _, node := range store.cluster.Nodes {
+			if node.State == "deleted" {
+				continue
+			}
+			if node.K3sVersion == store.cluster.K3sVersion {
+				up.readyVersions[node.NodeName] = node.K3sVersion
+			}
+		}
+	}
+	if store.cluster.State != "ready" {
+		t.Fatalf("cluster did not finish scale-down upgrade: state=%s nodes=%#v", store.cluster.State, store.cluster.Nodes)
+	}
+	activeServers, activeAgents := 0, 0
+	for _, node := range store.cluster.Nodes {
+		if node.State == "deleted" {
+			continue
+		}
+		if node.K3sVersion != store.cluster.K3sVersion {
+			t.Fatalf("outdated node remains after upgrade: %#v", node)
+		}
+		if node.Role == "server" {
+			activeServers++
+		} else {
+			activeAgents++
+		}
+	}
+	if activeServers != 1 || activeAgents != 1 {
+		t.Fatalf("active nodes = %d servers, %d agents; want 1 and 1", activeServers, activeAgents)
 	}
 }
 

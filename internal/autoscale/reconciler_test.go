@@ -2,6 +2,7 @@ package autoscale
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ type fakeAutoScaleStore struct {
 	deleted     []string
 	started     []string
 	quotaLimit  int
+	failGroup   string
 }
 
 func (f *fakeAutoScaleStore) ListEnabledAutoScaleGroups(context.Context) ([]GroupState, error) {
@@ -29,7 +31,10 @@ func (f *fakeAutoScaleStore) RecordAutoScaleDecision(_ context.Context, _ string
 	return nil
 }
 
-func (f *fakeAutoScaleStore) ProvisionAutoScaleMember(context.Context, GroupState, int) (string, error) {
+func (f *fakeAutoScaleStore) ProvisionAutoScaleMember(_ context.Context, group GroupState, _ int) (string, error) {
+	if f.failGroup == group.ID {
+		return "", errors.New("simulated group failure")
+	}
 	if f.quotaLimit > 0 && f.provisioned >= f.quotaLimit {
 		return "", catalog.ErrQuotaExceeded
 	}
@@ -45,6 +50,26 @@ func (f *fakeAutoScaleStore) StartAutoScaleMemberVM(_ context.Context, _, vmID s
 func (f *fakeAutoScaleStore) DeleteAutoScaleMemberVM(_ context.Context, _, vmID string) error {
 	f.deleted = append(f.deleted, vmID)
 	return nil
+}
+
+func TestAutoScaleReconcilerContinuesAfterGroupError(t *testing.T) {
+	store := &fakeAutoScaleStore{
+		failGroup: "bad",
+		groups: []GroupState{
+			{ID: "bad", ProjectID: "p1", Name: "bad", MinMembers: 1, MaxMembers: 1, DesiredMembers: 1, CooldownSeconds: 300, ScaleUpCPUPercent: 80, ScaleDownCPUPercent: 25},
+			{ID: "good", ProjectID: "p2", Name: "good", MinMembers: 1, MaxMembers: 1, DesiredMembers: 1, CooldownSeconds: 300, ScaleUpCPUPercent: 80, ScaleDownCPUPercent: 25},
+		},
+	}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.ReconcileOnce(context.Background()); err == nil {
+		t.Fatal("expected the failed group to be reported")
+	}
+	if store.provisioned != 1 {
+		t.Fatalf("provisioned = %d, want the healthy group to be reconciled", store.provisioned)
+	}
 }
 
 func TestAutoScaleReconciler(t *testing.T) {

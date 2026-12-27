@@ -551,6 +551,11 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 		Scan(&usedInst, &usedCPUs, &usedMem, &usedDisk); err != nil {
 		return k3s.NodeState{}, err
 	}
+	var usedTemplateDisk int64
+	if err := tx.QueryRow(ctx, `SELECT coalesce(sum(raw_size_bytes),0) FROM latticeve.templates WHERE project_id = $1 AND raw_size_bytes IS NOT NULL`, projectID).Scan(&usedTemplateDisk); err != nil {
+		return k3s.NodeState{}, err
+	}
+	usedDisk += usedTemplateDisk
 	limits := make(map[string]int64)
 	qRows, err := tx.Query(ctx, `SELECT resource, hard_limit FROM latticeve.project_quotas WHERE project_id = $1`, projectID)
 	if err != nil {
@@ -598,7 +603,9 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 		return k3s.NodeState{}, err
 	}
 	var hasActiveServer bool
-	_ = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.k3s_nodes WHERE cluster_id = $1 AND role = 'server' AND state NOT IN ('deleted', 'deleting'))`, clusterID).Scan(&hasActiveServer)
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.k3s_nodes WHERE cluster_id = $1 AND role = 'server' AND state NOT IN ('deleted', 'deleting'))`, clusterID).Scan(&hasActiveServer); err != nil {
+		return k3s.NodeState{}, err
+	}
 	isInit := role == "server" && !hasActiveServer
 
 	var serverURL string
@@ -803,7 +810,7 @@ func (c *Catalog) DeleteK3sNode(ctx context.Context, nodeID string) error {
 		}
 		return tx.Commit(ctx)
 	}
-	if vmID != "" && vmState == "error" && vmHostID == "" {
+	if vmID != "" && (vmState == "error" || vmState == "queued" || vmState == "provisioning") && vmHostID == "" {
 		var active bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.jobs WHERE project_id=$1 AND resource_id=$2 AND status IN ('queued','running'))`, projectID, vmID).Scan(&active); err != nil {
 			return err
@@ -828,10 +835,10 @@ func (c *Catalog) DeleteK3sNode(ctx context.Context, nodeID string) error {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET state = 'deleting', updated_at = now()
-				WHERE state <> 'deleting' AND (
+				WHERE project_id = $2 AND state <> 'deleting' AND (
 					(owner_type = 'vm' AND owner_id = $1)
 					OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
-				)`, vmID); err != nil {
+				)`, vmID, projectID); err != nil {
 				return err
 			}
 			if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET state = 'deleted', port_id = NULL, updated_at = clock_timestamp() WHERE id = $1`, nodeID); err != nil {
@@ -840,7 +847,7 @@ func (c *Catalog) DeleteK3sNode(ctx context.Context, nodeID string) error {
 			return tx.Commit(ctx)
 		}
 	}
-	if vmID != "" && (vmState == "stopped" || vmState == "running" || vmState == "error") {
+	if vmID != "" && (vmState == "stopped" || vmState == "running" || vmState == "error" || vmState == "queued" || vmState == "provisioning") {
 		var active bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.jobs WHERE project_id=$1 AND resource_id=$2 AND status IN ('queued','running'))`, projectID, vmID).Scan(&active); err != nil {
 			return err
@@ -909,8 +916,7 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 	}
 	rows.Close()
 
-	var apiEndpoint string
-	bestServerScore := -1
+	var apiCandidates []k3sAPIEndpointCandidate
 	var anyError, anyOutdated bool
 	activeCount, readyMatchingCount := 0, 0
 	for _, ns := range nodes {
@@ -1061,9 +1067,40 @@ func (c *Catalog) RecordK3sKubeconfig(ctx context.Context, clusterID, callbackTo
 	if existing != "" {
 		return tx.Commit(ctx)
 	}
+	serverRows, err := tx.Query(ctx, `SELECT host(node_ip) FROM latticeve.k3s_nodes
+		WHERE cluster_id = $1 AND role = 'server' AND state NOT IN ('deleted', 'deleting') AND node_ip IS NOT NULL
+		ORDER BY ordinal`, clusterID)
+	if err != nil {
+		return err
+	}
+	var serverIPs []string
+	for serverRows.Next() {
+		var ip string
+		if err := serverRows.Scan(&ip); err != nil {
+			serverRows.Close()
+			return err
+		}
+		serverIPs = append(serverIPs, ip)
+	}
+	if err := serverRows.Err(); err != nil {
+		serverRows.Close()
+		return err
+	}
+	serverRows.Close()
+	if len(serverIPs) == 0 {
+		return catalog.ErrInvalidSpecification
+	}
+	normalizedServer, err := k3s.ValidateKubeconfigForCluster(kubeconfigYAML, serverIPs)
+	if err != nil {
+		return catalog.ErrInvalidSpecification
+	}
+	serverURL, _, _, err := k3s.ParseKubeconfigClient(kubeconfigYAML)
+	if err != nil {
+		return catalog.ErrInvalidSpecification
+	}
 	normalized := kubeconfigYAML
-	if apiEndpoint != "" {
-		normalized = strings.ReplaceAll(normalized, "https://127.0.0.1:6443", apiEndpoint)
+	if normalizedServer != serverURL {
+		normalized = rewriteKubeconfigServer(normalized, normalizedServer)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_clusters
 		SET kubeconfig_yaml = $2, kubeconfig_received_at = clock_timestamp(), updated_at = clock_timestamp()
@@ -1197,7 +1234,10 @@ func (c *Catalog) ListK3sClustersForAutoUpgrade(ctx context.Context) ([]k3s.Auto
 	return out, nil
 }
 
-func (c *Catalog) ApplyK3sAutoUpgrade(ctx context.Context, clusterID, targetVersion, reason string) error {
+func (c *Catalog) ApplyK3sAutoUpgrade(ctx context.Context, clusterID, expectedVersion, targetVersion, reason string) error {
+	if err := k3s.ValidateK3sUpgrade(expectedVersion, targetVersion); err != nil {
+		return catalog.ErrInvalidSpecification
+	}
 	var projectID, name string
 	err := c.pool.QueryRow(ctx, `UPDATE latticeve.k3s_clusters
 		SET k3s_version = $2, state = 'upgrading', desired_generation = desired_generation + 1,

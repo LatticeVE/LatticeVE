@@ -31,27 +31,50 @@ func (e *VersionError) Error() string {
 	return e.Message
 }
 
-func ParseK3sVersion(v string) (K3sSemver, error) {
-	v = strings.TrimSpace(v)
-	if !ValidK3sVersion(v) {
+func parseK3sVersion(v string) (K3sSemver, error) {
+	invalid := func() (K3sSemver, error) {
 		return K3sSemver{}, &VersionError{Message: fmt.Sprintf("invalid k3s version %q", v)}
 	}
+	if len(v) < 8 || len(v) > 64 || v[0] != 'v' {
+		return invalid()
+	}
 	base, revStr, ok := strings.Cut(v[1:], "+k3s")
-	if !ok || revStr == "" {
-		return K3sSemver{}, &VersionError{Message: fmt.Sprintf("invalid k3s version %q", v)}
+	if !ok || revStr == "" || strings.ContainsAny(revStr, "+-") {
+		return invalid()
 	}
 	parts := strings.Split(base, ".")
 	if len(parts) != 3 {
-		return K3sSemver{}, &VersionError{Message: fmt.Sprintf("invalid k3s version %q", v)}
+		return invalid()
 	}
-	major, err1 := strconv.Atoi(parts[0])
-	minor, err2 := strconv.Atoi(parts[1])
-	patch, err3 := strconv.Atoi(parts[2])
-	rev, err4 := strconv.Atoi(revStr)
-	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || major < 0 || minor < 0 || patch < 0 || rev < 0 {
-		return K3sSemver{}, &VersionError{Message: fmt.Sprintf("invalid k3s version %q", v)}
+	parsePart := func(s string) (int, bool) {
+		if s == "" || len(s) > 9 {
+			return 0, false
+		}
+		for _, r := range s {
+			if r < '0' || r > '9' {
+				return 0, false
+			}
+		}
+		n, err := strconv.Atoi(s)
+		return n, err == nil
+	}
+	major, ok1 := parsePart(parts[0])
+	minor, ok2 := parsePart(parts[1])
+	patch, ok3 := parsePart(parts[2])
+	rev, ok4 := parsePart(revStr)
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		return invalid()
 	}
 	return K3sSemver{Major: major, Minor: minor, Patch: patch, K3sRev: rev}, nil
+}
+
+func ParseK3sVersion(v string) (K3sSemver, error) {
+	v = strings.TrimSpace(v)
+	parsed, err := parseK3sVersion(v)
+	if err != nil {
+		return K3sSemver{}, &VersionError{Message: fmt.Sprintf("invalid k3s version %q", v)}
+	}
+	return parsed, nil
 }
 
 // ValidateK3sUpgrade enforces Kubernetes version skew compatibility:
@@ -106,7 +129,7 @@ type AutoUpgradeClusterState struct {
 
 type AutoUpgradeStore interface {
 	ListK3sClustersForAutoUpgrade(ctx context.Context) ([]AutoUpgradeClusterState, error)
-	ApplyK3sAutoUpgrade(ctx context.Context, clusterID, targetVersion, reason string) error
+	ApplyK3sAutoUpgrade(ctx context.Context, clusterID, expectedVersion, targetVersion, reason string) error
 }
 
 type ChannelFeed struct {

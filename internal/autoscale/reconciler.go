@@ -64,12 +64,13 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 		nowFn = time.Now
 	}
 	now := nowFn()
+	var groupErrs []error
 	for _, g := range groups {
 		if err := r.reconcileGroup(ctx, g, now); err != nil {
-			return err
+			groupErrs = append(groupErrs, fmt.Errorf("reconcile autoscale group %s: %w", g.ID, err))
 		}
 	}
-	return nil
+	return errors.Join(groupErrs...)
 }
 
 func (r *Reconciler) reconcileGroup(ctx context.Context, g GroupState, now time.Time) error {
