@@ -119,8 +119,8 @@ func (noopK3sStore) ListK3sClustersToReconcile(context.Context) ([]ClusterState,
 func (noopK3sStore) ProvisionK3sNode(context.Context, string, string, int) (NodeState, error) {
 	return NodeState{}, nil
 }
-func (noopK3sStore) StartK3sNodeVM(context.Context, string) error    { return nil }
-func (noopK3sStore) DeleteK3sNode(context.Context, string) error     { return nil }
+func (noopK3sStore) StartK3sNodeVM(context.Context, string) error      { return nil }
+func (noopK3sStore) DeleteK3sNode(context.Context, string) error       { return nil }
 func (noopK3sStore) SyncK3sClusterState(context.Context, string) error { return nil }
 
 type fakeK3sAutoscaleStore struct {

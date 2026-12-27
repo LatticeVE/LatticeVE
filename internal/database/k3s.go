@@ -803,7 +803,7 @@ func (c *Catalog) DeleteK3sNode(ctx context.Context, nodeID string) error {
 	}
 	if vmState == "deleted" {
 		if portID != "" {
-			_, _ = tx.Exec(ctx, `UPDATE latticeve.network_ports SET state = 'deleting', updated_at = now() WHERE id = $1 AND state <> 'deleting'`, portID)
+			_, _ = tx.Exec(ctx, `UPDATE latticeve.network_ports SET state = 'deleting', updated_at = now() WHERE id = $1 AND project_id = $2 AND state <> 'deleting'`, portID, projectID)
 		}
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET state = 'deleted', port_id = NULL, updated_at = clock_timestamp() WHERE id = $1`, nodeID); err != nil {
 			return err
@@ -885,12 +885,12 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 	}
 	defer tx.Rollback(context.Background())
 
-	var state, clusterVersion, kubeconfigYAML string
+	var state, clusterVersion, currentEndpoint, kubeconfigYAML string
 	var cpCount, wCount int
 	var desiredGen int64
-	err = tx.QueryRow(ctx, `SELECT state, k3s_version, coalesce(kubeconfig_yaml, ''), control_plane_count, worker_count, desired_generation
+	err = tx.QueryRow(ctx, `SELECT state, k3s_version, coalesce(api_endpoint, ''), coalesce(kubeconfig_yaml, ''), control_plane_count, worker_count, desired_generation
 		FROM latticeve.k3s_clusters WHERE id = $1 FOR UPDATE`, clusterID).
-		Scan(&state, &clusterVersion, &kubeconfigYAML, &cpCount, &wCount, &desiredGen)
+		Scan(&state, &clusterVersion, &currentEndpoint, &kubeconfigYAML, &cpCount, &wCount, &desiredGen)
 	if err != nil {
 		return err
 	}
@@ -917,7 +917,7 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 	rows.Close()
 
 	var apiCandidates []k3sAPIEndpointCandidate
-	var anyError, anyOutdated bool
+	var anyError, anyOutdated, anyOutdatedServer bool
 	activeCount, readyMatchingCount := 0, 0
 	for _, ns := range nodes {
 		target := ns.nState
@@ -949,18 +949,16 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 		if target != "deleted" {
 			activeCount++
 		}
-		if ns.role == "server" && target != "deleted" && target != "deleting" && ns.ip != "" {
-			score := 0
-			if ns.ver == clusterVersion {
-				score += 2
-			}
-			if ns.vmState == "running" {
-				score += 1
-			}
-			if score > bestServerScore {
-				bestServerScore = score
-				apiEndpoint = "https://" + ns.ip + ":6443"
-			}
+		if ns.role == "server" && target != "deleted" && target != "deleting" && ns.ver != "" && ns.ver != clusterVersion {
+			anyOutdatedServer = true
+		}
+		if ns.role == "server" && target == "ready" && ns.ip != "" {
+			apiCandidates = append(apiCandidates, k3sAPIEndpointCandidate{
+				IP:      ns.ip,
+				Version: ns.ver,
+				VMState: ns.vmState,
+				Ordinal: ns.ord,
+			})
 		}
 		if target != ns.nState {
 			if target == "deleted" {
@@ -985,17 +983,19 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 		return tx.Commit(ctx)
 	}
 
-	if anyError {
-		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_clusters SET state = 'error', api_endpoint = $2, updated_at = clock_timestamp() WHERE id = $1`,
-			clusterID, apiEndpoint); err != nil {
-			return err
-		}
-		return tx.Commit(ctx)
-	}
-
+	apiEndpoint := selectK3sAPIEndpoint(apiCandidates, clusterVersion, currentEndpoint, anyOutdatedServer)
 	updatedKubeconfig := kubeconfigYAML
 	if apiEndpoint != "" && kubeconfigYAML != "" {
 		updatedKubeconfig = rewriteKubeconfigServer(kubeconfigYAML, apiEndpoint)
+	}
+
+	if anyError {
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_clusters
+			SET state = 'error', updated_at = clock_timestamp()
+			WHERE id = $1`, clusterID); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	}
 
 	wantNodes := cpCount + wCount
@@ -1024,6 +1024,44 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+type k3sAPIEndpointCandidate struct {
+	IP      string
+	Version string
+	VMState string
+	Ordinal int
+}
+
+// selectK3sAPIEndpoint picks a running API server, keeping currentEndpoint pinned
+// while outdated servers are still active during a rolling upgrade, and otherwise
+// preferring the cluster's target k3s version and the lowest ordinal.
+func selectK3sAPIEndpoint(candidates []k3sAPIEndpointCandidate, clusterVersion, currentEndpoint string, keepCurrent bool) string {
+	if keepCurrent && currentEndpoint != "" {
+		for _, candidate := range candidates {
+			if candidate.IP != "" && candidate.VMState == "running" && "https://"+candidate.IP+":6443" == currentEndpoint {
+				return currentEndpoint
+			}
+		}
+	}
+	bestScore := -1
+	bestOrdinal := int(^uint(0) >> 1)
+	endpoint := ""
+	for _, candidate := range candidates {
+		if candidate.IP == "" || candidate.VMState != "running" {
+			continue
+		}
+		score := 1
+		if candidate.Version == clusterVersion {
+			score += 2
+		}
+		if score > bestScore || (score == bestScore && candidate.Ordinal < bestOrdinal) {
+			bestScore = score
+			bestOrdinal = candidate.Ordinal
+			endpoint = "https://" + candidate.IP + ":6443"
+		}
+	}
+	return endpoint
 }
 
 func rewriteKubeconfigServer(kubeconfigYAML, apiEndpoint string) string {
@@ -1242,8 +1280,8 @@ func (c *Catalog) ApplyK3sAutoUpgrade(ctx context.Context, clusterID, expectedVe
 	err := c.pool.QueryRow(ctx, `UPDATE latticeve.k3s_clusters
 		SET k3s_version = $2, state = 'upgrading', desired_generation = desired_generation + 1,
 			last_upgraded_at = clock_timestamp(), updated_at = clock_timestamp()
-		WHERE id = $1::uuid AND state = 'ready' AND auto_upgrade_enabled = true
-		RETURNING project_id::text, name`, clusterID, targetVersion).Scan(&projectID, &name)
+		WHERE id = $1::uuid AND state = 'ready' AND auto_upgrade_enabled = true AND k3s_version = $3
+		RETURNING project_id::text, name`, clusterID, targetVersion, expectedVersion).Scan(&projectID, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}

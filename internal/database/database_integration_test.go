@@ -1279,6 +1279,12 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || !ok || task.JobID != execCreateJobID || task.Action != "create" || task.StoragePoolID != execPool.ID || task.PoolPath != "/var/lib/latticeve/pools/exec" || task.TemplateID != vmTemplateID || task.RawSizeBytes != rawBytes {
 		t.Fatalf("ClaimHostVMTask create = %#v, ok=%t, err=%v", task, ok, err)
 	}
+	if err := catalogStore.HostCanDownloadTemplate(ctx, host.ID, renewedFingerprint[:], vmTemplateID); err != nil {
+		t.Fatalf("HostCanDownloadTemplate assigned = %v, want nil", err)
+	}
+	if err := catalogStore.HostCanDownloadTemplate(ctx, host.ID, renewedFingerprint[:], "00000000-0000-4000-8000-000000009999"); !errors.Is(err, catalog.ErrForbidden) {
+		t.Fatalf("HostCanDownloadTemplate unassigned = %v, want ErrForbidden", err)
+	}
 	if err := catalogStore.RenewHostVMTask(ctx, host.ID, renewedFingerprint[:], task.JobID, task.FencingToken, time.Minute); err != nil {
 		t.Fatal("RenewHostVMTask:", err)
 	}
@@ -1433,6 +1439,28 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if _, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, cluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"}); err != nil {
 		t.Fatalf("ScaleOrUpgradeK3sCluster: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_clusters SET state = 'ready', auto_upgrade_enabled = true WHERE id = $1`, cluster.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.ApplyK3sAutoUpgrade(ctx, cluster.ID, "v1.31.4+k3s1", "v1.31.5+k3s1", "channel patch"); err != nil {
+		t.Fatalf("ApplyK3sAutoUpgrade stale expectedVersion: %v", err)
+	}
+	var autoVer, autoState string
+	if err := pool.QueryRow(ctx, `SELECT k3s_version, state FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState); err != nil {
+		t.Fatal(err)
+	}
+	if autoVer != "v1.31.5+k3s1" || autoState != "ready" {
+		t.Fatalf("stale ApplyK3sAutoUpgrade mutated cluster: ver=%s state=%s", autoVer, autoState)
+	}
+	if err := catalogStore.ApplyK3sAutoUpgrade(ctx, cluster.ID, "v1.31.5+k3s1", "v1.31.6+k3s1", "channel patch"); err != nil {
+		t.Fatalf("ApplyK3sAutoUpgrade matching expectedVersion: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT k3s_version, state FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState); err != nil {
+		t.Fatal(err)
+	}
+	if autoVer != "v1.31.6+k3s1" || autoState != "upgrading" {
+		t.Fatalf("ApplyK3sAutoUpgrade = (%s, %s), want (v1.31.6+k3s1, upgrading)", autoVer, autoState)
 	}
 	if _, err := catalogStore.DeleteK3sCluster(ctx, adminIdentity, projectID, cluster.ID); err != nil {
 		t.Fatalf("DeleteK3sCluster: %v", err)

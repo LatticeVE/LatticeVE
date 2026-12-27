@@ -431,3 +431,89 @@ func TestSingleControlPlaneSurgeChecksSurvivingServerReady(t *testing.T) {
 		t.Fatalf("state=%s checkedServers=%v", store.cluster.State, up.checkedServers)
 	}
 }
+
+type multiRollingStore struct {
+	clusters []*rollingStore
+}
+
+func (m *multiRollingStore) ListK3sClustersToReconcile(context.Context) ([]ClusterState, error) {
+	out := make([]ClusterState, 0, len(m.clusters))
+	for _, s := range m.clusters {
+		out = append(out, s.cluster)
+	}
+	return out, nil
+}
+
+func (m *multiRollingStore) find(clusterID string) *rollingStore {
+	for _, s := range m.clusters {
+		if s.cluster.ID == clusterID {
+			return s
+		}
+	}
+	return nil
+}
+
+func (m *multiRollingStore) ProvisionK3sNode(ctx context.Context, clusterID, role string, ordinal int) (NodeState, error) {
+	return m.find(clusterID).ProvisionK3sNode(ctx, clusterID, role, ordinal)
+}
+
+func (m *multiRollingStore) StartK3sNodeVM(ctx context.Context, nodeID string) error {
+	for _, s := range m.clusters {
+		if err := s.StartK3sNodeVM(ctx, nodeID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *multiRollingStore) DeleteK3sNode(ctx context.Context, nodeID string) error {
+	for _, s := range m.clusters {
+		if err := s.DeleteK3sNode(ctx, nodeID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *multiRollingStore) SyncK3sClusterState(ctx context.Context, clusterID string) error {
+	return m.find(clusterID).SyncK3sClusterState(ctx, clusterID)
+}
+
+func TestReconcileOnceContinuesAfterClusterError(t *testing.T) {
+	blocked := &rollingStore{
+		cluster: ClusterState{
+			ID:                "c-blocked",
+			K3sVersion:        "v1.32.2+k3s1",
+			ControlPlaneCount: 1,
+			State:             "upgrading",
+			Nodes: []NodeState{
+				{ID: "s0", Role: "server", Ordinal: 0, NodeName: "server-0", NodeIP: "10.20.0.1", VMState: "running", K3sVersion: "v1.31.4+k3s1", State: "ready"},
+			},
+		},
+	}
+	healthy := &rollingStore{
+		cluster: ClusterState{
+			ID:                "c-healthy",
+			K3sVersion:        "v1.32.2+k3s1",
+			ControlPlaneCount: 1,
+			WorkerCount:       1,
+			State:             "provisioning",
+			KubeconfigYAML:    "server: https://10.20.0.2:6443",
+			Nodes: []NodeState{
+				{ID: "s1", Role: "server", Ordinal: 0, NodeName: "server-0", NodeIP: "10.20.0.2", VMState: "running", K3sVersion: "v1.32.2+k3s1", State: "ready"},
+			},
+		},
+	}
+	rec, err := NewReconciler(&multiRollingStore{clusters: []*rollingStore{blocked, healthy}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetUpgradeClient(&fakeUpgradeClient{})
+
+	if err := rec.ReconcileOnce(context.Background()); err == nil {
+		t.Fatal("expected error from blocked cluster")
+	}
+	if len(healthy.cluster.Nodes) != 2 || healthy.cluster.State != "ready" {
+		t.Fatalf("healthy cluster was not reconciled: state=%s nodes=%#v", healthy.cluster.State, healthy.cluster.Nodes)
+	}
+}

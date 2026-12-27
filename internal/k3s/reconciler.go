@@ -3,6 +3,7 @@ package k3s
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 )
@@ -108,27 +109,28 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, cluster := range clusters {
 		if err := r.reconcileCluster(ctx, cluster); err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("cluster %s: %w", cluster.ID, err))
 		}
 	}
 	if r.autoscaleStore != nil {
 		if err := r.reconcileAutoscaling(ctx); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	if r.autoUpgradeStore != nil {
 		if err := r.reconcileAutoUpgrade(ctx); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
 	if r.healthStore != nil {
 		if err := r.reconcileHealth(ctx); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *Reconciler) reconcileHealth(ctx context.Context) error {
@@ -342,6 +344,33 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 			nextOrd := nextSurgeOrdinal(activeServers, deletingServers)
 			if _, err := r.store.ProvisionK3sNode(ctx, cluster.ID, "server", nextOrd); err != nil {
 				return err
+			}
+			return r.store.SyncK3sClusterState(ctx, cluster.ID)
+		}
+		if len(updatedServers) == 0 {
+			// Scale-down combined with a version change: remove excess outdated
+			// servers first so the cluster can reach the desired count and then
+			// surge an updated replacement.
+			if len(activeServers) > 1 {
+				target := outdatedServers[len(outdatedServers)-1]
+				survivingIP := ""
+				for _, srv := range activeServers {
+					if srv.ID != target.ID && srv.VMState == "running" && srv.NodeIP != "" {
+						survivingIP = srv.NodeIP
+						break
+					}
+				}
+				if survivingIP == "" {
+					for _, srv := range activeServers {
+						if srv.ID != target.ID && srv.NodeIP != "" {
+							survivingIP = srv.NodeIP
+							break
+						}
+					}
+				}
+				if err := r.drainAndDelete(ctx, cluster, target, survivingIP); err != nil {
+					return err
+				}
 			}
 			return r.store.SyncK3sClusterState(ctx, cluster.ID)
 		}
