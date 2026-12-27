@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -271,7 +273,23 @@ func (e *VMExecutor) ensureDataVolume(ctx context.Context, projectID string, vol
 	if err != nil {
 		return "", err
 	}
-	if info.Size() < vol.SizeBytes && format == "raw" {
+	if format == "qcow2" {
+		infoOut, infoErr := runner.Run(ctx, "qemu-img", "info", "--output=json", fullPath)
+		if infoErr != nil {
+			return "", fmt.Errorf("inspect qcow2 volume %s: %w (%s)", vol.VolumeID, infoErr, strings.TrimSpace(string(infoOut)))
+		}
+		var qcowInfo struct {
+			VirtualSize int64 `json:"virtual-size"`
+		}
+		if err := json.Unmarshal(infoOut, &qcowInfo); err != nil {
+			return "", fmt.Errorf("parse qcow2 volume %s info: %w", vol.VolumeID, err)
+		}
+		if qcowInfo.VirtualSize < vol.SizeBytes {
+			if out, resizeErr := runner.Run(ctx, "qemu-img", "resize", "-f", "qcow2", fullPath, strconv.FormatInt(vol.SizeBytes, 10)); resizeErr != nil {
+				return "", fmt.Errorf("resize qcow2 volume %s: %w (%s)", vol.VolumeID, resizeErr, strings.TrimSpace(string(out)))
+			}
+		}
+	} else if info.Size() < vol.SizeBytes && format == "raw" {
 		if err := os.Truncate(fullPath, vol.SizeBytes); err != nil {
 			return "", err
 		}

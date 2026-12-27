@@ -161,6 +161,58 @@ func (f *fakeStorageStore) DeleteVMSnapshot(_ context.Context, _, snapshotID str
 	return nil
 }
 
+type unimplementedSnapshotStore struct {
+	*fakeStorageStore
+}
+
+func (unimplementedSnapshotStore) CreateVolumeSnapshot(context.Context, catalog.VolumeSnapshotSpec) (catalog.VolumeSnapshot, error) {
+	return catalog.VolumeSnapshot{}, catalog.ErrNotImplemented
+}
+
+func (unimplementedSnapshotStore) CreateVMSnapshot(context.Context, catalog.VMSnapshotSpec) (catalog.VMSnapshot, error) {
+	return catalog.VMSnapshot{}, catalog.ErrNotImplemented
+}
+
+func (unimplementedSnapshotStore) RevertVMSnapshot(context.Context, string, string) (catalog.VMSnapshot, error) {
+	return catalog.VMSnapshot{}, catalog.ErrNotImplemented
+}
+
+func TestStorageRoutesReportUnimplementedSnapshots(t *testing.T) {
+	auth := allowAllProjectsAuth{}
+	h := HandlerWithOptions(HandlerOptions{
+		Authenticator:     auth,
+		Authorizer:        auth,
+		AccountAuthorizer: auth,
+		Storage:           unimplementedSnapshotStore{&fakeStorageStore{}},
+	})
+	projID := "00000000-0000-4000-8000-000000000101"
+	snapshotID := "00000000-0000-4000-8000-000000000703"
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   map[string]any
+	}{
+		{http.MethodPost, "/api/v1/projects/" + projID + "/volume-snapshots", map[string]any{"volume_id": "00000000-0000-4000-8000-000000000701", "name": "snap-1"}},
+		{http.MethodPost, "/api/v1/projects/" + projID + "/vm-snapshots", map[string]any{"vm_id": "00000000-0000-4000-8000-000000000103", "name": "vm-snap-1"}},
+		{http.MethodPost, "/api/v1/projects/" + projID + "/vm-snapshots/" + snapshotID + "/revert", nil},
+	} {
+		var buf bytes.Buffer
+		if tc.body != nil {
+			_ = json.NewEncoder(&buf).Encode(tc.body)
+		}
+		req := httptest.NewRequest(tc.method, tc.path, &buf)
+		req.Header.Set("Authorization", "Bearer tok")
+		if tc.body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotImplemented {
+			t.Fatalf("%s %s = %d, want %d; body=%s", tc.method, tc.path, rec.Code, http.StatusNotImplemented, rec.Body.String())
+		}
+	}
+}
+
 func TestStorageRoutesLifecycle(t *testing.T) {
 	store := &fakeStorageStore{
 		volumes:  make(map[string]catalog.Volume),
