@@ -7,6 +7,7 @@ export type Rule = {
   $ref?: string;
   required?: boolean;
   format?: string;
+  writeOnly?: boolean;
   group?: string;
   enum?: readonly (number | string)[];
   default?: number | string | boolean;
@@ -287,7 +288,7 @@ export function initialValues(plan: Plan, action: Action, scope: Scope, row: Row
       else if (key === 'issuer') values[key] = issuer;
       else if (key === 'account_id') values[key] = scope.accountID;
       else if (key === 'zone_id') values[key] = scope.zoneID;
-      else if (rule.type === 'boolean') values[key] = 'false';
+      else if (rule.type === 'boolean') values[key] = String(rule.default ?? false);
       else values[key] = String(rule.default ?? '');
     }
   }

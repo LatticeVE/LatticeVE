@@ -346,7 +346,7 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       const description = res.email_sent
         ? `Invite email sent to ${res.invite.email}. You can also share this one-time token manually if needed.`
         : res.email_error
-          ? `Invite created, but email delivery failed (${res.email_error}). Share this one-time token manually through a trusted channel.`
+          ? 'Invite created, but email delivery failed. Share this one-time token manually through a trusted channel.'
           : 'SMTP invite emails are disabled. Share this one-time token only through a trusted channel. Any authenticated holder can redeem it via Accept invite; the tracking email is not verified.';
       const delivery = res.email_sent ? 'Sent' : res.email_error ? 'Failed' : 'Disabled';
       return {

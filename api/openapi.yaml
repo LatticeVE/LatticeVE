@@ -916,6 +916,7 @@ paths:
       tags: [Cluster]
       operationId: getSMTPSettings
       summary: Get cluster SMTP and notification settings
+      description: Requires a system administrator principal.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200':
@@ -929,11 +930,13 @@ paths:
                   smtp: { $ref: '#/components/schemas/SMTPSettings' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
     put:
       tags: [Cluster]
       operationId: updateSMTPSettings
       summary: Update cluster SMTP and notification settings
+      description: Requires a system administrator principal.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       requestBody:
         required: true
@@ -953,12 +956,14 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/cluster/smtp/test:
     post:
       tags: [Cluster]
       operationId: testSMTPSettings
       summary: Send a test email using the saved SMTP settings
+      description: Requires a system administrator principal.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       requestBody:
         required: true
@@ -974,7 +979,8 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
-        '502': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/BadGateway' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/cluster/oidc-providers:
     get:
@@ -3445,7 +3451,7 @@ paths:
               additionalProperties: false
               required: [token]
               properties:
-                token: { type: string, minLength: 1 }
+                token: { type: string, format: password, writeOnly: true, minLength: 1 }
       responses:
         '200':
           description: Invite accepted and membership created.
@@ -3770,6 +3776,7 @@ paths:
       tags: [Storage]
       operationId: createVolume
       summary: Create a standalone data volume
+      description: Creating a volume from `source_snapshot_id` is not implemented and returns `501`.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -3783,7 +3790,7 @@ paths:
                 name: { type: string, minLength: 1, maxLength: 128 }
                 zone_id: { type: string, format: uuid }
                 storage_pool_id: { type: string, format: uuid }
-                source_snapshot_id: { type: string, format: uuid }
+                source_snapshot_id: { type: string, format: uuid, description: Reserved; snapshot cloning is not implemented and returns 501. }
                 size_bytes: { type: integer, format: int64, minimum: 1073741824 }
                 format: { type: string, enum: [raw, qcow2], default: raw }
       responses:
@@ -3798,6 +3805,7 @@ paths:
                   volume: { $ref: '#/components/schemas/Volume' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
   /api/v1/projects/{projectID}/volumes/{volumeID}:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -3824,7 +3832,8 @@ paths:
     post:
       tags: [Storage]
       operationId: attachVolume
-      summary: Attach a volume to an instance
+      summary: Attach a volume to a stopped instance
+      description: The instance must be stopped with no queued or running job; hotplug is not supported.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -3857,7 +3866,8 @@ paths:
     post:
       tags: [Storage]
       operationId: detachVolume
-      summary: Detach a volume from its instance
+      summary: Detach a volume from a stopped instance
+      description: The attached instance must be stopped with no queued or running job; hot-unplug is not supported.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -3880,6 +3890,7 @@ paths:
       tags: [Storage]
       operationId: resizeVolume
       summary: Grow a volume to a larger size
+      description: An attached volume may only be resized while its instance is stopped with no queued or running job; the new size is applied when the instance next starts.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -3924,7 +3935,8 @@ paths:
     post:
       tags: [Storage]
       operationId: createVolumeSnapshot
-      summary: Create a snapshot of a volume
+      summary: Create a snapshot of a volume (not implemented)
+      description: Reserved operation; returns `501`.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -3948,6 +3960,7 @@ paths:
                 required: [snapshot]
                 properties:
                   snapshot: { $ref: '#/components/schemas/VolumeSnapshot' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
   /api/v1/projects/{projectID}/volume-snapshots/{snapshotID}:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -3985,7 +3998,8 @@ paths:
     post:
       tags: [Storage]
       operationId: createVMSnapshot
-      summary: Create a snapshot of an instance
+      summary: Create a snapshot of an instance (not implemented)
+      description: Reserved operation; returns `501`.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -4011,6 +4025,7 @@ paths:
                 required: [snapshot]
                 properties:
                   snapshot: { $ref: '#/components/schemas/VMSnapshot' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
   /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/revert:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -4021,7 +4036,8 @@ paths:
     post:
       tags: [Storage]
       operationId: revertVMSnapshot
-      summary: Revert a stopped instance to a snapshot
+      summary: Revert a stopped instance to a snapshot (not implemented)
+      description: Reserved operation; returns `501`.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -4033,6 +4049,7 @@ paths:
                 required: [snapshot]
                 properties:
                   snapshot: { $ref: '#/components/schemas/VMSnapshot' }
+        '501': { $ref: '#/components/responses/NotImplemented' }
   /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -4577,7 +4594,7 @@ paths:
                 peer_cidr: { type: string, format: ipv4-cidr }
                 ike_policy: { type: string, default: aes256-sha256-modp2048 }
                 esp_policy: { type: string, default: aes256-sha256 }
-                pre_shared_key: { type: string }
+                pre_shared_key: { type: string, format: password, writeOnly: true }
       responses:
         '201':
           description: VPN tunnel created.
@@ -4822,42 +4839,52 @@ components:
       type: object
       required: [enabled, host, port, tls_mode, username, has_password, from_address, from_name, notify_invites, notify_alerts, alert_recipients, min_alert_severity]
       properties:
-        enabled: { type: boolean }
-        host: { type: string }
-        port: { type: integer, minimum: 1, maximum: 65535 }
-        tls_mode: { type: string, enum: [starttls, tls, none] }
-        username: { type: string }
-        has_password: { type: boolean }
-        from_address: { type: string }
-        from_name: { type: string }
-        notify_invites: { type: boolean }
-        notify_alerts: { type: boolean }
-        alert_recipients: { type: array, items: { type: string } }
-        min_alert_severity: { type: string, enum: [info, warning, critical] }
-        updated_at: { type: string, format: date-time }
+        enabled: { type: boolean, description: "Whether SMTP delivery is enabled." }
+        host: { type: string, description: "SMTP server hostname." }
+        port: { type: integer, minimum: 1, maximum: 65535, description: "SMTP server port." }
+        tls_mode: { type: string, enum: [starttls, tls, none], description: "SMTP transport security mode." }
+        username: { type: string, description: "SMTP username." }
+        has_password: { type: boolean, description: "Whether an SMTP password is stored." }
+        from_address: { type: string, description: "Sender email address. May be empty while disabled." }
+        from_name: { type: string, description: "Sender display name." }
+        notify_invites: { type: boolean, description: "Send invitation emails." }
+        notify_alerts: { type: boolean, description: "Send alert emails." }
+        alert_recipients:
+          type: array
+          description: "Alert recipient email addresses."
+          items: { type: string, format: email }
+        min_alert_severity: { type: string, enum: [info, warning, critical], description: "Minimum alert severity." }
+        updated_at: { type: string, format: date-time, description: "Omitted until the settings have been saved." }
     SMTPSettingsUpdate:
       type: object
       additionalProperties: false
-      required: [enabled, host, port, tls_mode, username, from_address, from_name, notify_invites, notify_alerts, alert_recipients, min_alert_severity]
+      required: [enabled, host, username, from_address, notify_invites, notify_alerts, alert_recipients]
       properties:
-        enabled: { type: boolean }
-        host: { type: string }
-        port: { type: integer, minimum: 1, maximum: 65535 }
-        tls_mode: { type: string, enum: [starttls, tls, none] }
-        username: { type: string }
-        password: { type: string }
-        from_address: { type: string }
-        from_name: { type: string }
-        notify_invites: { type: boolean }
-        notify_alerts: { type: boolean }
-        alert_recipients: { type: array, items: { type: string } }
-        min_alert_severity: { type: string, enum: [info, warning, critical] }
+        enabled: { type: boolean, description: "Whether SMTP delivery is enabled." }
+        host: { type: string, description: "SMTP server hostname." }
+        port: { type: integer, minimum: 1, maximum: 65535, default: 587, description: "SMTP server port. Defaults to 587." }
+        tls_mode: { type: string, enum: [starttls, tls, none], default: starttls, description: "SMTP transport security mode. Defaults to starttls." }
+        username: { type: string, description: "SMTP username. May be empty for unauthenticated SMTP." }
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          description: "SMTP password. Omit to preserve the existing password; send an empty string to clear it."
+        from_address: { type: string, description: "Sender email address. Must be a valid address when enabled." }
+        from_name: { type: string, default: LatticeVE, description: "Sender display name. Defaults to LatticeVE." }
+        notify_invites: { type: boolean, description: "Send invitation emails." }
+        notify_alerts: { type: boolean, description: "Send alert emails." }
+        alert_recipients:
+          type: array
+          description: "Alert recipient email addresses."
+          items: { type: string, format: email }
+        min_alert_severity: { type: string, enum: [info, warning, critical], default: warning, description: "Minimum alert severity. Defaults to warning." }
     SMTPTestRequest:
       type: object
       additionalProperties: false
       required: [to]
       properties:
-        to: { type: string }
+        to: { type: string, format: email, minLength: 3, maxLength: 320, description: "Recipient email address." }
     SMTPTestResponse:
       type: object
       required: [ok, recipient]
@@ -4892,7 +4919,7 @@ components:
         preset: { type: string, enum: [oidc, keycloak, authentik, okta, google, azure] }
         issuer: { type: string }
         client_id: { type: string }
-        client_secret: { type: string }
+        client_secret: { type: string, format: password, writeOnly: true }
         redirect_url: { type: string }
         auth_url: { type: string }
         token_url: { type: string }
@@ -4907,7 +4934,7 @@ components:
         preset: { type: string, enum: [oidc, keycloak, authentik, okta, google, azure] }
         issuer: { type: string }
         client_id: { type: string }
-        client_secret: { type: string }
+        client_secret: { type: string, format: password, writeOnly: true }
         redirect_url: { type: string }
         auth_url: { type: string }
         token_url: { type: string }
@@ -5238,7 +5265,6 @@ components:
         backend: { type: string, enum: [directory, nfs, lvm, ceph] }
         shared: { type: boolean }
         backend_config: { $ref: '#/components/schemas/StoragePoolBackendConfig' }
-        has_secret: { type: boolean }
         capacity_bytes: { type: integer, format: int64, minimum: 1 }
     StoragePool:
       type: object
@@ -5826,6 +5852,16 @@ components:
           schema: { $ref: '#/components/schemas/Problem' }
     UnprocessableEntity:
       description: The requested resource does not support the operation.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    NotImplemented:
+      description: The requested operation is not implemented.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    BadGateway:
+      description: Upstream SMTP delivery failed.
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }

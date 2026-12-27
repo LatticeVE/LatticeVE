@@ -1,7 +1,7 @@
 <script lang="ts">
   import { bytes } from './model';
   import type { Field } from './operationFields';
-  import { choices, runtimeFor, templateInfo, units, validationError, type InputContext } from './operationInput';
+  import { choices, isSecretField, runtimeFor, templateInfo, units, validationError, type InputContext } from './operationInput';
   import { roleSummary } from './roles';
 
   let { field, ctx, attempted, change, chooseFile }: {
@@ -111,7 +111,8 @@
     {:else}
       <div class="editor">
         <input class={['input', {mono:numeric || rule.format === 'uuid' || key.startsWith('ipv') || ['confirm', 'address', 'mac_address', 'management_address', 'remote_cidr', 'cidr', 'destination_cidr', 'next_hop', 'vip'].includes(key)}]}
-          type={rule.format === 'password' ? 'password' : 'text'} id={uid} name={key} {placeholder} {value} {required} readonly={field.locked}
+          type={isSecretField(key, rule) ? 'password' : 'text'} id={uid} name={key} {placeholder} {value} {required} readonly={field.locked}
+          autocomplete={isSecretField(key, rule) ? 'new-password' : undefined}
           spellcheck="false" inputmode={size ? 'decimal' : numeric ? 'numeric' : 'text'}
           aria-invalid={!!error} aria-describedby={uid + '-feedback'}
           oninput={event => change(key, event.currentTarget.value)} onblur={() => touched = true} />

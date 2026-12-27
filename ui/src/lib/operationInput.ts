@@ -10,6 +10,12 @@ export type Choice = { value: string; label: string };
 const uuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
 const privateKey = /-----BEGIN [^-]*PRIVATE KEY-----/;
 
+export function isSecretField(key: string, rule: Rule) {
+  return rule.format === 'password' || rule.writeOnly === true ||
+    ['password', 'client_secret', 'ceph_secret', 'pre_shared_key', 'enrollment_token', 'token', 'private_key_pem', 'join_token', 'secret'].includes(key) ||
+    key.endsWith('_secret') || key.endsWith('_password');
+}
+
 export function choices(field: Field, kind: Kind, data: Data, values: Values): Choice[] | undefined {
   if (field.rule.enum) return field.rule.enum.map(value => ({
     value: String(value),
@@ -234,7 +240,7 @@ export function preview(field: Field, kind: Kind, data: Data, values: Values) {
     return 'Not set';
   }
   if (key === 'cloud_init_user_data') return 'Provided';
-  if (key === 'ceph_secret') return '•••••••• (encrypted)';
+  if (isSecretField(key, rule)) return '•••••••• (hidden)';
   if (Array.isArray(value)) return `${value.length} public keys`;
   if (typeof value === 'number' && key.endsWith('_bytes')) return bytes(value);
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
