@@ -146,23 +146,23 @@ type LoadBalancerDesiredState struct {
 	Generation int64
 }
 
-func SwitchName(networkID string) string           { return "ls-" + strings.ToLower(networkID) }
-func ExternalSwitchName(providerID string) string  { return "ls-ext-" + strings.ToLower(providerID) }
+func SwitchName(networkID string) string            { return "ls-" + strings.ToLower(networkID) }
+func ExternalSwitchName(providerID string) string   { return "ls-ext-" + strings.ToLower(providerID) }
 func ExternalLocalnetName(providerID string) string { return "ln-ext-" + strings.ToLower(providerID) }
-func LocalnetPortName(networkID string) string     { return "ln-" + strings.ToLower(networkID) }
-func RouterName(zoneID string) string              { return "lr-zone-" + strings.ToLower(zoneID) }
-func TenantRouterName(networkID string) string     { return "lr-net-" + strings.ToLower(networkID) }
-func VPCRouterName(vpcID string) string            { return "lr-vpc-" + strings.ToLower(vpcID) }
-func VPCRouterExtPortName(vpcID string) string     { return "lrp-ext-vpc-" + strings.ToLower(vpcID) }
-func VPCSwitchExtPortName(vpcID string) string     { return "lsp-ext-vpc-" + strings.ToLower(vpcID) }
-func PeerPortAName(peeringID string) string        { return "lrp-peera-" + strings.ToLower(peeringID) }
-func PeerPortBName(peeringID string) string        { return "lrp-peerb-" + strings.ToLower(peeringID) }
-func LoadBalancerName(lbID string) string          { return "lb-" + strings.ToLower(lbID) }
-func RouterPortName(networkID string) string       { return "lrp-" + strings.ToLower(networkID) }
-func RouterExtPortName(networkID string) string    { return "lrp-ext-" + strings.ToLower(networkID) }
-func SwitchRouterPortName(networkID string) string { return "lsp-rtr-" + strings.ToLower(networkID) }
-func SwitchExtPortName(networkID string) string    { return "lsp-ext-" + strings.ToLower(networkID) }
-func PortName(portID string) string                { return strings.ToLower(portID) }
+func LocalnetPortName(networkID string) string      { return "ln-" + strings.ToLower(networkID) }
+func RouterName(zoneID string) string               { return "lr-zone-" + strings.ToLower(zoneID) }
+func TenantRouterName(networkID string) string      { return "lr-net-" + strings.ToLower(networkID) }
+func VPCRouterName(vpcID string) string             { return "lr-vpc-" + strings.ToLower(vpcID) }
+func VPCRouterExtPortName(vpcID string) string      { return "lrp-ext-vpc-" + strings.ToLower(vpcID) }
+func VPCSwitchExtPortName(vpcID string) string      { return "lsp-ext-vpc-" + strings.ToLower(vpcID) }
+func PeerPortAName(peeringID string) string         { return "lrp-peera-" + strings.ToLower(peeringID) }
+func PeerPortBName(peeringID string) string         { return "lrp-peerb-" + strings.ToLower(peeringID) }
+func LoadBalancerName(lbID string) string           { return "lb-" + strings.ToLower(lbID) }
+func RouterPortName(networkID string) string        { return "lrp-" + strings.ToLower(networkID) }
+func RouterExtPortName(networkID string) string     { return "lrp-ext-" + strings.ToLower(networkID) }
+func SwitchRouterPortName(networkID string) string  { return "lsp-rtr-" + strings.ToLower(networkID) }
+func SwitchExtPortName(networkID string) string     { return "lsp-ext-" + strings.ToLower(networkID) }
+func PortName(portID string) string                 { return strings.ToLower(portID) }
 func PortGroupName(sgID string) string {
 	return "pg_" + strings.ReplaceAll(strings.ToLower(sgID), "-", "_")
 }
@@ -529,7 +529,44 @@ func (c *Client) EnsureVPC(ctx context.Context, vpc VPCDesiredState) error {
 			}
 		}
 	}
-	_ = c.run(ctx, "--if-exists", "lr-route-del", lr)
+	desiredRoutes := make(map[string]string, len(vpc.Routes)+1)
+	if vpc.ExternalProviderNetworkID != "" && vpc.ExternalIPv4Gateway != "" {
+		desiredRoutes["0.0.0.0/0"] = vpc.ExternalIPv4Gateway
+	}
+	for _, r := range vpc.Routes {
+		if prefix, err := netip.ParsePrefix(r.DestinationCIDR); err == nil {
+			desiredRoutes[prefix.Masked().String()] = r.NextHop
+		}
+	}
+	routeListOut, err := c.runner.Run(ctx, "lr-route-list", lr)
+	if err != nil {
+		msg := strings.TrimSpace(string(routeListOut))
+		if msg == "" {
+			return fmt.Errorf("ovn-nbctl lr-route-list %s: %w", lr, err)
+		}
+		return fmt.Errorf("ovn-nbctl lr-route-list %s: %w: %s", lr, err, msg)
+	}
+	for _, line := range strings.Split(string(routeListOut), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		prefix, err1 := netip.ParsePrefix(fields[0])
+		nh, err2 := netip.ParseAddr(fields[1])
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		// Preserve transit routes managed by VPC peering (169.254.0.0/16).
+		if nh.IsLinkLocalUnicast() {
+			continue
+		}
+		key := prefix.Masked().String()
+		if wantNH, ok := desiredRoutes[key]; !ok || wantNH != nh.String() {
+			if err := c.run(ctx, "--if-exists", "lr-route-del", lr, key, nh.String()); err != nil {
+				return err
+			}
+		}
+	}
 	if vpc.ExternalProviderNetworkID != "" && vpc.ExternalIPv4Gateway != "" {
 		if err := c.run(ctx, "--may-exist", "lr-route-add", lr, "0.0.0.0/0", vpc.ExternalIPv4Gateway); err != nil {
 			return err

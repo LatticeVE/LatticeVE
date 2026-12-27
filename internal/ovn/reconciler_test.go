@@ -10,12 +10,19 @@ import (
 type fakeRunner struct {
 	calls [][]string
 	errOn string
+	outOn map[string]string
 }
 
 func (f *fakeRunner) Run(_ context.Context, args ...string) ([]byte, error) {
 	f.calls = append(f.calls, append([]string(nil), args...))
-	if f.errOn != "" && len(args) > 0 && strings.Contains(strings.Join(args, " "), f.errOn) {
+	joined := strings.Join(args, " ")
+	if f.errOn != "" && len(args) > 0 && strings.Contains(joined, f.errOn) {
 		return []byte("ovn-nbctl error"), errors.New("exit 1")
+	}
+	for pattern, out := range f.outOn {
+		if strings.Contains(joined, pattern) {
+			return []byte(out), nil
+		}
 	}
 	return nil, nil
 }
@@ -145,7 +152,9 @@ func (f *fakeOVNStore) MarkLoadBalancerReconciled(_ context.Context, id string, 
 	f.reconciledLB = append(f.reconciledLB, id)
 	return nil
 }
-func (f *fakeOVNStore) MarkLoadBalancerError(context.Context, string, int64, string) error { return nil }
+func (f *fakeOVNStore) MarkLoadBalancerError(context.Context, string, int64, string) error {
+	return nil
+}
 
 func TestReconcileOnce(t *testing.T) {
 	runner := &fakeRunner{}
@@ -295,5 +304,57 @@ func TestReconcileVPCMultiSubnetPeeringAndLB(t *testing.T) {
 	if !sawSub1OnVPC || !sawSub2OnVPC || !sawCustomRoute || !sawPeerA || !sawPeerRoute || !sawLBAdd || !sawLRLB {
 		t.Fatalf("missing OVN VPC calls: sub1=%v sub2=%v route=%v peerA=%v peerRoute=%v lbAdd=%v lrLB=%v",
 			sawSub1OnVPC, sawSub2OnVPC, sawCustomRoute, sawPeerA, sawPeerRoute, sawLBAdd, sawLRLB)
+	}
+}
+
+func TestEnsureVPCRemovesStaleRoutesAndPreservesPeeringRoutes(t *testing.T) {
+	vpcID := "00000000-0000-4000-8000-000000000010"
+	runner := &fakeRunner{
+		outOn: map[string]string{
+			"lr-route-list lr-vpc-" + vpcID: strings.Join([]string{
+				"IPv4 Routes",
+				"Route Table <main>:",
+				"               172.16.0.0/16                10.110.1.254 dst-ip",
+				"               172.17.0.0/16                10.110.1.254 dst-ip",
+				"               10.120.0.0/16                 169.254.1.2 dst-ip",
+				"                   0.0.0.0/0               192.168.1.254 dst-ip",
+			}, "\n"),
+		},
+	}
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.EnsureVPC(context.Background(), VPCDesiredState{
+		ID:                        vpcID,
+		ZoneID:                    "00000000-0000-4000-8000-000000000002",
+		CIDR:                      "10.110.0.0/16",
+		ExternalProviderNetworkID: "00000000-0000-4000-8000-000000000006",
+		ExternalPhysicalNetwork:   "external",
+		ExternalIPv4CIDR:          "192.168.1.0/24",
+		ExternalIPv4Gateway:       "192.168.1.254",
+		SNATIP:                    "192.168.1.210",
+		GatewayChassis:            []string{"lve-host-1"},
+		Routes:                    []VPCRouteDesiredState{{DestinationCIDR: "172.17.0.0/16", NextHop: "10.110.1.254"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var deletedStale, deletedPeering, keptStatic bool
+	for _, call := range runner.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "lr-route-del lr-vpc-"+vpcID+" 172.16.0.0/16 10.110.1.254") {
+			deletedStale = true
+		}
+		if strings.Contains(joined, "lr-route-del lr-vpc-"+vpcID+" 10.120.0.0/16") {
+			deletedPeering = true
+		}
+		if strings.Contains(joined, "lr-route-add lr-vpc-"+vpcID+" 172.17.0.0/16 10.110.1.254") {
+			keptStatic = true
+		}
+	}
+	if !deletedStale || deletedPeering || !keptStatic {
+		t.Fatalf("unexpected route diffing calls: deletedStale=%v deletedPeering=%v keptStatic=%v calls=%v",
+			deletedStale, deletedPeering, keptStatic, runner.calls)
 	}
 }
