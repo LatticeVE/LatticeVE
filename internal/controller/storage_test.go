@@ -13,9 +13,9 @@ import (
 )
 
 type fakeStorageStore struct {
-	volumes   map[string]catalog.Volume
-	volSnaps  map[string]catalog.VolumeSnapshot
-	vmSnaps   map[string]catalog.VMSnapshot
+	volumes  map[string]catalog.Volume
+	volSnaps map[string]catalog.VolumeSnapshot
+	vmSnaps  map[string]catalog.VMSnapshot
 }
 
 func (f *fakeStorageStore) ListVolumes(_ context.Context, _ string) ([]catalog.Volume, error) {

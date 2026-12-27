@@ -203,7 +203,7 @@ func (c *Catalog) AttachVolume(ctx context.Context, projectID, volumeID, vmID, d
 	}
 
 	var vmState, vmRuntime, vmPoolID string
-	err = tx.QueryRow(ctx, `SELECT state, runtime, COALESCE(storage_pool_id::text, '') FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 AND state NOT IN ('deleting', 'deleted')`, vmID, projectID).Scan(&vmState, &vmRuntime, &vmPoolID)
+	err = tx.QueryRow(ctx, `SELECT state, runtime, COALESCE(storage_pool_id::text, '') FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 AND state NOT IN ('deleting', 'deleted') FOR UPDATE`, vmID, projectID).Scan(&vmState, &vmRuntime, &vmPoolID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Volume{}, catalog.ErrNotFound
 	}
@@ -301,6 +301,24 @@ func (c *Catalog) DetachVolume(ctx context.Context, projectID, volumeID string) 
 	if state != "attached" || attachedVMID == "" {
 		return catalog.Volume{}, catalog.ErrConflict
 	}
+	var vmState string
+	err = tx.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 FOR UPDATE`, attachedVMID, projectID).Scan(&vmState)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.Volume{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.Volume{}, err
+	}
+	if vmState != "stopped" {
+		return catalog.Volume{}, catalog.ErrConflict
+	}
+	active, err := vmHasActiveJob(ctx, tx, projectID, attachedVMID)
+	if err != nil {
+		return catalog.Volume{}, err
+	}
+	if active {
+		return catalog.Volume{}, catalog.ErrConflict
+	}
 
 	var item catalog.Volume
 	err = tx.QueryRow(ctx, `UPDATE latticeve.volumes
@@ -341,6 +359,29 @@ func (c *Catalog) ResizeVolume(ctx context.Context, projectID, volumeID string, 
 	}
 	if state != "available" && state != "attached" {
 		return catalog.Volume{}, catalog.ErrConflict
+	}
+	if state == "attached" {
+		if attachedVMID == "" {
+			return catalog.Volume{}, catalog.ErrConflict
+		}
+		var vmState string
+		err = tx.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 FOR UPDATE`, attachedVMID, projectID).Scan(&vmState)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.Volume{}, catalog.ErrNotFound
+		}
+		if err != nil {
+			return catalog.Volume{}, err
+		}
+		if vmState != "stopped" {
+			return catalog.Volume{}, catalog.ErrConflict
+		}
+		active, err := vmHasActiveJob(ctx, tx, projectID, attachedVMID)
+		if err != nil {
+			return catalog.Volume{}, err
+		}
+		if active {
+			return catalog.Volume{}, catalog.ErrConflict
+		}
 	}
 	if sizeBytes <= currentSize {
 		return catalog.Volume{}, catalog.ErrInvalidSpecification
