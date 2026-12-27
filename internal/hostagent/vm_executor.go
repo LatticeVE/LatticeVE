@@ -25,14 +25,19 @@ type VMExecutor struct {
 	Pools            map[string]*os.Root
 	PoolPaths        map[string]string
 	Libvirt          *LibvirtManager
+	Firecracker      *FirecrackerManager
 	Templates        TemplateDownloader
 	CloudInit        CloudInitBuilder
+	Runner           CmdRunner
 	ObserveDiskUsers func(context.Context, string) ([]string, error)
 	GracefulStopWait time.Duration
 }
 
 func (e *VMExecutor) Execute(ctx context.Context, task catalog.HostVMTask) error {
-	if e == nil || e.Libvirt == nil || !catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.DiskID) || !catalog.ValidUUID(task.StoragePoolID) {
+	if e == nil || !catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.DiskID) || !catalog.ValidUUID(task.StoragePoolID) {
+		return errors.New("invalid VM task or executor configuration")
+	}
+	if task.Runtime != "firecracker" && e.Libvirt == nil {
 		return errors.New("invalid VM task or executor configuration")
 	}
 	poolKey := strings.ToLower(task.StoragePoolID)
@@ -57,14 +62,40 @@ func (e *VMExecutor) Execute(ctx context.Context, task catalog.HostVMTask) error
 		VMGeneration: diskGen,
 		SizeBytes:    task.RootDiskBytes,
 	}
-	diskPath := filepath.Join(poolPath, strings.ToLower(task.DiskID), "root.qcow2")
+	execRoot := pool
+	execPath := poolPath
+	if _, err := pool.Lstat(strings.ToLower(task.DiskID)); errors.Is(err, fs.ErrNotExist) && catalog.ValidUUID(task.ProjectID) {
+		projID := strings.ToLower(task.ProjectID)
+		if err := ensureDirMode(pool, "projects", 0o711); err != nil {
+			return err
+		}
+		projRel := filepath.Join("projects", projID)
+		if err := ensureDirMode(pool, projRel, 0o711); err != nil {
+			return err
+		}
+		projRoot, err := pool.OpenRoot(projRel)
+		if err != nil {
+			return err
+		}
+		defer projRoot.Close()
+		execRoot = projRoot
+		execPath = filepath.Join(poolPath, projRel)
+		identity.ProjectID = projID
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+
+	if task.Runtime == "firecracker" {
+		return e.executeFirecracker(ctx, execRoot, execPath, identity, task)
+	}
+	diskPath := filepath.Join(execPath, strings.ToLower(task.DiskID), "root.qcow2")
 
 	switch task.Action {
 	case "create":
-		if err := e.ensureRootDisk(ctx, pool, identity, task); err != nil {
+		if err := e.ensureRootDisk(ctx, execRoot, identity, task); err != nil {
 			return err
 		}
-		spec, err := e.buildDomainSpec(ctx, diskPath, poolPath, task)
+		spec, err := e.buildDomainSpec(ctx, diskPath, execPath, task)
 		if err != nil {
 			return err
 		}
@@ -74,7 +105,7 @@ func (e *VMExecutor) Execute(ctx context.Context, task catalog.HostVMTask) error
 		}
 		return e.Libvirt.DefineDomain(ctx, xmlDoc)
 	case "start":
-		state, err := InspectRootDisk(pool, identity)
+		state, err := InspectRootDisk(execRoot, identity)
 		if err != nil {
 			return err
 		}
@@ -85,8 +116,8 @@ func (e *VMExecutor) Execute(ctx context.Context, task catalog.HostVMTask) error
 		if err != nil {
 			return err
 		}
-		if domState == "missing" {
-			spec, err := e.buildDomainSpec(ctx, diskPath, poolPath, task)
+		if domState != "running" {
+			spec, err := e.buildDomainSpec(ctx, diskPath, execPath, task)
 			if err != nil {
 				return err
 			}
@@ -109,7 +140,7 @@ func (e *VMExecutor) Execute(ctx context.Context, task catalog.HostVMTask) error
 		if err := e.Libvirt.UndefineDomain(ctx, task.VMID); err != nil {
 			return err
 		}
-		return e.deleteRootDisk(ctx, pool, identity, diskPath)
+		return e.deleteRootDisk(ctx, execRoot, identity, diskPath)
 	default:
 		return fmt.Errorf("unsupported VM action %q", task.Action)
 	}
@@ -135,6 +166,22 @@ func (e *VMExecutor) buildDomainSpec(ctx context.Context, diskPath, poolPath str
 			return DomainSpec{}, err
 		}
 	}
+	dataDisks := make([]DomainDataDisk, 0, len(task.DataVolumes))
+	for _, vol := range task.DataVolumes {
+		volPath, err := e.ensureDataVolume(ctx, task.ProjectID, vol)
+		if err != nil {
+			return DomainSpec{}, err
+		}
+		fmtName := vol.Format
+		if fmtName == "" {
+			fmtName = "raw"
+		}
+		dataDisks = append(dataDisks, DomainDataDisk{
+			Path:       volPath,
+			DeviceName: vol.DeviceName,
+			Format:     fmtName,
+		})
+	}
 	return DomainSpec{
 		VMID:         task.VMID,
 		Name:         task.VMName,
@@ -143,8 +190,93 @@ func (e *VMExecutor) buildDomainSpec(ctx context.Context, diskPath, poolPath str
 		MemoryBytes:  task.MemoryBytes,
 		DiskPath:     diskPath,
 		CloudInitISO: isoPath,
+		DataDisks:    dataDisks,
 		Interfaces:   ifaces,
 	}, nil
+}
+
+func (e *VMExecutor) ensureDataVolume(ctx context.Context, projectID string, vol catalog.HostVMVolume) (string, error) {
+	if !catalog.ValidUUID(vol.VolumeID) || !catalog.ValidUUID(vol.StoragePoolID) || vol.SizeBytes <= 0 {
+		return "", fmt.Errorf("invalid data volume specification %q", vol.VolumeID)
+	}
+	poolKey := strings.ToLower(vol.StoragePoolID)
+	pool := e.Pools[poolKey]
+	poolPath := e.PoolPaths[poolKey]
+	if pool == nil || poolPath == "" {
+		return "", fmt.Errorf("data volume storage pool %s is not mounted on this host", vol.StoragePoolID)
+	}
+	relDir := filepath.Join("volumes", strings.ToLower(vol.VolumeID))
+	baseDir := pool
+	fullBase := poolPath
+	if catalog.ValidUUID(projectID) {
+		projID := strings.ToLower(projectID)
+		if err := ensureDirMode(pool, "projects", 0o711); err != nil {
+			return "", err
+		}
+		projRel := filepath.Join("projects", projID)
+		if err := ensureDirMode(pool, projRel, 0o711); err != nil {
+			return "", err
+		}
+		projRoot, err := pool.OpenRoot(projRel)
+		if err != nil {
+			return "", err
+		}
+		defer projRoot.Close()
+		baseDir = projRoot
+		fullBase = filepath.Join(poolPath, projRel)
+	}
+	if err := ensureDirMode(baseDir, "volumes", 0o711); err != nil {
+		return "", err
+	}
+	if err := ensureDirMode(baseDir, relDir, 0o711); err != nil {
+		return "", err
+	}
+	format := vol.Format
+	if format == "" {
+		format = "raw"
+	}
+	fileName := "data.raw"
+	if format == "qcow2" {
+		fileName = "data.qcow2"
+	} else if format != "raw" {
+		return "", fmt.Errorf("unsupported volume format %q", format)
+	}
+	fullPath := filepath.Join(fullBase, relDir, fileName)
+	runner := e.Runner
+	if runner == nil {
+		runner = SystemCmdRunner{}
+	}
+	info, err := os.Stat(fullPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		if format == "qcow2" {
+			if out, runErr := runner.Run(ctx, "qemu-img", "create", "-f", "qcow2", fullPath, fmt.Sprintf("%d", vol.SizeBytes)); runErr != nil {
+				return "", fmt.Errorf("create qcow2 volume %s: %w (%s)", vol.VolumeID, runErr, strings.TrimSpace(string(out)))
+			}
+		} else {
+			f, createErr := os.OpenFile(fullPath, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o600)
+			if createErr != nil {
+				return "", createErr
+			}
+			truncErr := f.Truncate(vol.SizeBytes)
+			closeErr := f.Close()
+			if truncErr != nil {
+				return "", truncErr
+			}
+			if closeErr != nil {
+				return "", closeErr
+			}
+		}
+		return fullPath, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Size() < vol.SizeBytes && format == "raw" {
+		if err := os.Truncate(fullPath, vol.SizeBytes); err != nil {
+			return "", err
+		}
+	}
+	return fullPath, nil
 }
 
 func (e *VMExecutor) ensureRootDisk(ctx context.Context, pool *os.Root, identity DiskIdentity, task catalog.HostVMTask) error {
@@ -245,4 +377,11 @@ func (e *VMExecutor) deleteRootDisk(ctx context.Context, pool *os.Root, identity
 		}
 		return syncDiskDirectory(pool)
 	})
+}
+
+func ensureDirMode(root *os.Root, name string, mode fs.FileMode) error {
+	if err := root.Mkdir(name, mode); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
 }

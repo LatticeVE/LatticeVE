@@ -14,6 +14,7 @@ type Capabilities struct {
 	KVMAvailable   bool
 	LibvirtVersion string
 	StoragePools   []catalog.HostStoragePoolReport
+	VMMetrics      []catalog.HostVMMetricReport
 }
 
 func ProbeCapabilities(ctx context.Context) (Capabilities, error) {

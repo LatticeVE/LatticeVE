@@ -50,6 +50,12 @@ func TestRenderDomainXML(t *testing.T) {
 	if !strings.Contains(s, `file="/var/lib/latticeve/pools/p1/d1/root.qcow2"`) || !strings.Contains(s, `cache="none"`) {
 		t.Fatalf("missing disk path or cache=none in XML:\n%s", s)
 	}
+	if !strings.Contains(s, `<graphics type="vnc" port="-1" autoport="yes" listen="127.0.0.1"></graphics>`) {
+		t.Fatalf("missing loopback VNC graphics in XML:\n%s", s)
+	}
+	if !strings.Contains(s, `<model type="vga"></model>`) {
+		t.Fatalf("missing VGA video device in XML:\n%s", s)
+	}
 
 	armXML, err := RenderDomainXML(DomainSpec{
 		VMID:         "00000000-0000-4000-8000-000000000002",
@@ -74,6 +80,9 @@ func TestRenderDomainXML(t *testing.T) {
 		!strings.Contains(string(armXML), `file="/var/lib/latticeve/pools/p1/d2/cidata.iso"`) {
 		t.Fatalf("missing OVS virtualport or cloud-init cdrom in XML:\n%s", armXML)
 	}
+	if !strings.Contains(string(armXML), `<model type="virtio"></model>`) {
+		t.Fatalf("missing virtio video device in arm64 XML:\n%s", armXML)
+	}
 
 	if _, err := RenderDomainXML(DomainSpec{
 		VMID:         "00000000-0000-4000-8000-000000000003",
@@ -85,6 +94,37 @@ func TestRenderDomainXML(t *testing.T) {
 		Interfaces:   []DomainInterface{{Bridge: "br-int", MACAddress: "not-a-mac", OVNPort: "00000000-0000-4000-8000-000000000099"}},
 	}); err == nil {
 		t.Fatal("expected invalid MAC address to fail")
+	}
+
+	dataXML, err := RenderDomainXML(DomainSpec{
+		VMID:         "00000000-0000-4000-8000-000000000004",
+		Name:         "data-vm",
+		Architecture: "amd64",
+		CPUs:         2,
+		MemoryBytes:  1 << 30,
+		DiskPath:     "/var/lib/latticeve/pools/p1/d4/root.qcow2",
+		DataDisks: []DomainDataDisk{
+			{Path: "/var/lib/latticeve/pools/p1/volumes/v1/data.qcow2", DeviceName: "vdb", Format: "qcow2"},
+			{Path: "/var/lib/latticeve/pools/p1/volumes/v2/data.raw", DeviceName: "vdc", Format: "raw"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("dataXML failed: %v", err)
+	}
+	if !strings.Contains(string(dataXML), `dev="vdb" bus="virtio"`) || !strings.Contains(string(dataXML), `type="qcow2"`) ||
+		!strings.Contains(string(dataXML), `dev="vdc" bus="virtio"`) || !strings.Contains(string(dataXML), `type="raw"`) {
+		t.Fatalf("missing data disks in XML:\n%s", dataXML)
+	}
+	if _, err := RenderDomainXML(DomainSpec{
+		VMID:         "00000000-0000-4000-8000-000000000004",
+		Name:         "bad-dev",
+		Architecture: "amd64",
+		CPUs:         1,
+		MemoryBytes:  1 << 30,
+		DiskPath:     "/var/lib/latticeve/pools/p1/d4/root.qcow2",
+		DataDisks:    []DomainDataDisk{{Path: "/var/lib/latticeve/pools/p1/v1/data.raw", DeviceName: "vda", Format: "raw"}},
+	}); err == nil {
+		t.Fatal("expected vda data disk to be rejected")
 	}
 }
 

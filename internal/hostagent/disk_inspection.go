@@ -15,6 +15,7 @@ type DiskIdentity struct {
 	VMID         string `json:"vm_id"`
 	HostID       string `json:"host_id"`
 	PoolID       string `json:"pool_id"`
+	ProjectID    string `json:"project_id,omitempty"`
 	VMGeneration int64  `json:"vm_generation"`
 	SizeBytes    int64  `json:"size_bytes"`
 }
@@ -145,6 +146,9 @@ func validDiskIdentity(id DiskIdentity) bool {
 }
 
 func sameDiskIdentity(a, b DiskIdentity) bool {
+	if a.ProjectID != "" && b.ProjectID != "" && !strings.EqualFold(a.ProjectID, b.ProjectID) {
+		return false
+	}
 	return strings.EqualFold(a.DiskID, b.DiskID) && strings.EqualFold(a.VMID, b.VMID) &&
 		strings.EqualFold(a.HostID, b.HostID) && strings.EqualFold(a.PoolID, b.PoolID) &&
 		a.VMGeneration == b.VMGeneration && a.SizeBytes == b.SizeBytes

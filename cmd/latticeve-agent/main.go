@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -135,24 +136,40 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	metricsCollector := hostagent.NewVMMetricsCollector()
 	var wg sync.WaitGroup
 	if len(configuredPools) > 0 {
 		taskClient, err := hostagent.NewTaskClient(client)
 		if err != nil {
 			return err
 		}
+		var fcMgr *hostagent.FirecrackerManager
+		if fcKernel := os.Getenv("LATTICEVE_FIRECRACKER_KERNEL"); fcKernel != "" {
+			fcMgr = hostagent.NewFirecrackerManager(os.Getenv("LATTICEVE_FIRECRACKER_BIN"), fcKernel, "")
+			fcMgr.JailerPath = strings.TrimSpace(os.Getenv("LATTICEVE_FIRECRACKER_JAILER_BIN"))
+			fcMgr.ChrootBaseDir = strings.TrimSpace(os.Getenv("LATTICEVE_FIRECRACKER_CHROOT_BASE"))
+		}
+		libvirtMgr := hostagent.NewLibvirtManager(nil)
 		executor := &hostagent.VMExecutor{
-			HostID:    client.HostID(),
-			Pools:     poolRoots,
-			PoolPaths: poolPaths,
-			Libvirt:   hostagent.NewLibvirtManager(nil),
-			Templates: taskClient,
+			HostID:      client.HostID(),
+			Pools:       poolRoots,
+			PoolPaths:   poolPaths,
+			Libvirt:     libvirtMgr,
+			Firecracker: fcMgr,
+			Templates:   taskClient,
 		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			_ = hostagent.RunTaskLoop(ctx, taskClient, executor, 60*time.Second, 5*time.Second, func(err error) {
 				log.Printf("host task loop error: %v", err)
+			})
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hostagent.RunConsoleLoop(ctx, client, libvirtMgr, func(format string, args ...any) {
+				log.Printf(format, args...)
 			})
 		}()
 	}
@@ -184,6 +201,9 @@ func run() error {
 			if len(configuredPools) > 0 {
 				capabilities.StoragePools = hostagent.ProbeStoragePools(configuredPools)
 			}
+			metricsCtx, metricsStop := context.WithTimeout(ctx, 5*time.Second)
+			capabilities.VMMetrics = metricsCollector.Collect(metricsCtx)
+			metricsStop()
 			heartbeatCtx, stop := context.WithTimeout(ctx, 12*time.Second)
 			probeErr = client.Send(heartbeatCtx, version, capabilities)
 			stop()

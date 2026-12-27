@@ -30,6 +30,12 @@ type DomainInterface struct {
 	OVNPort    string
 }
 
+type DomainDataDisk struct {
+	Path       string
+	DeviceName string
+	Format     string
+}
+
 type DomainSpec struct {
 	VMID         string
 	Name         string
@@ -38,6 +44,7 @@ type DomainSpec struct {
 	MemoryBytes  int64
 	DiskPath     string
 	CloudInitISO string
+	DataDisks    []DomainDataDisk
 	Interfaces   []DomainInterface
 }
 
@@ -60,6 +67,11 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 	if spec.CloudInitISO != "" && !filepath.IsAbs(spec.CloudInitISO) {
 		return nil, errors.New("cloud-init ISO path must be absolute")
 	}
+	for _, d := range spec.DataDisks {
+		if !filepath.IsAbs(d.Path) || len(d.DeviceName) != 3 || !strings.HasPrefix(d.DeviceName, "vd") || d.DeviceName == "vda" || (d.Format != "raw" && d.Format != "qcow2") {
+			return nil, errors.New("invalid libvirt data disk specification")
+		}
+	}
 	for _, iface := range spec.Interfaces {
 		mac, err := net.ParseMAC(iface.MACAddress)
 		if err != nil || len(mac) != 6 || mac[0]&1 != 0 ||
@@ -68,12 +80,12 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 			return nil, errors.New("invalid libvirt OVS interface specification")
 		}
 	}
-	arch, machine := "x86_64", "q35"
+	arch, machine, videoModelType := "x86_64", "q35", "vga"
 	switch spec.Architecture {
 	case "amd64", "x86_64":
 		arch, machine = "x86_64", "q35"
 	case "arm64", "aarch64":
-		arch, machine = "aarch64", "virt"
+		arch, machine, videoModelType = "aarch64", "virt", "virtio"
 	default:
 		return nil, fmt.Errorf("unsupported domain architecture %q", spec.Architecture)
 	}
@@ -154,11 +166,25 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 		Model   string     `xml:"model,attr"`
 		Backend rngBackend `xml:"backend"`
 	}
+	type graphics struct {
+		Type     string `xml:"type,attr"`
+		Port     string `xml:"port,attr,omitempty"`
+		AutoPort string `xml:"autoport,attr,omitempty"`
+		Listen   string `xml:"listen,attr,omitempty"`
+	}
+	type videoModel struct {
+		Type string `xml:"type,attr"`
+	}
+	type video struct {
+		Model videoModel `xml:"model"`
+	}
 	type devices struct {
 		Disks      []disk            `xml:"disk"`
 		Interfaces []domainInterface `xml:"interface"`
 		Serials    []serial          `xml:"serial"`
 		Consoles   []console         `xml:"console"`
+		Graphics   []graphics        `xml:"graphics"`
+		Videos     []video           `xml:"video"`
 		RNGs       []rng             `xml:"rng"`
 	}
 	type domainCPU struct {
@@ -189,6 +215,15 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 		Source: diskSource{File: spec.DiskPath},
 		Target: diskTarget{Dev: "vda", Bus: "virtio"},
 	}}
+	for _, d := range spec.DataDisks {
+		disks = append(disks, disk{
+			Type:   "file",
+			Device: "disk",
+			Driver: diskDriver{Name: "qemu", Type: d.Format, Cache: "none"},
+			Source: diskSource{File: d.Path},
+			Target: diskTarget{Dev: d.DeviceName, Bus: "virtio"},
+		})
+	}
 	if spec.CloudInitISO != "" {
 		cdBus := "sata"
 		if arch == "aarch64" {
@@ -231,6 +266,15 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 			Consoles: []console{{
 				Type:   "pty",
 				Target: consoleTarget{Type: "serial", Port: "0"},
+			}},
+			Graphics: []graphics{{
+				Type:     "vnc",
+				Port:     "-1",
+				AutoPort: "yes",
+				Listen:   "127.0.0.1",
+			}},
+			Videos: []video{{
+				Model: videoModel{Type: videoModelType},
 			}},
 			RNGs: []rng{{
 				Model:   "virtio",

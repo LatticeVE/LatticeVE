@@ -88,7 +88,8 @@ func (c *HeartbeatClient) Send(ctx context.Context, version string, capabilities
 		KVMAvailable   bool                            `json:"kvm_available"`
 		LibvirtVersion string                          `json:"libvirt_version"`
 		StoragePools   []catalog.HostStoragePoolReport `json:"storage_pools,omitempty"`
-	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.KVMAvailable, capabilities.LibvirtVersion, capabilities.StoragePools})
+		VMMetrics      []catalog.HostVMMetricReport    `json:"vm_metrics,omitempty"`
+	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.KVMAvailable, capabilities.LibvirtVersion, capabilities.StoragePools, capabilities.VMMetrics})
 	if err != nil {
 		return err
 	}

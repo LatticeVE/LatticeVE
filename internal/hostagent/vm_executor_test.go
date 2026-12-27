@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -131,5 +132,103 @@ func TestVMExecutorLifecycleAndDeleteGuard(t *testing.T) {
 	})
 	if err != nil || state != DiskMissing {
 		t.Fatalf("expected DiskMissing after delete, got %q err=%v", state, err)
+	}
+}
+
+func TestVMExecutorPerProjectStorageAndLegacyFallback(t *testing.T) {
+	poolDir := t.TempDir()
+	root, err := os.OpenRoot(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+
+	hostID := "00000000-0000-4000-8000-000000000003"
+	poolID := "00000000-0000-4000-8000-000000000004"
+	projID := "00000000-0000-4000-8000-000000000005"
+	vmID := "00000000-0000-4000-8000-000000000006"
+	newDiskID := "00000000-0000-4000-8000-000000000007"
+	legacyDiskID := "00000000-0000-4000-8000-000000000008"
+
+	ext4Bytes := bytes.Repeat([]byte("E"), 4096)
+	digest := sha256.Sum256(ext4Bytes)
+
+	var startedRootfs []string
+	fcMgr := &FirecrackerManager{
+		BinaryPath: "/usr/local/bin/firecracker",
+		KernelPath: "/var/lib/latticeve/firecracker/vmlinux",
+		RunDir:     t.TempDir(),
+		Runner:     &fakeCmdRunner{},
+		WaitForSocket: func(context.Context, string) error {
+			return nil
+		},
+		HTTPClientFactory: func(string) *http.Client {
+			return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/drives/rootfs" {
+					b, _ := io.ReadAll(r.Body)
+					startedRootfs = append(startedRootfs, string(b))
+				}
+				return &http.Response{StatusCode: http.StatusNoContent, Body: io.NopCloser(strings.NewReader(""))}, nil
+			})}
+		},
+	}
+
+	exec := &VMExecutor{
+		HostID:      hostID,
+		Pools:       map[string]*os.Root{poolID: root},
+		PoolPaths:   map[string]string{poolID: poolDir},
+		Firecracker: fcMgr,
+		Templates:   fakeTemplateDownloader{data: ext4Bytes},
+	}
+
+	// 1. New disk with ProjectID is placed under projects/<projectID>/<diskID>/rootfs.ext4.
+	task := catalog.HostVMTask{
+		Action:         "create",
+		VMID:           vmID,
+		ProjectID:      projID,
+		VMName:         "proj-fc",
+		Runtime:        "firecracker",
+		Architecture:   "amd64",
+		CPUs:           1,
+		MemoryBytes:    256 << 20,
+		RootDiskBytes:  64 << 20,
+		DiskID:         newDiskID,
+		StoragePoolID:  poolID,
+		PoolPath:       poolDir,
+		TemplateID:     "00000000-0000-4000-8000-000000000010",
+		TemplateFormat: "firecracker_ext4",
+		RawSizeBytes:   int64(len(ext4Bytes)),
+		RawSHA256:      hex.EncodeToString(digest[:]),
+		VMGeneration:   1,
+	}
+	if err := exec.Execute(context.Background(), task); err != nil {
+		t.Fatalf("per-project create failed: %v", err)
+	}
+	projRootfs := filepath.Join(poolDir, "projects", projID, newDiskID, "rootfs.ext4")
+	if _, err := os.Stat(projRootfs); err != nil {
+		t.Fatalf("expected per-project rootfs at %s: %v", projRootfs, err)
+	}
+	ownerBytes, err := os.ReadFile(filepath.Join(poolDir, "projects", projID, newDiskID, "owner.json"))
+	if err != nil || !strings.Contains(string(ownerBytes), projID) {
+		t.Fatalf("expected project_id in owner.json, got %q err=%v", string(ownerBytes), err)
+	}
+
+	// 2. Legacy disk at <pool>/<legacyDiskID>/ still resolves there even when ProjectID is set.
+	legacyIdentity := DiskIdentity{
+		DiskID: legacyDiskID, VMID: vmID, HostID: hostID, PoolID: poolID, VMGeneration: 1, SizeBytes: 64 << 20,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := StageExt4RootDisk(ctx, root, legacyIdentity, bytes.NewReader(ext4Bytes), int64(len(ext4Bytes)), digest); err != nil {
+		t.Fatalf("stage legacy disk failed: %v", err)
+	}
+	task.Action = "start"
+	task.DiskID = legacyDiskID
+	task.DiskGeneration = 1
+	if err := exec.Execute(context.Background(), task); err != nil {
+		t.Fatalf("legacy fallback start failed: %v", err)
+	}
+	if len(startedRootfs) != 1 || !strings.Contains(startedRootfs[0], filepath.Join(poolDir, legacyDiskID, "rootfs.ext4")) {
+		t.Fatalf("expected legacy rootfs path in start, got %v", startedRootfs)
 	}
 }
