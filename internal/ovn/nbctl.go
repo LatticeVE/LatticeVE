@@ -37,18 +37,26 @@ func (c *CLI) Run(ctx context.Context, args ...string) ([]byte, error) {
 }
 
 type NetworkDesiredState struct {
-	ID              string
-	ZoneID          string
-	Topology        string
-	IPv4CIDR        string
-	IPv4Gateway     string
-	IPv6Prefix      string
-	IPv6Gateway     string
-	PhysicalNetwork string
-	VLANID          int
-	MTU             int
-	State           string
-	Generation      int64
+	ID                        string
+	ZoneID                    string
+	VPCID                     string
+	Topology                  string
+	IPv4CIDR                  string
+	IPv4Gateway               string
+	IPv6Prefix                string
+	IPv6Gateway               string
+	PhysicalNetwork           string
+	VLANID                    int
+	MTU                       int
+	ExternalProviderNetworkID string
+	ExternalPhysicalNetwork   string
+	ExternalVLANID            int
+	ExternalIPv4CIDR          string
+	ExternalIPv4Gateway       string
+	SNATIP                    string
+	GatewayChassis            []string
+	State                     string
+	Generation                int64
 }
 
 type PortDesiredState struct {
@@ -73,17 +81,88 @@ type SecurityGroupRule struct {
 
 type SecurityGroupDesiredState struct {
 	ID         string
+	State      string
 	Rules      []SecurityGroupRule
 	PortIDs    []string
 	Generation int64
 }
 
-func SwitchName(networkID string) string          { return "ls-" + strings.ToLower(networkID) }
-func LocalnetPortName(networkID string) string    { return "ln-" + strings.ToLower(networkID) }
-func RouterName(zoneID string) string             { return "lr-zone-" + strings.ToLower(zoneID) }
-func RouterPortName(networkID string) string      { return "lrp-" + strings.ToLower(networkID) }
+type FloatingIPDesiredState struct {
+	ID         string
+	NetworkID  string
+	VPCID      string
+	Address    string
+	FixedIP    string
+	State      string
+	Generation int64
+}
+
+type VPCRouteDesiredState struct {
+	DestinationCIDR string
+	NextHop         string
+}
+
+type VPCDesiredState struct {
+	ID                        string
+	ZoneID                    string
+	CIDR                      string
+	ExternalProviderNetworkID string
+	ExternalPhysicalNetwork   string
+	ExternalVLANID            int
+	ExternalIPv4CIDR          string
+	ExternalIPv4Gateway       string
+	SNATIP                    string
+	GatewayChassis            []string
+	Routes                    []VPCRouteDesiredState
+	State                     string
+	Generation                int64
+}
+
+type VPCPeeringDesiredState struct {
+	ID          string
+	VPCAID      string
+	VPCBID      string
+	VPCACIDR    string
+	VPCBCIDR    string
+	TransitCIDR string
+	State       string
+	Generation  int64
+}
+
+type LoadBalancerBackend struct {
+	IP   string `json:"ip"`
+	Port int    `json:"port"`
+}
+
+type LoadBalancerDesiredState struct {
+	ID         string
+	VPCID      string
+	VIP        string
+	Protocol   string
+	VIPPort    int
+	Backends   []LoadBalancerBackend
+	SubnetIDs  []string
+	State      string
+	Generation int64
+}
+
+func SwitchName(networkID string) string           { return "ls-" + strings.ToLower(networkID) }
+func ExternalSwitchName(providerID string) string  { return "ls-ext-" + strings.ToLower(providerID) }
+func ExternalLocalnetName(providerID string) string { return "ln-ext-" + strings.ToLower(providerID) }
+func LocalnetPortName(networkID string) string     { return "ln-" + strings.ToLower(networkID) }
+func RouterName(zoneID string) string              { return "lr-zone-" + strings.ToLower(zoneID) }
+func TenantRouterName(networkID string) string     { return "lr-net-" + strings.ToLower(networkID) }
+func VPCRouterName(vpcID string) string            { return "lr-vpc-" + strings.ToLower(vpcID) }
+func VPCRouterExtPortName(vpcID string) string     { return "lrp-ext-vpc-" + strings.ToLower(vpcID) }
+func VPCSwitchExtPortName(vpcID string) string     { return "lsp-ext-vpc-" + strings.ToLower(vpcID) }
+func PeerPortAName(peeringID string) string        { return "lrp-peera-" + strings.ToLower(peeringID) }
+func PeerPortBName(peeringID string) string        { return "lrp-peerb-" + strings.ToLower(peeringID) }
+func LoadBalancerName(lbID string) string          { return "lb-" + strings.ToLower(lbID) }
+func RouterPortName(networkID string) string       { return "lrp-" + strings.ToLower(networkID) }
+func RouterExtPortName(networkID string) string    { return "lrp-ext-" + strings.ToLower(networkID) }
 func SwitchRouterPortName(networkID string) string { return "lsp-rtr-" + strings.ToLower(networkID) }
-func PortName(portID string) string               { return strings.ToLower(portID) }
+func SwitchExtPortName(networkID string) string    { return "lsp-ext-" + strings.ToLower(networkID) }
+func PortName(portID string) string                { return strings.ToLower(portID) }
 func PortGroupName(sgID string) string {
 	return "pg_" + strings.ReplaceAll(strings.ToLower(sgID), "-", "_")
 }
@@ -132,6 +211,11 @@ func (c *Client) EnsureNetwork(ctx context.Context, net NetworkDesiredState) err
 	}
 	if net.Topology == "routed" && (net.IPv4Gateway != "" || net.IPv6Gateway != "") {
 		lr := RouterName(net.ZoneID)
+		if net.VPCID != "" {
+			lr = VPCRouterName(net.VPCID)
+		} else if net.ExternalProviderNetworkID != "" && net.SNATIP != "" {
+			lr = TenantRouterName(net.ID)
+		}
 		if err := c.run(ctx, "--may-exist", "lr-add", lr); err != nil {
 			return err
 		}
@@ -163,6 +247,82 @@ func (c *Client) EnsureNetwork(ctx context.Context, net NetworkDesiredState) err
 		if err := c.run(ctx, "lsp-set-options", lspRtr, "router-port="+lrp); err != nil {
 			return err
 		}
+		if net.VPCID == "" && net.ExternalProviderNetworkID != "" && net.SNATIP != "" {
+			if err := c.ensureExternalGateway(ctx, lr, net); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Client) ensureExternalGateway(ctx context.Context, lr string, net NetworkDesiredState) error {
+	if !catalog.ValidUUID(net.ExternalProviderNetworkID) || strings.TrimSpace(net.ExternalPhysicalNetwork) == "" {
+		return errors.New("invalid external provider network configuration")
+	}
+	extLS := ExternalSwitchName(net.ExternalProviderNetworkID)
+	if err := c.run(ctx, "--may-exist", "ls-add", extLS); err != nil {
+		return err
+	}
+	ln := ExternalLocalnetName(net.ExternalProviderNetworkID)
+	if err := c.run(ctx, "--may-exist", "lsp-add", extLS, ln); err != nil {
+		return err
+	}
+	if err := c.run(ctx, "lsp-set-type", ln, "localnet"); err != nil {
+		return err
+	}
+	if err := c.run(ctx, "lsp-set-addresses", ln, "unknown"); err != nil {
+		return err
+	}
+	if err := c.run(ctx, "lsp-set-options", ln, "network_name="+net.ExternalPhysicalNetwork); err != nil {
+		return err
+	}
+	if net.ExternalVLANID > 0 {
+		if err := c.run(ctx, "set", "Logical_Switch_Port", ln, "tag="+strconv.Itoa(net.ExternalVLANID)); err != nil {
+			return err
+		}
+	}
+
+	extPrefixBits := 24
+	if prefix, err := netip.ParsePrefix(net.ExternalIPv4CIDR); err == nil {
+		extPrefixBits = prefix.Bits()
+	}
+	lrpExt := RouterExtPortName(net.ID)
+	if err := c.run(ctx, "--may-exist", "lrp-add", lr, lrpExt, deterministicRouterMAC("ext-"+net.ID),
+		fmt.Sprintf("%s/%d", net.SNATIP, extPrefixBits)); err != nil {
+		return err
+	}
+	for i, chassis := range net.GatewayChassis {
+		prio := len(net.GatewayChassis) - i
+		if prio < 1 {
+			prio = 1
+		}
+		if err := c.run(ctx, "lrp-set-gateway-chassis", lrpExt, chassis, strconv.Itoa(prio)); err != nil {
+			return err
+		}
+	}
+	lspExt := SwitchExtPortName(net.ID)
+	if err := c.run(ctx, "--may-exist", "lsp-add", extLS, lspExt); err != nil {
+		return err
+	}
+	if err := c.run(ctx, "lsp-set-type", lspExt, "router"); err != nil {
+		return err
+	}
+	if err := c.run(ctx, "lsp-set-addresses", lspExt, "router"); err != nil {
+		return err
+	}
+	if err := c.run(ctx, "lsp-set-options", lspExt, "router-port="+lrpExt); err != nil {
+		return err
+	}
+	if net.ExternalIPv4Gateway != "" {
+		if err := c.run(ctx, "--may-exist", "lr-route-add", lr, "0.0.0.0/0", net.ExternalIPv4Gateway); err != nil {
+			return err
+		}
+	}
+	if net.IPv4CIDR != "" {
+		if err := c.run(ctx, "--may-exist", "lr-nat-add", lr, "snat", net.SNATIP, net.IPv4CIDR); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -173,6 +333,10 @@ func (c *Client) DeleteNetwork(ctx context.Context, net NetworkDesiredState) err
 	}
 	if net.Topology == "routed" {
 		_ = c.run(ctx, "--if-exists", "lrp-del", RouterPortName(net.ID))
+		if net.VPCID == "" && net.ExternalProviderNetworkID != "" {
+			_ = c.run(ctx, "--if-exists", "lsp-del", SwitchExtPortName(net.ID))
+			_ = c.run(ctx, "--if-exists", "lr-del", TenantRouterName(net.ID))
+		}
 	}
 	return c.run(ctx, "--if-exists", "ls-del", SwitchName(net.ID))
 }
@@ -244,6 +408,243 @@ func (c *Client) EnsureSecurityGroup(ctx context.Context, sg SecurityGroupDesire
 		}
 	}
 	return nil
+}
+
+func (c *Client) DeleteSecurityGroup(ctx context.Context, sgID string) error {
+	if !catalog.ValidUUID(sgID) {
+		return errors.New("invalid security group UUID")
+	}
+	if err := c.run(ctx, "pg-del", PortGroupName(sgID)); err != nil {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "no row") || strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist") {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+func (c *Client) EnsureFloatingIP(ctx context.Context, fip FloatingIPDesiredState) error {
+	if !catalog.ValidUUID(fip.ID) || strings.TrimSpace(fip.Address) == "" {
+		return errors.New("invalid floating IP specification")
+	}
+	if fip.NetworkID == "" && fip.VPCID == "" {
+		return nil
+	}
+	lr := TenantRouterName(fip.NetworkID)
+	if fip.VPCID != "" {
+		lr = VPCRouterName(fip.VPCID)
+	} else if !catalog.ValidUUID(fip.NetworkID) {
+		return errors.New("invalid network UUID for floating IP")
+	}
+	_ = c.run(ctx, "--if-exists", "lr-nat-del", lr, "dnat_and_snat", fip.Address)
+	if fip.FixedIP == "" {
+		return nil
+	}
+	return c.run(ctx, "--may-exist", "lr-nat-add", lr, "dnat_and_snat", fip.Address, fip.FixedIP)
+}
+
+func (c *Client) DeleteFloatingIP(ctx context.Context, fip FloatingIPDesiredState) error {
+	if !catalog.ValidUUID(fip.ID) {
+		return errors.New("invalid floating IP UUID")
+	}
+	if (fip.NetworkID == "" && fip.VPCID == "") || strings.TrimSpace(fip.Address) == "" {
+		return nil
+	}
+	lr := TenantRouterName(fip.NetworkID)
+	if fip.VPCID != "" {
+		lr = VPCRouterName(fip.VPCID)
+	}
+	return c.run(ctx, "--if-exists", "lr-nat-del", lr, "dnat_and_snat", fip.Address)
+}
+
+func (c *Client) EnsureVPC(ctx context.Context, vpc VPCDesiredState) error {
+	if !catalog.ValidUUID(vpc.ID) || !catalog.ValidUUID(vpc.ZoneID) {
+		return errors.New("invalid VPC or zone UUID")
+	}
+	lr := VPCRouterName(vpc.ID)
+	if err := c.run(ctx, "--may-exist", "lr-add", lr); err != nil {
+		return err
+	}
+	if vpc.ExternalProviderNetworkID != "" && vpc.SNATIP != "" {
+		if !catalog.ValidUUID(vpc.ExternalProviderNetworkID) || strings.TrimSpace(vpc.ExternalPhysicalNetwork) == "" {
+			return errors.New("invalid external provider network configuration")
+		}
+		extLS := ExternalSwitchName(vpc.ExternalProviderNetworkID)
+		if err := c.run(ctx, "--may-exist", "ls-add", extLS); err != nil {
+			return err
+		}
+		ln := ExternalLocalnetName(vpc.ExternalProviderNetworkID)
+		if err := c.run(ctx, "--may-exist", "lsp-add", extLS, ln); err != nil {
+			return err
+		}
+		if err := c.run(ctx, "lsp-set-type", ln, "localnet"); err != nil {
+			return err
+		}
+		if err := c.run(ctx, "lsp-set-addresses", ln, "unknown"); err != nil {
+			return err
+		}
+		if err := c.run(ctx, "lsp-set-options", ln, "network_name="+vpc.ExternalPhysicalNetwork); err != nil {
+			return err
+		}
+		if vpc.ExternalVLANID > 0 {
+			if err := c.run(ctx, "set", "Logical_Switch_Port", ln, "tag="+strconv.Itoa(vpc.ExternalVLANID)); err != nil {
+				return err
+			}
+		}
+		extPrefixBits := 24
+		if prefix, err := netip.ParsePrefix(vpc.ExternalIPv4CIDR); err == nil {
+			extPrefixBits = prefix.Bits()
+		}
+		lrpExt := VPCRouterExtPortName(vpc.ID)
+		if err := c.run(ctx, "--may-exist", "lrp-add", lr, lrpExt, deterministicRouterMAC("ext-vpc-"+vpc.ID),
+			fmt.Sprintf("%s/%d", vpc.SNATIP, extPrefixBits)); err != nil {
+			return err
+		}
+		for i, chassis := range vpc.GatewayChassis {
+			prio := len(vpc.GatewayChassis) - i
+			if prio < 1 {
+				prio = 1
+			}
+			if err := c.run(ctx, "lrp-set-gateway-chassis", lrpExt, chassis, strconv.Itoa(prio)); err != nil {
+				return err
+			}
+		}
+		lspExt := VPCSwitchExtPortName(vpc.ID)
+		if err := c.run(ctx, "--may-exist", "lsp-add", extLS, lspExt); err != nil {
+			return err
+		}
+		if err := c.run(ctx, "lsp-set-type", lspExt, "router"); err != nil {
+			return err
+		}
+		if err := c.run(ctx, "lsp-set-addresses", lspExt, "router"); err != nil {
+			return err
+		}
+		if err := c.run(ctx, "lsp-set-options", lspExt, "router-port="+lrpExt); err != nil {
+			return err
+		}
+		if vpc.CIDR != "" {
+			if err := c.run(ctx, "--may-exist", "lr-nat-add", lr, "snat", vpc.SNATIP, vpc.CIDR); err != nil {
+				return err
+			}
+		}
+	}
+	_ = c.run(ctx, "--if-exists", "lr-route-del", lr)
+	if vpc.ExternalProviderNetworkID != "" && vpc.ExternalIPv4Gateway != "" {
+		if err := c.run(ctx, "--may-exist", "lr-route-add", lr, "0.0.0.0/0", vpc.ExternalIPv4Gateway); err != nil {
+			return err
+		}
+	}
+	for _, r := range vpc.Routes {
+		if err := c.run(ctx, "--may-exist", "lr-route-add", lr, r.DestinationCIDR, r.NextHop); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Client) DeleteVPC(ctx context.Context, vpc VPCDesiredState) error {
+	if !catalog.ValidUUID(vpc.ID) {
+		return errors.New("invalid VPC UUID")
+	}
+	if vpc.ExternalProviderNetworkID != "" {
+		_ = c.run(ctx, "--if-exists", "lsp-del", VPCSwitchExtPortName(vpc.ID))
+	}
+	return c.run(ctx, "--if-exists", "lr-del", VPCRouterName(vpc.ID))
+}
+
+func peeringHostIPs(transitCIDR string) (ipA, ipB string, bits int, err error) {
+	prefix, err := netip.ParsePrefix(transitCIDR)
+	if err != nil || !prefix.Addr().Is4() || prefix.Bits() != 30 {
+		return "", "", 0, fmt.Errorf("invalid transit CIDR %q", transitCIDR)
+	}
+	a := prefix.Addr().Next()
+	b := a.Next()
+	return a.String(), b.String(), prefix.Bits(), nil
+}
+
+func (c *Client) EnsureVPCPeering(ctx context.Context, p VPCPeeringDesiredState) error {
+	if !catalog.ValidUUID(p.ID) || !catalog.ValidUUID(p.VPCAID) || !catalog.ValidUUID(p.VPCBID) {
+		return errors.New("invalid VPC peering UUIDs")
+	}
+	ipA, ipB, bits, err := peeringHostIPs(p.TransitCIDR)
+	if err != nil {
+		return err
+	}
+	lrA := VPCRouterName(p.VPCAID)
+	lrB := VPCRouterName(p.VPCBID)
+	lrpA := PeerPortAName(p.ID)
+	lrpB := PeerPortBName(p.ID)
+	if err := c.run(ctx, "--may-exist", "lrp-add", lrA, lrpA, deterministicRouterMAC("peera-"+p.ID), fmt.Sprintf("%s/%d", ipA, bits), "peer="+lrpB); err != nil {
+		return err
+	}
+	if err := c.run(ctx, "--may-exist", "lrp-add", lrB, lrpB, deterministicRouterMAC("peerb-"+p.ID), fmt.Sprintf("%s/%d", ipB, bits), "peer="+lrpA); err != nil {
+		return err
+	}
+	if p.VPCBCIDR != "" {
+		if err := c.run(ctx, "--may-exist", "lr-route-add", lrA, p.VPCBCIDR, ipB); err != nil {
+			return err
+		}
+	}
+	if p.VPCACIDR != "" {
+		if err := c.run(ctx, "--may-exist", "lr-route-add", lrB, p.VPCACIDR, ipA); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Client) DeleteVPCPeering(ctx context.Context, p VPCPeeringDesiredState) error {
+	if !catalog.ValidUUID(p.ID) {
+		return errors.New("invalid VPC peering UUID")
+	}
+	ipA, ipB, _, err := peeringHostIPs(p.TransitCIDR)
+	if err == nil {
+		if p.VPCBCIDR != "" {
+			_ = c.run(ctx, "--if-exists", "lr-route-del", VPCRouterName(p.VPCAID), p.VPCBCIDR, ipB)
+		}
+		if p.VPCACIDR != "" {
+			_ = c.run(ctx, "--if-exists", "lr-route-del", VPCRouterName(p.VPCBID), p.VPCACIDR, ipA)
+		}
+	}
+	_ = c.run(ctx, "--if-exists", "lrp-del", PeerPortAName(p.ID))
+	_ = c.run(ctx, "--if-exists", "lrp-del", PeerPortBName(p.ID))
+	return nil
+}
+
+func (c *Client) EnsureLoadBalancer(ctx context.Context, lb LoadBalancerDesiredState) error {
+	if !catalog.ValidUUID(lb.ID) || !catalog.ValidUUID(lb.VPCID) || strings.TrimSpace(lb.VIP) == "" {
+		return errors.New("invalid load balancer specification")
+	}
+	name := LoadBalancerName(lb.ID)
+	_ = c.run(ctx, "--if-exists", "lb-del", name)
+	if len(lb.Backends) == 0 {
+		return nil
+	}
+	vip := fmt.Sprintf("%s:%d", lb.VIP, lb.VIPPort)
+	targets := make([]string, 0, len(lb.Backends))
+	for _, b := range lb.Backends {
+		targets = append(targets, fmt.Sprintf("%s:%d", b.IP, b.Port))
+	}
+	if err := c.run(ctx, "--may-exist", "lb-add", name, vip, strings.Join(targets, ","), lb.Protocol); err != nil {
+		return err
+	}
+	if err := c.run(ctx, "lr-lb-add", VPCRouterName(lb.VPCID), name); err != nil {
+		return err
+	}
+	for _, subnetID := range lb.SubnetIDs {
+		if err := c.run(ctx, "ls-lb-add", SwitchName(subnetID), name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Client) DeleteLoadBalancer(ctx context.Context, lb LoadBalancerDesiredState) error {
+	if !catalog.ValidUUID(lb.ID) {
+		return errors.New("invalid load balancer UUID")
+	}
+	return c.run(ctx, "--if-exists", "lb-del", LoadBalancerName(lb.ID))
 }
 
 func BuildACLMatch(pgName string, rule SecurityGroupRule) (dir, match, verdict string, err error) {

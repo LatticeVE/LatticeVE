@@ -69,6 +69,7 @@ type ProviderNetworks interface {
 
 type NetworkOffering struct {
 	ID           string    `json:"id"`
+	ProjectID    string    `json:"project_id,omitempty"`
 	Name         string    `json:"name"`
 	Topology     string    `json:"topology"`
 	IPv4Enabled  bool      `json:"ipv4_enabled"`
@@ -82,6 +83,7 @@ type NetworkOffering struct {
 }
 
 type NetworkOfferingSpec struct {
+	ProjectID    string
 	Name         string
 	Topology     string
 	IPv4Enabled  bool
@@ -121,6 +123,13 @@ type HostStoragePoolReport struct {
 	Reachable      bool   `json:"reachable"`
 }
 
+type HostVMMetricReport struct {
+	VMID             string  `json:"vm_id"`
+	CPUPercent       float64 `json:"cpu_percent"`
+	MemoryUsedBytes  int64   `json:"memory_used_bytes"`
+	MemoryTotalBytes int64   `json:"memory_total_bytes"`
+}
+
 type HostHeartbeat struct {
 	AgentVersion   string
 	Architecture   string
@@ -129,6 +138,7 @@ type HostHeartbeat struct {
 	KVMAvailable   bool
 	LibvirtVersion string
 	StoragePools   []HostStoragePoolReport
+	VMMetrics      []HostVMMetricReport
 }
 
 type HostSpec struct {
@@ -176,9 +186,11 @@ type StoragePools interface {
 
 type Template struct {
 	ID                 string    `json:"id"`
+	ProjectID          string    `json:"project_id,omitempty"`
 	Name               string    `json:"name"`
 	ImageRef           string    `json:"image_ref"`
 	OSType             string    `json:"os_type"`
+	Format             string    `json:"format"`
 	MinimumCPUs        int       `json:"minimum_cpus"`
 	MinimumMemoryBytes int64     `json:"minimum_memory_bytes"`
 	RawSizeBytes       int64     `json:"raw_size_bytes,omitempty"`
@@ -189,15 +201,18 @@ type Template struct {
 }
 
 type TemplateSpec struct {
+	ProjectID          string
 	Name               string
 	ImageRef           string
 	OSType             string
+	Format             string
 	MinimumCPUs        int
 	MinimumMemoryBytes int64
 }
 
 type VMOffering struct {
 	ID            string    `json:"id"`
+	ProjectID     string    `json:"project_id,omitempty"`
 	Name          string    `json:"name"`
 	CPUs          int       `json:"cpus"`
 	MemoryBytes   int64     `json:"memory_bytes"`
@@ -208,6 +223,7 @@ type VMOffering struct {
 }
 
 type VMOfferingSpec struct {
+	ProjectID     string
 	Name          string
 	CPUs          int
 	MemoryBytes   int64
@@ -257,6 +273,7 @@ type Memberships interface {
 }
 
 type Accounts interface {
+	ListAccounts(context.Context) ([]Account, error)
 	CreateAccount(context.Context, string) (Account, error)
 }
 
@@ -267,52 +284,61 @@ type Projects interface {
 	CreateVM(context.Context, Principal, string, VMCreateSpec) (VM, string, error)
 	QueueVMAction(context.Context, Principal, string, string, string, string) (VM, string, error)
 	ListVMs(context.Context, string) ([]VM, error)
+	ListJobs(context.Context, string) ([]Job, error)
 	GetJob(context.Context, string, string) (Job, error)
 }
 
 type Network struct {
-	ID                string    `json:"id"`
-	ProjectID         string    `json:"project_id"`
-	ZoneID            string    `json:"zone_id"`
-	OfferingID        string    `json:"offering_id"`
-	Name              string    `json:"name"`
-	IPv4CIDR          string    `json:"ipv4_cidr,omitempty"`
-	IPv4Gateway       string    `json:"ipv4_gateway,omitempty"`
-	IPv6Prefix        string    `json:"ipv6_prefix,omitempty"`
-	IPv6Gateway       string    `json:"ipv6_gateway,omitempty"`
-	ProviderNetworkID string    `json:"provider_network_id,omitempty"`
-	State             string    `json:"state"`
-	DesiredGeneration int64     `json:"desired_generation"`
-	CreatedAt         time.Time `json:"created_at"`
+	ID                        string    `json:"id"`
+	ProjectID                 string    `json:"project_id"`
+	ZoneID                    string    `json:"zone_id"`
+	OfferingID                string    `json:"offering_id"`
+	VPCID                     string    `json:"vpc_id,omitempty"`
+	Name                      string    `json:"name"`
+	IPv4CIDR                  string    `json:"ipv4_cidr,omitempty"`
+	IPv4Gateway               string    `json:"ipv4_gateway,omitempty"`
+	IPv6Prefix                string    `json:"ipv6_prefix,omitempty"`
+	IPv6Gateway               string    `json:"ipv6_gateway,omitempty"`
+	ProviderNetworkID         string    `json:"provider_network_id,omitempty"`
+	ExternalProviderNetworkID string    `json:"external_provider_network_id,omitempty"`
+	SNATIP                    string    `json:"snat_ip,omitempty"`
+	State                     string    `json:"state"`
+	DesiredGeneration         int64     `json:"desired_generation"`
+	CreatedAt                 time.Time `json:"created_at"`
 }
 
 type NetworkSpec struct {
-	ProjectID         string
-	ZoneID            string
-	OfferingID        string
-	Name              string
-	IPv4CIDR          string
-	IPv4Gateway       string
-	IPv6Prefix        string
-	IPv6Gateway       string
-	ProviderNetworkID string
+	ProjectID                 string
+	ZoneID                    string
+	OfferingID                string
+	VPCID                     string
+	Name                      string
+	IPv4CIDR                  string
+	IPv4Gateway               string
+	IPv6Prefix                string
+	IPv6Gateway               string
+	ProviderNetworkID         string
+	ExternalProviderNetworkID string
 }
 
 type NetworkCatalog interface {
 	ListNetworks(context.Context, string) ([]Network, error)
 	CreateNetwork(context.Context, NetworkSpec) (Network, error)
+	DeleteNetwork(context.Context, string, string) (Network, error)
 }
 
 type Port struct {
-	ID         string    `json:"id"`
-	ProjectID  string    `json:"project_id"`
-	NetworkID  string    `json:"network_id"`
-	OwnerType  string    `json:"owner_type"`
-	OwnerID    string    `json:"owner_id"`
-	MAC        string    `json:"mac_address"`
-	State      string    `json:"state"`
-	Generation int64     `json:"desired_generation"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID          string    `json:"id"`
+	ProjectID   string    `json:"project_id"`
+	NetworkID   string    `json:"network_id"`
+	OwnerType   string    `json:"owner_type"`
+	OwnerID     string    `json:"owner_id"`
+	MAC         string    `json:"mac_address"`
+	IPAddresses []string  `json:"ip_addresses,omitempty"`
+	FloatingIP  string    `json:"floating_ip,omitempty"`
+	State       string    `json:"state"`
+	Generation  int64     `json:"desired_generation"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 type PortSpec struct {
@@ -339,16 +365,19 @@ type NetworkPorts interface {
 }
 
 type Job struct {
-	ID           string    `json:"id"`
-	ProjectID    string    `json:"project_id"`
-	ResourceType string    `json:"resource_type"`
-	ResourceID   string    `json:"resource_id"`
-	Action       string    `json:"action"`
-	Status       string    `json:"status"`
-	Attempts     int       `json:"attempts"`
-	MaxAttempts  int       `json:"max_attempts"`
-	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	ID              string     `json:"id"`
+	ProjectID       string     `json:"project_id"`
+	ResourceType    string     `json:"resource_type"`
+	ResourceID      string     `json:"resource_id"`
+	Action          string     `json:"action"`
+	Status          string     `json:"status"`
+	Attempts        int        `json:"attempts"`
+	MaxAttempts     int        `json:"max_attempts"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	RetryAt         *time.Time `json:"retry_at,omitempty"`
+	FailureCategory string     `json:"failure_category,omitempty"`
+	FailureReason   string     `json:"failure_reason,omitempty"`
 }
 
 type VMCreateSpec struct {
@@ -356,26 +385,44 @@ type VMCreateSpec struct {
 	TemplateID        string
 	OfferingID        string
 	NetworkID         string
+	StoragePoolID     string
 	CloudInitUserData string
+	SSHKeyIDs         []string
 	IdempotencyKey    string
 }
 
 type VM struct {
-	ID                 string    `json:"id"`
-	ProjectID          string    `json:"project_id"`
-	Name               string    `json:"name"`
-	TemplateID         string    `json:"template_id"`
-	OfferingID         string    `json:"offering_id"`
-	State              string    `json:"state"`
-	CPUs               int       `json:"cpus"`
-	MemoryBytes        int64     `json:"memory_bytes"`
-	RootDiskBytes      int64     `json:"root_disk_bytes"`
-	HostID             string    `json:"host_id,omitempty"`
-	StoragePoolID      string    `json:"storage_pool_id,omitempty"`
-	RootDiskID         string    `json:"root_disk_id,omitempty"`
-	DesiredGeneration  int64     `json:"desired_generation"`
-	ObservedGeneration int64     `json:"observed_generation"`
-	CreatedAt          time.Time `json:"created_at"`
+	ID                     string    `json:"id"`
+	ProjectID              string    `json:"project_id"`
+	Name                   string    `json:"name"`
+	TemplateID             string    `json:"template_id"`
+	OfferingID             string    `json:"offering_id"`
+	Runtime                string    `json:"runtime"`
+	State                  string    `json:"state"`
+	CPUs                   int       `json:"cpus"`
+	MemoryBytes            int64     `json:"memory_bytes"`
+	RootDiskBytes          int64     `json:"root_disk_bytes"`
+	HostID                 string    `json:"host_id,omitempty"`
+	StoragePoolID          string    `json:"storage_pool_id,omitempty"`
+	PreferredStoragePoolID string    `json:"preferred_storage_pool_id,omitempty"`
+	RootDiskID             string    `json:"root_disk_id,omitempty"`
+	CPUPercent             *float64  `json:"cpu_percent,omitempty"`
+	MemoryUsedBytes        *int64    `json:"memory_used_bytes,omitempty"`
+	IPAddresses            []string  `json:"ip_addresses,omitempty"`
+	FloatingIPs            []string  `json:"floating_ips,omitempty"`
+	DesiredGeneration      int64     `json:"desired_generation"`
+	ObservedGeneration     int64     `json:"observed_generation"`
+	CreatedAt              time.Time `json:"created_at"`
+}
+
+type HostVMVolume struct {
+	VolumeID      string `json:"volume_id"`
+	Name          string `json:"name"`
+	DeviceName    string `json:"device_name"`
+	SizeBytes     int64  `json:"size_bytes"`
+	Format        string `json:"format"`
+	StoragePoolID string `json:"storage_pool_id"`
+	PoolPath      string `json:"pool_path"`
 }
 
 type HostVMInterface struct {
@@ -393,22 +440,28 @@ type HostVMCloudInit struct {
 }
 
 type HostVMTask struct {
-	JobID         string            `json:"job_id"`
-	Action        string            `json:"action"`
-	VMID          string            `json:"vm_id"`
-	VMName        string            `json:"vm_name"`
-	Architecture  string            `json:"architecture"`
-	CPUs          int               `json:"cpus"`
-	MemoryBytes   int64             `json:"memory_bytes"`
-	RootDiskBytes int64             `json:"root_disk_bytes"`
-	DiskID        string            `json:"disk_id"`
-	StoragePoolID string            `json:"storage_pool_id"`
-	PoolPath      string            `json:"pool_path"`
-	TemplateID    string            `json:"template_id,omitempty"`
-	RawSizeBytes  int64             `json:"raw_size_bytes,omitempty"`
-	RawSHA256     string            `json:"raw_sha256,omitempty"`
-	Interfaces    []HostVMInterface `json:"interfaces,omitempty"`
-	CloudInit     *HostVMCloudInit  `json:"cloud_init,omitempty"`
+	JobID          string            `json:"job_id"`
+	Action         string            `json:"action"`
+	ProjectID      string            `json:"project_id,omitempty"`
+	VMID           string            `json:"vm_id"`
+	VMName         string            `json:"vm_name"`
+	Runtime        string            `json:"runtime,omitempty"`
+	Architecture   string            `json:"architecture"`
+	CPUs           int               `json:"cpus"`
+	MemoryBytes    int64             `json:"memory_bytes"`
+	RootDiskBytes  int64             `json:"root_disk_bytes"`
+	DiskID         string            `json:"disk_id"`
+	StoragePoolID  string            `json:"storage_pool_id"`
+	PoolPath       string            `json:"pool_path"`
+	TemplateID     string            `json:"template_id,omitempty"`
+	TemplateFormat string            `json:"template_format,omitempty"`
+	RawSizeBytes   int64             `json:"raw_size_bytes,omitempty"`
+	RawSHA256      string            `json:"raw_sha256,omitempty"`
+	Interfaces     []HostVMInterface `json:"interfaces,omitempty"`
+	DataVolumes    []HostVMVolume    `json:"data_volumes,omitempty"`
+	CloudInit      *HostVMCloudInit  `json:"cloud_init,omitempty"`
+	MMDSJSON       string            `json:"mmds_json,omitempty"`
+	BootArgs       string            `json:"boot_args,omitempty"`
 	FencingToken   int64             `json:"fencing_token"`
 	VMGeneration   int64             `json:"vm_generation"`
 	DiskGeneration int64             `json:"disk_generation,omitempty"`
@@ -451,23 +504,35 @@ type AgentCARotation interface {
 }
 
 type K3sCluster struct {
-	ID                     string    `json:"id"`
-	ProjectID              string    `json:"project_id"`
-	NetworkID              string    `json:"network_id"`
-	Name                   string    `json:"name"`
-	K3sVersion             string    `json:"k3s_version"`
-	TemplateID             string    `json:"template_id"`
-	ControlPlaneOfferingID string    `json:"control_plane_offering_id"`
-	WorkerOfferingID       string    `json:"worker_offering_id"`
-	ControlPlaneCount      int       `json:"control_plane_count"`
-	WorkerCount            int       `json:"worker_count"`
-	APIEndpoint            string    `json:"api_endpoint,omitempty"`
-	State                  string    `json:"state"`
-	DesiredGeneration      int64     `json:"desired_generation"`
-	ObservedGeneration     int64     `json:"observed_generation"`
-	LastError              string    `json:"last_error,omitempty"`
-	CreatedAt              time.Time `json:"created_at"`
-	UpdatedAt              time.Time `json:"updated_at"`
+	ID                     string     `json:"id"`
+	ProjectID              string     `json:"project_id"`
+	NetworkID              string     `json:"network_id"`
+	StoragePoolID          string     `json:"storage_pool_id,omitempty"`
+	Name                   string     `json:"name"`
+	Runtime                string     `json:"runtime"`
+	CNI                    string     `json:"cni"`
+	K3sVersion             string     `json:"k3s_version"`
+	TemplateID             string     `json:"template_id"`
+	ControlPlaneOfferingID string     `json:"control_plane_offering_id"`
+	WorkerOfferingID       string     `json:"worker_offering_id"`
+	ControlPlaneCount      int        `json:"control_plane_count"`
+	WorkerCount            int        `json:"worker_count"`
+	AutoscaleEnabled       bool       `json:"autoscale_enabled"`
+	MinWorkers             int        `json:"min_workers"`
+	MaxWorkers             int        `json:"max_workers"`
+	ScaleUpCPUPercent      int        `json:"scale_up_cpu_percent"`
+	ScaleDownCPUPercent    int        `json:"scale_down_cpu_percent"`
+	CooldownSeconds        int        `json:"cooldown_seconds"`
+	LastScaledAt           *time.Time `json:"last_scaled_at,omitempty"`
+	LastScaleReason        string     `json:"last_scale_reason,omitempty"`
+	APIEndpoint            string     `json:"api_endpoint,omitempty"`
+	KubeconfigReady        bool       `json:"kubeconfig_ready"`
+	State                  string     `json:"state"`
+	DesiredGeneration      int64      `json:"desired_generation"`
+	ObservedGeneration     int64      `json:"observed_generation"`
+	LastError              string     `json:"last_error,omitempty"`
+	CreatedAt              time.Time  `json:"created_at"`
+	UpdatedAt              time.Time  `json:"updated_at"`
 }
 
 type K3sNode struct {
@@ -488,20 +553,36 @@ type K3sNode struct {
 type K3sClusterCreateSpec struct {
 	ProjectID              string
 	NetworkID              string
+	StoragePoolID          string
 	Name                   string
+	Runtime                string
+	CNI                    string
 	K3sVersion             string
 	TemplateID             string
 	ControlPlaneOfferingID string
 	WorkerOfferingID       string
 	ControlPlaneCount      int
 	WorkerCount            int
+	AutoscaleEnabled       bool
+	MinWorkers             *int
+	MaxWorkers             *int
+	ScaleUpCPUPercent      *int
+	ScaleDownCPUPercent    *int
+	CooldownSeconds        *int
 	SSHAuthorizedKeys      []string
+	SSHKeyIDs              []string
 }
 
 type K3sClusterScaleSpec struct {
-	ControlPlaneCount *int
-	WorkerCount       *int
-	K3sVersion        string
+	ControlPlaneCount   *int
+	WorkerCount         *int
+	K3sVersion          string
+	AutoscaleEnabled    *bool
+	MinWorkers          *int
+	MaxWorkers          *int
+	ScaleUpCPUPercent   *int
+	ScaleDownCPUPercent *int
+	CooldownSeconds     *int
 }
 
 type K3sClusters interface {
@@ -511,6 +592,725 @@ type K3sClusters interface {
 	ScaleOrUpgradeK3sCluster(context.Context, Principal, string, string, K3sClusterScaleSpec) (K3sCluster, error)
 	DeleteK3sCluster(context.Context, Principal, string, string) (K3sCluster, error)
 	ListK3sNodes(context.Context, string, string) ([]K3sNode, error)
+	RecordK3sKubeconfig(context.Context, string, string, string) error
+	GetK3sKubeconfig(context.Context, string, string) (string, error)
+}
+
+type SecurityGroup struct {
+	ID                 string              `json:"id"`
+	ProjectID          string              `json:"project_id"`
+	Name               string              `json:"name"`
+	Description        string              `json:"description,omitempty"`
+	State              string              `json:"state"`
+	DesiredGeneration  int64               `json:"desired_generation"`
+	ObservedGeneration int64               `json:"observed_generation"`
+	Rules              []SecurityGroupRule `json:"rules,omitempty"`
+	PortIDs            []string            `json:"port_ids,omitempty"`
+	CreatedAt          time.Time           `json:"created_at"`
+	UpdatedAt          time.Time           `json:"updated_at"`
+}
+
+type SecurityGroupRule struct {
+	ID              string    `json:"id"`
+	ProjectID       string    `json:"project_id"`
+	SecurityGroupID string    `json:"security_group_id"`
+	Direction       string    `json:"direction"`
+	Priority        int       `json:"priority"`
+	Action          string    `json:"action"`
+	Protocol        string    `json:"protocol"`
+	RemoteCIDR      string    `json:"remote_cidr"`
+	PortStart       *int      `json:"port_start,omitempty"`
+	PortEnd         *int      `json:"port_end,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type SecurityGroupSpec struct {
+	ProjectID   string
+	Name        string
+	Description string
+}
+
+type SecurityGroupRuleSpec struct {
+	ProjectID       string
+	SecurityGroupID string
+	Direction       string
+	Priority        int
+	Action          string
+	Protocol        string
+	RemoteCIDR      string
+	PortStart       *int
+	PortEnd         *int
+}
+
+type SecurityGroups interface {
+	ListSecurityGroups(context.Context, string) ([]SecurityGroup, error)
+	GetSecurityGroup(context.Context, string, string) (SecurityGroup, error)
+	CreateSecurityGroup(context.Context, SecurityGroupSpec) (SecurityGroup, error)
+	DeleteSecurityGroup(context.Context, string, string) (SecurityGroup, error)
+	AddSecurityGroupRule(context.Context, SecurityGroupRuleSpec) (SecurityGroupRule, error)
+	DeleteSecurityGroupRule(context.Context, string, string, string) error
+	AttachPortSecurityGroup(context.Context, string, string, string) error
+	DetachPortSecurityGroup(context.Context, string, string, string) error
+}
+
+type FloatingIP struct {
+	ID                 string    `json:"id"`
+	ProjectID          string    `json:"project_id"`
+	ZoneID             string    `json:"zone_id"`
+	ProviderNetworkID  string    `json:"provider_network_id"`
+	NetworkID          string    `json:"network_id,omitempty"`
+	Address            string    `json:"address"`
+	PortID             string    `json:"port_id,omitempty"`
+	FixedIP            string    `json:"fixed_ip,omitempty"`
+	State              string    `json:"state"`
+	DesiredGeneration  int64     `json:"desired_generation"`
+	ObservedGeneration int64     `json:"observed_generation"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+type FloatingIPCreateSpec struct {
+	ProjectID         string
+	ZoneID            string
+	ProviderNetworkID string
+	Address           string
+	PortID            string
+}
+
+type FloatingIPs interface {
+	ListFloatingIPs(context.Context, string) ([]FloatingIP, error)
+	CreateFloatingIP(context.Context, FloatingIPCreateSpec) (FloatingIP, error)
+	AssociateFloatingIP(context.Context, string, string, string) (FloatingIP, error)
+	DisassociateFloatingIP(context.Context, string, string) (FloatingIP, error)
+	DeleteFloatingIP(context.Context, string, string) (FloatingIP, error)
+}
+
+type ProjectCatalog interface {
+	ListProjectTemplates(context.Context, string) ([]Template, error)
+	CreateProjectTemplate(context.Context, TemplateSpec) (Template, error)
+	TemplateOwnedByProject(context.Context, string, string) (bool, error)
+	ListProjectVMOfferings(context.Context, string) ([]VMOffering, error)
+	CreateProjectVMOffering(context.Context, VMOfferingSpec) (VMOffering, error)
+	ListProjectNetworkOfferings(context.Context, string) ([]NetworkOffering, error)
+	CreateProjectNetworkOffering(context.Context, NetworkOfferingSpec) (NetworkOffering, error)
+}
+
+type VPC struct {
+	ID                        string    `json:"id"`
+	ProjectID                 string    `json:"project_id"`
+	ZoneID                    string    `json:"zone_id"`
+	Name                      string    `json:"name"`
+	CIDR                      string    `json:"cidr"`
+	ExternalProviderNetworkID string    `json:"external_provider_network_id,omitempty"`
+	SNATIP                    string    `json:"snat_ip,omitempty"`
+	State                     string    `json:"state"`
+	DesiredGeneration         int64     `json:"desired_generation"`
+	ObservedGeneration        int64     `json:"observed_generation"`
+	CreatedAt                 time.Time `json:"created_at"`
+	UpdatedAt                 time.Time `json:"updated_at"`
+}
+
+type VPCSpec struct {
+	ProjectID                 string
+	ZoneID                    string
+	Name                      string
+	CIDR                      string
+	ExternalProviderNetworkID string
+}
+
+type VPCRoute struct {
+	ID              string    `json:"id"`
+	VPCID           string    `json:"vpc_id"`
+	ProjectID       string    `json:"project_id"`
+	DestinationCIDR string    `json:"destination_cidr"`
+	NextHop         string    `json:"next_hop"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type VPCRouteSpec struct {
+	ProjectID       string
+	VPCID           string
+	DestinationCIDR string
+	NextHop         string
+}
+
+type VPCPeering struct {
+	ID                 string    `json:"id"`
+	ProjectID          string    `json:"project_id"`
+	ZoneID             string    `json:"zone_id"`
+	Name               string    `json:"name"`
+	VPCAID             string    `json:"vpc_a_id"`
+	VPCBID             string    `json:"vpc_b_id"`
+	TransitCIDR        string    `json:"transit_cidr"`
+	State              string    `json:"state"`
+	DesiredGeneration  int64     `json:"desired_generation"`
+	ObservedGeneration int64     `json:"observed_generation"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+type VPCPeeringSpec struct {
+	ProjectID string
+	ZoneID    string
+	Name      string
+	VPCAID    string
+	VPCBID    string
+}
+
+type LoadBalancerBackend struct {
+	IP   string `json:"ip"`
+	Port int    `json:"port"`
+}
+
+type LoadBalancer struct {
+	ID                 string                `json:"id"`
+	ProjectID          string                `json:"project_id"`
+	ZoneID             string                `json:"zone_id"`
+	VPCID              string                `json:"vpc_id"`
+	Name               string                `json:"name"`
+	VIP                string                `json:"vip"`
+	Protocol           string                `json:"protocol"`
+	VIPPort            int                   `json:"vip_port"`
+	Backends           []LoadBalancerBackend `json:"backends"`
+	State              string                `json:"state"`
+	DesiredGeneration  int64                 `json:"desired_generation"`
+	ObservedGeneration int64                 `json:"observed_generation"`
+	CreatedAt          time.Time             `json:"created_at"`
+	UpdatedAt          time.Time             `json:"updated_at"`
+}
+
+type LoadBalancerSpec struct {
+	ProjectID string
+	VPCID     string
+	Name      string
+	VIP       string
+	Protocol  string
+	VIPPort   int
+	Backends  []LoadBalancerBackend
+}
+
+type VPCDetail struct {
+	VPC           VPC            `json:"vpc"`
+	Subnets       []Network      `json:"subnets"`
+	Routes        []VPCRoute     `json:"routes"`
+	Peerings      []VPCPeering   `json:"peerings"`
+	LoadBalancers []LoadBalancer `json:"load_balancers"`
+}
+
+type VPCs interface {
+	ListVPCs(context.Context, string) ([]VPC, error)
+	GetVPC(context.Context, string, string) (VPCDetail, error)
+	CreateVPC(context.Context, VPCSpec) (VPC, error)
+	DeleteVPC(context.Context, string, string) (VPC, error)
+	AddVPCRoute(context.Context, VPCRouteSpec) (VPCRoute, error)
+	DeleteVPCRoute(context.Context, string, string, string) error
+	ListVPCPeerings(context.Context, string) ([]VPCPeering, error)
+	CreateVPCPeering(context.Context, VPCPeeringSpec) (VPCPeering, error)
+	DeleteVPCPeering(context.Context, string, string) (VPCPeering, error)
+	ListLoadBalancers(context.Context, string) ([]LoadBalancer, error)
+	CreateLoadBalancer(context.Context, LoadBalancerSpec) (LoadBalancer, error)
+	UpdateLoadBalancerBackends(context.Context, string, string, []LoadBalancerBackend) (LoadBalancer, error)
+	DeleteLoadBalancer(context.Context, string, string) (LoadBalancer, error)
+}
+
+type QuotaUsage struct {
+	Resource string `json:"resource"`
+	Used     int64  `json:"used"`
+	Limit    *int64 `json:"limit,omitempty"`
+}
+
+type SSHKey struct {
+	ID          string    `json:"id"`
+	ProjectID   string    `json:"project_id"`
+	Name        string    `json:"name"`
+	PublicKey   string    `json:"public_key"`
+	Fingerprint string    `json:"fingerprint"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type SSHKeySpec struct {
+	ProjectID string
+	Name      string
+	PublicKey string
+}
+
+type Invite struct {
+	ID                string    `json:"id"`
+	Scope             string    `json:"scope"`
+	AccountID         string    `json:"account_id,omitempty"`
+	ProjectID         string    `json:"project_id,omitempty"`
+	Email             string    `json:"email"`
+	Role              string    `json:"role"`
+	State             string    `json:"state"`
+	ExpiresAt         time.Time `json:"expires_at"`
+	InvitedBySubject  string    `json:"invited_by_subject"`
+	AcceptedBySubject string    `json:"accepted_by_subject,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
+}
+
+type InviteSpec struct {
+	Scope          string
+	ScopeID        string
+	Email          string
+	Role           string
+	ExpiresInHours int
+}
+
+type PlatformExtras interface {
+	GetProjectQuotas(context.Context, string) ([]QuotaUsage, error)
+	ListSSHKeys(context.Context, string) ([]SSHKey, error)
+	CreateSSHKey(context.Context, SSHKeySpec) (SSHKey, string, error)
+	DeleteSSHKey(context.Context, string, string) error
+	ListInvites(context.Context, string, string) ([]Invite, error)
+	CreateInvite(context.Context, Principal, InviteSpec) (Invite, string, error)
+	RevokeInvite(context.Context, string, string, string) error
+	AcceptInvite(context.Context, Principal, string) (Invite, Member, error)
+}
+
+type Event struct {
+	ID           string    `json:"id"`
+	ProjectID    string    `json:"project_id,omitempty"`
+	ActorIssuer  string    `json:"actor_issuer"`
+	ActorSubject string    `json:"actor_subject"`
+	Category     string    `json:"category"`
+	Action       string    `json:"action"`
+	ResourceType string    `json:"resource_type"`
+	ResourceID   string    `json:"resource_id,omitempty"`
+	Level        string    `json:"level"`
+	Message      string    `json:"message,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type EventSpec struct {
+	ProjectID    string
+	ActorIssuer  string
+	ActorSubject string
+	Category     string
+	Action       string
+	ResourceType string
+	ResourceID   string
+	Level        string
+	Message      string
+}
+
+type Alert struct {
+	ID             string    `json:"id"`
+	ZoneID         string    `json:"zone_id,omitempty"`
+	Severity       string    `json:"severity"`
+	Category       string    `json:"category"`
+	Title          string    `json:"title"`
+	Message        string    `json:"message,omitempty"`
+	ResourceType   string    `json:"resource_type,omitempty"`
+	ResourceID     string    `json:"resource_id,omitempty"`
+	State          string    `json:"state"`
+	AcknowledgedBy string    `json:"acknowledged_by,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+type AlertSpec struct {
+	ZoneID       string
+	Severity     string
+	Category     string
+	Title        string
+	Message      string
+	ResourceType string
+	ResourceID   string
+}
+
+type APIKey struct {
+	ID            string     `json:"id"`
+	Name          string     `json:"name"`
+	KeyPrefix     string     `json:"key_prefix"`
+	Issuer        string     `json:"issuer"`
+	Subject       string     `json:"subject"`
+	PrincipalType string     `json:"principal_type"`
+	State         string     `json:"state"`
+	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
+	LastUsedAt    *time.Time `json:"last_used_at,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+}
+
+type APIKeySpec struct {
+	Name          string
+	ExpiresInDays int
+}
+
+type OpsStore interface {
+	ListEvents(ctx context.Context, projectID string, limit int) ([]Event, error)
+	RecordEvent(ctx context.Context, spec EventSpec) error
+	ListAlerts(ctx context.Context, state string) ([]Alert, error)
+	CreateAlert(ctx context.Context, spec AlertSpec) (Alert, error)
+	UpdateAlertState(ctx context.Context, alertID, state, actor string) (Alert, error)
+	ListAPIKeys(ctx context.Context, issuer, subject string) ([]APIKey, error)
+	CreateAPIKey(ctx context.Context, principal Principal, spec APIKeySpec) (APIKey, string, error)
+	RevokeAPIKey(ctx context.Context, issuer, subject, keyID string) error
+	AuthenticateAPIKey(ctx context.Context, rawKey string) (Principal, error)
+}
+
+type Volume struct {
+	ID            string    `json:"id"`
+	ProjectID     string    `json:"project_id"`
+	ZoneID        string    `json:"zone_id"`
+	StoragePoolID string    `json:"storage_pool_id,omitempty"`
+	Name          string    `json:"name"`
+	SizeBytes     int64     `json:"size_bytes"`
+	Format        string    `json:"format"`
+	State         string    `json:"state"`
+	AttachedVMID  string    `json:"attached_vm_id,omitempty"`
+	DeviceName    string    `json:"device_name,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type VolumeSpec struct {
+	ProjectID        string
+	ZoneID           string
+	StoragePoolID    string
+	SourceSnapshotID string
+	Name             string
+	SizeBytes        int64
+	Format           string
+}
+
+type VolumeSnapshot struct {
+	ID          string    `json:"id"`
+	ProjectID   string    `json:"project_id"`
+	VolumeID    string    `json:"volume_id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description,omitempty"`
+	SizeBytes   int64     `json:"size_bytes"`
+	State       string    `json:"state"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type VolumeSnapshotSpec struct {
+	ProjectID   string
+	VolumeID    string
+	Name        string
+	Description string
+}
+
+type VMSnapshot struct {
+	ID            string    `json:"id"`
+	ProjectID     string    `json:"project_id"`
+	VMID          string    `json:"vm_id"`
+	Name          string    `json:"name"`
+	Description   string    `json:"description,omitempty"`
+	IncludeMemory bool      `json:"include_memory"`
+	Quiesce       bool      `json:"quiesce"`
+	SizeBytes     int64     `json:"size_bytes"`
+	State         string    `json:"state"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+type VMSnapshotSpec struct {
+	ProjectID     string
+	VMID          string
+	Name          string
+	Description   string
+	IncludeMemory bool
+	Quiesce       bool
+}
+
+type StorageStore interface {
+	ListVolumes(ctx context.Context, projectID string) ([]Volume, error)
+	CreateVolume(ctx context.Context, spec VolumeSpec) (Volume, error)
+	AttachVolume(ctx context.Context, projectID, volumeID, vmID, deviceName string) (Volume, error)
+	DetachVolume(ctx context.Context, projectID, volumeID string) (Volume, error)
+	ResizeVolume(ctx context.Context, projectID, volumeID string, sizeBytes int64) (Volume, error)
+	DeleteVolume(ctx context.Context, projectID, volumeID string) error
+
+	ListVolumeSnapshots(ctx context.Context, projectID string) ([]VolumeSnapshot, error)
+	CreateVolumeSnapshot(ctx context.Context, spec VolumeSnapshotSpec) (VolumeSnapshot, error)
+	DeleteVolumeSnapshot(ctx context.Context, projectID, snapshotID string) error
+
+	ListVMSnapshots(ctx context.Context, projectID string) ([]VMSnapshot, error)
+	CreateVMSnapshot(ctx context.Context, spec VMSnapshotSpec) (VMSnapshot, error)
+	RevertVMSnapshot(ctx context.Context, projectID, snapshotID string) (VMSnapshot, error)
+	DeleteVMSnapshot(ctx context.Context, projectID, snapshotID string) error
+}
+
+type InstanceGroup struct {
+	ID          string    `json:"id"`
+	ProjectID   string    `json:"project_id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description,omitempty"`
+	VMIDs       []string  `json:"vm_ids"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type InstanceGroupSpec struct {
+	ProjectID   string
+	Name        string
+	Description string
+}
+
+type AffinityGroup struct {
+	ID          string    `json:"id"`
+	ProjectID   string    `json:"project_id"`
+	Name        string    `json:"name"`
+	Type        string    `json:"type"`
+	Description string    `json:"description,omitempty"`
+	VMIDs       []string  `json:"vm_ids"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type AffinityGroupSpec struct {
+	ProjectID   string
+	Name        string
+	Type        string
+	Description string
+}
+
+type AutoScaleGroup struct {
+	ID                  string     `json:"id"`
+	ProjectID           string     `json:"project_id"`
+	Name                string     `json:"name"`
+	TemplateID          string     `json:"template_id"`
+	OfferingID          string     `json:"offering_id"`
+	NetworkID           string     `json:"network_id,omitempty"`
+	StoragePoolID       string     `json:"storage_pool_id,omitempty"`
+	MinMembers          int        `json:"min_members"`
+	MaxMembers          int        `json:"max_members"`
+	DesiredMembers      int        `json:"desired_members"`
+	CurrentMembers      int        `json:"current_members"`
+	VMIDs               []string   `json:"vm_ids"`
+	CooldownSeconds     int        `json:"cooldown_seconds"`
+	ScaleUpCPUPercent   int        `json:"scale_up_cpu_percent"`
+	ScaleDownCPUPercent int        `json:"scale_down_cpu_percent"`
+	LastAvgCPUPercent   *float64   `json:"last_avg_cpu_percent,omitempty"`
+	LastScaledAt        *time.Time `json:"last_scaled_at,omitempty"`
+	LastScaleAction     string     `json:"last_scale_action,omitempty"`
+	State               string     `json:"state"`
+	CreatedAt           time.Time  `json:"created_at"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+}
+
+type AutoScaleGroupSpec struct {
+	ProjectID           string
+	Name                string
+	TemplateID          string
+	OfferingID          string
+	NetworkID           string
+	StoragePoolID       string
+	MinMembers          int
+	MaxMembers          int
+	DesiredMembers      int
+	CooldownSeconds     int
+	ScaleUpCPUPercent   int
+	ScaleDownCPUPercent int
+}
+
+type AutoScaleUpdateSpec struct {
+	MinMembers     *int
+	MaxMembers     *int
+	DesiredMembers *int
+	State          string
+}
+
+type ISO struct {
+	ID           string    `json:"id"`
+	ProjectID    string    `json:"project_id,omitempty"`
+	Name         string    `json:"name"`
+	URL          string    `json:"url"`
+	OSType       string    `json:"os_type"`
+	Bootable     bool      `json:"bootable"`
+	SizeBytes    int64     `json:"size_bytes"`
+	State        string    `json:"state"`
+	AttachedVMID string    `json:"attached_vm_id,omitempty"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+}
+
+type ISOSpec struct {
+	ProjectID string
+	Name      string
+	URL       string
+	OSType    string
+	Bootable  *bool
+	SizeBytes int64
+}
+
+type ComputeGroupsStore interface {
+	ListInstanceGroups(ctx context.Context, projectID string) ([]InstanceGroup, error)
+	CreateInstanceGroup(ctx context.Context, spec InstanceGroupSpec) (InstanceGroup, error)
+	AddInstanceGroupVM(ctx context.Context, projectID, groupID, vmID string) error
+	RemoveInstanceGroupVM(ctx context.Context, projectID, groupID, vmID string) error
+	DeleteInstanceGroup(ctx context.Context, projectID, groupID string) error
+
+	ListAffinityGroups(ctx context.Context, projectID string) ([]AffinityGroup, error)
+	CreateAffinityGroup(ctx context.Context, spec AffinityGroupSpec) (AffinityGroup, error)
+	AddAffinityGroupVM(ctx context.Context, projectID, groupID, vmID string) error
+	RemoveAffinityGroupVM(ctx context.Context, projectID, groupID, vmID string) error
+	DeleteAffinityGroup(ctx context.Context, projectID, groupID string) error
+
+	ListAutoScaleGroups(ctx context.Context, projectID string) ([]AutoScaleGroup, error)
+	CreateAutoScaleGroup(ctx context.Context, spec AutoScaleGroupSpec) (AutoScaleGroup, error)
+	ScaleAutoScaleGroup(ctx context.Context, projectID, groupID string, spec AutoScaleUpdateSpec) (AutoScaleGroup, error)
+	DeleteAutoScaleGroup(ctx context.Context, projectID, groupID string) error
+
+	ListISOs(ctx context.Context, projectID string) ([]ISO, error)
+	CreateISO(ctx context.Context, spec ISOSpec) (ISO, error)
+	AttachISO(ctx context.Context, projectID, isoID, vmID string) (ISO, error)
+	DetachISO(ctx context.Context, projectID, isoID string) (ISO, error)
+	DeleteISO(ctx context.Context, projectID, isoID string) error
+}
+
+type PortForwardingRule struct {
+	ID           string    `json:"id"`
+	ProjectID    string    `json:"project_id"`
+	FloatingIPID string    `json:"floating_ip_id"`
+	Name         string    `json:"name"`
+	Protocol     string    `json:"protocol"`
+	PublicPort   int       `json:"public_port"`
+	TargetIP     string    `json:"target_ip"`
+	PrivatePort  int       `json:"private_port"`
+	State        string    `json:"state"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type PortForwardingRuleSpec struct {
+	ProjectID    string
+	FloatingIPID string
+	Name         string
+	Protocol     string
+	PublicPort   int
+	TargetIP     string
+	PrivatePort  int
+}
+
+type VPNTunnel struct {
+	ID            string    `json:"id"`
+	ProjectID     string    `json:"project_id"`
+	VPCID         string    `json:"vpc_id"`
+	Name          string    `json:"name"`
+	Protocol      string    `json:"protocol"`
+	PeerGatewayIP string    `json:"peer_gateway_ip"`
+	PeerCIDR      string    `json:"peer_cidr"`
+	IKEPolicy     string    `json:"ike_policy"`
+	ESPPolicy     string    `json:"esp_policy"`
+	HasPSK        bool      `json:"has_psk"`
+	State         string    `json:"state"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+type VPNTunnelSpec struct {
+	ProjectID     string
+	VPCID         string
+	Name          string
+	Protocol      string
+	PeerGatewayIP string
+	PeerCIDR      string
+	IKEPolicy     string
+	ESPPolicy     string
+	PreSharedKey  string
+}
+
+type BGPPeer struct {
+	ID               string    `json:"id"`
+	ProjectID        string    `json:"project_id"`
+	VPCID            string    `json:"vpc_id"`
+	Name             string    `json:"name"`
+	LocalASN         int64     `json:"local_asn"`
+	PeerASN          int64     `json:"peer_asn"`
+	PeerIP           string    `json:"peer_ip"`
+	HoldTimeSeconds  int       `json:"hold_time_seconds"`
+	AdvertiseSubnets bool      `json:"advertise_subnets"`
+	State            string    `json:"state"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+type BGPPeerSpec struct {
+	ProjectID        string
+	VPCID            string
+	Name             string
+	LocalASN         int64
+	PeerASN          int64
+	PeerIP           string
+	HoldTimeSeconds  int
+	AdvertiseSubnets *bool
+}
+
+type UsageRecord struct {
+	ID           string    `json:"id"`
+	ProjectID    string    `json:"project_id"`
+	ResourceType string    `json:"resource_type"`
+	Metric       string    `json:"metric"`
+	Quantity     int64     `json:"quantity"`
+	Unit         string    `json:"unit"`
+	PeriodStart  time.Time `json:"period_start"`
+	PeriodEnd    time.Time `json:"period_end"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type AdvancedNetworkStore interface {
+	ListPortForwardingRules(ctx context.Context, projectID string) ([]PortForwardingRule, error)
+	CreatePortForwardingRule(ctx context.Context, spec PortForwardingRuleSpec) (PortForwardingRule, error)
+	DeletePortForwardingRule(ctx context.Context, projectID, ruleID string) error
+
+	ListVPNTunnels(ctx context.Context, projectID string) ([]VPNTunnel, error)
+	CreateVPNTunnel(ctx context.Context, spec VPNTunnelSpec) (VPNTunnel, error)
+	DeleteVPNTunnel(ctx context.Context, projectID, tunnelID string) error
+
+	ListBGPPeers(ctx context.Context, projectID string) ([]BGPPeer, error)
+	CreateBGPPeer(ctx context.Context, spec BGPPeerSpec) (BGPPeer, error)
+	DeleteBGPPeer(ctx context.Context, projectID, peerID string) error
+
+	ListUsageRecords(ctx context.Context, projectID string) ([]UsageRecord, error)
+	CaptureUsageSnapshot(ctx context.Context, projectID string) ([]UsageRecord, error)
+}
+
+type OIDCProvider struct {
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	DisplayName     string    `json:"display_name"`
+	Preset          string    `json:"preset"`
+	Issuer          string    `json:"issuer"`
+	ClientID        string    `json:"client_id"`
+	HasClientSecret bool      `json:"has_client_secret"`
+	RedirectURL     string    `json:"redirect_url"`
+	AuthURL         string    `json:"auth_url,omitempty"`
+	TokenURL        string    `json:"token_url,omitempty"`
+	JWKSURL         string    `json:"jwks_url,omitempty"`
+	Scopes          []string  `json:"scopes"`
+	Enabled         bool      `json:"enabled"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type OIDCProviderSpec struct {
+	Name         string
+	DisplayName  string
+	Preset       string
+	Issuer       string
+	ClientID     string
+	ClientSecret string
+	RedirectURL  string
+	AuthURL      string
+	TokenURL     string
+	JWKSURL      string
+	Scopes       []string
+	Enabled      *bool
+}
+
+type OIDCDiscoveryResult struct {
+	Issuer                string `json:"issuer"`
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+	JWKSURI               string `json:"jwks_uri"`
+}
+
+type OIDCProviders interface {
+	ListOIDCProviders(context.Context) ([]OIDCProvider, error)
+	CreateOIDCProvider(context.Context, OIDCProviderSpec) (OIDCProvider, error)
+	UpdateOIDCProvider(context.Context, string, OIDCProviderSpec) (OIDCProvider, error)
+	DeleteOIDCProvider(context.Context, string) error
 }
 
 // ValidUUID reports whether value is a canonical 36-character hexadecimal UUID string.

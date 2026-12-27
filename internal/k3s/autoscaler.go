@@ -1,0 +1,185 @@
+package k3s
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+)
+
+type AutoscaleClusterState struct {
+	ID                  string
+	ProjectID           string
+	Name                string
+	State               string
+	DesiredGeneration   int64
+	ObservedGeneration  int64
+	WorkerCount         int
+	AutoscaleEnabled    bool
+	MinWorkers          int
+	MaxWorkers          int
+	ScaleUpCPUPercent   int
+	ScaleDownCPUPercent int
+	CooldownSeconds     int
+	LastScaledAt        *time.Time
+	KubeconfigYAML      string
+	HasWorkerMetrics    bool
+	AvgWorkerCPUPercent float64
+	AllNodesRunning     bool
+}
+
+type AutoscaleStore interface {
+	ListK3sClustersForAutoscaling(ctx context.Context) ([]AutoscaleClusterState, error)
+	ApplyK3sAutoscaleDecision(ctx context.Context, clusterID string, newWorkerCount int, reason string) error
+}
+
+// ParseKubeconfigClient extracts the server URL and TLS/token credentials from a k3s YAML kubeconfig.
+func ParseKubeconfigClient(kubeconfigYAML string) (string, *http.Client, string, error) {
+	var server, caB64, certB64, keyB64, token string
+	for _, rawLine := range strings.Split(kubeconfigYAML, "\n") {
+		line := strings.TrimSpace(rawLine)
+		line = strings.TrimPrefix(line, "- ")
+		line = strings.TrimSpace(line)
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.Trim(strings.TrimSpace(v), `"'`)
+		switch key {
+		case "server":
+			if server == "" && val != "" {
+				server = strings.TrimSuffix(val, "/")
+			}
+		case "certificate-authority-data":
+			if caB64 == "" {
+				caB64 = val
+			}
+		case "client-certificate-data":
+			if certB64 == "" {
+				certB64 = val
+			}
+		case "client-key-data":
+			if keyB64 == "" {
+				keyB64 = val
+			}
+		case "token":
+			if token == "" {
+				token = val
+			}
+		}
+	}
+	if server == "" {
+		return "", nil, "", fmt.Errorf("kubeconfig missing server URL")
+	}
+
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	if caB64 != "" {
+		caPEM, err := base64.StdEncoding.DecodeString(caB64)
+		if err != nil {
+			return "", nil, "", fmt.Errorf("decode kubeconfig CA: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if pool.AppendCertsFromPEM(caPEM) {
+			tlsCfg.RootCAs = pool
+		}
+	}
+	if certB64 != "" && keyB64 != "" {
+		certPEM, err := base64.StdEncoding.DecodeString(certB64)
+		if err != nil {
+			return "", nil, "", fmt.Errorf("decode kubeconfig client cert: %w", err)
+		}
+		keyPEM, err := base64.StdEncoding.DecodeString(keyB64)
+		if err != nil {
+			return "", nil, "", fmt.Errorf("decode kubeconfig client key: %w", err)
+		}
+		pair, err := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil {
+			return "", nil, "", fmt.Errorf("load kubeconfig client keypair: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{pair}
+	}
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: tlsCfg},
+	}
+	return server, client, token, nil
+}
+
+// CountUnschedulablePendingPods queries the Kubernetes API for Pending pods with reason=Unschedulable.
+func CountUnschedulablePendingPods(ctx context.Context, kubeconfigYAML string) (int, error) {
+	server, client, token, err := ParseKubeconfigClient(kubeconfigYAML)
+	if err != nil {
+		return 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server+"/api/v1/pods?fieldSelector=status.phase%3DPending", nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Accept", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("kubernetes pods API returned HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return 0, err
+	}
+	var podList struct {
+		Items []struct {
+			Status struct {
+				Conditions []struct {
+					Type   string `json:"type"`
+					Status string `json:"status"`
+					Reason string `json:"reason"`
+				} `json:"conditions"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(body, &podList); err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, pod := range podList.Items {
+		for _, cond := range pod.Status.Conditions {
+			if cond.Type == "PodScheduled" && cond.Status == "False" && cond.Reason == "Unschedulable" {
+				count++
+				break
+			}
+		}
+	}
+	return count, nil
+}
+
+// EvaluateAutoscale computes whether a ready k3s cluster should scale workers up or down.
+func EvaluateAutoscale(c AutoscaleClusterState, pendingUnschedulable int, now time.Time) (int, string, bool) {
+	if !c.AutoscaleEnabled || c.State != "ready" || c.ObservedGeneration < c.DesiredGeneration || !c.AllNodesRunning {
+		return c.WorkerCount, "", false
+	}
+	if c.LastScaledAt != nil && now.Sub(*c.LastScaledAt) < time.Duration(c.CooldownSeconds)*time.Second {
+		return c.WorkerCount, "", false
+	}
+	if pendingUnschedulable > 0 && c.WorkerCount < c.MaxWorkers {
+		return c.WorkerCount + 1, fmt.Sprintf("unschedulable pending pods (%d)", pendingUnschedulable), true
+	}
+	if c.HasWorkerMetrics && c.AvgWorkerCPUPercent >= float64(c.ScaleUpCPUPercent) && c.WorkerCount < c.MaxWorkers {
+		return c.WorkerCount + 1, fmt.Sprintf("worker CPU %.1f%% >= %d%%", c.AvgWorkerCPUPercent, c.ScaleUpCPUPercent), true
+	}
+	if pendingUnschedulable == 0 && c.HasWorkerMetrics && c.AvgWorkerCPUPercent <= float64(c.ScaleDownCPUPercent) && c.WorkerCount > c.MinWorkers {
+		return c.WorkerCount - 1, fmt.Sprintf("worker CPU %.1f%% <= %d%%", c.AvgWorkerCPUPercent, c.ScaleDownCPUPercent), true
+	}
+	return c.WorkerCount, "", false
+}

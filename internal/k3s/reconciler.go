@@ -40,14 +40,29 @@ type Store interface {
 }
 
 type Reconciler struct {
-	store Store
+	store          Store
+	autoscaleStore AutoscaleStore
+	pendingPodsFn  func(ctx context.Context, kubeconfigYAML string) (int, error)
+	now            func() time.Time
 }
 
 func NewReconciler(store Store) (*Reconciler, error) {
 	if store == nil {
 		return nil, errors.New("k3s reconciler requires a store")
 	}
-	return &Reconciler{store: store}, nil
+	r := &Reconciler{
+		store:         store,
+		pendingPodsFn: CountUnschedulablePendingPods,
+		now:           time.Now,
+	}
+	if as, ok := store.(AutoscaleStore); ok {
+		r.autoscaleStore = as
+	}
+	return r, nil
+}
+
+func (r *Reconciler) SetAutoscaleStore(as AutoscaleStore) {
+	r.autoscaleStore = as
 }
 
 func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
@@ -58,6 +73,41 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	for _, cluster := range clusters {
 		if err := r.reconcileCluster(ctx, cluster); err != nil {
 			return err
+		}
+	}
+	if r.autoscaleStore != nil {
+		if err := r.reconcileAutoscaling(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Reconciler) reconcileAutoscaling(ctx context.Context) error {
+	clusters, err := r.autoscaleStore.ListK3sClustersForAutoscaling(ctx)
+	if err != nil {
+		return err
+	}
+	nowFn := r.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	probe := r.pendingPodsFn
+	if probe == nil {
+		probe = CountUnschedulablePendingPods
+	}
+	for _, c := range clusters {
+		pending := 0
+		if strings := c.KubeconfigYAML; strings != "" {
+			if n, err := probe(ctx, strings); err == nil {
+				pending = n
+			}
+		}
+		if nextWorkers, reason, shouldScale := EvaluateAutoscale(c, pending, now); shouldScale {
+			if err := r.autoscaleStore.ApplyK3sAutoscaleDecision(ctx, c.ID, nextWorkers, reason); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

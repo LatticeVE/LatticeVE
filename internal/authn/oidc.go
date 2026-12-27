@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,6 +16,33 @@ import (
 	"sync"
 	"time"
 )
+
+const wellKnownOIDCSuffix = "/.well-known/openid-configuration"
+
+// NormalizeOIDCIssuer trims whitespace and strips a pasted well-known discovery suffix
+// while preserving any intentional trailing slash on the issuer itself.
+func NormalizeOIDCIssuer(raw string) string {
+	s := strings.TrimSpace(raw)
+	trimmed := strings.TrimSuffix(s, "/")
+	if strings.HasSuffix(trimmed, wellKnownOIDCSuffix) {
+		return strings.TrimSuffix(trimmed, wellKnownOIDCSuffix)
+	}
+	return s
+}
+
+func sanitizeRedirectLocation(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "<invalid>"
+	}
+	if u.Scheme != "" && u.Host != "" {
+		return u.Scheme + "://" + u.Host + u.Path
+	}
+	if u.Path != "" {
+		return u.Path
+	}
+	return "<invalid>"
+}
 
 type OIDCState struct {
 	ProviderName string
@@ -63,76 +91,189 @@ type oidcProvider struct {
 }
 
 type OIDCManager struct {
-	providers map[string]*oidcProvider
-	store     OIDCStateStore
-	now       func() time.Time
+	mu              sync.RWMutex
+	staticProviders map[string]*oidcProvider
+	providers       map[string]*oidcProvider
+	store           OIDCStateStore
+	now             func() time.Time
+}
+
+type OIDCDiscovery struct {
+	Issuer                string `json:"issuer"`
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+	JWKSURI               string `json:"jwks_uri"`
+}
+
+func ValidateOIDCProviderConfig(cfg OIDCProviderConfig) error {
+	_, err := buildOIDCProvider(cfg)
+	return err
+}
+
+func buildOIDCProvider(cfg OIDCProviderConfig) (*oidcProvider, error) {
+	name := strings.TrimSpace(cfg.Name)
+	if name == "" || len(name) > 128 || strings.ContainsRune(name, '\x00') {
+		return nil, errors.New("OIDC provider name must be 1-128 characters")
+	}
+	cfg.Issuer = NormalizeOIDCIssuer(cfg.Issuer)
+	if err := validateHTTPSURL(cfg.Issuer); err != nil {
+		return nil, errors.New("OIDC issuer must be an explicit HTTPS URL")
+	}
+	if strings.TrimSpace(cfg.ClientID) == "" || strings.TrimSpace(cfg.ClientSecret) == "" {
+		return nil, errors.New("OIDC client credentials are required")
+	}
+	redir, err := url.Parse(cfg.RedirectURL)
+	if err != nil || (redir.Scheme != "https" && redir.Scheme != "http") || redir.Host == "" || redir.Fragment != "" {
+		return nil, errors.New("OIDC redirect URL must be a valid HTTP(S) URL")
+	}
+	client := &http.Client{}
+	if cfg.HTTPClient != nil {
+		*client = *cfg.HTTPClient
+	}
+	if client.Timeout == 0 {
+		client.Timeout = 5 * time.Second
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	p := &oidcProvider{config: cfg, client: client}
+	p.config.Name = name
+	if cfg.AuthURL != "" || cfg.TokenURL != "" || cfg.JWKSURL != "" {
+		if err := validateHTTPSURL(cfg.AuthURL); err != nil {
+			return nil, errors.New("OIDC auth_url must be HTTPS")
+		}
+		if err := validateHTTPSURL(cfg.TokenURL); err != nil {
+			return nil, errors.New("OIDC token_url must be HTTPS")
+		}
+		ks, err := NewJWKSKeySet(cfg.JWKSURL, client)
+		if err != nil {
+			return nil, err
+		}
+		p.authURL = cfg.AuthURL
+		p.tokenURL = cfg.TokenURL
+		p.keySet = ks
+		p.discovered = true
+	}
+	return p, nil
 }
 
 func NewOIDCManager(configs []OIDCProviderConfig, store OIDCStateStore) (*OIDCManager, error) {
 	if store == nil || len(configs) == 0 {
 		return nil, errors.New("OIDC manager requires a state store and at least one provider")
 	}
-	providers := make(map[string]*oidcProvider, len(configs))
-	for _, cfg := range configs {
-		name := strings.TrimSpace(cfg.Name)
-		if name == "" || len(name) > 128 || strings.ContainsRune(name, '\x00') {
-			return nil, errors.New("OIDC provider name must be 1-128 characters")
+	return NewDynamicOIDCManager(configs, store)
+}
+
+func NewDynamicOIDCManager(staticConfigs []OIDCProviderConfig, store OIDCStateStore) (*OIDCManager, error) {
+	if store == nil {
+		return nil, errors.New("OIDC manager requires a state store")
+	}
+	staticProviders := make(map[string]*oidcProvider, len(staticConfigs))
+	providers := make(map[string]*oidcProvider, len(staticConfigs))
+	for _, cfg := range staticConfigs {
+		p, err := buildOIDCProvider(cfg)
+		if err != nil {
+			return nil, err
 		}
-		if _, dup := providers[name]; dup {
+		if _, dup := staticProviders[p.config.Name]; dup {
 			return nil, errors.New("duplicate OIDC provider name")
 		}
-		if err := validateHTTPSURL(cfg.Issuer); err != nil {
-			return nil, errors.New("OIDC issuer must be an explicit HTTPS URL")
-		}
-		if strings.TrimSpace(cfg.ClientID) == "" || strings.TrimSpace(cfg.ClientSecret) == "" {
-			return nil, errors.New("OIDC client credentials are required")
-		}
-		redir, err := url.Parse(cfg.RedirectURL)
-		if err != nil || (redir.Scheme != "https" && redir.Scheme != "http") || redir.Host == "" || redir.Fragment != "" {
-			return nil, errors.New("OIDC redirect URL must be a valid HTTP(S) URL")
-		}
-		client := &http.Client{}
-		if cfg.HTTPClient != nil {
-			*client = *cfg.HTTPClient
-		}
-		if client.Timeout == 0 {
-			client.Timeout = 5 * time.Second
-		}
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-
-		p := &oidcProvider{config: cfg, client: client}
-		p.config.Name = name
-		if cfg.AuthURL != "" || cfg.TokenURL != "" || cfg.JWKSURL != "" {
-			if err := validateHTTPSURL(cfg.AuthURL); err != nil {
-				return nil, errors.New("OIDC auth_url must be HTTPS")
-			}
-			if err := validateHTTPSURL(cfg.TokenURL); err != nil {
-				return nil, errors.New("OIDC token_url must be HTTPS")
-			}
-			ks, err := NewJWKSKeySet(cfg.JWKSURL, client)
-			if err != nil {
-				return nil, err
-			}
-			p.authURL = cfg.AuthURL
-			p.tokenURL = cfg.TokenURL
-			p.keySet = ks
-			p.discovered = true
-		}
-		providers[name] = p
+		staticProviders[p.config.Name] = p
+		providers[p.config.Name] = p
 	}
-	return &OIDCManager{providers: providers, store: store, now: time.Now}, nil
+	return &OIDCManager{staticProviders: staticProviders, providers: providers, store: store, now: time.Now}, nil
+}
+
+func (m *OIDCManager) Reload(dynamicConfigs []OIDCProviderConfig) error {
+	if m == nil {
+		return nil
+	}
+	merged := make(map[string]*oidcProvider, len(m.staticProviders)+len(dynamicConfigs))
+	for name, p := range m.staticProviders {
+		merged[name] = p
+	}
+	seenDynamic := make(map[string]struct{}, len(dynamicConfigs))
+	for _, cfg := range dynamicConfigs {
+		p, err := buildOIDCProvider(cfg)
+		if err != nil {
+			return err
+		}
+		if _, dup := seenDynamic[p.config.Name]; dup {
+			return errors.New("duplicate OIDC provider name")
+		}
+		seenDynamic[p.config.Name] = struct{}{}
+		if _, staticExists := m.staticProviders[p.config.Name]; !staticExists {
+			merged[p.config.Name] = p
+		}
+	}
+	m.mu.Lock()
+	m.providers = merged
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *OIDCManager) Providers() []string {
 	if m == nil {
 		return nil
 	}
+	m.mu.RLock()
 	names := make([]string, 0, len(m.providers))
 	for name := range m.providers {
 		names = append(names, name)
 	}
+	m.mu.RUnlock()
 	sort.Strings(names)
 	return names
+}
+
+func DiscoverOIDC(ctx context.Context, issuer string, httpClient *http.Client) (OIDCDiscovery, error) {
+	issuer = NormalizeOIDCIssuer(issuer)
+	if err := validateHTTPSURL(issuer); err != nil {
+		return OIDCDiscovery{}, errors.New("OIDC issuer must be an explicit HTTPS URL")
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	if httpClient != nil {
+		*client = *httpClient
+		if client.Timeout == 0 {
+			client.Timeout = 5 * time.Second
+		}
+	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	discoveryURL := strings.TrimSuffix(issuer, "/") + wellKnownOIDCSuffix
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discoveryURL, nil)
+	if err != nil {
+		return OIDCDiscovery{}, fmt.Errorf("%w: invalid discovery request URL %s", ErrProviderUnavailable, discoveryURL)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return OIDCDiscovery{}, fmt.Errorf("%w: request to %s failed: %v", ErrProviderUnavailable, discoveryURL, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		if loc := resp.Header.Get("Location"); loc != "" {
+			return OIDCDiscovery{}, fmt.Errorf("%w: %s returned HTTP %d redirect to %s", ErrProviderUnavailable, discoveryURL, resp.StatusCode, sanitizeRedirectLocation(loc))
+		}
+		return OIDCDiscovery{}, fmt.Errorf("%w: %s returned HTTP %d", ErrProviderUnavailable, discoveryURL, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return OIDCDiscovery{}, fmt.Errorf("%w: %s returned HTTP %d", ErrProviderUnavailable, discoveryURL, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil || len(body) > maxResponseBytes {
+		return OIDCDiscovery{}, fmt.Errorf("%w: %s response could not be read or exceeded %d bytes", ErrProviderUnavailable, discoveryURL, maxResponseBytes)
+	}
+	var doc OIDCDiscovery
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return OIDCDiscovery{}, fmt.Errorf("%w: %s did not return valid JSON metadata", ErrProviderUnavailable, discoveryURL)
+	}
+	if (doc.Issuer != issuer && strings.TrimSuffix(doc.Issuer, "/") != strings.TrimSuffix(issuer, "/")) || validateHTTPSURL(doc.Issuer) != nil {
+		return OIDCDiscovery{}, fmt.Errorf("OIDC discovery issuer mismatch: expected %q, got %q", issuer, doc.Issuer)
+	}
+	if validateHTTPSURL(doc.AuthorizationEndpoint) != nil || validateHTTPSURL(doc.TokenEndpoint) != nil || validateHTTPSURL(doc.JWKSURI) != nil {
+		return OIDCDiscovery{}, errors.New("OIDC discovery document endpoints (authorization_endpoint, token_endpoint, jwks_uri) must be explicit HTTPS URLs")
+	}
+	return doc, nil
 }
 
 func (p *oidcProvider) endpoints(ctx context.Context) (string, string, *JWKSKeySet, error) {
@@ -186,7 +327,9 @@ func (m *OIDCManager) BeginLogin(ctx context.Context, providerName, redirectPath
 	if m == nil {
 		return "", "", ErrProviderUnavailable
 	}
+	m.mu.RLock()
 	p, ok := m.providers[providerName]
+	m.mu.RUnlock()
 	if !ok {
 		return "", "", errors.New("unknown OIDC provider")
 	}
@@ -252,7 +395,9 @@ func (m *OIDCManager) CompleteLogin(ctx context.Context, rawState, code string) 
 	if err != nil {
 		return Principal{}, "", ErrUnauthenticated
 	}
+	m.mu.RLock()
 	p, ok := m.providers[state.ProviderName]
+	m.mu.RUnlock()
 	if !ok || p.config.Issuer != state.Issuer {
 		return Principal{}, "", ErrUnauthenticated
 	}

@@ -26,6 +26,7 @@ type NodeBootstrapSpec struct {
 	ClusterName       string
 	NodeName          string
 	Role              string
+	CNI               string
 	K3sVersion        string
 	ServerURL         string
 	JoinToken         string
@@ -44,6 +45,13 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 	}
 	if spec.Role != "server" && spec.Role != "agent" {
 		return nil, errors.New("k3s node role must be server or agent")
+	}
+	cni := strings.TrimSpace(spec.CNI)
+	if cni == "" {
+		cni = "cilium"
+	}
+	if cni != "cilium" && cni != "flannel" {
+		return nil, errors.New("k3s cni must be cilium or flannel")
 	}
 	if !safeYAMLAtom(spec.NodeName, 128) || !safeYAMLAtom(spec.JoinToken, 256) {
 		return nil, errors.New("invalid node name or join token")
@@ -78,6 +86,11 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 		fmt.Fprintf(&cfg, "node-ip: %q\n", spec.NodeIP)
 	}
 	if spec.Role == "server" {
+		if cni == "cilium" {
+			cfg.WriteString("flannel-backend: \"none\"\n")
+			cfg.WriteString("disable-network-policy: true\n")
+			cfg.WriteString("disable-kube-proxy: true\n")
+		}
 		if spec.IsInitServer {
 			cfg.WriteString("cluster-init: true\n")
 		} else {
@@ -112,6 +125,14 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 	out.WriteString("runcmd:\n")
 	if spec.Role == "server" {
 		fmt.Fprintf(&out, "  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=%s INSTALL_K3S_EXEC=server sh -\"]\n", spec.K3sVersion)
+		if cni == "cilium" && spec.IsInitServer {
+			host := spec.NodeIP
+			if host == "" {
+				host = "127.0.0.1"
+			}
+			ciliumCmd := fmt.Sprintf("for i in $(seq 1 150); do k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done && curl -fsSL https://get.helm.sh/helm-v3.22.2-linux-amd64.tar.gz | tar -xz -C /usr/local/bin --strip-components=1 linux-amd64/helm && KUBECONFIG=/etc/rancher/k3s/k3s.yaml /usr/local/bin/helm upgrade --install cilium https://helm.cilium.io/cilium-1.20.6.tgz --namespace kube-system --set kubeProxyReplacement=true --set k8sServiceHost=%s --set k8sServicePort=6443 --set operator.replicas=1 --set ipam.mode=cluster-pool --set ipam.operator.clusterPoolIPv4PodCIDRList='{10.42.0.0/16}' --set ipam.operator.clusterPoolIPv4MaskSize=24", host)
+			fmt.Fprintf(&out, "  - [sh, -c, %q]\n", ciliumCmd)
+		}
 	} else {
 		fmt.Fprintf(&out, "  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=%s INSTALL_K3S_EXEC=agent sh -\"]\n", spec.K3sVersion)
 	}

@@ -57,10 +57,18 @@ type fakeOVNStore struct {
 	networks      []NetworkDesiredState
 	ports         []PortDesiredState
 	sgs           []SecurityGroupDesiredState
+	fips          []FloatingIPDesiredState
+	vpcs          []VPCDesiredState
+	peerings      []VPCPeeringDesiredState
+	lbs           []LoadBalancerDesiredState
 	reconciledNet []string
 	erroredNet    []string
 	reconciledPrt []string
 	reconciledSG  []string
+	reconciledFIP []string
+	reconciledVPC []string
+	reconciledPr  []string
+	reconciledLB  []string
 }
 
 func (f *fakeOVNStore) ListNetworksToReconcile(context.Context) ([]NetworkDesiredState, error) {
@@ -85,10 +93,42 @@ func (f *fakeOVNStore) MarkPortError(context.Context, string, int64, string) err
 func (f *fakeOVNStore) ListSecurityGroupsToReconcile(context.Context) ([]SecurityGroupDesiredState, error) {
 	return f.sgs, nil
 }
-func (f *fakeOVNStore) MarkSecurityGroupReconciled(_ context.Context, id string, _ int64) error {
+func (f *fakeOVNStore) MarkSecurityGroupReconciled(_ context.Context, id string, _ int64, _ bool) error {
 	f.reconciledSG = append(f.reconciledSG, id)
 	return nil
 }
+func (f *fakeOVNStore) ListFloatingIPsToReconcile(context.Context) ([]FloatingIPDesiredState, error) {
+	return f.fips, nil
+}
+func (f *fakeOVNStore) MarkFloatingIPReconciled(_ context.Context, id string, _ int64, _ bool) error {
+	f.reconciledFIP = append(f.reconciledFIP, id)
+	return nil
+}
+func (f *fakeOVNStore) MarkFloatingIPError(context.Context, string, int64, string) error { return nil }
+func (f *fakeOVNStore) ListVPCsToReconcile(context.Context) ([]VPCDesiredState, error) {
+	return f.vpcs, nil
+}
+func (f *fakeOVNStore) MarkVPCReconciled(_ context.Context, id string, _ int64, _ bool) error {
+	f.reconciledVPC = append(f.reconciledVPC, id)
+	return nil
+}
+func (f *fakeOVNStore) MarkVPCError(context.Context, string, int64, string) error { return nil }
+func (f *fakeOVNStore) ListVPCPeeringsToReconcile(context.Context) ([]VPCPeeringDesiredState, error) {
+	return f.peerings, nil
+}
+func (f *fakeOVNStore) MarkVPCPeeringReconciled(_ context.Context, id string, _ int64, _ bool) error {
+	f.reconciledPr = append(f.reconciledPr, id)
+	return nil
+}
+func (f *fakeOVNStore) MarkVPCPeeringError(context.Context, string, int64, string) error { return nil }
+func (f *fakeOVNStore) ListLoadBalancersToReconcile(context.Context) ([]LoadBalancerDesiredState, error) {
+	return f.lbs, nil
+}
+func (f *fakeOVNStore) MarkLoadBalancerReconciled(_ context.Context, id string, _ int64, _ bool) error {
+	f.reconciledLB = append(f.reconciledLB, id)
+	return nil
+}
+func (f *fakeOVNStore) MarkLoadBalancerError(context.Context, string, int64, string) error { return nil }
 
 func TestReconcileOnce(t *testing.T) {
 	runner := &fakeRunner{}
@@ -101,11 +141,17 @@ func TestReconcileOnce(t *testing.T) {
 	portID := "00000000-0000-4000-8000-000000000003"
 	sgID := "00000000-0000-4000-8000-000000000004"
 
+	fipID := "00000000-0000-4000-8000-000000000005"
+	extProvID := "00000000-0000-4000-8000-000000000006"
+
 	p22 := 22
 	store := &fakeOVNStore{
 		networks: []NetworkDesiredState{{
 			ID: netID, ZoneID: zoneID, Topology: "routed",
 			IPv4CIDR: "10.20.0.0/16", IPv4Gateway: "10.20.0.1",
+			ExternalProviderNetworkID: extProvID, ExternalPhysicalNetwork: "external",
+			ExternalIPv4CIDR: "192.168.1.0/24", ExternalIPv4Gateway: "192.168.1.254",
+			SNATIP: "192.168.1.210", GatewayChassis: []string{"lve-host-1", "lve-host-2"},
 			State: "pending", Generation: 1,
 		}},
 		ports: []PortDesiredState{{
@@ -116,6 +162,10 @@ func TestReconcileOnce(t *testing.T) {
 			ID: sgID, PortIDs: []string{portID}, Generation: 1,
 			Rules: []SecurityGroupRule{{Direction: "ingress", Priority: 100, Action: "allow", Protocol: "tcp", RemoteCIDR: "0.0.0.0/0", PortStart: &p22, PortEnd: &p22}},
 		}},
+		fips: []FloatingIPDesiredState{{
+			ID: fipID, NetworkID: netID, Address: "192.168.1.211", FixedIP: "10.20.0.10",
+			State: "pending", Generation: 1,
+		}},
 	}
 	rec, err := NewReconciler(store, client)
 	if err != nil {
@@ -124,7 +174,109 @@ func TestReconcileOnce(t *testing.T) {
 	if err := rec.ReconcileOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.reconciledNet) != 1 || len(store.reconciledPrt) != 1 || len(store.reconciledSG) != 1 {
-		t.Fatalf("unexpected reconciled counts: net=%v port=%v sg=%v", store.reconciledNet, store.reconciledPrt, store.reconciledSG)
+	if len(store.reconciledNet) != 1 || len(store.reconciledPrt) != 1 || len(store.reconciledSG) != 1 || len(store.reconciledFIP) != 1 {
+		t.Fatalf("unexpected reconciled counts: net=%v port=%v sg=%v fip=%v", store.reconciledNet, store.reconciledPrt, store.reconciledSG, store.reconciledFIP)
+	}
+	var sawSNAT, sawDNAT, sawChassis bool
+	for _, call := range runner.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "lr-nat-add lr-net-"+netID+" snat 192.168.1.210 10.20.0.0/16") {
+			sawSNAT = true
+		}
+		if strings.Contains(joined, "lr-nat-add lr-net-"+netID+" dnat_and_snat 192.168.1.211 10.20.0.10") {
+			sawDNAT = true
+		}
+		if strings.Contains(joined, "lrp-set-gateway-chassis lrp-ext-"+netID+" lve-host-1 2") {
+			sawChassis = true
+		}
+	}
+	if !sawSNAT || !sawDNAT || !sawChassis {
+		t.Fatalf("missing OVN gateway/NAT calls: snat=%v dnat=%v chassis=%v", sawSNAT, sawDNAT, sawChassis)
+	}
+}
+
+func TestReconcileVPCMultiSubnetPeeringAndLB(t *testing.T) {
+	runner := &fakeRunner{}
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zoneID := "00000000-0000-4000-8000-000000000002"
+	vpcAID := "00000000-0000-4000-8000-000000000010"
+	vpcBID := "00000000-0000-4000-8000-000000000011"
+	sub1ID := "00000000-0000-4000-8000-000000000012"
+	sub2ID := "00000000-0000-4000-8000-000000000013"
+	peerID := "00000000-0000-4000-8000-000000000014"
+	lbID := "00000000-0000-4000-8000-000000000015"
+	extProvID := "00000000-0000-4000-8000-000000000006"
+
+	store := &fakeOVNStore{
+		vpcs: []VPCDesiredState{
+			{
+				ID: vpcAID, ZoneID: zoneID, CIDR: "10.110.0.0/16",
+				ExternalProviderNetworkID: extProvID, ExternalPhysicalNetwork: "external",
+				ExternalIPv4CIDR: "192.168.1.0/24", ExternalIPv4Gateway: "192.168.1.254",
+				SNATIP: "192.168.1.210", GatewayChassis: []string{"lve-host-1"},
+				Routes: []VPCRouteDesiredState{{DestinationCIDR: "172.16.0.0/16", NextHop: "10.110.1.254"}},
+				State:  "pending", Generation: 1,
+			},
+			{
+				ID: vpcBID, ZoneID: zoneID, CIDR: "10.120.0.0/16",
+				State: "pending", Generation: 1,
+			},
+		},
+		networks: []NetworkDesiredState{
+			{ID: sub1ID, ZoneID: zoneID, VPCID: vpcAID, Topology: "routed", IPv4CIDR: "10.110.1.0/24", IPv4Gateway: "10.110.1.1", State: "pending", Generation: 1},
+			{ID: sub2ID, ZoneID: zoneID, VPCID: vpcAID, Topology: "routed", IPv4CIDR: "10.110.2.0/24", IPv4Gateway: "10.110.2.1", State: "pending", Generation: 1},
+		},
+		peerings: []VPCPeeringDesiredState{
+			{ID: peerID, VPCAID: vpcAID, VPCBID: vpcBID, VPCACIDR: "10.110.0.0/16", VPCBCIDR: "10.120.0.0/16", TransitCIDR: "169.254.1.0/30", State: "pending", Generation: 1},
+		},
+		lbs: []LoadBalancerDesiredState{
+			{
+				ID: lbID, VPCID: vpcAID, VIP: "10.110.1.100", Protocol: "tcp", VIPPort: 80,
+				Backends:  []LoadBalancerBackend{{IP: "10.110.2.10", Port: 8080}, {IP: "10.110.2.11", Port: 8080}},
+				SubnetIDs: []string{sub1ID, sub2ID}, State: "pending", Generation: 1,
+			},
+		},
+	}
+	rec, err := NewReconciler(store, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.reconciledVPC) != 2 || len(store.reconciledNet) != 2 || len(store.reconciledPr) != 1 || len(store.reconciledLB) != 1 {
+		t.Fatalf("unexpected reconciled counts: vpc=%v net=%v peer=%v lb=%v", store.reconciledVPC, store.reconciledNet, store.reconciledPr, store.reconciledLB)
+	}
+	var sawSub1OnVPC, sawSub2OnVPC, sawCustomRoute, sawPeerA, sawPeerRoute, sawLBAdd, sawLRLB bool
+	for _, call := range runner.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "lrp-add lr-vpc-"+vpcAID+" lrp-"+sub1ID) {
+			sawSub1OnVPC = true
+		}
+		if strings.Contains(joined, "lrp-add lr-vpc-"+vpcAID+" lrp-"+sub2ID) {
+			sawSub2OnVPC = true
+		}
+		if strings.Contains(joined, "lr-route-add lr-vpc-"+vpcAID+" 172.16.0.0/16 10.110.1.254") {
+			sawCustomRoute = true
+		}
+		if strings.Contains(joined, "lrp-add lr-vpc-"+vpcAID+" lrp-peera-"+peerID) && strings.Contains(joined, "peer=lrp-peerb-"+peerID) {
+			sawPeerA = true
+		}
+		if strings.Contains(joined, "lr-route-add lr-vpc-"+vpcAID+" 10.120.0.0/16 169.254.1.2") {
+			sawPeerRoute = true
+		}
+		if strings.Contains(joined, "lb-add lb-"+lbID+" 10.110.1.100:80 10.110.2.10:8080,10.110.2.11:8080 tcp") {
+			sawLBAdd = true
+		}
+		if strings.Contains(joined, "lr-lb-add lr-vpc-"+vpcAID+" lb-"+lbID) {
+			sawLRLB = true
+		}
+	}
+	if !sawSub1OnVPC || !sawSub2OnVPC || !sawCustomRoute || !sawPeerA || !sawPeerRoute || !sawLBAdd || !sawLRLB {
+		t.Fatalf("missing OVN VPC calls: sub1=%v sub2=%v route=%v peerA=%v peerRoute=%v lbAdd=%v lrLB=%v",
+			sawSub1OnVPC, sawSub2OnVPC, sawCustomRoute, sawPeerA, sawPeerRoute, sawLBAdd, sawLRLB)
 	}
 }
