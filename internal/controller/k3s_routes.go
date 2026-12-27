@@ -2,6 +2,7 @@ package controller
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -70,13 +71,23 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 		var input struct {
 			Name                   string   `json:"name"`
 			NetworkID              string   `json:"network_id"`
+			StoragePoolID          string   `json:"storage_pool_id"`
+			Runtime                string   `json:"runtime"`
+			CNI                    string   `json:"cni"`
 			K3sVersion             string   `json:"k3s_version"`
 			TemplateID             string   `json:"template_id"`
 			ControlPlaneOfferingID string   `json:"control_plane_offering_id"`
 			WorkerOfferingID       string   `json:"worker_offering_id"`
 			ControlPlaneCount      int      `json:"control_plane_count"`
 			WorkerCount            int      `json:"worker_count"`
+			AutoscaleEnabled       bool     `json:"autoscale_enabled"`
+			MinWorkers             *int     `json:"min_workers"`
+			MaxWorkers             *int     `json:"max_workers"`
+			ScaleUpCPUPercent      *int     `json:"scale_up_cpu_percent"`
+			ScaleDownCPUPercent    *int     `json:"scale_down_cpu_percent"`
+			CooldownSeconds        *int     `json:"cooldown_seconds"`
 			SSHAuthorizedKeys      []string `json:"ssh_authorized_keys"`
+			SSHKeyIDs              []string `json:"ssh_key_ids"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -85,13 +96,24 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 		if input.ControlPlaneCount == 0 {
 			input.ControlPlaneCount = 1
 		}
+		input.Runtime = strings.TrimSpace(input.Runtime)
+		input.CNI = strings.TrimSpace(input.CNI)
 		if !ok || !catalog.ValidUUID(input.NetworkID) || !catalog.ValidUUID(input.TemplateID) ||
+			(input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID)) ||
 			!catalog.ValidUUID(input.ControlPlaneOfferingID) || !catalog.ValidUUID(input.WorkerOfferingID) ||
+			(input.Runtime != "" && input.Runtime != "libvirt" && input.Runtime != "firecracker") ||
+			(input.CNI != "" && input.CNI != "cilium" && input.CNI != "flannel") ||
 			!k3s.ValidK3sVersion(strings.TrimSpace(input.K3sVersion)) ||
 			(input.ControlPlaneCount != 1 && input.ControlPlaneCount != 3 && input.ControlPlaneCount != 5) ||
-			input.WorkerCount < 0 || input.WorkerCount > 100 || len(input.SSHAuthorizedKeys) > 16 {
+			input.WorkerCount < 0 || input.WorkerCount > 100 || len(input.SSHAuthorizedKeys) > 16 || len(input.SSHKeyIDs) > 16 {
 			writeProblem(w, "invalid k3s cluster specification", http.StatusBadRequest)
 			return
+		}
+		for _, id := range input.SSHKeyIDs {
+			if !catalog.ValidUUID(id) {
+				writeProblem(w, "ssh_key_ids must contain valid UUIDs", http.StatusBadRequest)
+				return
+			}
 		}
 		for _, key := range input.SSHAuthorizedKeys {
 			if strings.TrimSpace(key) == "" || len(key) > 2048 || !utf8.ValidString(key) || strings.ContainsAny(key, "\r\n\x00") {
@@ -104,14 +126,24 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 			catalog.K3sClusterCreateSpec{
 				ProjectID:              r.PathValue("projectID"),
 				NetworkID:              input.NetworkID,
+				StoragePoolID:          input.StoragePoolID,
 				Name:                   name,
+				Runtime:                input.Runtime,
+				CNI:                    input.CNI,
 				K3sVersion:             strings.TrimSpace(input.K3sVersion),
 				TemplateID:             input.TemplateID,
 				ControlPlaneOfferingID: input.ControlPlaneOfferingID,
 				WorkerOfferingID:       input.WorkerOfferingID,
 				ControlPlaneCount:      input.ControlPlaneCount,
 				WorkerCount:            input.WorkerCount,
+				AutoscaleEnabled:       input.AutoscaleEnabled,
+				MinWorkers:             input.MinWorkers,
+				MaxWorkers:             input.MaxWorkers,
+				ScaleUpCPUPercent:      input.ScaleUpCPUPercent,
+				ScaleDownCPUPercent:    input.ScaleDownCPUPercent,
+				CooldownSeconds:        input.CooldownSeconds,
 				SSHAuthorizedKeys:      input.SSHAuthorizedKeys,
+				SSHKeyIDs:              input.SSHKeyIDs,
 			})
 		if mapK3sError(w, err) {
 			return
@@ -137,16 +169,24 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			return
 		}
 		var input struct {
-			ControlPlaneCount *int   `json:"control_plane_count"`
-			WorkerCount       *int   `json:"worker_count"`
-			K3sVersion        string `json:"k3s_version"`
+			ControlPlaneCount   *int   `json:"control_plane_count"`
+			WorkerCount         *int   `json:"worker_count"`
+			K3sVersion          string `json:"k3s_version"`
+			AutoscaleEnabled    *bool  `json:"autoscale_enabled"`
+			MinWorkers          *int   `json:"min_workers"`
+			MaxWorkers          *int   `json:"max_workers"`
+			ScaleUpCPUPercent   *int   `json:"scale_up_cpu_percent"`
+			ScaleDownCPUPercent *int   `json:"scale_down_cpu_percent"`
+			CooldownSeconds     *int   `json:"cooldown_seconds"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
 		}
 		input.K3sVersion = strings.TrimSpace(input.K3sVersion)
-		if input.ControlPlaneCount == nil && input.WorkerCount == nil && input.K3sVersion == "" {
-			writeProblem(w, "at least one of control_plane_count, worker_count, or k3s_version is required", http.StatusBadRequest)
+		if input.ControlPlaneCount == nil && input.WorkerCount == nil && input.K3sVersion == "" &&
+			input.AutoscaleEnabled == nil && input.MinWorkers == nil && input.MaxWorkers == nil &&
+			input.ScaleUpCPUPercent == nil && input.ScaleDownCPUPercent == nil && input.CooldownSeconds == nil {
+			writeProblem(w, "at least one cluster field is required", http.StatusBadRequest)
 			return
 		}
 		if input.ControlPlaneCount != nil && *input.ControlPlaneCount != 1 && *input.ControlPlaneCount != 3 && *input.ControlPlaneCount != 5 {
@@ -165,9 +205,15 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type},
 			r.PathValue("projectID"), clusterID,
 			catalog.K3sClusterScaleSpec{
-				ControlPlaneCount: input.ControlPlaneCount,
-				WorkerCount:       input.WorkerCount,
-				K3sVersion:        input.K3sVersion,
+				ControlPlaneCount:   input.ControlPlaneCount,
+				WorkerCount:         input.WorkerCount,
+				K3sVersion:          input.K3sVersion,
+				AutoscaleEnabled:    input.AutoscaleEnabled,
+				MinWorkers:          input.MinWorkers,
+				MaxWorkers:          input.MaxWorkers,
+				ScaleUpCPUPercent:   input.ScaleUpCPUPercent,
+				ScaleDownCPUPercent: input.ScaleDownCPUPercent,
+				CooldownSeconds:     input.CooldownSeconds,
 			})
 		if mapK3sError(w, err) {
 			return
@@ -220,4 +266,78 @@ func mapK3sError(w http.ResponseWriter, err error) bool {
 		writeProblem(w, "k3s cluster operation failed", http.StatusInternalServerError)
 	}
 	return true
+}
+
+func getK3sKubeconfig(clusters catalog.K3sClusters) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if clusters == nil {
+			writeProblem(w, "k3s lifecycle is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		clusterID := r.PathValue("clusterID")
+		if !catalog.ValidUUID(clusterID) {
+			writeProblem(w, "clusterID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		kubeconfig, err := clusters.GetK3sKubeconfig(r.Context(), r.PathValue("projectID"), clusterID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "k3s cluster not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidState) {
+			writeProblem(w, "k3s kubeconfig is not ready yet", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "k3s kubeconfig unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/yaml")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, kubeconfig)
+	}
+}
+
+func postK3sKubeconfigCallback(clusters catalog.K3sClusters) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if clusters == nil {
+			writeProblem(w, "k3s lifecycle is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		clusterID := r.PathValue("clusterID")
+		if !catalog.ValidUUID(clusterID) {
+			writeProblem(w, "clusterID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		token := strings.TrimSpace(r.Header.Get("X-Cluster-Token"))
+		if token == "" {
+			writeProblem(w, "X-Cluster-Token header is required", http.StatusUnauthorized)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, (256<<10)+1))
+		if err != nil || len(body) == 0 || len(body) > 256<<10 || !utf8.Valid(body) {
+			writeProblem(w, "invalid kubeconfig payload", http.StatusBadRequest)
+			return
+		}
+		err = clusters.RecordK3sKubeconfig(r.Context(), clusterID, token, string(body))
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "invalid cluster callback token", http.StatusUnauthorized)
+			return
+		}
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "k3s cluster not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid kubeconfig callback request", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "failed to store kubeconfig", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+	}
 }

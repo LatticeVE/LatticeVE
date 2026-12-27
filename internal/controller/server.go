@@ -61,10 +61,22 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	accounts := opts.Accounts
 	memberships := opts.Memberships
 	authenticator := opts.Authenticator
+	if opts.Ops != nil {
+		authenticator = apiKeyAuthWrapper{base: authenticator, ops: opts.Ops}
+	}
 	authorizer := opts.Authorizer
 	accountAuthorizer := opts.AccountAuthorizer
 	enrollment := opts.Enrollment
 	sessions := opts.Sessions
+	if opts.LocalAccess != nil {
+		sessions = opts.LocalAccess
+	} else if sessions != nil {
+		sessions = federatedSessions{sessions}
+	}
+	consoleHub := opts.Console
+	if consoleHub == nil {
+		consoleHub = NewConsoleHub()
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
@@ -103,13 +115,44 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("POST /api/v1/cluster/agent-ca/promote", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, promoteAgentCA(opts.AgentCARotation)))
 		mux.Handle("POST /api/v1/cluster/agent-ca/retire", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, retireAgentCA(opts.AgentCARotation)))
 	}
+	if opts.OIDCProviders != nil {
+		mux.Handle("GET /api/v1/cluster/oidc-providers", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listOIDCProviders(opts.OIDCProviders)))
+		mux.Handle("POST /api/v1/cluster/oidc-providers", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createOIDCProvider(opts.OIDCProviders, opts.OnOIDCChange)))
+		mux.Handle("PATCH /api/v1/cluster/oidc-providers/{providerID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateOIDCProvider(opts.OIDCProviders, opts.OnOIDCChange)))
+		mux.Handle("DELETE /api/v1/cluster/oidc-providers/{providerID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteOIDCProvider(opts.OIDCProviders, opts.OnOIDCChange)))
+		mux.Handle("POST /api/v1/cluster/oidc-providers/test", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, testOIDCDiscovery(nil)))
+	}
 	if projects != nil {
 		mux.Handle("GET /api/v1/projects", requireAuthenticationWithSessions(authenticator, sessions, listProjects(projects)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVM(projects)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/actions", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, queueVMAction(projects)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/console", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, issueConsoleTicket(projects, consoleHub)))
+		mux.HandleFunc("GET /api/v1/projects/{projectID}/vms/{vmID}/console/ws", consoleWebSocket(projects, accountAuthorizer, consoleHub))
 		mux.Handle("GET /api/v1/projects/{projectID}/networks", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listNetworks(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/networks", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createNetwork(projects)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/networks/{networkID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteNetwork(projects)))
+		mux.Handle("GET /api/v1/projects/{projectID}/vpcs", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listVPCs(opts.VPCs)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/vpcs", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVPC(opts.VPCs)))
+		mux.Handle("GET /api/v1/projects/{projectID}/vpcs/{vpcID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			getVPC(opts.VPCs)(w, r)
+		}))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/vpcs/{vpcID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPC(opts.VPCs)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vpcs/{vpcID}/routes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, addVPCRoute(opts.VPCs)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/vpcs/{vpcID}/routes/{routeID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPCRoute(opts.VPCs)))
+		mux.Handle("GET /api/v1/projects/{projectID}/vpc-peerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listVPCPeerings(opts.VPCs)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/vpc-peerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVPCPeering(opts.VPCs)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/vpc-peerings/{peeringID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPCPeering(opts.VPCs)))
+		mux.Handle("GET /api/v1/projects/{projectID}/load-balancers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listLoadBalancers(opts.VPCs)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/load-balancers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createLoadBalancer(opts.VPCs)))
+		mux.Handle("PUT /api/v1/projects/{projectID}/load-balancers/{loadBalancerID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, updateLoadBalancerBackends(opts.VPCs)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/load-balancers/{loadBalancerID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteLoadBalancer(opts.VPCs)))
 		mux.Handle("GET /api/v1/projects/{projectID}/networks/{networkID}/ports", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listNetworkPorts(opts.NetworkPorts)(w, r)
 		}))
@@ -122,12 +165,68 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			getK3sCluster(opts.K3sClusters)(w, r)
 		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/kubeconfig", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			getK3sKubeconfig(opts.K3sClusters)(w, r)
+		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, scaleK3sCluster(opts.K3sClusters)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/k3s-clusters/{clusterID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteK3sCluster(opts.K3sClusters)))
+		mux.Handle("GET /api/v1/projects/{projectID}/security-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listSecurityGroups(opts.SecurityGroups)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/security-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createSecurityGroup(opts.SecurityGroups)))
+		mux.Handle("GET /api/v1/projects/{projectID}/security-groups/{securityGroupID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			getSecurityGroup(opts.SecurityGroups)(w, r)
+		}))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/security-groups/{securityGroupID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteSecurityGroup(opts.SecurityGroups)))
+		mux.Handle("POST /api/v1/projects/{projectID}/security-groups/{securityGroupID}/rules", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, addSecurityGroupRule(opts.SecurityGroups)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/security-groups/{securityGroupID}/rules/{ruleID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteSecurityGroupRule(opts.SecurityGroups)))
+		mux.Handle("POST /api/v1/projects/{projectID}/ports/{portID}/security-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, attachPortSecurityGroup(opts.SecurityGroups)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/ports/{portID}/security-groups/{securityGroupID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, detachPortSecurityGroup(opts.SecurityGroups)))
+		mux.Handle("GET /api/v1/projects/{projectID}/floating-ips", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listFloatingIPs(opts.FloatingIPs)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/floating-ips", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createFloatingIP(opts.FloatingIPs)))
+		mux.Handle("POST /api/v1/projects/{projectID}/floating-ips/{floatingIPID}/associate", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, associateFloatingIP(opts.FloatingIPs)))
+		mux.Handle("POST /api/v1/projects/{projectID}/floating-ips/{floatingIPID}/disassociate", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, disassociateFloatingIP(opts.FloatingIPs)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/floating-ips/{floatingIPID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteFloatingIP(opts.FloatingIPs)))
+		mux.Handle("GET /api/v1/projects/{projectID}/templates", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listProjectTemplates(opts.ProjectCatalog)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/templates", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createProjectTemplate(opts.ProjectCatalog)))
+		mux.Handle("POST /api/v1/projects/{projectID}/templates/{templateID}/import", requireProjectStreamingWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, importProjectTemplate(opts.ProjectCatalog, opts.TemplateStore, opts.TemplateRecorder, opts.MaxTemplateBytes)))
+		mux.Handle("GET /api/v1/projects/{projectID}/vm-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listProjectVMOfferings(opts.ProjectCatalog)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/vm-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createProjectVMOffering(opts.ProjectCatalog)))
+		mux.Handle("GET /api/v1/projects/{projectID}/network-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listProjectNetworkOfferings(opts.ProjectCatalog)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/network-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createProjectNetworkOffering(opts.ProjectCatalog)))
+		mux.Handle("GET /api/v1/projects/{projectID}/jobs", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listJobs(projects)(w, r) }))
 		mux.Handle("GET /api/v1/projects/{projectID}/jobs/{jobID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { getJob(projects)(w, r) }))
+		mux.Handle("GET /api/v1/projects/{projectID}/quotas", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			getProjectQuotas(opts.Extras)(w, r)
+		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/ssh-keys", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listSSHKeys(opts.Extras)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/ssh-keys", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createSSHKey(opts.Extras)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/ssh-keys/{sshKeyID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteSSHKey(opts.Extras)))
+		mux.Handle("GET /api/v1/projects/{projectID}/invites", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listInvites(opts.Extras, "project")(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/invites", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createInvite(opts.Extras, "project")))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/invites/{inviteID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, revokeInvite(opts.Extras, "project")))
+		mux.Handle("POST /api/v1/invites/accept", requireAuthenticationWithSessions(authenticator, sessions, acceptInvite(opts.Extras)))
 		if accounts != nil {
+			mux.Handle("GET /api/v1/accounts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listAccounts(accounts)))
 			mux.Handle("POST /api/v1/accounts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createAccount(accounts)))
 			mux.Handle("POST /api/v1/accounts/{accountID}/projects", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { createProject(projects)(w, r) }))
+			mux.Handle("GET /api/v1/accounts/{accountID}/invites", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+				listInvites(opts.Extras, "account")(w, r)
+			}))
+			mux.Handle("POST /api/v1/accounts/{accountID}/invites", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createInvite(opts.Extras, "account")))
+			mux.Handle("DELETE /api/v1/accounts/{accountID}/invites/{inviteID}", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, revokeInvite(opts.Extras, "account")))
 			if memberships != nil {
 				mux.Handle("GET /api/v1/accounts/{accountID}/members", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 					listMemberships(memberships, "account")(w, r)
@@ -145,9 +244,13 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		}
 	}
 	mux.HandleFunc("GET /auth/providers", listAuthProviders(opts.OIDC))
+	mux.HandleFunc("GET /auth/setup", localAccessStatus(opts.LocalAccess))
+	mux.HandleFunc("POST /auth/setup", redeemLocalAccess(opts.LocalAccess, authn.LocalAccessSetup, opts.SessionTTL))
+	mux.HandleFunc("POST /auth/local-login", redeemLocalAccess(opts.LocalAccess, authn.LocalAccessLogin, opts.SessionTTL))
 	mux.HandleFunc("GET /auth/login", beginOIDCLogin(opts.OIDC))
 	mux.HandleFunc("GET /auth/callback", completeOIDCCallback(opts.OIDC, sessions, opts.SessionTTL))
-	mux.HandleFunc("GET /auth/me", currentPrincipal(authenticator, sessions))
+	mux.HandleFunc("GET /auth/me", currentPrincipal(authenticator, sessions, authorizer))
+	mux.HandleFunc("POST /auth/session", createTokenSession(authenticator, sessions, authorizer, opts.SessionTTL))
 	mux.HandleFunc("POST /auth/logout", logoutSession(sessions))
 	mux.HandleFunc("POST /api/agent/v1/enroll", redeemHostEnrollment(enrollment))
 	mux.HandleFunc("POST /api/agent/v1/renew", renewHostAgentCertificate(enrollment))
@@ -158,7 +261,116 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/renew", renewHostVMTask(opts.HostTasks))
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/complete", completeHostVMTask(opts.HostTasks))
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/fail", failHostVMTask(opts.HostTasks))
-	return mux
+	mux.HandleFunc("GET /api/agent/v1/console/ws", consoleAgentWebSocket(opts.HostTasks, consoleHub))
+	mux.HandleFunc("POST /api/internal/k3s/{clusterID}/kubeconfig", postK3sKubeconfigCallback(opts.K3sClusters))
+	if opts.Ops != nil {
+		mux.Handle("GET /api/v1/events", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listEvents(opts.Ops, false)))
+		mux.Handle("GET /api/v1/alerts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listAlerts(opts.Ops)))
+		mux.Handle("POST /api/v1/alerts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createAlert(opts.Ops)))
+		mux.Handle("POST /api/v1/alerts/{alertID}/acknowledge", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p, _, ok := authenticateHTTPRequest(w, r, authenticator, sessions)
+			if ok {
+				updateAlertState(opts.Ops, "acknowledged")(w, r, p)
+			}
+		})))
+		mux.Handle("POST /api/v1/alerts/{alertID}/resolve", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p, _, ok := authenticateHTTPRequest(w, r, authenticator, sessions)
+			if ok {
+				updateAlertState(opts.Ops, "resolved")(w, r, p)
+			}
+		})))
+		if accountAuthorizer != nil {
+			mux.Handle("GET /api/v1/projects/{projectID}/events", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+				listEvents(opts.Ops, true)(w, r)
+			}))
+		}
+		mux.Handle("GET /api/v1/api-keys", requireAuthenticationWithSessions(authenticator, sessions, listAPIKeys(opts.Ops)))
+		mux.Handle("POST /api/v1/api-keys", requireAuthenticationWithSessions(authenticator, sessions, createAPIKey(opts.Ops)))
+		mux.Handle("DELETE /api/v1/api-keys/{keyID}", requireAuthenticationWithSessions(authenticator, sessions, revokeAPIKey(opts.Ops)))
+	}
+	if opts.Storage != nil && accountAuthorizer != nil {
+		mux.Handle("GET /api/v1/projects/{projectID}/volumes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listVolumes(opts.Storage)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/volumes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVolume(opts.Storage)))
+		mux.Handle("POST /api/v1/projects/{projectID}/volumes/{volumeID}/attach", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, attachVolume(opts.Storage)))
+		mux.Handle("POST /api/v1/projects/{projectID}/volumes/{volumeID}/detach", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, detachVolume(opts.Storage)))
+		mux.Handle("POST /api/v1/projects/{projectID}/volumes/{volumeID}/resize", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, resizeVolume(opts.Storage)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/volumes/{volumeID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVolume(opts.Storage)))
+
+		mux.Handle("GET /api/v1/projects/{projectID}/volume-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listVolumeSnapshots(opts.Storage)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/volume-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVolumeSnapshot(opts.Storage)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/volume-snapshots/{snapshotID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVolumeSnapshot(opts.Storage)))
+
+		mux.Handle("GET /api/v1/projects/{projectID}/vm-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listVMSnapshots(opts.Storage)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVMSnapshot(opts.Storage)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/revert", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, revertVMSnapshot(opts.Storage)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVMSnapshot(opts.Storage)))
+	}
+	if opts.ComputeGroups != nil && accountAuthorizer != nil {
+		mux.Handle("GET /api/v1/projects/{projectID}/instance-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listInstanceGroups(opts.ComputeGroups)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/instance-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createInstanceGroup(opts.ComputeGroups)))
+		mux.Handle("POST /api/v1/projects/{projectID}/instance-groups/{groupID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, addInstanceGroupVM(opts.ComputeGroups)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/instance-groups/{groupID}/vms/{vmID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, removeInstanceGroupVM(opts.ComputeGroups)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/instance-groups/{groupID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteInstanceGroup(opts.ComputeGroups)))
+
+		mux.Handle("GET /api/v1/projects/{projectID}/affinity-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listAffinityGroups(opts.ComputeGroups)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/affinity-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createAffinityGroup(opts.ComputeGroups)))
+		mux.Handle("POST /api/v1/projects/{projectID}/affinity-groups/{groupID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, addAffinityGroupVM(opts.ComputeGroups)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/affinity-groups/{groupID}/vms/{vmID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, removeAffinityGroupVM(opts.ComputeGroups)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/affinity-groups/{groupID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteAffinityGroup(opts.ComputeGroups)))
+
+		mux.Handle("GET /api/v1/projects/{projectID}/autoscale-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listAutoScaleGroups(opts.ComputeGroups)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/autoscale-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createAutoScaleGroup(opts.ComputeGroups)))
+		mux.Handle("POST /api/v1/projects/{projectID}/autoscale-groups/{groupID}/scale", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, scaleAutoScaleGroup(opts.ComputeGroups)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/autoscale-groups/{groupID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteAutoScaleGroup(opts.ComputeGroups)))
+
+		mux.Handle("GET /api/v1/projects/{projectID}/isos", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listISOs(opts.ComputeGroups)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/isos", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createISO(opts.ComputeGroups)))
+		mux.Handle("POST /api/v1/projects/{projectID}/isos/{isoID}/attach", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, attachISO(opts.ComputeGroups)))
+		mux.Handle("POST /api/v1/projects/{projectID}/isos/{isoID}/detach", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, detachISO(opts.ComputeGroups)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/isos/{isoID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteISO(opts.ComputeGroups)))
+	}
+	if opts.AdvancedNet != nil && accountAuthorizer != nil {
+		mux.Handle("GET /api/v1/projects/{projectID}/port-forwarding", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listPortForwardingRules(opts.AdvancedNet)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/port-forwarding", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createPortForwardingRule(opts.AdvancedNet)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/port-forwarding/{ruleID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deletePortForwardingRule(opts.AdvancedNet)))
+
+		mux.Handle("GET /api/v1/projects/{projectID}/vpn-tunnels", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listVPNTunnels(opts.AdvancedNet)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/vpn-tunnels", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVPNTunnel(opts.AdvancedNet)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/vpn-tunnels/{tunnelID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPNTunnel(opts.AdvancedNet)))
+
+		mux.Handle("GET /api/v1/projects/{projectID}/bgp-peers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listBGPPeers(opts.AdvancedNet)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/bgp-peers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createBGPPeer(opts.AdvancedNet)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/bgp-peers/{peerID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteBGPPeer(opts.AdvancedNet)))
+
+		mux.Handle("GET /api/v1/projects/{projectID}/usage", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listUsageRecords(opts.AdvancedNet)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/usage/snapshot", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, captureUsageSnapshot(opts.AdvancedNet)))
+	}
+	if opts.UI != nil {
+		mux.Handle("/", uiHandler(opts.UI))
+	}
+	return auditMiddleware(opts.Ops, mux)
 }
 
 func renewHostAgentCertificate(enrollment HostEnrollment) http.HandlerFunc {
@@ -238,6 +450,7 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 			KVMAvailable   bool                            `json:"kvm_available"`
 			LibvirtVersion string                          `json:"libvirt_version"`
 			StoragePools   []catalog.HostStoragePoolReport `json:"storage_pools"`
+			VMMetrics      []catalog.HostVMMetricReport    `json:"vm_metrics"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -245,12 +458,12 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 		if !utf8.ValidString(input.AgentVersion) || strings.TrimSpace(input.AgentVersion) == "" || strings.ContainsRune(input.AgentVersion, '\x00') || len([]rune(input.AgentVersion)) > 128 ||
 			(input.Architecture != "amd64" && input.Architecture != "arm64") || input.CPUs < 1 || input.CPUs > 65536 || input.MemoryBytes < 1 ||
 			!utf8.ValidString(input.LibvirtVersion) || strings.ContainsRune(input.LibvirtVersion, '\x00') || len([]rune(input.LibvirtVersion)) > 128 ||
-			!validStoragePoolReports(input.StoragePools) {
+			!validStoragePoolReports(input.StoragePools) || !validVMMetricReports(input.VMMetrics) {
 			writeProblem(w, "heartbeat requires valid host capabilities and agent version", http.StatusBadRequest)
 			return
 		}
 		fingerprint := sha256.Sum256(certificate.Raw)
-		heartbeat := catalog.HostHeartbeat{AgentVersion: input.AgentVersion, Architecture: input.Architecture, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, KVMAvailable: input.KVMAvailable, LibvirtVersion: input.LibvirtVersion, StoragePools: input.StoragePools}
+		heartbeat := catalog.HostHeartbeat{AgentVersion: input.AgentVersion, Architecture: input.Architecture, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, KVMAvailable: input.KVMAvailable, LibvirtVersion: input.LibvirtVersion, StoragePools: input.StoragePools, VMMetrics: input.VMMetrics}
 		host, err := enrollment.Heartbeat(r.Context(), hostID, fingerprint[:], heartbeat)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
@@ -534,14 +747,16 @@ func listNetworks(projects catalog.NetworkCatalog) http.HandlerFunc {
 
 func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	type request struct {
-		ZoneID            string `json:"zone_id"`
-		OfferingID        string `json:"offering_id"`
-		Name              string `json:"name"`
-		IPv4CIDR          string `json:"ipv4_cidr"`
-		IPv4Gateway       string `json:"ipv4_gateway"`
-		IPv6Prefix        string `json:"ipv6_prefix"`
-		IPv6Gateway       string `json:"ipv6_gateway"`
-		ProviderNetworkID string `json:"provider_network_id"`
+		ZoneID                    string `json:"zone_id"`
+		OfferingID                string `json:"offering_id"`
+		VPCID                     string `json:"vpc_id"`
+		Name                      string `json:"name"`
+		IPv4CIDR                  string `json:"ipv4_cidr"`
+		IPv4Gateway               string `json:"ipv4_gateway"`
+		IPv6Prefix                string `json:"ipv6_prefix"`
+		IPv6Gateway               string `json:"ipv6_gateway"`
+		ProviderNetworkID         string `json:"provider_network_id"`
+		ExternalProviderNetworkID string `json:"external_provider_network_id"`
 	}
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 		var input request
@@ -550,7 +765,10 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 		}
 		name, ok := validName(input.Name)
 		input.Name = name
-		if !ok || !catalog.ValidUUID(input.ZoneID) || !catalog.ValidUUID(input.OfferingID) || input.ProviderNetworkID != "" && !catalog.ValidUUID(input.ProviderNetworkID) {
+		if !ok || !catalog.ValidUUID(input.ZoneID) || !catalog.ValidUUID(input.OfferingID) ||
+			(input.VPCID != "" && !catalog.ValidUUID(input.VPCID)) ||
+			(input.ProviderNetworkID != "" && !catalog.ValidUUID(input.ProviderNetworkID)) ||
+			(input.ExternalProviderNetworkID != "" && !catalog.ValidUUID(input.ExternalProviderNetworkID)) {
 			writeProblem(w, "name, zone_id, offering_id, or provider_network_id is invalid", http.StatusBadRequest)
 			return
 		}
@@ -578,9 +796,13 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 			writeProblem(w, "at least one IP prefix is required", http.StatusBadRequest)
 			return
 		}
-		item, err := projects.CreateNetwork(r.Context(), catalog.NetworkSpec{ProjectID: r.PathValue("projectID"), ZoneID: input.ZoneID, OfferingID: input.OfferingID, Name: input.Name, IPv4CIDR: input.IPv4CIDR, IPv4Gateway: input.IPv4Gateway, IPv6Prefix: input.IPv6Prefix, IPv6Gateway: input.IPv6Gateway, ProviderNetworkID: input.ProviderNetworkID})
+		item, err := projects.CreateNetwork(r.Context(), catalog.NetworkSpec{ProjectID: r.PathValue("projectID"), ZoneID: input.ZoneID, OfferingID: input.OfferingID, VPCID: input.VPCID, Name: input.Name, IPv4CIDR: input.IPv4CIDR, IPv4Gateway: input.IPv4Gateway, IPv6Prefix: input.IPv6Prefix, IPv6Gateway: input.IPv6Gateway, ProviderNetworkID: input.ProviderNetworkID, ExternalProviderNetworkID: input.ExternalProviderNetworkID})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
 			writeProblem(w, "network specification is invalid", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, catalog.ErrQuotaExceeded) {
+			writeProblem(w, "project public_ipv4 quota would be exceeded", http.StatusConflict)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
@@ -624,6 +846,7 @@ func createTemplate(store catalog.VMConfigurations) http.HandlerFunc {
 		Name               string `json:"name"`
 		ImageRef           string `json:"image_ref"`
 		OSType             string `json:"os_type"`
+		Format             string `json:"format"`
 		MinimumCPUs        int    `json:"minimum_cpus"`
 		MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
 	}
@@ -633,11 +856,15 @@ func createTemplate(store catalog.VMConfigurations) http.HandlerFunc {
 			return
 		}
 		input.Name, input.ImageRef, input.OSType = strings.TrimSpace(input.Name), strings.TrimSpace(input.ImageRef), strings.TrimSpace(input.OSType)
-		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
-			writeProblem(w, "valid name, image_ref, os_type, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
+		input.Format = strings.TrimSpace(input.Format)
+		if input.Format == "" {
+			input.Format = "raw"
+		}
+		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || (input.Format != "raw" && input.Format != "firecracker_ext4") || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
+			writeProblem(w, "valid name, image_ref, os_type, format, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
 			return
 		}
-		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes})
+		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, Format: input.Format, MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes})
 		if errors.Is(err, catalog.ErrConflict) {
 			writeProblem(w, "template name already exists", http.StatusConflict)
 			return
@@ -921,11 +1148,13 @@ func getJob(projects catalog.Projects) http.HandlerFunc {
 func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
 		var input struct {
-			Name              string `json:"name"`
-			TemplateID        string `json:"template_id"`
-			OfferingID        string `json:"offering_id"`
-			NetworkID         string `json:"network_id"`
-			CloudInitUserData string `json:"cloud_init_user_data"`
+			Name              string   `json:"name"`
+			TemplateID        string   `json:"template_id"`
+			OfferingID        string   `json:"offering_id"`
+			NetworkID         string   `json:"network_id"`
+			StoragePoolID     string   `json:"storage_pool_id"`
+			CloudInitUserData string   `json:"cloud_init_user_data"`
+			SSHKeyIDs         []string `json:"ssh_key_ids"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -933,9 +1162,17 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 		name, ok := validName(input.Name)
 		if !ok || !catalog.ValidUUID(input.TemplateID) || !catalog.ValidUUID(input.OfferingID) ||
 			(input.NetworkID != "" && !catalog.ValidUUID(input.NetworkID)) ||
+			(input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID)) ||
+			len(input.SSHKeyIDs) > 16 ||
 			!utf8.ValidString(input.CloudInitUserData) || strings.ContainsRune(input.CloudInitUserData, '\x00') || len(input.CloudInitUserData) > 32768 {
-			writeProblem(w, "name, template_id, offering_id, network_id, or cloud_init_user_data is invalid", http.StatusBadRequest)
+			writeProblem(w, "name, template_id, offering_id, network_id, storage_pool_id, or cloud_init_user_data is invalid", http.StatusBadRequest)
 			return
+		}
+		for _, id := range input.SSHKeyIDs {
+			if !catalog.ValidUUID(id) {
+				writeProblem(w, "ssh_key_ids must contain valid UUIDs", http.StatusBadRequest)
+				return
+			}
 		}
 		key := r.Header.Get("Idempotency-Key")
 		if !utf8.ValidString(key) || strings.TrimSpace(key) == "" || strings.ContainsRune(key, '\x00') || len([]rune(key)) > 200 {
@@ -948,7 +1185,9 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 				TemplateID:        input.TemplateID,
 				OfferingID:        input.OfferingID,
 				NetworkID:         input.NetworkID,
+				StoragePoolID:     input.StoragePoolID,
 				CloudInitUserData: input.CloudInitUserData,
+				SSHKeyIDs:         input.SSHKeyIDs,
 				IdempotencyKey:    key,
 			})
 		if errors.Is(err, catalog.ErrForbidden) {
@@ -1312,6 +1551,39 @@ func requireSystemStreamingWithSessions(authenticator TokenAuthenticator, sessio
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+func requireProjectStreamingWithSessions(authenticator TokenAuthenticator, sessions SessionStore, authorizer AccountAuthorizer, permission authz.Permission, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if authorizer == nil {
+			writeProblem(w, "authorization is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		authCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		principal, _, ok := authenticateHTTPRequest(w, r.WithContext(authCtx), authenticator, sessions)
+		if !ok {
+			cancel()
+			return
+		}
+		projectID := r.PathValue("projectID")
+		if !catalog.ValidUUID(projectID) {
+			cancel()
+			writeProblem(w, "projectID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		allowed, err := authorizer.ProjectAccess(authCtx, principal.Issuer, principal.Subject, projectID, permission)
+		cancel()
+		if err != nil {
+			writeProblem(w, "authorization service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !allowed {
+			writeProblem(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next(w, r, principal)
 	})
 }
 

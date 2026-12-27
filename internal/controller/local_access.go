@@ -1,0 +1,110 @@
+package controller
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"net/http"
+	"time"
+
+	"github.com/latticeve/latticeve/internal/authn"
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+type LocalAccessStore interface {
+	SessionStore
+	LocalAccessStatus(context.Context) (authn.LocalAccessStatus, error)
+	RedeemLocalAccess(ctx context.Context, purpose authn.LocalAccessPurpose, codeHash, sessionHash []byte, csrfToken string, expiresAt time.Time) (authn.BrowserSession, error)
+}
+
+type federatedSessions struct{ SessionStore }
+
+func (s federatedSessions) GetBrowserSession(ctx context.Context, tokenHash []byte) (authn.BrowserSession, error) {
+	session, err := s.SessionStore.GetBrowserSession(ctx, tokenHash)
+	if err == nil && session.Issuer == authn.LocalAdminIssuer {
+		return authn.BrowserSession{}, catalog.ErrNotFound
+	}
+	return session, err
+}
+
+func localAccessStatus(store LocalAccessStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if store == nil {
+			writeJSON(w, http.StatusOK, authn.LocalAccessStatus{})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		status, err := store.LocalAccessStatus(ctx)
+		if err != nil {
+			writeProblem(w, "could not check installation setup", http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, http.StatusOK, status)
+	}
+}
+
+func redeemLocalAccess(store LocalAccessStore, purpose authn.LocalAccessPurpose, sessionTTL time.Duration) http.HandlerFunc {
+	if sessionTTL <= 0 {
+		sessionTTL = defaultSessionTTL
+	}
+	origins := http.NewCrossOriginProtection()
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if store == nil {
+			writeProblem(w, "local administrator access is disabled", http.StatusServiceUnavailable)
+			return
+		}
+		if err := origins.Check(r); err != nil {
+			writeProblem(w, "cross-origin sign-in is not allowed", http.StatusForbidden)
+			return
+		}
+		var body struct {
+			Code string `json:"code"`
+		}
+		if !decodeJSONWithLimit(w, r, 1024, &body) {
+			return
+		}
+		var code [authn.LocalAccessCodeBytes]byte
+		if len(body.Code) != base64.RawURLEncoding.EncodedLen(len(code)) {
+			writeProblem(w, "invalid access code format", http.StatusBadRequest)
+			return
+		}
+		if _, err := base64.RawURLEncoding.Strict().Decode(code[:], []byte(body.Code)); err != nil {
+			writeProblem(w, "invalid access code format", http.StatusBadRequest)
+			return
+		}
+		sessionToken, err := randomAuthToken(32)
+		if err != nil {
+			writeProblem(w, "session creation failed", http.StatusInternalServerError)
+			return
+		}
+		csrfToken, err := randomAuthToken(32)
+		if err != nil {
+			writeProblem(w, "session creation failed", http.StatusInternalServerError)
+			return
+		}
+		codeHash := sha256.Sum256(code[:])
+		sessionHash := sha256.Sum256([]byte(sessionToken))
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		_, err = store.RedeemLocalAccess(ctx, purpose, codeHash[:], sessionHash[:], csrfToken, time.Now().UTC().Add(sessionTTL))
+		switch {
+		case errors.Is(err, catalog.ErrNotFound):
+			writeProblem(w, "access code is invalid, expired, or already used", http.StatusUnauthorized)
+		case errors.Is(err, catalog.ErrConflict):
+			if purpose == authn.LocalAccessSetup {
+				writeProblem(w, "initial setup is already closed", http.StatusConflict)
+			} else {
+				writeProblem(w, "local administrator sign-in is not available", http.StatusConflict)
+			}
+		case err != nil:
+			writeProblem(w, "could not complete local administrator sign-in", http.StatusServiceUnavailable)
+		default:
+			setBrowserSessionCookie(w, r, sessionToken, sessionTTL)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/latticeve/latticeve/internal/authn"
+	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/catalog"
 )
 
@@ -150,20 +151,47 @@ func completeOIDCCallback(oidc OIDCAuthenticator, sessions SessionStore, session
 			writeProblem(w, "session could not be persisted", http.StatusInternalServerError)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     sessionCookieName,
-			Value:    sessionToken,
-			Path:     "/",
-			MaxAge:   int(sessionTTL.Seconds()),
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			Secure:   r.TLS != nil,
-		})
+		setBrowserSessionCookie(w, r, sessionToken, sessionTTL)
 		http.Redirect(w, r, redirectPath, http.StatusFound)
 	}
 }
 
-func currentPrincipal(authenticator TokenAuthenticator, sessions SessionStore) http.HandlerFunc {
+func writePrincipalResponse(w http.ResponseWriter, ctx context.Context, principal authn.Principal, session *authn.BrowserSession, authorizer SystemAuthorizer) {
+	type capabilities struct {
+		SystemView  bool `json:"system_view"`
+		SystemAdmin bool `json:"system_admin"`
+	}
+	var caps capabilities
+	if authorizer != nil {
+		if ok, err := authorizer.SystemAccess(ctx, principal.Issuer, principal.Subject, authz.View); err == nil {
+			caps.SystemView = ok
+		}
+		if ok, err := authorizer.SystemAccess(ctx, principal.Issuer, principal.Subject, authz.Admin); err == nil {
+			caps.SystemAdmin = ok
+		}
+	}
+	type response struct {
+		Issuer        string       `json:"issuer"`
+		Subject       string       `json:"subject"`
+		PrincipalType string       `json:"principal_type"`
+		Capabilities  capabilities `json:"capabilities"`
+		CSRFToken     string       `json:"csrf_token,omitempty"`
+		ExpiresAt     *time.Time   `json:"expires_at,omitempty"`
+	}
+	out := response{
+		Issuer:        principal.Issuer,
+		Subject:       principal.Subject,
+		PrincipalType: principal.Type,
+		Capabilities:  caps,
+	}
+	if session != nil {
+		out.CSRFToken = session.CSRFToken
+		out.ExpiresAt = &session.ExpiresAt
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func currentPrincipal(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -172,20 +200,68 @@ func currentPrincipal(authenticator TokenAuthenticator, sessions SessionStore) h
 		if !ok {
 			return
 		}
-		type response struct {
-			Issuer        string     `json:"issuer"`
-			Subject       string     `json:"subject"`
-			PrincipalType string     `json:"principal_type"`
-			CSRFToken     string     `json:"csrf_token,omitempty"`
-			ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-		}
-		out := response{Issuer: principal.Issuer, Subject: principal.Subject, PrincipalType: principal.Type}
-		if session != nil {
-			out.CSRFToken = session.CSRFToken
-			out.ExpiresAt = &session.ExpiresAt
-		}
-		writeJSON(w, http.StatusOK, out)
+		writePrincipalResponse(w, ctx, principal, session, authorizer)
 	}
+}
+
+func createTokenSession(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer, sessionTTL time.Duration) http.HandlerFunc {
+	if sessionTTL <= 0 {
+		sessionTTL = defaultSessionTTL
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if sessions == nil {
+			writeProblem(w, "browser sessions are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		if r.Header.Get("Authorization") == "" {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="latticeve"`)
+			writeProblem(w, "bearer token is required", http.StatusUnauthorized)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		principal, ok := authenticateRequest(w, r.WithContext(ctx), authenticator)
+		if !ok {
+			return
+		}
+		sessionToken, err := randomAuthToken(32)
+		if err != nil {
+			writeProblem(w, "session creation failed", http.StatusInternalServerError)
+			return
+		}
+		csrfToken, err := randomAuthToken(32)
+		if err != nil {
+			writeProblem(w, "session creation failed", http.StatusInternalServerError)
+			return
+		}
+		tokenHash := sha256.Sum256([]byte(sessionToken))
+		session := authn.BrowserSession{
+			Issuer:        principal.Issuer,
+			Subject:       principal.Subject,
+			PrincipalType: principal.Type,
+			CSRFToken:     csrfToken,
+			ExpiresAt:     time.Now().UTC().Add(sessionTTL),
+		}
+		if err := sessions.CreateBrowserSession(ctx, tokenHash[:], session); err != nil {
+			writeProblem(w, "session could not be persisted", http.StatusInternalServerError)
+			return
+		}
+		setBrowserSessionCookie(w, r, sessionToken, sessionTTL)
+		writePrincipalResponse(w, ctx, principal, &session, authorizer)
+	}
+}
+
+func setBrowserSessionCookie(w http.ResponseWriter, r *http.Request, token string, ttl time.Duration) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   int(ttl.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil,
+	})
 }
 
 func logoutSession(sessions SessionStore) http.HandlerFunc {
@@ -236,6 +312,19 @@ func logoutSession(sessions SessionStore) http.HandlerFunc {
 func authenticateHTTPRequest(w http.ResponseWriter, r *http.Request, authenticator TokenAuthenticator, sessions SessionStore) (authn.Principal, *authn.BrowserSession, bool) {
 	if r.Header.Get("Authorization") != "" {
 		principal, ok := authenticateRequest(w, r, authenticator)
+		if ok {
+			setAuditPrincipal(r.Context(), principal)
+		}
+		return principal, nil, ok
+	}
+	if apiKey := strings.TrimSpace(r.Header.Get("X-API-Key")); apiKey != "" {
+		req := r.Clone(r.Context())
+		req.Header = r.Header.Clone()
+		req.Header.Set("Authorization", "ApiKey "+apiKey)
+		principal, ok := authenticateRequest(w, req, authenticator)
+		if ok {
+			setAuditPrincipal(r.Context(), principal)
+		}
 		return principal, nil, ok
 	}
 	if sessions != nil {
@@ -257,7 +346,9 @@ func authenticateHTTPRequest(w http.ResponseWriter, r *http.Request, authenticat
 					return authn.Principal{}, nil, false
 				}
 			}
-			return authn.Principal{Issuer: session.Issuer, Subject: session.Subject, Type: session.PrincipalType}, &session, true
+			principal := authn.Principal{Issuer: session.Issuer, Subject: session.Subject, Type: session.PrincipalType}
+			setAuditPrincipal(r.Context(), principal)
+			return principal, &session, true
 		}
 	}
 	if authenticator == nil && sessions == nil {

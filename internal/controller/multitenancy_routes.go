@@ -1,0 +1,633 @@
+package controller
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/latticeve/latticeve/internal/authn"
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+func listSecurityGroups(sgs catalog.SecurityGroups) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if sgs == nil {
+			writeProblem(w, "security groups are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		items, err := sgs.ListSecurityGroups(r.Context(), r.PathValue("projectID"))
+		if err != nil {
+			writeProblem(w, "security group catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			SecurityGroups []catalog.SecurityGroup `json:"security_groups"`
+		}{items})
+	}
+}
+
+func getSecurityGroup(sgs catalog.SecurityGroups) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if sgs == nil {
+			writeProblem(w, "security groups are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		sgID := r.PathValue("securityGroupID")
+		if !catalog.ValidUUID(sgID) {
+			writeProblem(w, "securityGroupID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		item, err := sgs.GetSecurityGroup(r.Context(), r.PathValue("projectID"), sgID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "security group not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "security group catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			SecurityGroup catalog.SecurityGroup `json:"security_group"`
+		}{item})
+	}
+}
+
+func createSecurityGroup(sgs catalog.SecurityGroups) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if sgs == nil {
+			writeProblem(w, "security groups are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		var input struct {
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		name, ok := validName(input.Name)
+		if !ok || !utf8.ValidString(input.Description) || strings.ContainsRune(input.Description, '\x00') || len([]rune(strings.TrimSpace(input.Description))) > 512 {
+			writeProblem(w, "valid security group name and description are required", http.StatusBadRequest)
+			return
+		}
+		item, err := sgs.CreateSecurityGroup(r.Context(), catalog.SecurityGroupSpec{
+			ProjectID:   r.PathValue("projectID"),
+			Name:        name,
+			Description: strings.TrimSpace(input.Description),
+		})
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "project not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "security group name already exists", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid security group specification", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "security group could not be persisted", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+item.ProjectID+"/security-groups/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			SecurityGroup catalog.SecurityGroup `json:"security_group"`
+		}{item})
+	}
+}
+
+func deleteSecurityGroup(sgs catalog.SecurityGroups) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if sgs == nil {
+			writeProblem(w, "security groups are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		sgID := r.PathValue("securityGroupID")
+		if !catalog.ValidUUID(sgID) {
+			writeProblem(w, "securityGroupID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		item, err := sgs.DeleteSecurityGroup(r.Context(), r.PathValue("projectID"), sgID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "security group not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "security group could not be deleted", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, struct {
+			SecurityGroup catalog.SecurityGroup `json:"security_group"`
+		}{item})
+	}
+}
+
+func addSecurityGroupRule(sgs catalog.SecurityGroups) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if sgs == nil {
+			writeProblem(w, "security groups are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		sgID := r.PathValue("securityGroupID")
+		if !catalog.ValidUUID(sgID) {
+			writeProblem(w, "securityGroupID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			Direction  string `json:"direction"`
+			Priority   int    `json:"priority"`
+			Action     string `json:"action"`
+			Protocol   string `json:"protocol"`
+			RemoteCIDR string `json:"remote_cidr"`
+			PortStart  *int   `json:"port_start"`
+			PortEnd    *int   `json:"port_end"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		rule, err := sgs.AddSecurityGroupRule(r.Context(), catalog.SecurityGroupRuleSpec{
+			ProjectID:       r.PathValue("projectID"),
+			SecurityGroupID: sgID,
+			Direction:       input.Direction,
+			Priority:        input.Priority,
+			Action:          input.Action,
+			Protocol:        input.Protocol,
+			RemoteCIDR:      input.RemoteCIDR,
+			PortStart:       input.PortStart,
+			PortEnd:         input.PortEnd,
+		})
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "security group not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "rule priority conflicts or security group is deleting", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid security group rule", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "security group rule could not be persisted", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusCreated, struct {
+			Rule catalog.SecurityGroupRule `json:"rule"`
+		}{rule})
+	}
+}
+
+func deleteSecurityGroupRule(sgs catalog.SecurityGroups) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if sgs == nil {
+			writeProblem(w, "security groups are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		sgID := r.PathValue("securityGroupID")
+		ruleID := r.PathValue("ruleID")
+		if !catalog.ValidUUID(sgID) || !catalog.ValidUUID(ruleID) {
+			writeProblem(w, "securityGroupID and ruleID must be UUIDs", http.StatusBadRequest)
+			return
+		}
+		err := sgs.DeleteSecurityGroupRule(r.Context(), r.PathValue("projectID"), sgID, ruleID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "security group rule not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "security group rule could not be deleted", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func attachPortSecurityGroup(sgs catalog.SecurityGroups) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if sgs == nil {
+			writeProblem(w, "security groups are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		portID := r.PathValue("portID")
+		if !catalog.ValidUUID(portID) {
+			writeProblem(w, "portID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			SecurityGroupID string `json:"security_group_id"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		if !catalog.ValidUUID(input.SecurityGroupID) {
+			writeProblem(w, "security_group_id must be a UUID", http.StatusBadRequest)
+			return
+		}
+		err := sgs.AttachPortSecurityGroup(r.Context(), r.PathValue("projectID"), portID, input.SecurityGroupID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "port or security group not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "port or security group is deleting", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "security group could not be attached", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func detachPortSecurityGroup(sgs catalog.SecurityGroups) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if sgs == nil {
+			writeProblem(w, "security groups are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		portID := r.PathValue("portID")
+		sgID := r.PathValue("securityGroupID")
+		if !catalog.ValidUUID(portID) || !catalog.ValidUUID(sgID) {
+			writeProblem(w, "portID and securityGroupID must be UUIDs", http.StatusBadRequest)
+			return
+		}
+		err := sgs.DetachPortSecurityGroup(r.Context(), r.PathValue("projectID"), portID, sgID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "port security group attachment not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "security group could not be detached", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func listFloatingIPs(fips catalog.FloatingIPs) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if fips == nil {
+			writeProblem(w, "floating IPs are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		items, err := fips.ListFloatingIPs(r.Context(), r.PathValue("projectID"))
+		if err != nil {
+			writeProblem(w, "floating IP catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			FloatingIPs []catalog.FloatingIP `json:"floating_ips"`
+		}{items})
+	}
+}
+
+func createFloatingIP(fips catalog.FloatingIPs) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if fips == nil {
+			writeProblem(w, "floating IPs are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		var input struct {
+			ZoneID            string `json:"zone_id"`
+			ProviderNetworkID string `json:"provider_network_id"`
+			Address           string `json:"address"`
+			PortID            string `json:"port_id"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		if !catalog.ValidUUID(input.ZoneID) || !catalog.ValidUUID(input.ProviderNetworkID) || (input.PortID != "" && !catalog.ValidUUID(input.PortID)) {
+			writeProblem(w, "valid zone_id, provider_network_id, and optional port_id are required", http.StatusBadRequest)
+			return
+		}
+		item, err := fips.CreateFloatingIP(r.Context(), catalog.FloatingIPCreateSpec{
+			ProjectID:         r.PathValue("projectID"),
+			ZoneID:            input.ZoneID,
+			ProviderNetworkID: input.ProviderNetworkID,
+			Address:           strings.TrimSpace(input.Address),
+			PortID:            input.PortID,
+		})
+		if mapFloatingIPError(w, err) {
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+item.ProjectID+"/floating-ips/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			FloatingIP catalog.FloatingIP `json:"floating_ip"`
+		}{item})
+	}
+}
+
+func associateFloatingIP(fips catalog.FloatingIPs) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if fips == nil {
+			writeProblem(w, "floating IPs are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		fipID := r.PathValue("floatingIPID")
+		if !catalog.ValidUUID(fipID) {
+			writeProblem(w, "floatingIPID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			PortID string `json:"port_id"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		if !catalog.ValidUUID(input.PortID) {
+			writeProblem(w, "port_id must be a UUID", http.StatusBadRequest)
+			return
+		}
+		item, err := fips.AssociateFloatingIP(r.Context(), r.PathValue("projectID"), fipID, input.PortID)
+		if mapFloatingIPError(w, err) {
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			FloatingIP catalog.FloatingIP `json:"floating_ip"`
+		}{item})
+	}
+}
+
+func disassociateFloatingIP(fips catalog.FloatingIPs) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if fips == nil {
+			writeProblem(w, "floating IPs are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		fipID := r.PathValue("floatingIPID")
+		if !catalog.ValidUUID(fipID) {
+			writeProblem(w, "floatingIPID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		item, err := fips.DisassociateFloatingIP(r.Context(), r.PathValue("projectID"), fipID)
+		if mapFloatingIPError(w, err) {
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			FloatingIP catalog.FloatingIP `json:"floating_ip"`
+		}{item})
+	}
+}
+
+func deleteFloatingIP(fips catalog.FloatingIPs) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if fips == nil {
+			writeProblem(w, "floating IPs are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		fipID := r.PathValue("floatingIPID")
+		if !catalog.ValidUUID(fipID) {
+			writeProblem(w, "floatingIPID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		item, err := fips.DeleteFloatingIP(r.Context(), r.PathValue("projectID"), fipID)
+		if mapFloatingIPError(w, err) {
+			return
+		}
+		writeJSON(w, http.StatusAccepted, struct {
+			FloatingIP catalog.FloatingIP `json:"floating_ip"`
+		}{item})
+	}
+}
+
+func mapFloatingIPError(w http.ResponseWriter, err error) bool {
+	if err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, catalog.ErrNotFound):
+		writeProblem(w, "floating IP, provider network, or port not found", http.StatusNotFound)
+	case errors.Is(err, catalog.ErrInvalidSpecification):
+		writeProblem(w, "invalid floating IP specification", http.StatusBadRequest)
+	case errors.Is(err, catalog.ErrOfferingUnavailable):
+		writeProblem(w, "provider network or routed VPC configuration is incompatible", http.StatusUnprocessableEntity)
+	case errors.Is(err, catalog.ErrQuotaExceeded):
+		writeProblem(w, "project public_ipv4 quota would be exceeded", http.StatusConflict)
+	case errors.Is(err, catalog.ErrConflict):
+		writeProblem(w, "floating IP address or port conflicts with existing state", http.StatusConflict)
+	default:
+		writeProblem(w, "floating IP operation failed", http.StatusInternalServerError)
+	}
+	return true
+}
+
+func listProjectTemplates(pc catalog.ProjectCatalog) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		items, err := pc.ListProjectTemplates(r.Context(), r.PathValue("projectID"))
+		if err != nil {
+			writeProblem(w, "template catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Templates []catalog.Template `json:"templates"`
+		}{items})
+	}
+}
+
+func createProjectTemplate(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		var input struct {
+			Name               string `json:"name"`
+			ImageRef           string `json:"image_ref"`
+			OSType             string `json:"os_type"`
+			Format             string `json:"format"`
+			MinimumCPUs        int    `json:"minimum_cpus"`
+			MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.Name, input.ImageRef, input.OSType = strings.TrimSpace(input.Name), strings.TrimSpace(input.ImageRef), strings.TrimSpace(input.OSType)
+		input.Format = strings.TrimSpace(input.Format)
+		if input.Format == "" {
+			input.Format = "raw"
+		}
+		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || (input.Format != "raw" && input.Format != "firecracker_ext4") || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
+			writeProblem(w, "valid name, image_ref, os_type, format, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
+			return
+		}
+		item, err := pc.CreateProjectTemplate(r.Context(), catalog.TemplateSpec{
+			ProjectID:          r.PathValue("projectID"),
+			Name:               input.Name,
+			ImageRef:           input.ImageRef,
+			OSType:             input.OSType,
+			Format:             input.Format,
+			MinimumCPUs:        input.MinimumCPUs,
+			MinimumMemoryBytes: input.MinimumMemoryBytes,
+		})
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "template name already exists in project", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "template catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+item.ProjectID+"/templates/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Template catalog.Template `json:"template"`
+		}{item})
+	}
+}
+
+func importProjectTemplate(pc catalog.ProjectCatalog, store TemplateContentStore, recorder catalog.RawTemplateRecorder, maxBytes int64) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	inner := importRawTemplate(store, recorder, maxBytes)
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		templateID := r.PathValue("templateID")
+		if !catalog.ValidUUID(templateID) {
+			writeProblem(w, "templateID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		owned, err := pc.TemplateOwnedByProject(r.Context(), r.PathValue("projectID"), templateID)
+		if err != nil {
+			writeProblem(w, "template ownership check failed", http.StatusInternalServerError)
+			return
+		}
+		if !owned {
+			writeProblem(w, "project-owned template not found", http.StatusNotFound)
+			return
+		}
+		inner(w, r)
+	}
+}
+
+func listProjectVMOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		items, err := pc.ListProjectVMOfferings(r.Context(), r.PathValue("projectID"))
+		if err != nil {
+			writeProblem(w, "VM offering catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Offerings []catalog.VMOffering `json:"offerings"`
+		}{items})
+	}
+}
+
+func createProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		var input struct {
+			Name          string `json:"name"`
+			CPUs          int    `json:"cpus"`
+			MemoryBytes   int64  `json:"memory_bytes"`
+			RootDiskBytes int64  `json:"root_disk_bytes"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if !validText(input.Name, 128, true) || input.CPUs <= 0 || input.MemoryBytes <= 0 || input.RootDiskBytes <= 0 {
+			writeProblem(w, "valid name, cpus, memory_bytes, and root_disk_bytes are required", http.StatusBadRequest)
+			return
+		}
+		item, err := pc.CreateProjectVMOffering(r.Context(), catalog.VMOfferingSpec{
+			ProjectID:     r.PathValue("projectID"),
+			Name:          input.Name,
+			CPUs:          input.CPUs,
+			MemoryBytes:   input.MemoryBytes,
+			RootDiskBytes: input.RootDiskBytes,
+		})
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "VM offering name already exists in project", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "VM offering catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+item.ProjectID+"/vm-offerings/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Offering catalog.VMOffering `json:"offering"`
+		}{item})
+	}
+}
+
+func listProjectNetworkOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		items, err := pc.ListProjectNetworkOfferings(r.Context(), r.PathValue("projectID"))
+		if err != nil {
+			writeProblem(w, "network offering catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Offerings []catalog.NetworkOffering `json:"offerings"`
+		}{items})
+	}
+}
+
+func createProjectNetworkOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		var input struct {
+			Name         string `json:"name"`
+			Topology     string `json:"topology"`
+			IPv4Enabled  bool   `json:"ipv4_enabled"`
+			IPv6Enabled  bool   `json:"ipv6_enabled"`
+			DHCP4Enabled bool   `json:"dhcp4_enabled"`
+			DHCP6Enabled bool   `json:"dhcp6_enabled"`
+			RAEnabled    bool   `json:"ra_enabled"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if !validText(input.Name, 128, true) || input.Topology != "l2" && input.Topology != "routed" || !input.IPv4Enabled && !input.IPv6Enabled || input.DHCP4Enabled && !input.IPv4Enabled || input.DHCP6Enabled && !input.IPv6Enabled || input.RAEnabled && !input.IPv6Enabled {
+			writeProblem(w, "name, topology, and compatible IP-family and DHCP/RA settings are required", http.StatusBadRequest)
+			return
+		}
+		item, err := pc.CreateProjectNetworkOffering(r.Context(), catalog.NetworkOfferingSpec{
+			ProjectID:    r.PathValue("projectID"),
+			Name:         input.Name,
+			Topology:     input.Topology,
+			IPv4Enabled:  input.IPv4Enabled,
+			IPv6Enabled:  input.IPv6Enabled,
+			DHCP4Enabled: input.DHCP4Enabled,
+			DHCP6Enabled: input.DHCP6Enabled,
+			RAEnabled:    input.RAEnabled,
+		})
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "network offering name already exists in project", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "network offering catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+item.ProjectID+"/network-offerings/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			Offering catalog.NetworkOffering `json:"offering"`
+		}{item})
+	}
+}

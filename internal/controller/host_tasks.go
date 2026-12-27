@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"io/fs"
 	"mime"
 	"net/http"
 	"os"
@@ -43,11 +44,25 @@ type HandlerOptions struct {
 	TemplateRecorder  catalog.RawTemplateRecorder
 	MaxTemplateBytes  int64
 	Sessions          SessionStore
+	LocalAccess       LocalAccessStore // Also provides the session store when enabled.
 	OIDC              OIDCAuthenticator
 	SessionTTL        time.Duration
 	NetworkPorts      catalog.NetworkPorts
 	AgentCARotation   catalog.AgentCARotation
 	K3sClusters       catalog.K3sClusters
+	SecurityGroups    catalog.SecurityGroups
+	FloatingIPs       catalog.FloatingIPs
+	ProjectCatalog    catalog.ProjectCatalog
+	VPCs              catalog.VPCs
+	Extras            catalog.PlatformExtras
+	Ops               catalog.OpsStore
+	Storage           catalog.StorageStore
+	ComputeGroups     catalog.ComputeGroupsStore
+	AdvancedNet       catalog.AdvancedNetworkStore
+	OIDCProviders     catalog.OIDCProviders
+	OnOIDCChange      func(context.Context) error
+	Console           *ConsoleHub
+	UI                fs.FS
 }
 
 func requireHostCertificate(w http.ResponseWriter, r *http.Request) (string, []byte, bool) {
@@ -348,6 +363,18 @@ func validStoragePoolReports(reports []catalog.HostStoragePoolReport) bool {
 	for _, r := range reports {
 		if !catalog.ValidUUID(r.PoolID) || !filepath.IsAbs(r.LocalPath) || strings.ContainsRune(r.LocalPath, '\x00') || len(r.LocalPath) > 1024 ||
 			r.CapacityBytes <= 0 || r.AvailableBytes < 0 || r.AvailableBytes > r.CapacityBytes {
+			return false
+		}
+	}
+	return true
+}
+
+func validVMMetricReports(reports []catalog.HostVMMetricReport) bool {
+	if len(reports) > 2048 {
+		return false
+	}
+	for _, m := range reports {
+		if !catalog.ValidUUID(m.VMID) || m.CPUPercent < 0 || m.CPUPercent > 100 || m.MemoryUsedBytes < 0 || m.MemoryTotalBytes < 0 {
 			return false
 		}
 	}

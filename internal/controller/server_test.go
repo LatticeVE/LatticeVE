@@ -73,6 +73,7 @@ type projectStore struct {
 	networks    []catalog.Network
 	networkSpec catalog.NetworkSpec
 	vmAction    string
+	job         catalog.Job
 }
 
 func (s *projectStore) ListForPrincipal(_ context.Context, issuer, subject string) ([]catalog.Project, error) {
@@ -91,8 +92,17 @@ func (s *projectStore) CreateVM(_ context.Context, actor catalog.Principal, proj
 func (s *projectStore) ListVMs(context.Context, string) ([]catalog.VM, error) {
 	return []catalog.VM{}, s.err
 }
+func (s *projectStore) ListJobs(_ context.Context, projectID string) ([]catalog.Job, error) {
+	if projectID == s.job.ProjectID {
+		return []catalog.Job{s.job}, s.err
+	}
+	return []catalog.Job{}, s.err
+}
 func (s *projectStore) GetJob(_ context.Context, projectID, jobID string) (catalog.Job, error) {
-	return catalog.Job{ID: jobID, ProjectID: projectID, Status: "queued"}, s.err
+	if projectID != s.job.ProjectID || jobID != s.job.ID {
+		return catalog.Job{}, catalog.ErrNotFound
+	}
+	return s.job, s.err
 }
 func (s *projectStore) QueueVMAction(_ context.Context, _ catalog.Principal, projectID, vmID, action, _ string) (catalog.VM, string, error) {
 	s.vmAction = action
@@ -104,6 +114,9 @@ func (s *projectStore) ListNetworks(context.Context, string) ([]catalog.Network,
 func (s *projectStore) CreateNetwork(_ context.Context, spec catalog.NetworkSpec) (catalog.Network, error) {
 	s.networkSpec = spec
 	return catalog.Network{ID: "network-id", ProjectID: spec.ProjectID, ZoneID: spec.ZoneID, OfferingID: spec.OfferingID, Name: spec.Name, IPv4CIDR: spec.IPv4CIDR, State: "pending"}, s.err
+}
+func (s *projectStore) DeleteNetwork(context.Context, string, string) (catalog.Network, error) {
+	return catalog.Network{}, s.err
 }
 
 func TestProjectNetworkRoutesAreScopedAndValidateInput(t *testing.T) {
@@ -165,6 +178,10 @@ func (s *projectStore) RevokeMembership(context.Context, string, string, catalog
 }
 
 type accountStore struct{ err error }
+
+func (s accountStore) ListAccounts(context.Context) ([]catalog.Account, error) {
+	return []catalog.Account{{ID: "account-id", Name: "team", State: "enabled"}}, s.err
+}
 
 func (s accountStore) CreateAccount(context.Context, string) (catalog.Account, error) {
 	return catalog.Account{ID: "account-id", Name: "team", State: "enabled"}, s.err
@@ -740,13 +757,52 @@ func TestVMCreateIsProjectScopedAndDurable(t *testing.T) {
 func TestJobStatusIsProjectScopedAndSanitized(t *testing.T) {
 	const projectID = "00000000-0000-4000-8000-000000000000"
 	const jobID = "00000000-0000-4000-8000-000000000001"
-	store := &projectStore{}
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/jobs/"+jobID, nil)
-	req.Header.Set("Authorization", "Bearer good")
-	w := httptest.NewRecorder()
-	Handler(nil, nil, store, nil, nil, fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "reader", Type: "user"}}, nil, accountRoleAuthorizer{true}).ServeHTTP(w, req)
-	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"queued"`) || strings.Contains(w.Body.String(), "fencing_token") || strings.Contains(w.Body.String(), "last_error") || strings.Contains(w.Body.String(), "request") {
-		t.Fatalf("unexpected job response: status=%d body=%s", w.Code, w.Body.String())
+	const otherProjectID = "00000000-0000-4000-8000-000000000002"
+	retryAt := time.Date(2026, time.January, 1, 2, 3, 4, 0, time.UTC)
+	store := &projectStore{job: catalog.Job{
+		ID: jobID, ProjectID: projectID, Status: "queued", Attempts: 1, MaxAttempts: 5, RetryAt: &retryAt,
+		FailureCategory: "execution", FailureReason: "The executor did not complete the VM operation.",
+	}}
+	auth := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "reader", Type: "user"}}
+	for _, tc := range []struct {
+		name, project, suffix string
+		allowed               bool
+		wantStatus            int
+		wantJob               bool
+	}{
+		{"get", projectID, "/" + jobID, true, http.StatusOK, true},
+		{"list", projectID, "", true, http.StatusOK, true},
+		{"get wrong project", otherProjectID, "/" + jobID, true, http.StatusNotFound, false},
+		{"list wrong project", otherProjectID, "", true, http.StatusOK, false},
+		{"get denied", projectID, "/" + jobID, false, http.StatusForbidden, false},
+		{"list denied", projectID, "", false, http.StatusForbidden, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+tc.project+"/jobs"+tc.suffix, nil)
+			req.Header.Set("Authorization", "Bearer good")
+			w := httptest.NewRecorder()
+			Handler(nil, nil, store, nil, nil, auth, nil, accountRoleAuthorizer{tc.allowed}).ServeHTTP(w, req)
+			payload := w.Body.String()
+			if w.Code != tc.wantStatus {
+				t.Fatalf("status=%d want=%d body=%s", w.Code, tc.wantStatus, payload)
+			}
+			if !tc.wantJob {
+				if strings.Contains(payload, jobID) || strings.Contains(payload, "failure_reason") || strings.Contains(payload, "retry_at") {
+					t.Fatalf("job data leaked: %s", payload)
+				}
+				return
+			}
+			for _, field := range []string{`"id":"` + jobID + `"`, `"status":"queued"`, `"retry_at":"2026-01-01T02:03:04Z"`, `"failure_category":"execution"`, `"failure_reason":"The executor did not complete the VM operation."`} {
+				if !strings.Contains(payload, field) {
+					t.Fatalf("missing %s in %s", field, payload)
+				}
+			}
+			for _, field := range []string{"fencing_token", "last_error", "request"} {
+				if strings.Contains(payload, field) {
+					t.Fatalf("private field %s in %s", field, payload)
+				}
+			}
+		})
 	}
 }
 
@@ -1539,6 +1595,20 @@ func (f *fakeK3sClusters) DeleteK3sCluster(context.Context, catalog.Principal, s
 func (f *fakeK3sClusters) ListK3sNodes(context.Context, string, string) ([]catalog.K3sNode, error) {
 	return f.nodes, f.err
 }
+func (f *fakeK3sClusters) RecordK3sKubeconfig(_ context.Context, _, token, yaml string) error {
+	if token != "cb-secret" {
+		return catalog.ErrForbidden
+	}
+	f.nodes = append(f.nodes, catalog.K3sNode{ID: yaml})
+	f.cluster.KubeconfigReady = true
+	return f.err
+}
+func (f *fakeK3sClusters) GetK3sKubeconfig(context.Context, string, string) (string, error) {
+	if !f.cluster.KubeconfigReady {
+		return "", catalog.ErrInvalidState
+	}
+	return f.nodes[len(f.nodes)-1].ID, f.err
+}
 
 func TestK3sClusterRoutes(t *testing.T) {
 	k3sStore := &fakeK3sClusters{
@@ -1593,6 +1663,30 @@ func TestK3sClusterRoutes(t *testing.T) {
 	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"upgrading"`) {
 		t.Fatalf("scale k3s cluster: %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/internal/k3s/"+clusterID+"/kubeconfig", strings.NewReader("apiVersion: v1\n"))
+	req.Header.Set("X-Cluster-Token", "wrong")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("bad callback token: %d", w.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/internal/k3s/"+clusterID+"/kubeconfig", strings.NewReader("apiVersion: v1\n"))
+	req.Header.Set("X-Cluster-Token", "cb-secret")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("good callback: %d %s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/kubeconfig", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "apiVersion: v1") {
+		t.Fatalf("get kubeconfig: %d %s", w.Code, w.Body.String())
 	}
 
 	req = httptest.NewRequest(http.MethodDelete, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID, nil)

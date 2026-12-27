@@ -36,6 +36,25 @@ func TestLoopbackAddress(t *testing.T) {
 	}
 }
 
+func TestLocalAdminEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		address, override string
+		enabled, invalid  bool
+	}{
+		{"127.0.0.1:8080", "", true, false},
+		{"[::1]:8080", "", true, false},
+		{"0.0.0.0:8443", "", false, false},
+		{"[::]:8443", "true", true, false},
+		{"127.0.0.1:8080", "false", false, false},
+		{"127.0.0.1:8080", "typo", false, true},
+	} {
+		got, err := localAdminEnabled(tc.address, tc.override)
+		if got != tc.enabled || (err != nil) != tc.invalid {
+			t.Errorf("localAdminEnabled(%q, %q) = %t, %v", tc.address, tc.override, got, err)
+		}
+	}
+}
+
 func TestHTTPListenerConfigRequiresTLSCredentialsForNonLoopback(t *testing.T) {
 	if _, tlsConfig, useTLS, err := httpListenerConfig("127.0.0.1:8080", "", ""); err != nil || useTLS || tlsConfig != nil {
 		t.Fatalf("loopback config: tls=%v useTLS=%t err=%v", tlsConfig, useTLS, err)

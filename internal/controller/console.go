@@ -1,0 +1,565 @@
+package controller
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/latticeve/latticeve/internal/authn"
+	"github.com/latticeve/latticeve/internal/authz"
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+const (
+	consoleTicketTTL       = 30 * time.Second
+	consoleTicketLimit     = 4096
+	consoleIdlePerHost     = 4
+	consoleMaxMessageBytes = 1 << 20
+	consoleAgentWait       = 8 * time.Second
+	consoleReadyTimeout    = 8 * time.Second
+	consoleAssignTimeout   = 3 * time.Second
+)
+
+var (
+	errConsoleNoAgent     = errors.New("no console agent is connected for the VM host")
+	errConsoleHubClosed   = errors.New("console relay is shutting down")
+	errConsoleTicketLimit = errors.New("console ticket capacity is exhausted")
+	errConsoleProtocol    = errors.New("console protocol violation")
+)
+
+type consoleTicket struct {
+	issuer    string
+	subject   string
+	projectID string
+	vmID      string
+	hostID    string
+	expiresAt time.Time
+}
+
+// ConsoleHub holds short-lived single-use console tickets and the outbound
+// console channels opened by host agents. State is process-local: tickets are
+// bound to this controller instance and are never persisted.
+type ConsoleHub struct {
+	mu        sync.Mutex
+	now       func() time.Time
+	agentWait time.Duration
+	tickets   map[[sha256.Size]byte]consoleTicket
+	idle      map[string][]*websocket.Conn
+	sessions  map[*consoleSession]struct{}
+	notify    chan struct{}
+	done      chan struct{}
+	closed    bool
+}
+
+type consoleSession struct {
+	browser *websocket.Conn
+	agent   *websocket.Conn
+}
+
+func NewConsoleHub() *ConsoleHub {
+	return &ConsoleHub{
+		now:       time.Now,
+		agentWait: consoleAgentWait,
+		tickets:   make(map[[sha256.Size]byte]consoleTicket),
+		idle:      make(map[string][]*websocket.Conn),
+		sessions:  make(map[*consoleSession]struct{}),
+		notify:    make(chan struct{}, 1),
+		done:      make(chan struct{}),
+	}
+}
+
+// Close stops accepting tickets and releases every idle agent channel and
+// active browser relay with a going-away close frame.
+func (h *ConsoleHub) Close() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	h.closed = true
+	close(h.done)
+	var idle []*websocket.Conn
+	for host, list := range h.idle {
+		idle = append(idle, list...)
+		delete(h.idle, host)
+	}
+	type closingPair struct {
+		browser *websocket.Conn
+		agent   *websocket.Conn
+	}
+	pairs := make([]closingPair, 0, len(h.sessions))
+	for s := range h.sessions {
+		pairs = append(pairs, closingPair{browser: s.browser, agent: s.agent})
+	}
+	h.mu.Unlock()
+	for _, conn := range idle {
+		go func(c *websocket.Conn) { _ = c.Close(websocket.StatusGoingAway, "controller shutting down") }(conn)
+	}
+	for _, pair := range pairs {
+		go func(p closingPair) {
+			if p.agent != nil {
+				_ = p.agent.Close(websocket.StatusGoingAway, "controller shutting down")
+			}
+			_ = p.browser.Close(websocket.StatusGoingAway, "controller shutting down")
+		}(pair)
+	}
+}
+
+func (h *ConsoleHub) IssueTicket(principal authn.Principal, projectID, vmID, hostID string) (string, time.Time, error) {
+	if h == nil {
+		return "", time.Time{}, errConsoleHubClosed
+	}
+	tokenBytes := make([]byte, 32)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		return "", time.Time{}, err
+	}
+	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
+	hash := sha256.Sum256([]byte(token))
+	now := h.now()
+	expiresAt := now.Add(consoleTicketTTL)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return "", time.Time{}, errConsoleHubClosed
+	}
+	if len(h.tickets) >= 64 {
+		for key, ticket := range h.tickets {
+			if !now.Before(ticket.expiresAt) {
+				delete(h.tickets, key)
+			}
+		}
+	}
+	if len(h.tickets) >= consoleTicketLimit {
+		return "", time.Time{}, errConsoleTicketLimit
+	}
+	h.tickets[hash] = consoleTicket{
+		issuer:    principal.Issuer,
+		subject:   principal.Subject,
+		projectID: projectID,
+		vmID:      vmID,
+		hostID:    strings.ToLower(hostID),
+		expiresAt: expiresAt,
+	}
+	return token, expiresAt, nil
+}
+
+// RedeemTicket consumes a ticket. A ticket is deleted on first presentation,
+// even when it is expired or presented for a different project or VM.
+func (h *ConsoleHub) RedeemTicket(token, projectID, vmID string) (consoleTicket, bool) {
+	if h == nil || token == "" || len(token) > 256 {
+		return consoleTicket{}, false
+	}
+	hash := sha256.Sum256([]byte(token))
+	h.mu.Lock()
+	ticket, ok := h.tickets[hash]
+	if ok {
+		delete(h.tickets, hash)
+	}
+	now := h.now()
+	h.mu.Unlock()
+	if !ok || !now.Before(ticket.expiresAt) {
+		return consoleTicket{}, false
+	}
+	if !strings.EqualFold(ticket.projectID, projectID) || !strings.EqualFold(ticket.vmID, vmID) {
+		return consoleTicket{}, false
+	}
+	return ticket, true
+}
+
+// RegisterAgent stores an idle outbound console channel for a host.
+func (h *ConsoleHub) RegisterAgent(hostID string, conn *websocket.Conn) {
+	if h == nil || conn == nil {
+		return
+	}
+	hostID = strings.ToLower(hostID)
+	var overflow []*websocket.Conn
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		_ = conn.Close(websocket.StatusGoingAway, "controller shutting down")
+		return
+	}
+	list := append(h.idle[hostID], conn)
+	for len(list) > consoleIdlePerHost {
+		overflow = append(overflow, list[0])
+		list = list[1:]
+	}
+	h.idle[hostID] = list
+	h.mu.Unlock()
+	for _, old := range overflow {
+		_ = old.Close(websocket.StatusGoingAway, "idle console channel replaced")
+	}
+	select {
+	case h.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (h *ConsoleHub) popIdle(hostID string) *websocket.Conn {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	list := h.idle[hostID]
+	if len(list) == 0 {
+		return nil
+	}
+	conn := list[0]
+	list = list[1:]
+	if len(list) == 0 {
+		delete(h.idle, hostID)
+	} else {
+		h.idle[hostID] = list
+	}
+	return conn
+}
+
+func (h *ConsoleHub) addSession(session *consoleSession) {
+	h.mu.Lock()
+	if !h.closed {
+		h.sessions[session] = struct{}{}
+	}
+	h.mu.Unlock()
+}
+
+func (h *ConsoleHub) setSessionAgent(session *consoleSession, conn *websocket.Conn) {
+	h.mu.Lock()
+	session.agent = conn
+	h.mu.Unlock()
+}
+
+func (h *ConsoleHub) removeSession(session *consoleSession) {
+	h.mu.Lock()
+	delete(h.sessions, session)
+	h.mu.Unlock()
+}
+
+// openAgentSession assigns vmID to an idle agent channel and waits for its
+// ready acknowledgement, waiting up to consoleAgentWait for a channel to
+// become available.
+func (h *ConsoleHub) openAgentSession(hostID, vmID string) (*websocket.Conn, websocket.StatusCode, error) {
+	hostID = strings.ToLower(hostID)
+	wait := h.agentWait
+	if wait <= 0 {
+		wait = consoleAgentWait
+	}
+	deadline := time.NewTimer(wait)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-h.done:
+			return nil, websocket.StatusGoingAway, errConsoleHubClosed
+		default:
+		}
+		if conn := h.popIdle(hostID); conn != nil {
+			if err := consoleWriteMessage(conn, websocket.MessageText, []byte(vmID), consoleAssignTimeout); err != nil {
+				_ = conn.CloseNow()
+				continue
+			}
+			stopWatch := make(chan struct{})
+			go func() {
+				select {
+				case <-h.done:
+					_ = conn.CloseNow()
+				case <-stopWatch:
+				}
+			}()
+			typ, data, err := consoleReadMessage(conn, consoleReadyTimeout)
+			close(stopWatch)
+			if err == nil && typ == websocket.MessageText && string(data) == "ready" {
+				return conn, 0, nil
+			}
+			_ = conn.CloseNow()
+			if err != nil {
+				status := websocket.CloseStatus(err)
+				if status == websocket.StatusInternalError || status == websocket.StatusPolicyViolation {
+					return nil, status, errConsoleNoAgent
+				}
+			}
+			continue
+		}
+		select {
+		case <-h.notify:
+		case <-h.done:
+			return nil, websocket.StatusGoingAway, errConsoleHubClosed
+		case <-deadline.C:
+			return nil, websocket.StatusInternalError, errConsoleNoAgent
+		}
+	}
+}
+
+// consoleWriteMessage and consoleReadMessage bound a single handshake
+// operation without cancelling a context passed to the connection: cancelling
+// a WebSocket operation context closes the whole connection, which would drop
+// a channel that just became ready.
+func consoleWriteMessage(conn *websocket.Conn, typ websocket.MessageType, data []byte, timeout time.Duration) error {
+	timer := time.AfterFunc(timeout, func() { _ = conn.CloseNow() })
+	err := conn.Write(context.Background(), typ, data)
+	if !timer.Stop() {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
+func consoleReadMessage(conn *websocket.Conn, timeout time.Duration) (websocket.MessageType, []byte, error) {
+	timer := time.AfterFunc(timeout, func() { _ = conn.CloseNow() })
+	typ, data, err := conn.Read(context.Background())
+	if !timer.Stop() {
+		return 0, nil, context.DeadlineExceeded
+	}
+	return typ, data, err
+}
+
+func findVM(ctx context.Context, projects catalog.Projects, projectID, vmID string) (catalog.VM, error) {
+	vms, err := projects.ListVMs(ctx, projectID)
+	if err != nil {
+		return catalog.VM{}, err
+	}
+	for _, vm := range vms {
+		if strings.EqualFold(vm.ID, vmID) {
+			return vm, nil
+		}
+	}
+	return catalog.VM{}, catalog.ErrNotFound
+}
+
+func issueConsoleTicket(projects catalog.Projects, hub *ConsoleHub) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, principal authn.Principal) {
+		w.Header().Set("Cache-Control", "no-store")
+		if projects == nil || hub == nil {
+			writeProblem(w, "VM console is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		projectID := r.PathValue("projectID")
+		vmID := r.PathValue("vmID")
+		if !catalog.ValidUUID(vmID) {
+			writeProblem(w, "vmID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		vm, err := findVM(r.Context(), projects, projectID, vmID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "VM not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "VM catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		if vm.Runtime != "libvirt" {
+			writeProblem(w, "VM runtime does not support a graphical console", http.StatusUnprocessableEntity)
+			return
+		}
+		if vm.State != "running" {
+			writeProblem(w, "VM must be running to open a console", http.StatusConflict)
+			return
+		}
+		if vm.HostID == "" {
+			writeProblem(w, "VM has no host placement", http.StatusConflict)
+			return
+		}
+		token, expiresAt, err := hub.IssueTicket(principal, projectID, vm.ID, vm.HostID)
+		if errors.Is(err, errConsoleTicketLimit) || errors.Is(err, errConsoleHubClosed) {
+			writeProblem(w, "VM console is temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "console ticket could not be issued", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			WSURL     string `json:"wsUrl"`
+			Token     string `json:"token"`
+			ExpiresAt string `json:"expiresAt"`
+		}{
+			WSURL:     "/api/v1/projects/" + projectID + "/vms/" + vm.ID + "/console/ws",
+			Token:     token,
+			ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
+		})
+	}
+}
+
+func consoleWebSocket(projects catalog.Projects, authorizer AccountAuthorizer, hub *ConsoleHub) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if projects == nil || hub == nil {
+			writeProblem(w, "VM console is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		projectID := r.PathValue("projectID")
+		vmID := r.PathValue("vmID")
+		if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(vmID) {
+			writeProblem(w, "projectID and vmID must be UUIDs", http.StatusBadRequest)
+			return
+		}
+		token := r.URL.Query().Get("token")
+		if token == "" || len(token) > 256 {
+			writeProblem(w, "console ticket is required", http.StatusUnauthorized)
+			return
+		}
+		ticket, ok := hub.RedeemTicket(token, projectID, vmID)
+		if !ok {
+			writeProblem(w, "console ticket is invalid or expired", http.StatusUnauthorized)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		vm, err := findVM(ctx, projects, projectID, vmID)
+		if err == nil && authorizer != nil {
+			var allowed bool
+			allowed, err = authorizer.ProjectAccess(ctx, ticket.issuer, ticket.subject, projectID, authz.Operate)
+			if err == nil && !allowed {
+				err = errConsoleAccessDenied
+			}
+		}
+		cancel()
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "VM not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, errConsoleAccessDenied) {
+			writeProblem(w, "project access is no longer allowed", http.StatusForbidden)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "VM catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		if vm.Runtime != "libvirt" {
+			writeProblem(w, "VM runtime does not support a graphical console", http.StatusUnprocessableEntity)
+			return
+		}
+		if vm.State != "running" {
+			writeProblem(w, "VM must be running to open a console", http.StatusConflict)
+			return
+		}
+		if vm.HostID == "" || !strings.EqualFold(vm.HostID, ticket.hostID) {
+			writeProblem(w, "VM placement changed; request a new console ticket", http.StatusConflict)
+			return
+		}
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			Subprotocols:    []string{"binary"},
+			CompressionMode: websocket.CompressionDisabled,
+		})
+		if err != nil {
+			return
+		}
+		if conn.Subprotocol() != "binary" {
+			_ = conn.Close(websocket.StatusPolicyViolation, "binary subprotocol required")
+			return
+		}
+		conn.SetReadLimit(consoleMaxMessageBytes)
+		session := &consoleSession{browser: conn}
+		hub.addSession(session)
+		defer hub.removeSession(session)
+		agent, code, err := hub.openAgentSession(vm.HostID, vm.ID)
+		if err != nil {
+			if code == 0 {
+				code = websocket.StatusInternalError
+			}
+			_ = conn.Close(code, "display unavailable")
+			return
+		}
+		hub.setSessionAgent(session, agent)
+		proxyConsole(conn, agent)
+	}
+}
+
+var errConsoleAccessDenied = errors.New("console access denied")
+
+func proxyConsole(browser, agent *websocket.Conn) {
+	type pumpResult struct {
+		fromBrowser bool
+		err         error
+	}
+	results := make(chan pumpResult, 2)
+	pump := func(src, dst *websocket.Conn, fromBrowser bool) {
+		for {
+			typ, data, err := src.Read(context.Background())
+			if err != nil {
+				results <- pumpResult{fromBrowser, err}
+				return
+			}
+			if typ != websocket.MessageBinary {
+				results <- pumpResult{fromBrowser, errConsoleProtocol}
+				return
+			}
+			if err := dst.Write(context.Background(), websocket.MessageBinary, data); err != nil {
+				results <- pumpResult{fromBrowser, err}
+				return
+			}
+		}
+	}
+	go pump(browser, agent, true)
+	go pump(agent, browser, false)
+	first := <-results
+	code := consoleCloseCode(first.err, first.fromBrowser)
+	if first.fromBrowser {
+		_ = agent.Close(code, "")
+		_ = browser.CloseNow()
+	} else {
+		_ = browser.Close(code, "")
+		_ = agent.CloseNow()
+	}
+	select {
+	case <-results:
+	case <-time.After(2 * time.Second):
+	}
+	_ = browser.CloseNow()
+	_ = agent.CloseNow()
+}
+
+func consoleCloseCode(err error, fromBrowser bool) websocket.StatusCode {
+	if errors.Is(err, errConsoleProtocol) {
+		return websocket.StatusPolicyViolation
+	}
+	switch status := websocket.CloseStatus(err); status {
+	case websocket.StatusNormalClosure, websocket.StatusGoingAway, websocket.StatusPolicyViolation, websocket.StatusInternalError:
+		return status
+	}
+	if fromBrowser {
+		// Abnormal browser loss releases the display channel without blaming
+		// the host agent.
+		return websocket.StatusGoingAway
+	}
+	return websocket.StatusInternalError
+}
+
+func consoleAgentWebSocket(tasks catalog.HostTasks, hub *ConsoleHub) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if tasks == nil || hub == nil {
+			writeProblem(w, "host console relay is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		hostID, fingerprint, ok := requireHostCertificate(w, r)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		err := tasks.VerifyHostCertificate(ctx, hostID, fingerprint)
+		cancel()
+		if mapHostTaskError(w, err) {
+			return
+		}
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			Subprotocols:    []string{"binary"},
+			CompressionMode: websocket.CompressionDisabled,
+		})
+		if err != nil {
+			return
+		}
+		if conn.Subprotocol() != "binary" {
+			_ = conn.Close(websocket.StatusPolicyViolation, "binary subprotocol required")
+			return
+		}
+		conn.SetReadLimit(consoleMaxMessageBytes)
+		hub.RegisterAgent(hostID, conn)
+	}
+}

@@ -26,6 +26,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
+	"github.com/latticeve/latticeve/internal/autoscale"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/controller"
 	"github.com/latticeve/latticeve/internal/database"
@@ -33,6 +34,7 @@ import (
 	"github.com/latticeve/latticeve/internal/k3s"
 	"github.com/latticeve/latticeve/internal/ovn"
 	"github.com/latticeve/latticeve/internal/templates"
+	"github.com/latticeve/latticeve/ui"
 )
 
 func main() {
@@ -51,8 +53,8 @@ func run() error {
 			return runAgentCACommand(os.Args[2], os.Args[3])
 		}
 	}
-	if len(os.Args) != 2 || (os.Args[1] != "serve" && os.Args[1] != "migrate") {
-		return errors.New("usage: latticeve serve|migrate | latticeve agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
+	if len(os.Args) != 2 || (os.Args[1] != "serve" && os.Args[1] != "migrate" && os.Args[1] != "setup-token" && os.Args[1] != "login-token") {
+		return errors.New("usage: latticeve serve|migrate|setup-token|login-token | latticeve agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
 	}
 	dsn := os.Getenv("LATTICEVE_DATABASE_URL")
 	if dsn == "" {
@@ -65,10 +67,13 @@ func run() error {
 		return errors.New("invalid PostgreSQL configuration")
 	}
 	defer pool.Close()
-	if os.Args[1] == "migrate" {
+	switch os.Args[1] {
+	case "migrate":
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		return database.Migrate(ctx, pool)
+	case "setup-token", "login-token":
+		return issueLocalAccessCode(ctx, pool, os.Args[1])
 	}
 	address, tlsConfig, useTLS, err := httpListenerConfig(os.Getenv("LATTICEVE_LISTEN"), os.Getenv("LATTICEVE_TLS_CERT_FILE"), os.Getenv("LATTICEVE_TLS_KEY_FILE"))
 	if err != nil {
@@ -113,6 +118,7 @@ func run() error {
 		return fmt.Errorf("validate installation identity: %w", err)
 	}
 	catalogStore := database.NewCatalog(pool)
+	catalogStore.SetPublicURL(os.Getenv("LATTICEVE_PUBLIC_URL"))
 	if loadedCA != nil {
 		syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
 		err = database.SyncActiveHostAgentCA(syncCtx, pool, loadedCA.CertificatePEM(), agentCAFingerprint, loadedCA.NotAfter())
@@ -126,8 +132,31 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if useTLS && authenticator == nil && oidcManager == nil {
-		return errors.New("OAuth2/OIDC authentication must be configured before enabling a non-loopback TLS listener")
+	if oidcManager == nil {
+		oidcManager, err = authn.NewDynamicOIDCManager(nil, catalogStore)
+		if err != nil {
+			return err
+		}
+	}
+	reloadOIDC := func(rctx context.Context) error {
+		cfgs, err := catalogStore.LoadEnabledOIDCProviderConfigs(rctx)
+		if err != nil {
+			return err
+		}
+		return oidcManager.Reload(cfgs)
+	}
+	oidcInitCtx, oidcInitCancel := context.WithTimeout(ctx, 5*time.Second)
+	if err := reloadOIDC(oidcInitCtx); err != nil {
+		oidcInitCancel()
+		return fmt.Errorf("load OIDC providers: %w", err)
+	}
+	oidcInitCancel()
+	localAdmin, err := localAdminEnabled(address, os.Getenv("LATTICEVE_LOCAL_ADMIN"))
+	if err != nil {
+		return err
+	}
+	if useTLS && authenticator == nil && len(oidcManager.Providers()) == 0 && !localAdmin {
+		return errors.New("configure OAuth2/OIDC or enable local administrator access before enabling a TLS listener")
 	}
 	unreachableAfter, err := hostUnreachableAfter(os.Getenv("LATTICEVE_HOST_UNREACHABLE_AFTER"))
 	if err != nil {
@@ -152,6 +181,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	autoscaleReconciler, err := autoscale.NewReconciler(catalogStore)
+	if err != nil {
+		return err
+	}
 	controllerID := controllerHolderID()
 	go func() {
 		err := controller.RunAsLeader(ctx, catalogStore, "controller-loops", controllerID, 15*time.Second, func(leadCtx context.Context) {
@@ -172,6 +205,15 @@ func run() error {
 					log.Printf("k3s reconciliation failed: %v", err)
 				}); err != nil {
 					log.Printf("k3s reconciler stopped: %v", err)
+				}
+			}()
+			loops.Add(1)
+			go func() {
+				defer loops.Done()
+				if err := autoscaleReconciler.Run(leadCtx, 15*time.Second, func(err error) {
+					log.Printf("autoscale reconciliation failed: %v", err)
+				}); err != nil {
+					log.Printf("autoscale reconciler stopped: %v", err)
 				}
 			}()
 			if ovnReconciler != nil {
@@ -202,7 +244,13 @@ func run() error {
 		defer opened.Close()
 		templateStore = opened
 	}
+	uiAssets, err := ui.Assets()
+	if err != nil {
+		return err
+	}
 	policy := authz.New(pool)
+	consoleHub := controller.NewConsoleHub()
+	defer consoleHub.Close()
 	opts := controller.HandlerOptions{
 		Ready:             check,
 		Zones:             catalogStore,
@@ -218,13 +266,31 @@ func run() error {
 		NetworkPorts:      catalogStore,
 		AgentCARotation:   catalogStore,
 		K3sClusters:       catalogStore,
+		SecurityGroups:    catalogStore,
+		FloatingIPs:       catalogStore,
+		ProjectCatalog:    catalogStore,
+		VPCs:              catalogStore,
+		Extras:            catalogStore,
+		Ops:               catalogStore,
+		Storage:           catalogStore,
+		ComputeGroups:     catalogStore,
+		AdvancedNet:       catalogStore,
+		Console:           consoleHub,
+		UI:                uiAssets,
 	}
 	if enrollment != nil {
 		opts.Enrollment = enrollment
 	}
 	if oidcManager != nil {
 		opts.OIDC = oidcManager
+	}
+	opts.OIDCProviders = catalogStore
+	opts.OnOIDCChange = reloadOIDC
+	if authenticator != nil || oidcManager != nil {
 		opts.Sessions = catalogStore
+	}
+	if localAdmin {
+		opts.LocalAccess = catalogStore
 	}
 	apiHandler := controller.HandlerWithOptions(opts)
 	srv := &http.Server{
