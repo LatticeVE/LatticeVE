@@ -83,10 +83,10 @@ type oidcProvider struct {
 	config OIDCProviderConfig
 	client *http.Client
 
-	mu        sync.Mutex
-	authURL   string
-	tokenURL  string
-	keySet    *JWKSKeySet
+	mu         sync.Mutex
+	authURL    string
+	tokenURL   string
+	keySet     *JWKSKeySet
 	discovered bool
 }
 

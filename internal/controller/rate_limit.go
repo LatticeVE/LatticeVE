@@ -56,6 +56,9 @@ func (l *ipRateLimiter) allow(ip string) (bool, time.Duration) {
 		}
 	}
 	entry, ok := l.entries[ip]
+	if !ok && len(l.entries) >= rateLimiterMaxEntries {
+		return false, l.window
+	}
 	if !ok || !now.Before(entry.reset) {
 		entry = rateWindow{reset: now.Add(l.window)}
 	}
