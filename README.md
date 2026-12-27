@@ -13,6 +13,8 @@
 
 It combines **KVM/libvirt virtual machines**, **Firecracker microVMs**, **OVN software-defined networking**, **shared NFSv4/local storage**, **managed k3s Kubernetes clusters**, and **dynamic OIDC/RBAC governance** behind a unified OpenAPI contract and web dashboard.
 
+Infrastructure can also be managed declaratively with the companion [Terraform provider](https://github.com/LatticeVE/terraform-provider-latticeve) ([documentation](https://latticeve.com/docs/references/terraform/)).
+
 ---
 
 ## Architecture
@@ -118,6 +120,21 @@ go run ./cmd/latticeve login-token
 
 ---
 
+## Infrastructure as Code (Terraform)
+
+Use the companion [terraform-provider-latticeve](https://github.com/LatticeVE/terraform-provider-latticeve) with Terraform or OpenTofu to manage accounts, projects, zones, hosts, storage pools, templates, offerings, VMs, networking, volumes, and k3s clusters through the `/api/v1` control plane. See the [Terraform provider documentation](https://latticeve.com/docs/references/terraform/) for provider configuration, examples, resource coverage, and current API limitations.
+
+```hcl
+provider "latticeve" {
+  endpoint = "http://127.0.0.1:8080"
+  api_key  = var.latticeve_api_key
+}
+```
+
+The provider reads `LATTICEVE_ENDPOINT`, `LATTICEVE_API_KEY`, and `LATTICEVE_INSECURE` from the environment when arguments are omitted.
+
+---
+
 ## Multi-Host Deployment
 
 ### 1. Initialize the Host-Agent CA
@@ -214,6 +231,7 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 ```
 
 - **`LatticeVE-k3s-images`** — AlmaLinux 10 + Firecracker kernel and rootfs image builders.
+- **`terraform-provider-latticeve`** — Terraform/OpenTofu provider for the `/api/v1` control plane ([documentation](https://latticeve.com/docs/references/terraform/)).
 
 ---
 
