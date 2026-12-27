@@ -2,7 +2,7 @@
 set -euo pipefail
 
 container="latticeve-postgres-it-$$"
-image="${LATTICEVE_TEST_POSTGRES_IMAGE:-postgres@sha256:526f86d93c6ea08fd3f1fe5605650cacc781b2c6013169a0ad8f42c7d3d84f32}"
+image="${LATTICEVE_TEST_POSTGRES_IMAGE:-postgres:19}"
 context=$(docker context show)
 endpoint=$(docker context inspect "$context" --format '{{ (index .Endpoints "docker").Host }}')
 case "$endpoint" in
@@ -27,7 +27,7 @@ docker run --detach --rm \
 ready=false
 for _ in $(seq 1 60); do
 	if docker exec "$container" pg_isready \
-		-U latticeve_test -d latticeve_disposable_test >/dev/null 2>&1; then
+		-h 127.0.0.1 -U latticeve_test -d latticeve_disposable_test >/dev/null 2>&1; then
 		ready=true
 		break
 	fi
@@ -41,5 +41,7 @@ fi
 
 port=$(docker port "$container" 5432/tcp)
 port=${port##*:}
+docker exec "$container" createdb -U latticeve_test latticeve_local_access_disposable_test
 LATTICEVE_TEST_DATABASE_URL="postgres://latticeve_test@127.0.0.1:${port}/latticeve_disposable_test?sslmode=disable" \
-	go test ./internal/database -run '^TestMigrateAndReadyPostgres$' -count=1
+LATTICEVE_TEST_LOCAL_ACCESS_DATABASE_URL="postgres://latticeve_test@127.0.0.1:${port}/latticeve_local_access_disposable_test?sslmode=disable" \
+	go test ./internal/database -run '^(TestMigrateAndReadyPostgres|TestLocalAccessPostgres)$' -count=1
