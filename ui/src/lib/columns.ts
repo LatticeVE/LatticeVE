@@ -52,7 +52,7 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'storage_pool_id', label: 'Storage pool', format: 'id', reference: 'storage-pools', defaultHidden: true },
     runtime,
     { key: 'template_id', label: 'Template', format: 'id', reference: 'templates', defaultHidden: true },
-    { key: 'offering_id', label: 'Offering', format: 'id', reference: 'vm-offerings', defaultHidden: true }],
+    { key: 'offering_id', label: 'Offering', format: 'id', reference: 'vm-offerings', defaultHidden: true }, created],
   clusters: [name, state, { key: 'k3s_version', label: 'K3s version', format: 'mono' }, network,
     { key: 'control_plane_count', label: 'Control plane', format: 'number' },
     { key: 'worker_count', label: 'Workers', format: 'number' },

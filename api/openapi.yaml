@@ -3062,6 +3062,7 @@ paths:
       tags: [Tenancy]
       operationId: getK3sKubeconfig
       summary: Download the kubeconfig YAML for a k3s cluster
+      description: Requires a project administrator principal.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
