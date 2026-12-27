@@ -13,9 +13,8 @@ import (
 )
 
 const (
-	consoleStreamsPerHost   = 8
-	consoleIdlePingInterval = 20 * time.Second
-	consoleMaxMessageBytes  = 1 << 20
+	consoleStreamsPerHost  = 8
+	consoleMaxMessageBytes = 1 << 20
 )
 
 var errConsoleProtocol = errors.New("console protocol violation")
@@ -121,28 +120,10 @@ func dialConsoleChannel(ctx context.Context, client *HeartbeatClient) (*websocke
 }
 
 func awaitConsoleAssignment(ctx context.Context, conn *websocket.Conn) (string, error) {
-	pingCtx, stopPing := context.WithCancel(ctx)
-	defer stopPing()
-	go func() {
-		ticker := time.NewTicker(consoleIdlePingInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-pingCtx.Done():
-				return
-			case <-ticker.C:
-				pctx, cancel := context.WithTimeout(pingCtx, 10*time.Second)
-				err := conn.Ping(pctx)
-				cancel()
-				if err != nil {
-					_ = conn.CloseNow()
-					return
-				}
-			}
-		}
-	}()
+	// Wait for the controller's assignment frame without sending pings. The
+	// controller holds idle channels without a concurrent reader, and
+	// coder/websocket only answers pings while a reader is active.
 	typ, data, err := conn.Read(ctx)
-	stopPing()
 	if err != nil {
 		return "", err
 	}

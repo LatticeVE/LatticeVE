@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -93,6 +94,9 @@ func (f *recordingHostTasks) VerifyHostCertificate(_ context.Context, hostID str
 	if len(fingerprint) != 32 {
 		return errors.New("fingerprint must be a SHA-256 digest")
 	}
+	return f.verifyErr
+}
+func (f *recordingHostTasks) HostCanDownloadTemplate(_ context.Context, _ string, _ []byte, _ string) error {
 	return f.verifyErr
 }
 func (f *recordingHostTasks) ClaimHostVMTask(context.Context, string, []byte, time.Duration) (catalog.HostVMTask, bool, error) {
@@ -225,6 +229,52 @@ func TestConsoleTicketRedemptionIsSingleUseBoundAndShortLived(t *testing.T) {
 	if _, _, err := hub.IssueTicket(principal, consoleTestProjectID, consoleTestVMID, consoleTestHostID); !errors.Is(err, errConsoleHubClosed) {
 		t.Fatalf("issued ticket after Close: %v", err)
 	}
+}
+
+func TestConsoleTicketAndSessionCapacityIsolation(t *testing.T) {
+	hub := NewConsoleHub()
+	now := time.Unix(1_700_000_000, 0)
+	hub.now = func() time.Time { return now }
+	principal := consolePrincipal()
+	for i := 0; i < consoleTicketPrincipalLimit; i++ {
+		if _, _, err := hub.IssueTicket(principal, consoleTestProjectID, fmt.Sprintf("22222222-2222-4222-8222-%012d", i), consoleTestHostID); err != nil {
+			t.Fatalf("ticket %d: %v", i, err)
+		}
+	}
+	if _, _, err := hub.IssueTicket(principal, consoleTestProjectID, consoleTestVMID, consoleTestHostID); !errors.Is(err, errConsoleTicketLimit) {
+		t.Fatalf("per-principal ticket limit error = %v", err)
+	}
+	otherPrincipal := authn.Principal{Issuer: principal.Issuer, Subject: "other-operator", Type: "user"}
+	if _, _, err := hub.IssueTicket(otherPrincipal, consoleTestProjectID, consoleTestVMID, consoleTestHostID); err != nil {
+		t.Fatalf("other principal ticket: %v", err)
+	}
+	now = now.Add(consoleTicketTTL + time.Second)
+	if _, _, err := hub.IssueTicket(principal, consoleTestProjectID, consoleTestVMID, consoleTestHostID); err != nil {
+		t.Fatalf("ticket after expiry: %v", err)
+	}
+
+	projectID := "11111111-1111-4111-8111-111111111111"
+	hostID := "33333333-3333-4333-8333-333333333333"
+	principalKey := consolePrincipalKey(principal.Issuer, principal.Subject)
+	for i := 0; i < consoleSessionsPerPrincipal; i++ {
+		if _, err := hub.reserveSession(projectID, principalKey, hostID); err != nil {
+			t.Fatalf("reserve session %d: %v", i, err)
+		}
+	}
+	if _, err := hub.reserveSession(projectID, principalKey, hostID); !errors.Is(err, errConsoleSessionLimit) {
+		t.Fatalf("per-principal session limit error = %v", err)
+	}
+	for i := 0; i < consoleSessionsPerProject-consoleSessionsPerPrincipal; i++ {
+		key := fmt.Sprintf("other-%d", i)
+		host := fmt.Sprintf("44444444-4444-4444-8444-%012d", i)
+		if _, err := hub.reserveSession(projectID, key, host); err != nil {
+			t.Fatalf("reserve project session %d: %v", i, err)
+		}
+	}
+	if _, err := hub.reserveSession(projectID, "another", "55555555-5555-4555-8555-555555555555"); !errors.Is(err, errConsoleSessionLimit) {
+		t.Fatalf("per-project session limit error = %v", err)
+	}
+	hub.Close()
 }
 
 func TestConsoleWebSocketRejections(t *testing.T) {

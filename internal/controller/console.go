@@ -18,29 +18,41 @@ import (
 )
 
 const (
-	consoleTicketTTL       = 30 * time.Second
-	consoleTicketLimit     = 4096
-	consoleIdlePerHost     = 4
-	consoleMaxMessageBytes = 1 << 20
-	consoleAgentWait       = 8 * time.Second
-	consoleReadyTimeout    = 8 * time.Second
-	consoleAssignTimeout   = 3 * time.Second
+	consoleTicketTTL              = 30 * time.Second
+	consoleTicketLimit            = 4096
+	consoleTicketPrincipalLimit   = 16
+	consoleTicketProjectLimit     = 128
+	consoleIdlePerHost            = 4
+	consoleMaxMessageBytes        = 1 << 20
+	consoleAgentWait              = 8 * time.Second
+	consoleReadyTimeout           = 8 * time.Second
+	consoleAssignTimeout          = 3 * time.Second
+	consoleSessionLimit           = 512
+	consoleSessionsPerPrincipal   = 4
+	consoleSessionsPerProject     = 16
+	consoleSessionsPerHostProject = 4
 )
 
 var (
-	errConsoleNoAgent     = errors.New("no console agent is connected for the VM host")
-	errConsoleHubClosed   = errors.New("console relay is shutting down")
-	errConsoleTicketLimit = errors.New("console ticket capacity is exhausted")
-	errConsoleProtocol    = errors.New("console protocol violation")
+	errConsoleNoAgent      = errors.New("no console agent is connected for the VM host")
+	errConsoleHubClosed    = errors.New("console relay is shutting down")
+	errConsoleTicketLimit  = errors.New("console ticket capacity is exhausted")
+	errConsoleSessionLimit = errors.New("console session capacity is exhausted")
+	errConsoleProtocol     = errors.New("console protocol violation")
 )
 
+func consolePrincipalKey(issuer, subject string) string {
+	return strings.ToLower(issuer) + "\x00" + strings.ToLower(subject)
+}
+
 type consoleTicket struct {
-	issuer    string
-	subject   string
-	projectID string
-	vmID      string
-	hostID    string
-	expiresAt time.Time
+	issuer       string
+	subject      string
+	principalKey string
+	projectID    string
+	vmID         string
+	hostID       string
+	expiresAt    time.Time
 }
 
 // ConsoleHub holds short-lived single-use console tickets and the outbound
@@ -59,8 +71,11 @@ type ConsoleHub struct {
 }
 
 type consoleSession struct {
-	browser *websocket.Conn
-	agent   *websocket.Conn
+	browser      *websocket.Conn
+	agent        *websocket.Conn
+	principalKey string
+	projectID    string
+	hostID       string
 }
 
 func NewConsoleHub() *ConsoleHub {
@@ -110,7 +125,9 @@ func (h *ConsoleHub) Close() {
 			if p.agent != nil {
 				_ = p.agent.Close(websocket.StatusGoingAway, "controller shutting down")
 			}
-			_ = p.browser.Close(websocket.StatusGoingAway, "controller shutting down")
+			if p.browser != nil {
+				_ = p.browser.Close(websocket.StatusGoingAway, "controller shutting down")
+			}
 		}(pair)
 	}
 }
@@ -127,28 +144,41 @@ func (h *ConsoleHub) IssueTicket(principal authn.Principal, projectID, vmID, hos
 	hash := sha256.Sum256([]byte(token))
 	now := h.now()
 	expiresAt := now.Add(consoleTicketTTL)
+	principalKey := consolePrincipalKey(principal.Issuer, principal.Subject)
+	projectKey := strings.ToLower(projectID)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
 		return "", time.Time{}, errConsoleHubClosed
 	}
-	if len(h.tickets) >= 64 {
-		for key, ticket := range h.tickets {
-			if !now.Before(ticket.expiresAt) {
-				delete(h.tickets, key)
-			}
+	for key, ticket := range h.tickets {
+		if !now.Before(ticket.expiresAt) {
+			delete(h.tickets, key)
 		}
 	}
 	if len(h.tickets) >= consoleTicketLimit {
 		return "", time.Time{}, errConsoleTicketLimit
 	}
+	var principalCount, projectCount int
+	for _, ticket := range h.tickets {
+		if ticket.principalKey == principalKey {
+			principalCount++
+		}
+		if ticket.projectID == projectKey {
+			projectCount++
+		}
+	}
+	if principalCount >= consoleTicketPrincipalLimit || projectCount >= consoleTicketProjectLimit {
+		return "", time.Time{}, errConsoleTicketLimit
+	}
 	h.tickets[hash] = consoleTicket{
-		issuer:    principal.Issuer,
-		subject:   principal.Subject,
-		projectID: projectID,
-		vmID:      vmID,
-		hostID:    strings.ToLower(hostID),
-		expiresAt: expiresAt,
+		issuer:       principal.Issuer,
+		subject:      principal.Subject,
+		principalKey: principalKey,
+		projectID:    projectKey,
+		vmID:         vmID,
+		hostID:       strings.ToLower(hostID),
+		expiresAt:    expiresAt,
 	}
 	return token, expiresAt, nil
 }
@@ -222,11 +252,42 @@ func (h *ConsoleHub) popIdle(hostID string) *websocket.Conn {
 	return conn
 }
 
-func (h *ConsoleHub) addSession(session *consoleSession) {
+func (h *ConsoleHub) reserveSession(projectID, principalKey, hostID string) (*consoleSession, error) {
+	projectKey := strings.ToLower(projectID)
+	hostKey := strings.ToLower(hostID)
 	h.mu.Lock()
-	if !h.closed {
-		h.sessions[session] = struct{}{}
+	defer h.mu.Unlock()
+	if h.closed {
+		return nil, errConsoleHubClosed
 	}
+	if len(h.sessions) >= consoleSessionLimit {
+		return nil, errConsoleSessionLimit
+	}
+	var principalCount, projectCount, hostProjectCount int
+	for session := range h.sessions {
+		if session.principalKey == principalKey {
+			principalCount++
+		}
+		if session.projectID == projectKey {
+			projectCount++
+		}
+		if session.projectID == projectKey && session.hostID == hostKey {
+			hostProjectCount++
+		}
+	}
+	if principalCount >= consoleSessionsPerPrincipal ||
+		projectCount >= consoleSessionsPerProject ||
+		hostProjectCount >= consoleSessionsPerHostProject {
+		return nil, errConsoleSessionLimit
+	}
+	session := &consoleSession{principalKey: principalKey, projectID: projectKey, hostID: hostKey}
+	h.sessions[session] = struct{}{}
+	return session, nil
+}
+
+func (h *ConsoleHub) setSessionBrowser(session *consoleSession, conn *websocket.Conn) {
+	h.mu.Lock()
+	session.browser = conn
 	h.mu.Unlock()
 }
 
@@ -449,6 +510,20 @@ func consoleWebSocket(projects catalog.Projects, authorizer AccountAuthorizer, h
 			writeProblem(w, "VM placement changed; request a new console ticket", http.StatusConflict)
 			return
 		}
+		session, err := hub.reserveSession(projectID, ticket.principalKey, vm.HostID)
+		if errors.Is(err, errConsoleSessionLimit) {
+			writeProblem(w, "VM console capacity is exhausted", http.StatusServiceUnavailable)
+			return
+		}
+		if errors.Is(err, errConsoleHubClosed) {
+			writeProblem(w, "VM console is temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "VM console session could not be reserved", http.StatusInternalServerError)
+			return
+		}
+		defer hub.removeSession(session)
 		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			Subprotocols:    []string{"binary"},
 			CompressionMode: websocket.CompressionDisabled,
@@ -461,9 +536,7 @@ func consoleWebSocket(projects catalog.Projects, authorizer AccountAuthorizer, h
 			return
 		}
 		conn.SetReadLimit(consoleMaxMessageBytes)
-		session := &consoleSession{browser: conn}
-		hub.addSession(session)
-		defer hub.removeSession(session)
+		hub.setSessionBrowser(session, conn)
 		agent, code, err := hub.openAgentSession(vm.HostID, vm.ID)
 		if err != nil {
 			if code == 0 {
