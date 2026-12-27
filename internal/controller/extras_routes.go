@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -214,7 +215,8 @@ func createInvite(extras catalog.PlatformExtras, scope string, smtpStore catalog
 				sendErr := sender.SendInvite(mailCtx, cfg, publicURL, item, rawToken)
 				cancel()
 				if sendErr != nil {
-					emailErr = sendErr.Error()
+					log.Printf("invite email delivery failed: %v", sendErr)
+					emailErr = "email delivery failed"
 				} else {
 					emailSent = true
 				}

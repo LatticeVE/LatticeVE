@@ -11,18 +11,41 @@ import (
 	"github.com/latticeve/latticeve/internal/catalog"
 )
 
+const (
+	maxOIDCStatesPerProvider = 1024
+	maxOIDCStatesTotal       = 4096
+)
+
 func (c *Catalog) SaveOIDCState(ctx context.Context, stateHash []byte, state authn.OIDCState) error {
 	if len(stateHash) != sha256.Size || state.ProviderName == "" || state.Issuer == "" || len(state.Nonce) < 16 || len(state.CodeVerifier) < 43 || state.RedirectPath == "" {
 		return catalog.ErrInvalidSpecification
 	}
-	_, err := c.pool.Exec(ctx, `INSERT INTO latticeve.oidc_auth_states
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, `DELETE FROM latticeve.oidc_auth_states
+		WHERE expires_at < clock_timestamp()
+			OR (consumed_at IS NOT NULL AND consumed_at < clock_timestamp() - interval '1 hour')`); err != nil {
+		return err
+	}
+	var providerActive, totalActive int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FILTER (WHERE provider_name = $1), count(*)
+		FROM latticeve.oidc_auth_states
+		WHERE consumed_at IS NULL AND expires_at > clock_timestamp()`, state.ProviderName).Scan(&providerActive, &totalActive); err != nil {
+		return err
+	}
+	if providerActive >= maxOIDCStatesPerProvider || totalActive >= maxOIDCStatesTotal {
+		return catalog.ErrRateLimited
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.oidc_auth_states
 		(state_hash, provider_name, issuer, nonce, code_verifier, redirect_path, expires_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		stateHash, state.ProviderName, state.Issuer, state.Nonce, state.CodeVerifier, state.RedirectPath, state.ExpiresAt)
-	if err != nil {
+		stateHash, state.ProviderName, state.Issuer, state.Nonce, state.CodeVerifier, state.RedirectPath, state.ExpiresAt); err != nil {
 		return mapConflict(err)
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (c *Catalog) ConsumeOIDCState(ctx context.Context, stateHash []byte) (authn.OIDCState, error) {
@@ -44,6 +67,11 @@ func (c *Catalog) ConsumeOIDCState(ctx context.Context, stateHash []byte) (authn
 func (c *Catalog) CreateBrowserSession(ctx context.Context, tokenHash []byte, session authn.BrowserSession) error {
 	if len(tokenHash) != sha256.Size || session.Issuer == "" || session.Subject == "" || (session.PrincipalType != "user" && session.PrincipalType != "service") || len(session.CSRFToken) < 32 {
 		return catalog.ErrInvalidSpecification
+	}
+	if _, err := c.pool.Exec(ctx, `DELETE FROM latticeve.browser_sessions
+		WHERE expires_at < clock_timestamp()
+			OR (revoked_at IS NOT NULL AND revoked_at < clock_timestamp() - interval '24 hours')`); err != nil {
+		return err
 	}
 	return insertBrowserSession(ctx, c.pool, tokenHash, session)
 }

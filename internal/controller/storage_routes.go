@@ -16,8 +16,12 @@ func writeStorageErr(w http.ResponseWriter, err error, fallback string) {
 		writeProblem(w, "storage resource not found", http.StatusNotFound)
 	case errors.Is(err, catalog.ErrQuotaExceeded):
 		writeProblem(w, "project storage_bytes quota would be exceeded", http.StatusConflict)
+	case errors.Is(err, catalog.ErrSecretKeyMissing):
+		writeProblem(w, "LATTICEVE_SECRET_KEY is required to encrypt secrets", http.StatusServiceUnavailable)
 	case errors.Is(err, catalog.ErrConflict):
 		writeProblem(w, "storage resource conflicts with existing state", http.StatusConflict)
+	case errors.Is(err, catalog.ErrNotImplemented):
+		writeProblem(w, "storage operation is not implemented", http.StatusNotImplemented)
 	default:
 		writeProblem(w, fallback, http.StatusInternalServerError)
 	}

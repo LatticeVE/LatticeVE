@@ -446,13 +446,19 @@ func (m *OIDCManager) CompleteLogin(ctx context.Context, rawState, code string) 
 }
 
 func validRedirectPath(path string) bool {
-	if path == "" || len(path) > 1024 || path[0] != '/' || strings.ContainsRune(path, '\x00') {
+	if path == "" || len(path) > 1024 || path[0] != '/' {
 		return false
 	}
-	if len(path) > 1 && (path[1] == '/' || path[1] == '\\') {
+	decoded, err := url.PathUnescape(path)
+	if err != nil || len(decoded) > 1024 || decoded[0] != '/' {
 		return false
 	}
-	return !strings.ContainsAny(path, "\r\n")
+	for i := range len(decoded) {
+		if decoded[i] < 0x20 || decoded[i] == 0x7f || decoded[i] == '\\' {
+			return false
+		}
+	}
+	return len(decoded) == 1 || decoded[1] != '/'
 }
 
 func randomURLToken(numBytes int) (string, error) {

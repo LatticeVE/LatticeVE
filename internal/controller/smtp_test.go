@@ -171,7 +171,7 @@ func TestSMTPRoutesAndDeliveryHooks(t *testing.T) {
 		t.Fatalf("POST /invites with SMTP = %d %s", w.Code, w.Body.String())
 	}
 	mail.inviteErr = errors.New("smtp timeout")
-	if w := req(http.MethodPost, "/api/v1/projects/"+projID+"/invites", map[string]any{"email": "dev2@example.com", "role": "project_operator"}); w.Code != http.StatusCreated || !bytes.Contains(w.Body.Bytes(), []byte(`"email_sent":false`)) || !bytes.Contains(w.Body.Bytes(), []byte(`smtp timeout`)) {
+	if w := req(http.MethodPost, "/api/v1/projects/"+projID+"/invites", map[string]any{"email": "dev2@example.com", "role": "project_operator"}); w.Code != http.StatusCreated || !bytes.Contains(w.Body.Bytes(), []byte(`"email_sent":false`)) || !bytes.Contains(w.Body.Bytes(), []byte(`"email_error":"email delivery failed"`)) || bytes.Contains(w.Body.Bytes(), []byte(`smtp timeout`)) {
 		t.Fatalf("POST /invites fallback = %d %s", w.Code, w.Body.String())
 	}
 

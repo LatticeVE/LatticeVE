@@ -74,6 +74,10 @@ func beginOIDCLogin(oidc OIDCAuthenticator) http.HandlerFunc {
 				writeProblem(w, "identity provider unavailable", http.StatusServiceUnavailable)
 				return
 			}
+			if errors.Is(err, catalog.ErrRateLimited) {
+				writeProblem(w, "too many pending login attempts; retry later", http.StatusTooManyRequests)
+				return
+			}
 			writeProblem(w, "invalid login request", http.StatusBadRequest)
 			return
 		}

@@ -8,9 +8,11 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"log"
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -59,7 +61,19 @@ func decryptSecret(key [32]byte, blob []byte) (string, error) {
 	return string(plain), nil
 }
 
+var legacySecretKeyWarning sync.Once
+
 func (c *Catalog) oidcSecretKey(ctx context.Context) ([32]byte, error) {
+	if envKey := os.Getenv("LATTICEVE_SECRET_KEY"); envKey != "" {
+		return sha256.Sum256([]byte(envKey)), nil
+	}
+	return [32]byte{}, catalog.ErrSecretKeyMissing
+}
+
+// oidcDecryptKey supports reading secrets encrypted by older releases that
+// fell back to a cluster-ID-derived key. New encryptions always require
+// LATTICEVE_SECRET_KEY.
+func (c *Catalog) oidcDecryptKey(ctx context.Context) ([32]byte, error) {
 	if envKey := os.Getenv("LATTICEVE_SECRET_KEY"); envKey != "" {
 		return sha256.Sum256([]byte(envKey)), nil
 	}
@@ -68,6 +82,9 @@ func (c *Catalog) oidcSecretKey(ctx context.Context) ([32]byte, error) {
 	if err != nil {
 		return [32]byte{}, err
 	}
+	legacySecretKeyWarning.Do(func() {
+		log.Printf("warning: LATTICEVE_SECRET_KEY is not set; decrypting legacy secrets with the cluster-ID-derived fallback key")
+	})
 	return sha256.Sum256([]byte("latticeve-oidc-secret-v1:" + clusterID)), nil
 }
 
@@ -365,7 +382,7 @@ func (c *Catalog) LoadEnabledOIDCProviderConfigs(ctx context.Context) ([]authn.O
 	if len(rawRows) == 0 {
 		return nil, nil
 	}
-	key, err := c.oidcSecretKey(ctx)
+	key, err := c.oidcDecryptKey(ctx)
 	if err != nil {
 		return nil, err
 	}

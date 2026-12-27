@@ -165,7 +165,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			getK3sCluster(opts.K3sClusters)(w, r)
 		}))
-		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/kubeconfig", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/kubeconfig", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			getK3sKubeconfig(opts.K3sClusters)(w, r)
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, scaleK3sCluster(opts.K3sClusters)))
@@ -243,17 +243,18 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			mux.Handle("DELETE /api/v1/projects/{projectID}/members/{memberID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, revokeMembership(memberships, "project")))
 		}
 	}
+	authLimiter := newIPRateLimiter(authRateLimitPerMinute, time.Minute)
 	mux.HandleFunc("GET /auth/providers", listAuthProviders(opts.OIDC))
 	mux.HandleFunc("GET /auth/setup", localAccessStatus(opts.LocalAccess))
-	mux.HandleFunc("POST /auth/setup", redeemLocalAccess(opts.LocalAccess, authn.LocalAccessSetup, opts.SessionTTL))
-	mux.HandleFunc("POST /auth/local-login", redeemLocalAccess(opts.LocalAccess, authn.LocalAccessLogin, opts.SessionTTL))
-	mux.HandleFunc("GET /auth/login", beginOIDCLogin(opts.OIDC))
-	mux.HandleFunc("GET /auth/callback", completeOIDCCallback(opts.OIDC, sessions, opts.SessionTTL))
+	mux.HandleFunc("POST /auth/setup", authLimiter.wrap(redeemLocalAccess(opts.LocalAccess, authn.LocalAccessSetup, opts.SessionTTL)))
+	mux.HandleFunc("POST /auth/local-login", authLimiter.wrap(redeemLocalAccess(opts.LocalAccess, authn.LocalAccessLogin, opts.SessionTTL)))
+	mux.HandleFunc("GET /auth/login", authLimiter.wrap(beginOIDCLogin(opts.OIDC)))
+	mux.HandleFunc("GET /auth/callback", authLimiter.wrap(completeOIDCCallback(opts.OIDC, sessions, opts.SessionTTL)))
 	mux.HandleFunc("GET /auth/me", currentPrincipal(authenticator, sessions, authorizer))
-	mux.HandleFunc("POST /auth/session", createTokenSession(authenticator, sessions, authorizer, opts.SessionTTL))
+	mux.HandleFunc("POST /auth/session", authLimiter.wrap(createTokenSession(authenticator, sessions, authorizer, opts.SessionTTL)))
 	mux.HandleFunc("POST /auth/logout", logoutSession(sessions))
-	mux.HandleFunc("POST /api/agent/v1/enroll", redeemHostEnrollment(enrollment))
-	mux.HandleFunc("POST /api/agent/v1/renew", renewHostAgentCertificate(enrollment))
+	mux.HandleFunc("POST /api/agent/v1/enroll", authLimiter.wrap(redeemHostEnrollment(enrollment)))
+	mux.HandleFunc("POST /api/agent/v1/renew", authLimiter.wrap(renewHostAgentCertificate(enrollment)))
 	mux.HandleFunc("POST /api/agent/v1/heartbeat", hostAgentHeartbeat(enrollment))
 	mux.HandleFunc("GET /api/agent/v1/ca-bundle", getAgentCABundle(opts.HostTasks, opts.AgentCARotation))
 	mux.HandleFunc("GET /api/agent/v1/templates/{templateID}/raw", downloadRawTemplate(opts.HostTasks, opts.TemplateStore))
@@ -1022,6 +1023,10 @@ func createStoragePool(inventory catalog.StoragePools) http.HandlerFunc {
 		}
 		if errors.Is(err, catalog.ErrConflict) {
 			writeProblem(w, "storage pool name already exists in zone", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "LATTICEVE_SECRET_KEY is required to encrypt secrets", http.StatusServiceUnavailable)
 			return
 		}
 		if err != nil {

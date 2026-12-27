@@ -2,7 +2,9 @@ package database
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"errors"
 	"testing"
 
 	"github.com/latticeve/latticeve/internal/catalog"
@@ -24,6 +26,21 @@ func TestOIDCSecretEncryptionRoundTrip(t *testing.T) {
 	enc[len(enc)-1] ^= 0xff
 	if _, err := decryptSecret(key, enc); err == nil {
 		t.Fatal("expected tampered ciphertext to fail decryption")
+	}
+}
+
+func TestSecretKeyRequiresEnvironmentForEncryption(t *testing.T) {
+	t.Setenv("LATTICEVE_SECRET_KEY", "")
+	c := &Catalog{}
+	if _, err := c.oidcSecretKey(context.Background()); !errors.Is(err, catalog.ErrSecretKeyMissing) {
+		t.Fatalf("oidcSecretKey error = %v, want ErrSecretKeyMissing", err)
+	}
+	if _, err := c.storageSecretKey(context.Background()); !errors.Is(err, catalog.ErrSecretKeyMissing) {
+		t.Fatalf("storageSecretKey error = %v, want ErrSecretKeyMissing", err)
+	}
+	t.Setenv("LATTICEVE_SECRET_KEY", "test-key")
+	if key, err := c.oidcSecretKey(context.Background()); err != nil || key != sha256.Sum256([]byte("test-key")) {
+		t.Fatalf("oidcSecretKey with env = %x, %v", key, err)
 	}
 }
 

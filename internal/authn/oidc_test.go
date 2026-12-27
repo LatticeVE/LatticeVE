@@ -112,9 +112,11 @@ func TestOIDCAuthorizationCodePKCEFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reject open redirects.
-	if _, _, err := mgr.BeginLogin(context.Background(), "corp", "//evil.example"); err == nil {
-		t.Fatal("accepted protocol-relative redirect path")
+	// Reject open redirects, including browser-normalized control characters.
+	for _, redirect := range []string{"//evil.example", "/\t/evil.example", "/\x0b/evil.example", "/\\evil.example", "/%09/evil.example"} {
+		if _, _, err := mgr.BeginLogin(context.Background(), "corp", redirect); err == nil {
+			t.Fatalf("accepted open redirect path %q", redirect)
+		}
 	}
 
 	authURL, rawState, err := mgr.BeginLogin(context.Background(), "corp", "/projects")

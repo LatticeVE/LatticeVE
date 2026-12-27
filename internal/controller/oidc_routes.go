@@ -81,6 +81,10 @@ func createOIDCProvider(store catalog.OIDCProviders, onChange func(context.Conte
 			writeProblem(w, "an OIDC provider with that name already exists", http.StatusConflict)
 			return
 		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "LATTICEVE_SECRET_KEY is required to encrypt secrets", http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "OIDC provider could not be created", http.StatusInternalServerError)
 			return
@@ -119,6 +123,10 @@ func updateOIDCProvider(store catalog.OIDCProviders, onChange func(context.Conte
 		}
 		if errors.Is(err, catalog.ErrConflict) {
 			writeProblem(w, "an OIDC provider with that name already exists", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "LATTICEVE_SECRET_KEY is required to encrypt secrets", http.StatusServiceUnavailable)
 			return
 		}
 		if err != nil {

@@ -57,7 +57,7 @@ flowchart LR
 
 ### Storage & Images
 - **Storage Pools & Placement:** Real filesystem capacity reporting from host agents for **NFSv4 shared** and **local** pools. Supports explicit pool selection or automatic most-free-space placement, with per-project on-disk isolation.
-- **Data Volumes & Snapshots:** Standalone data volumes (`raw` and `qcow2`, attached as `vdb`+ on KVM and `raw` drives on Firecracker), **volume snapshots**, and **instance snapshots**.
+- **Data Volumes:** Standalone data volumes (`raw` and `qcow2`, attached as `vdb`+ on KVM and `raw` drives on Firecracker). Attach, detach, and resize are supported only while the instance is stopped with no active job; hotplug and snapshots are not yet implemented.
 - **Verified Templates:** Streaming raw & `firecracker_ext4` template uploads (`POST /api/v1/templates/{templateID}/import`) with SHA-256 verification.
 
 ### Multi-Tenancy, Security & Operations
@@ -197,7 +197,7 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 | `LATTICEVE_HOST_UNREACHABLE_AFTER` | No | Duration (`30s`–`1h`, default `3m`) before silent hosts become `unreachable`. |
 | `LATTICEVE_AUTH_PROVIDERS_FILE` | No | JSON file defining static multi-issuer JWT/JWKS/OIDC auth providers. |
 | `LATTICEVE_OAUTH2_*` | No | Legacy single-issuer introspection (`INTROSPECTION_URL`, `CLIENT_ID`, `CLIENT_SECRET`, `ISSUER`, `AUDIENCE`). |
-| `LATTICEVE_SECRET_KEY` | No | Optional key for encrypting stored OIDC client secrets (defaults to cluster-derived key). |
+| `LATTICEVE_SECRET_KEY` | Secrets | Required to encrypt stored OIDC client secrets, SMTP passwords, and Ceph storage-pool secrets. Generate with `openssl rand -hex 32` or `latticeve init`. |
 
 ### Host Agent (`latticeve-agent`)
 

@@ -230,7 +230,7 @@ func (c *Catalog) LoadSMTPConfig(ctx context.Context) (catalog.SMTPConfig, error
 	}
 	cfg.UpdatedAt = &updatedAt
 	if len(passwordEnc) > 0 {
-		key, err := c.oidcSecretKey(ctx)
+		key, err := c.oidcDecryptKey(ctx)
 		if err != nil {
 			return catalog.SMTPConfig{}, err
 		}

@@ -48,6 +48,10 @@ func updateSMTPSettings(store catalog.SMTPStore) http.HandlerFunc {
 			writeProblem(w, "invalid SMTP settings", http.StatusBadRequest)
 			return
 		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "LATTICEVE_SECRET_KEY is required to encrypt secrets", http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "SMTP settings could not be saved", http.StatusInternalServerError)
 			return
