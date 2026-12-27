@@ -14,6 +14,7 @@ type fakeStore struct {
 	mu          sync.Mutex
 	job         jobs.Job
 	claimed     bool
+	claimErr    error
 	renewErr    error
 	completeErr error
 	failErr     error
@@ -25,7 +26,7 @@ type fakeStore struct {
 func (s *fakeStore) Claim(context.Context, string, time.Duration) (jobs.Job, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.job, s.claimed, nil
+	return s.job, s.claimed, s.claimErr
 }
 func (s *fakeStore) Renew(context.Context, string, string, int64, time.Duration) error {
 	return s.renewErr
@@ -176,6 +177,41 @@ func (s *multiClaimStore) Complete(context.Context, string, string, int64) error
 }
 func (s *multiClaimStore) Fail(context.Context, string, string, int64, error, time.Duration) error {
 	return nil
+}
+
+func TestRunContinuesAfterTransientClaimError(t *testing.T) {
+	store := &fakeStore{claimed: true, job: jobs.Job{ID: "job-id", FencingToken: 1}}
+	store.claimErr = errors.New("database temporarily unavailable")
+	var mu sync.Mutex
+	executed := 0
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	defer cancel()
+	worker := Worker{
+		ID:            "worker-1",
+		LeaseDuration: 60 * time.Millisecond,
+		PollInterval:  time.Millisecond,
+		Store:         store,
+		Executor: fakeExecutor{execute: func(context.Context, jobs.Job) error {
+			mu.Lock()
+			executed++
+			mu.Unlock()
+			cancel()
+			return nil
+		}},
+	}
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		store.mu.Lock()
+		store.claimErr = nil
+		store.mu.Unlock()
+	}()
+	_ = worker.Run(ctx)
+	mu.Lock()
+	got := executed
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("executed %d jobs after transient error, want 1", got)
+	}
 }
 
 func TestRunDrainsQueuedJobsWithoutWaitingForPollInterval(t *testing.T) {

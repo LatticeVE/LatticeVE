@@ -26,6 +26,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("LATTICEVE_TEST_DATABASE_URL not set")
 	}
+	t.Setenv("LATTICEVE_SECRET_KEY", "integration-test-secret-key")
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	pool, err := pgxpool.New(ctx, dsn)
@@ -236,6 +237,9 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if _, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, renewedFingerprint[:], validHeartbeat); err != nil {
 		t.Fatalf("renewed certificate heartbeat: %v", err)
+	}
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, host.ID, newFingerprint[:], validHeartbeat); err != catalog.ErrNotFound {
+		t.Fatalf("old certificate remained valid after replacement confirmation: %v", err)
 	}
 	invalidRenewalFingerprint := sha256.Sum256([]byte("invalid-renewal"))
 	if err := catalogStore.RegisterRenewedHostCertificate(ctx, host.ID, fingerprint[:], invalidRenewalFingerprint[:], "jkl012", time.Now().Add(90*24*time.Hour)); err != catalog.ErrNotFound {
@@ -805,6 +809,20 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("provider subnet overlap error = %v", err)
 	}
 	portStore := networking.NewStore(pool)
+	createPortOwner := func(projectID, name string) string {
+		t.Helper()
+		id, err := newUUID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+			(id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes)
+			VALUES ($1, $2, $3, $4, $5, 1, 1073741824, 1073741824)`,
+			id, projectID, name, templateRecord.ID, offeringRecord.ID); err != nil {
+			t.Fatalf("create port owner VM %s: %v", name, err)
+		}
+		return id
+	}
 	directNetworkID, err := newUUID()
 	if err != nil {
 		t.Fatal(err)
@@ -823,12 +841,17 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	directVMID, err := newUUID()
+	directVMID := createPortOwner(projectID, "port-owner-direct")
+	if _, err := portStore.CreatePort(ctx, networking.PortSpec{ID: directPortID, ProjectID: projectID, NetworkID: directNetworkID, OwnerType: "vm", OwnerID: directVMID, MAC: "02:00:00:00:30:01"}); err != nil {
+		t.Fatal("create provider-backed port:", err)
+	}
+	foreignOwnerID := createPortOwner(otherProjectID, "port-owner-foreign")
+	foreignPortID, err := newUUID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := portStore.CreatePort(ctx, networking.PortSpec{ID: directPortID, ProjectID: projectID, NetworkID: directNetworkID, OwnerType: "vm", OwnerID: directVMID, MAC: "02:00:00:00:30:01"}); err != nil {
-		t.Fatal("create provider-backed port:", err)
+	if _, err := portStore.CreatePort(ctx, networking.PortSpec{ID: foreignPortID, ProjectID: projectID, NetworkID: directNetworkID, OwnerType: "vm", OwnerID: foreignOwnerID, MAC: "02:00:00:00:30:02"}); err != networking.ErrNotFound {
+		t.Fatalf("cross-project port owner error = %v, want ErrNotFound", err)
 	}
 	if _, err := portStore.AllocateAddress(ctx, directPortID, "198.51.100.20", "private"); err != networking.ErrProviderAllocationUnsupported {
 		t.Fatalf("unimplemented provider IP allocation error = %v", err)
@@ -853,10 +876,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := catalogStore.SetProviderNetworkState(ctx, zone.ID, providerID, "enabled"); err != nil {
 		t.Fatal("re-enable provider network:", err)
 	}
-	vmID, err := newUUID()
-	if err != nil {
-		t.Fatal(err)
-	}
+	vmID := createPortOwner(projectID, "port-owner-main")
 	portID, err := newUUID()
 	if err != nil {
 		t.Fatal(err)
@@ -905,10 +925,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherVMID, err := newUUID()
-	if err != nil {
-		t.Fatal(err)
-	}
+	otherVMID := createPortOwner(projectID, "port-owner-other")
 	if _, err := portStore.CreatePort(ctx, networking.PortSpec{ID: otherPortID, ProjectID: projectID, NetworkID: networkID, OwnerType: "vm", OwnerID: otherVMID, MAC: "02:00:00:00:10:02"}); err != nil {
 		t.Fatal("create second port:", err)
 	}
@@ -954,10 +971,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		owner, err := newUUID()
-		if err != nil {
-			t.Fatal(err)
-		}
+		owner := createPortOwner(projectID, fmt.Sprintf("port-owner-concurrent-%d", i))
 		concurrentPorts[i] = networking.PortSpec{ID: id, ProjectID: projectID, NetworkID: networkID, OwnerType: "vm", OwnerID: owner, MAC: fmt.Sprintf("02:00:00:00:20:%02x", i+1)}
 		if _, err := portStore.CreatePort(ctx, concurrentPorts[i]); err != nil {
 			t.Fatal("create allocation race port:", err)
@@ -1193,8 +1207,12 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 			failedJob.FailureCategory != wantCategory || failedJob.FailureReason == "" || strings.Contains(failedJob.FailureReason, "runtime unknown") {
 			t.Fatalf("terminal %s job failure: %#v %v", mode, failedJob, err)
 		}
-		if _, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, vm.ID, "delete", "delete-uncertain-"+mode); !errors.Is(err, catalog.ErrInvalidState) {
-			t.Fatalf("delete accepted an unobserved failed VM: %v", err)
+		deleted, deleteJob, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, vm.ID, "delete", "delete-uncertain-"+mode)
+		if err != nil || deleted.State != "deleted" {
+			t.Fatalf("delete unobserved failed VM: %#v err=%v", deleted, err)
+		}
+		if deleteJobInfo, err := vmCatalog.GetJob(ctx, vmProjectID, deleteJob); err != nil || deleteJobInfo.Status != "succeeded" {
+			t.Fatalf("delete job for failed VM: %#v err=%v", deleteJobInfo, err)
 		}
 	}
 	if _, err := pool.Exec(ctx, "UPDATE latticeve.schema_version SET version = 99"); err != nil {

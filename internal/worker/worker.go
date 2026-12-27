@@ -43,11 +43,31 @@ func (w Worker) Run(ctx context.Context) error {
 	}
 	ticker := time.NewTicker(w.PollInterval)
 	defer ticker.Stop()
+	backoff := w.PollInterval
 	for {
 		claimed, err := w.RunOnce(ctx)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			return err
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// A transient lease/store error must not permanently kill the
+			// worker loop. Back off and retry, still honoring cancellation.
+			timer := time.NewTimer(backoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			if backoff < 30*time.Second {
+				backoff *= 2
+				if backoff > 30*time.Second {
+					backoff = 30 * time.Second
+				}
+			}
+			continue
 		}
+		backoff = w.PollInterval
 		if claimed && ctx.Err() == nil {
 			continue
 		}

@@ -104,6 +104,11 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
+	var usedTemplateDisk int64
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(raw_size_bytes),0) FROM latticeve.templates WHERE project_id=$1 AND raw_size_bytes IS NOT NULL`, projectID).Scan(&usedTemplateDisk); err != nil {
+		return catalog.VM{}, "", err
+	}
+	usedDisk += usedTemplateDisk
 	var limits map[string]int64 = make(map[string]int64)
 	rows, err := tx.Query(ctx, `SELECT resource, hard_limit FROM latticeve.project_quotas WHERE project_id=$1`, projectID)
 	if err != nil {
@@ -266,9 +271,54 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 		return catalog.VM{}, "", catalog.ErrConflict
 	}
 	valid := action == "start" && vm.State == "stopped" || action == "stop" && vm.State == "running" ||
-		action == "delete" && (vm.State == "stopped" || vm.State == "running" || (vm.State == "error" && (vm.ObservedGeneration == vm.DesiredGeneration || vm.ObservedGeneration > 0)))
+		action == "delete" && (vm.State == "stopped" || vm.State == "running" || vm.State == "error")
 	if !valid {
 		return catalog.VM{}, "", catalog.ErrInvalidState
+	}
+	if action == "delete" && vm.State == "error" && vm.HostID == "" {
+		updated, err := scanVMRow(tx.QueryRow(ctx, `UPDATE latticeve.virtual_machines
+			SET state = 'deleted', observed_generation = desired_generation, updated_at = now()
+			WHERE id = $1 AND project_id = $2 RETURNING `+vmColumns, vmID, projectID))
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		var poolID string
+		var sizeBytes int64
+		err = tx.QueryRow(ctx, `UPDATE latticeve.vm_root_disk_intents
+			SET released_at = clock_timestamp()
+			WHERE vm_id = $1 AND released_at IS NULL
+			RETURNING storage_pool_id::text, size_bytes`, vmID).Scan(&poolID, &sizeBytes)
+		if err == nil {
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.storage_pools
+				SET reserved_bytes = GREATEST(0, reserved_bytes - $2), updated_at = clock_timestamp()
+				WHERE id = $1`, poolID, sizeBytes); err != nil {
+				return catalog.VM{}, "", err
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			return catalog.VM{}, "", err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET state = 'deleting', updated_at = now()
+			WHERE project_id = $2 AND state <> 'deleting' AND (
+				(owner_type = 'vm' AND owner_id = $1)
+				OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
+			)`, vmID, projectID); err != nil {
+			return catalog.VM{}, "", err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET port_id = NULL, updated_at = clock_timestamp()
+			WHERE project_id = $2 AND vm_id = $1 AND port_id IS NOT NULL`, vmID, projectID); err != nil {
+			return catalog.VM{}, "", err
+		}
+		job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vmID, Action: action, IdempotencyKey: idempotencyKey, Request: request})
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded', updated_at = now() WHERE id = $1`, job.ID); err != nil {
+			return catalog.VM{}, "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return catalog.VM{}, "", err
+		}
+		return updated, job.ID, nil
 	}
 	newState := "provisioning"
 	if action == "delete" {

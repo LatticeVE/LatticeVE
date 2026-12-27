@@ -578,7 +578,8 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 		return catalog.Host{}, catalog.ErrConflict
 	}
 	var certificateActive bool
-	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL AND not_after>clock_timestamp() FROM latticeve.host_agent_certificates WHERE host_id=$1 AND fingerprint=$2 FOR SHARE`, hostID, fingerprint).Scan(&certificateActive)
+	var certificateCreatedAt time.Time
+	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL AND not_after>clock_timestamp(), created_at FROM latticeve.host_agent_certificates WHERE host_id=$1 AND fingerprint=$2 FOR SHARE`, hostID, fingerprint).Scan(&certificateActive, &certificateCreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !certificateActive {
 		return catalog.Host{}, catalog.ErrNotFound
 	}
@@ -601,6 +602,15 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 		return catalog.Host{}, catalog.ErrConflict
 	}
 	if err != nil {
+		return catalog.Host{}, err
+	}
+	// Once the replacement certificate is observed on a heartbeat, retire older
+	// certificates for this host. Comparing creation times keeps an old
+	// certificate's in-flight heartbeat from revoking a newer replacement.
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.host_agent_certificates
+		SET revoked_at=clock_timestamp()
+		WHERE host_id=$1 AND fingerprint<>$2 AND revoked_at IS NULL AND created_at < $3`,
+		hostID, fingerprint, certificateCreatedAt); err != nil {
 		return catalog.Host{}, err
 	}
 	for _, report := range heartbeat.StoragePools {

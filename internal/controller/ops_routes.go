@@ -82,6 +82,10 @@ func (sr *statusRecorder) WriteHeader(code int) {
 	sr.ResponseWriter.WriteHeader(code)
 }
 
+func (sr *statusRecorder) Unwrap() http.ResponseWriter {
+	return sr.ResponseWriter
+}
+
 func auditMiddleware(ops catalog.OpsStore, next http.Handler) http.Handler {
 	if ops == nil {
 		return next
