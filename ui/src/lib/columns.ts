@@ -12,7 +12,7 @@ type Resources = {
   'provider-networks': 'ProviderNetwork';
   'network-offerings': 'NetworkOffering'; 'storage-pools': 'StoragePool';
   accounts: 'Account'; projects: 'Project';
-  members: 'Member'; invites: 'Invite'; roles: 'Member'; 'api-keys': 'APIKey'; 'oidc-providers': 'OIDCProvider';
+  members: 'Member'; invites: 'Invite'; roles: 'Member'; 'api-keys': 'APIKey'; 'oidc-providers': 'OIDCProvider'; smtp: 'SMTPSettings';
   zones: 'Zone'; 'agent-ca': 'AgentCARecord'; jobs: 'Job'; events: 'Event'; alerts: 'Alert';
 };
 
@@ -165,6 +165,7 @@ export const columns: Record<Kind, Field[]> = {
   'oidc-providers': [{ key: 'display_name', label: 'Provider' }, { key: 'preset', label: 'Preset', format: 'enum' },
     { key: 'issuer', label: 'Issuer', format: 'address' }, { key: 'client_id', label: 'Client ID', format: 'mono' },
     { key: 'enabled', label: 'Enabled', format: 'boolean' }, updated],
+  smtp: [],
   zones: [name, state, { key: 'description', label: 'Description' }, created],
   'agent-ca': [{ key: 'fingerprint', label: 'Fingerprint', format: 'id' }, state,
     { key: 'not_after', label: 'Expires', format: 'date' }, created, updated],

@@ -346,6 +346,7 @@ export class Catalog {
           : (await unwrap(c.GET('/api/v1/network-offerings'))).offerings;
         case 'agent-ca': return (await unwrap(c.GET('/api/v1/cluster/agent-ca'))).agent_cas;
         case 'oidc-providers': return (await unwrap(c.GET('/api/v1/cluster/oidc-providers'))).oidc_providers;
+        case 'smtp': return [];
         case 'vms': return (await unwrap(c.GET('/api/v1/projects/{projectID}/vms', project))).vms;
         case 'clusters': return (await unwrap(c.GET('/api/v1/projects/{projectID}/k3s-clusters', project))).clusters;
         case 'instance-groups': return (await unwrap(c.GET('/api/v1/projects/{projectID}/instance-groups', project))).instance_groups;

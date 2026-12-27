@@ -1,9 +1,10 @@
 <script lang="ts">
   import type RFB from '@novnc/novnc';
+  import type { Terminal } from '@xterm/xterm';
   import { Collapsible } from 'bits-ui';
   import {
-    Clipboard, Copy, ExternalLink, Keyboard, LoaderCircle, Maximize, Minimize,
-    MonitorOff, RefreshCw, Scan, Send, X
+    Clipboard, Copy, Eraser, ExternalLink, Keyboard, LoaderCircle, Maximize, Minimize,
+    MonitorOff, RefreshCw, Scan, Send, Terminal as TerminalIcon, X
   } from '@lucide/svelte';
   import { socketURL } from './consoleClient';
   import type { ConsoleClient } from './consoleClient';
@@ -18,6 +19,9 @@
   let root: HTMLElement;
   let viewport: HTMLDivElement;
   let rfb = $state.raw<RFB>();
+  let terminal = $state.raw<Terminal>();
+  let activeChannel = $state.raw<WebSocket>();
+  let protocol = $state<'vnc' | 'serial'>('vnc');
   let status = $state<'Connecting' | 'Connected' | 'Disconnected' | 'Error'>('Disconnected');
   let reason = $state('');
   let retry = $state(0);
@@ -43,10 +47,14 @@
     incoming = outgoing = notice = '';
     clipboard = false;
     rfb = undefined;
+    terminal = undefined;
+    activeChannel = undefined;
     if (unavailable) return;
 
     const request = new AbortController();
     let session: RFB | undefined;
+    let term: Terminal | undefined;
+    let resizeObserver: ResizeObserver | undefined;
     let channel: WebSocket | undefined;
     let closeCode: number | undefined;
     status = 'Connecting';
@@ -55,10 +63,16 @@
     function end() {
       clearTimeout(timeout);
       request.abort();
+      resizeObserver?.disconnect();
+      resizeObserver = undefined;
+      if (term) term.dispose();
+      term = undefined;
+      terminal = undefined;
       if (session) session.disconnect();
       else channel?.close();
       session = undefined;
       channel = undefined;
+      activeChannel = undefined;
       rfb = undefined;
     }
     function fail(detail: string) {
@@ -67,15 +81,84 @@
       reason = detail;
       end();
     }
+    function handleClose(clean: boolean) {
+      if (request.signal.aborted) return;
+      clearTimeout(timeout);
+      const normal = clean && (closeCode === 1000 || closeCode === 1001);
+      status = normal ? 'Disconnected' : 'Error';
+      if (closeCode === 1008) reason = 'Console access was revoked or the ticket was rejected.';
+      else if (closeCode === 1011) reason = 'The proxy lost its connection to the guest console.';
+      else reason = normal ? 'The console session ended.' : 'The proxy closed the connection unexpectedly.';
+      rfb = undefined;
+      session = undefined;
+      channel = undefined;
+      activeChannel = undefined;
+    }
     async function start(provider: ConsoleClient) {
+      const ticket = await provider.ticket(project, id, request.signal);
+      if (request.signal.aborted) return;
+      protocol = ticket.protocol === 'serial' ? 'serial' : 'vnc';
+
+      if (protocol === 'serial') {
+        const [{ Terminal: XTerm }, { FitAddon }] = await Promise.all([
+          import('@xterm/xterm'),
+          import('@xterm/addon-fit'),
+          import('@xterm/xterm/css/xterm.css')
+        ]);
+        if (request.signal.aborted) return;
+        target.innerHTML = '';
+        term = new XTerm({
+          cursorBlink: true,
+          convertEol: false,
+          scrollback: 5000,
+          fontFamily: "'JetBrains Mono Variable', ui-monospace, monospace",
+          fontSize: 13,
+          theme: { background: '#090b0f', foreground: '#e7ebf4', cursor: '#93adff' }
+        });
+        const fitAddon = new FitAddon();
+        term.loadAddon(fitAddon);
+        term.open(target);
+        fitAddon.fit();
+        terminal = term;
+        resizeObserver = new ResizeObserver(() => fitAddon.fit());
+        resizeObserver.observe(target);
+
+        channel = new WebSocket(socketURL(ticket, project, id), 'binary');
+        channel.binaryType = 'arraybuffer';
+        activeChannel = channel;
+        channel.addEventListener('open', () => {
+          if (request.signal.aborted) return;
+          clearTimeout(timeout);
+          status = 'Connected';
+          fitAddon.fit();
+          term?.focus();
+        });
+        channel.addEventListener('message', event => {
+          if (request.signal.aborted || !term) return;
+          if (event.data instanceof ArrayBuffer) {
+            term.write(new Uint8Array(event.data));
+          }
+        });
+        channel.addEventListener('close', event => {
+          closeCode = event.code;
+          handleClose(event.wasClean);
+        }, { once: true });
+        const encoder = new TextEncoder();
+        term.onData(data => {
+          if (channel && channel.readyState === WebSocket.OPEN) {
+            channel.send(encoder.encode(data));
+          }
+        });
+        return;
+      }
+
       // 1.7 exports core/rfb.js via its package root; the module needs a DOM.
       const { default: Rfb } = await import('@novnc/novnc');
-      if (request.signal.aborted) return;
-      const ticket = await provider.ticket(project, id, request.signal);
       if (request.signal.aborted) return;
       // noVNC reports server-initiated closes as clean even for policy and
       // upstream failures. Capture the code before handing it the channel.
       channel = new WebSocket(socketURL(ticket, project, id), 'binary');
+      activeChannel = channel;
       channel.addEventListener('close', event => { closeCode = event.code; }, { once: true });
       session = new Rfb(target, channel);
       session.background = '#090b0f';
@@ -86,16 +169,7 @@
         status = 'Connected';
       });
       session.addEventListener('disconnect', ({ detail }) => {
-        if (request.signal.aborted) return;
-        clearTimeout(timeout);
-        const normal = detail.clean && (closeCode === 1000 || closeCode === 1001);
-        status = normal ? 'Disconnected' : 'Error';
-        if (closeCode === 1008) reason = 'Console access was revoked or the ticket was rejected.';
-        else if (closeCode === 1011) reason = 'The proxy lost its connection to the guest display.';
-        else reason = normal ? 'The console session ended.' : 'The proxy closed the connection unexpectedly.';
-        rfb = undefined;
-        session = undefined;
-        channel = undefined;
+        handleClose(detail.clean);
       });
       session.addEventListener('clipboard', ({ detail }) => {
         if (!request.signal.aborted) { incoming = detail.text; notice = ''; }
@@ -130,10 +204,22 @@
     catch { notice = 'Copy unavailable. Select the guest text and copy it manually.'; }
   }
   function send() {
-    if (!connected || !rfb || !outgoing) return;
+    if (!connected || !outgoing) return;
+    if (protocol === 'serial' && activeChannel?.readyState === WebSocket.OPEN) {
+      activeChannel.send(new TextEncoder().encode(outgoing));
+      outgoing = '';
+      notice = 'Sent text to serial console.';
+      return;
+    }
+    if (!rfb) return;
     rfb.clipboardPasteFrom(outgoing);
     outgoing = '';
     notice = 'Sent to guest clipboard.';
+  }
+  function sendEnter() {
+    if (!connected || protocol !== 'serial' || activeChannel?.readyState !== WebSocket.OPEN) return;
+    activeChannel.send(new Uint8Array([13]));
+    terminal?.focus();
   }
 </script>
 
@@ -145,11 +231,17 @@
       <span class="connection" role="status" data-status={unavailable ? 'Unavailable' : status}>
         {#if !unavailable && status === 'Connecting'}<LoaderCircle class="animate-spin" size={13}/>{:else}<span class="dot"></span>{/if}{unavailable ? 'Unavailable' : status}
       </span>
+      <span class="proto-pill">{protocol === 'serial' ? 'Serial' : 'VNC'}</span>
       <button type="button" class="tool" title="Request a new console ticket" disabled={!!unavailable || status === 'Connecting'}
         aria-describedby={unavailable || status === 'Connecting' ? feedbackID : undefined} onclick={() => retry++}><RefreshCw size={14}/>Reconnect</button>
-      <button type="button" class="tool guest-keys" disabled={!connected} aria-label="Send Ctrl+Alt+Del"
-        aria-describedby={connected ? undefined : feedbackID} onclick={() => rfb?.sendCtrlAltDel()}><Keyboard size={16}/>Ctrl+Alt+Del</button>
-      <button type="button" class="tool" aria-label="Scale to fit" aria-pressed={fit} onclick={() => fit = !fit} title={fit ? 'Switch to 1:1 clip' : 'Scale to fit'}><Scan size={15}/>{fit ? 'Scale to Fit' : '1:1 Clip'}</button>
+      {#if protocol === 'serial'}
+        <button type="button" class="tool guest-keys" disabled={!connected} onclick={sendEnter}><TerminalIcon size={15}/>Send Enter</button>
+        <button type="button" class="tool" disabled={!connected} onclick={() => terminal?.clear()}><Eraser size={15}/>Clear</button>
+      {:else}
+        <button type="button" class="tool guest-keys" disabled={!connected} aria-label="Send Ctrl+Alt+Del"
+          aria-describedby={connected ? undefined : feedbackID} onclick={() => rfb?.sendCtrlAltDel()}><Keyboard size={16}/>Ctrl+Alt+Del</button>
+        <button type="button" class="tool" aria-label="Scale to fit" aria-pressed={fit} onclick={() => fit = !fit} title={fit ? 'Switch to 1:1 clip' : 'Scale to fit'}><Scan size={15}/>{fit ? 'Scale to Fit' : '1:1 Clip'}</button>
+      {/if}
       <Collapsible.Trigger class="tool" title="Clipboard" aria-label="Clipboard"><Clipboard size={16}/></Collapsible.Trigger>
       <button type="button" class="tool" title={fullscreen ? 'Exit fullscreen' : 'Fullscreen'} aria-label={fullscreen ? 'Exit fullscreen' : 'Fullscreen'} onclick={toggleFullscreen}>
         {#if fullscreen}<Minimize size={16}/>{:else}<Maximize size={16}/>{/if}
@@ -164,15 +256,17 @@
         <div class="empty">
           {#if !unavailable && status === 'Connecting'}<LoaderCircle class="animate-spin" size={28}/>{:else}<MonitorOff size={30}/>{/if}
           <h2>{unavailable ? 'Console unavailable' : status === 'Error' ? 'Connection failed' : status === 'Connecting' ? 'Connecting to guest' : 'Console disconnected'}</h2>
-          <p id={feedbackID}>{unavailable || reason || (status === 'Connecting' ? 'Waiting for the guest display.' : 'Reconnect to open a console session.')}</p>
+          <p id={feedbackID}>{unavailable || reason || (status === 'Connecting' ? 'Waiting for the guest console.' : 'Reconnect to open a console session.')}</p>
         </div>
       {/if}
       <Collapsible.Content class="clipboard-drawer">
         <div class="row"><h2>Clipboard</h2><span class="spacer"></span><button type="button" class="tool" aria-label="Close clipboard" onclick={() => clipboard = false}><X size={16}/></button></div>
         <label>Send to guest<textarea rows="4" bind:value={outgoing} spellcheck="false" placeholder="Paste text here"></textarea></label>
         <button type="button" class="tool" disabled={!connected || !outgoing} onclick={send}><Send size={14}/>Send text</button>
-        <label>From guest<textarea rows="4" readonly value={incoming} placeholder="No text received"></textarea></label>
-        <button type="button" class="tool" disabled={!incoming} onclick={copy}><Copy size={14}/>Copy text</button>
+        {#if protocol === 'vnc'}
+          <label>From guest<textarea rows="4" readonly value={incoming} placeholder="No text received"></textarea></label>
+          <button type="button" class="tool" disabled={!incoming} onclick={copy}><Copy size={14}/>Copy text</button>
+        {/if}
       </Collapsible.Content>
     </div>
     {#if notice}<p class="notice" role="status">{notice}<button type="button" class="tool" aria-label="Dismiss" onclick={() => notice = ''}><X size={13}/></button></p>{/if}
@@ -184,8 +278,8 @@
   .console:fullscreen,.standalone{width:100%;height:100dvh;border:0;border-radius:0}
   .controls,.notice{flex:none;background:#171a21;padding:8px 10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;border-bottom:1px solid #303641;font-size:12px}
   .console-name{max-width:min(15rem,100%);overflow-wrap:anywhere}
-  .connection,.console :global(.tool){display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 8px;border-radius:6px;font-size:12px;font-weight:500;white-space:nowrap;flex:none}
-  .connection{color:#aab4c6;background:color-mix(in srgb,currentColor 9%,transparent);padding:4px 8px}
+  .connection,.proto-pill,.console :global(.tool){display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 8px;border-radius:6px;font-size:12px;font-weight:500;white-space:nowrap;flex:none}
+  .connection,.proto-pill{color:#aab4c6;background:color-mix(in srgb,currentColor 9%,transparent);padding:4px 8px}
   .connection[data-status=Connected]{color:#49d5a3}.connection[data-status=Connecting]{color:#93adff}.connection[data-status=Error]{color:#ff7b81}
   .console :global(.tool){color:#d5dbe7;border:1px solid #343a46;min-width:34px;min-height:34px;background:#20242c}
   .console :global(.tool:hover:not(:disabled)),.console :global(.tool[aria-expanded=true]){background:#2c3340;color:white}
@@ -193,6 +287,7 @@
   .console :global(.tool:disabled){opacity:.48}
   .screen{position:relative;flex:1;min-height:10rem;overflow:hidden}
   .viewport,.empty{position:absolute;inset:0}
+  .viewport{padding:4px}
   .empty{display:grid;align-content:safe center;justify-items:center;text-align:center;gap:8px;background:#090b0f;padding:18px;color:#9da8bc;overflow:auto}
   .empty h2{margin-top:6px;color:#e7ebf4}.empty p{max-width:41ch;line-height:1.6;overflow-wrap:anywhere}
   .screen :global(.clipboard-drawer){position:absolute;inset:0 0 0 auto;width:min(340px,100%);padding:15px;background:#15181e;border-left:1px solid #303641;overflow:auto}

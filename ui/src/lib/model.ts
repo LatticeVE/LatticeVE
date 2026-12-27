@@ -58,7 +58,8 @@ export const sections = {
     'agent-ca': ['Agent CAs', ShieldCheck, 'Stage CA']
   },
   Configuration: {
-    'oidc-providers': ['SSO / OIDC', SlidersHorizontal, 'Add provider']
+    'oidc-providers': ['SSO / OIDC', SlidersHorizontal, 'Add provider'],
+    smtp: ['Email / SMTP', Mail, '']
   }
 } as const;
 export const views = {
@@ -87,7 +88,7 @@ export const sectionIcons: Record<keyof typeof sections, typeof Monitor> = {
   Infrastructure: Server,
   Configuration: SlidersHorizontal
 };
-export const systemOnlyKinds = new Set<Kind>(['hosts', 'zones', 'storage-pools', 'provider-networks', 'agent-ca', 'accounts', 'oidc-providers', 'alerts']);
+export const systemOnlyKinds = new Set<Kind>(['hosts', 'zones', 'storage-pools', 'provider-networks', 'agent-ca', 'accounts', 'oidc-providers', 'smtp', 'alerts']);
 export const teamAccessKinds: Kind[] = ['members', 'invites', 'roles'];
 export function sectionOf(kind?: Kind): keyof typeof sections | undefined {
   if (!kind) return undefined;
@@ -116,7 +117,7 @@ export const time = (iso: string) => iso ? date.format(new Date(iso)) : '—';
 export function tone(s: string) {
   switch (s) {
     case 'ready': case 'running': case 'active': case 'enabled': case 'succeeded': case 'resolved': case 'available': case 'attached': return 'success';
-    case 'error': case 'failed': case 'unreachable': case 'critical': return 'danger';
+    case 'error': case 'failed': case 'unreachable': case 'critical': case 'degraded': return 'danger';
     case 'maintenance': case 'retiring': case 'deleting': case 'open': case 'warning': case 'down': return 'warning';
     case 'disabled': case 'stopped': case 'deleted': case 'retired': case 'revoked': return 'neutral';
     case 'system_admin': case 'account_admin': case 'project_admin': return 'pending';

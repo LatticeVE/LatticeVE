@@ -32,6 +32,8 @@
     "@lucide/svelte": "^1.56.0",
     "@novnc/novnc": "^1.7.0",
     "@tanstack/svelte-table": "^9.3.8",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "bits-ui": "^2.24.3",
     "ipaddr.js": "^2.2.0",
     "openapi-fetch": "^0.17.0"

@@ -43,6 +43,7 @@ const labels: Values = {
   control_plane_offering_id: 'Control plane offering', worker_offering_id: 'Worker offering',
   control_plane_count: 'Control plane nodes', worker_count: 'Worker nodes',
   k3s_version: 'K3s version', cni: 'CNI', ssh_authorized_keys: 'SSH public keys',
+  auto_upgrade_enabled: 'Auto-upgrade', upgrade_channel: 'Upgrade channel',
   cloud_init_user_data: 'Cloud-init user data', image_ref: 'Image reference', os_type: 'OS type',
   cpus: 'vCPUs', minimum_cpus: 'Minimum vCPUs', minimum_memory_bytes: 'Minimum memory',
   memory_bytes: 'Memory', root_disk_bytes: 'Root disk', capacity_bytes: 'Total capacity',
@@ -262,6 +263,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope):
     case 'agent-ca': return form('Stage agent CA', 'Add the public CA certificate for rotation. Do not paste a private key.', schemas.stageAgentCA);
     case 'zones': return form('Create zone', 'Create a zone in inventory. This does not provision hosts.', schemas.createZone);
     case 'oidc-providers': return form('Add SSO / OIDC provider', 'Use the SSO / OIDC settings page to configure providers.', schemas.createOIDCProvider);
+    case 'smtp': return { title: 'Email / SMTP', description: 'Use the Email / SMTP settings page to configure SMTP delivery.', steps: [] };
     case 'api-keys': return form('Create API key', 'Generate a long-lived API key for automation and CLI access. The secret is shown only once.', schemas.createAPIKey);
     case 'alerts': return form('Create alert', 'Publish an operational alert for system administrators.', schemas.createAlert);
     case 'events': return form('Events', 'Audit events are recorded automatically on API mutations.');

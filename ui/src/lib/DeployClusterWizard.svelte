@@ -50,6 +50,8 @@
   let scaleUpCPU = $state(80);
   let scaleDownCPU = $state(25);
   let cooldownSeconds = $state(300);
+  let autoUpgradeEnabled = $state(false);
+  let upgradeChannel = $state<'stable' | 'latest' | 'patch'>('stable');
   let selectedKeys = $state<string[]>([]);
   let extraKeys = $state('');
   let busy = $state(false);
@@ -164,8 +166,10 @@
           scale_down_cpu_percent: scaleDownCPU,
           cooldown_seconds: cooldownSeconds
         } : {}),
-        ...(selectedKeys.length ? { ssh_key_ids: selectedKeys } : {}),
-        ...(extraList.length ? { ssh_authorized_keys: extraList } : {})
+        auto_upgrade_enabled: autoUpgradeEnabled,
+        upgrade_channel: upgradeChannel,
+        ...(runtime === 'libvirt' && selectedKeys.length ? { ssh_key_ids: selectedKeys } : {}),
+        ...(runtime === 'libvirt' && extraList.length ? { ssh_authorized_keys: extraList } : {})
       };
       const res = await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters', {
         params: { path: { projectID: scope.projectID } },
@@ -349,6 +353,23 @@
                 </div>
               {/if}
             </div>
+
+            <div class="grid gap-3 pt-2 border-t border-border">
+              <label class="row gap-2 text-sm font-medium">
+                <input type="checkbox" bind:checked={autoUpgradeEnabled}/>
+                <span>Enable automatic K3s upgrades (GKE-style release channel)</span>
+              </label>
+              {#if autoUpgradeEnabled}
+                <label class="grid gap-1.5 max-w-md">
+                  <span class="label">Release channel</span>
+                  <select class="input" bind:value={upgradeChannel}>
+                    <option value="stable">stable — Recommended (steps +1 minor at a time)</option>
+                    <option value="patch">patch — Patch &amp; security fixes within current minor</option>
+                    <option value="latest">latest — Rapid (newest minor release, +1 minor per rollout)</option>
+                  </select>
+                </label>
+              {/if}
+            </div>
           </div>
         </section>
 
@@ -431,34 +452,60 @@
                 </div>
               {/if}
             </div>
+
+            <div class="grid gap-3 pt-2 border-t border-border">
+              <label class="row gap-2 text-sm font-medium">
+                <input type="checkbox" bind:checked={autoUpgradeEnabled}/>
+                <span>Enable automatic K3s upgrades (GKE-style release channel)</span>
+              </label>
+              {#if autoUpgradeEnabled}
+                <label class="grid gap-1.5 max-w-md">
+                  <span class="label">Release channel</span>
+                  <select class="input" bind:value={upgradeChannel}>
+                    <option value="stable">stable — Recommended (steps +1 minor at a time)</option>
+                    <option value="patch">patch — Patch &amp; security fixes within current minor</option>
+                    <option value="latest">latest — Rapid (newest minor release, +1 minor per rollout)</option>
+                  </select>
+                </label>
+              {/if}
+            </div>
           </div>
         </section>
 
-        <!-- 4. SSH Access -->
-        <section class="panel p-5 grid gap-4">
-          <div class="row justify-between gap-2 flex-wrap">
+        <!-- 4. SSH Access (libvirt only) -->
+        {#if runtime === 'libvirt'}
+          <section class="panel p-5 grid gap-4">
+            <div class="row justify-between gap-2 flex-wrap">
+              <div class="row gap-2.5">
+                <span class="step-num">4</span>
+                <div><h2>SSH access</h2><p class="text-xs muted">Optional SSH keys installed on all cluster nodes</p></div>
+              </div>
+              <a class="link" href={scopedHref('/ssh-keys', scope)}>Manage SSH keys <ArrowRight size={13}/></a>
+            </div>
+            {#if sshKeys.length}
+              <div class="card-grid">
+                {#each sshKeys as k (k.id)}
+                  {const active = $derived(selectedKeys.includes(k.id))}
+                  <button type="button" class={['pick-card', { selected: active }]} onclick={() => toggleKey(k.id)}>
+                    <div class="row justify-between"><span class="row font-medium truncate"><KeyRound size={14} class="muted"/>{k.name}</span>{#if active}<Check size={15} color="var(--accent)"/>{/if}</div>
+                    <span class="mono text-xs muted truncate mt-1">{k.fingerprint}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+            <label class="grid gap-1.5">
+              <span class="label">Additional SSH public keys (one per line, optional)</span>
+              <textarea class="input mono text-xs" rows="3" bind:value={extraKeys} placeholder="ssh-ed25519 AAAA..."></textarea>
+            </label>
+          </section>
+        {:else}
+          <section class="panel p-5 grid gap-2">
             <div class="row gap-2.5">
               <span class="step-num">4</span>
-              <div><h2>SSH access</h2><p class="text-xs muted">Optional SSH keys installed on all cluster nodes</p></div>
+              <div><h2>Node access</h2><p class="text-xs muted">Firecracker microVMs do not require SSH — managed via MMDS, kubeconfig, and the serial console.</p></div>
             </div>
-            <a class="link" href={scopedHref('/ssh-keys', scope)}>Manage SSH keys <ArrowRight size={13}/></a>
-          </div>
-          {#if sshKeys.length}
-            <div class="card-grid">
-              {#each sshKeys as k (k.id)}
-                {const active = $derived(selectedKeys.includes(k.id))}
-                <button type="button" class={['pick-card', { selected: active }]} onclick={() => toggleKey(k.id)}>
-                  <div class="row justify-between"><span class="row font-medium truncate"><KeyRound size={14} class="muted"/>{k.name}</span>{#if active}<Check size={15} color="var(--accent)"/>{/if}</div>
-                  <span class="mono text-xs muted truncate mt-1">{k.fingerprint}</span>
-                </button>
-              {/each}
-            </div>
-          {/if}
-          <label class="grid gap-1.5">
-            <span class="label">Additional SSH public keys (one per line, optional)</span>
-            <textarea class="input mono text-xs" rows="3" bind:value={extraKeys} placeholder="ssh-ed25519 AAAA..."></textarea>
-          </label>
-        </section>
+          </section>
+        {/if}
       </div>
 
       <!-- Sticky Summary -->
@@ -474,6 +521,7 @@
         <dl class="summary-list">
           <div><dt>Name</dt><dd class="mono">{name.trim() || '—'}</dd></div>
           <div><dt>K3s version</dt><dd class="mono">{k3sVersion}</dd></div>
+          <div><dt>Auto-upgrade</dt><dd class="mono">{autoUpgradeEnabled ? upgradeChannel : 'Off'}</dd></div>
           <div><dt>Runtime / CNI</dt><dd class="mono">{runtime} / {cni}</dd></div>
           <div><dt>Network</dt><dd>{selectedNetwork?.name ?? '—'}</dd></div>
           <div><dt>Template</dt><dd>{selectedTemplate?.name ?? '—'}</dd></div>

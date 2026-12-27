@@ -343,10 +343,16 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       const res = scope.memberScope === 'account'
         ? await unwrap(client.POST('/api/v1/accounts/{accountID}/invites', { params: { path: { accountID } }, body: body('createAccountInvite', values) }))
         : await unwrap(client.POST('/api/v1/projects/{projectID}/invites', { params: project, body: body('createProjectInvite', values) }));
+      const description = res.email_sent
+        ? `Invite email sent to ${res.invite.email}. You can also share this one-time token manually if needed.`
+        : res.email_error
+          ? `Invite created, but email delivery failed (${res.email_error}). Share this one-time token manually through a trusted channel.`
+          : 'SMTP invite emails are disabled. Share this one-time token only through a trusted channel. Any authenticated holder can redeem it via Accept invite; the tracking email is not verified.';
+      const delivery = res.email_sent ? 'Sent' : res.email_error ? 'Failed' : 'Disabled';
       return {
         title: 'Invite created', secret: true,
-        description: 'No email was sent. Share this one-time token only through a trusted channel. Any authenticated holder can redeem it via Accept invite; the tracking email is not verified.',
-        fields: { 'Tracking email': res.invite.email, Role: res.invite.role, Token: res.token }
+        description,
+        fields: { 'Tracking email': res.invite.email, Role: res.invite.role, 'Email delivery': delivery, Token: res.token }
       };
     }
       await unwrap(client.POST('/api/v1/accounts/{accountID}/projects', { params: { path: { accountID: values.account_id.trim() } }, body: body('createProject', values) }));
@@ -490,6 +496,8 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       return 'Usage snapshot captured';
     case 'events':
       throw new Error('Events are read-only audit records.');
+    case 'smtp':
+      throw new Error('Use the Email / SMTP settings page to update SMTP settings.');
     case 'roles':
       throw new Error('Role definitions are fixed by the API.');
     case 'oidc-providers':

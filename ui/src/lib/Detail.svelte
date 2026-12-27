@@ -661,15 +661,19 @@
                 </table>
               {:else}<p class="muted">No instances in this group yet.</p>{/if}
             {:else if label === 'Nodes'}
+              {#if row.state === 'upgrading'}
+                <div class="panel p-3 mb-4 text-xs muted">Rolling upgrade in progress toward <span class="mono">{row.k3s_version}</span> — surging replacement nodes before draining old nodes.</div>
+              {/if}
               {#await cluster}<p class="muted">Loading nodes…</p>{:then result}
                 {#if result?.nodes?.length}
                   <table class="sub-table">
-                    <thead><tr><th>Role</th><th>Ordinal</th><th>State</th><th>Node IP</th><th>VM</th></tr></thead>
+                    <thead><tr><th>Role</th><th>Ordinal</th><th>Version</th><th>State</th><th>Node IP</th><th>VM</th></tr></thead>
                     <tbody>
                       {#each result.nodes as node (node.id)}
                         <tr>
                           <td class="font-medium">{title(node.role)}</td>
                           <td class="mono">{node.ordinal}</td>
+                          <td class="mono">{node.k3s_version || '—'}</td>
                           <td><Badge value={node.state}/></td>
                           <td class="mono">{node.node_ip || '—'}</td>
                           <td class="mono text-xs">{#if node.vm_id}<a class="link" href={resourceHref('vms', node.vm_id)}>{node.vm_id}</a>{:else}<span class="muted">—</span>{/if}</td>

@@ -911,6 +911,71 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/cluster/smtp:
+    get:
+      tags: [Cluster]
+      operationId: getSMTPSettings
+      summary: Get cluster SMTP and notification settings
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Current SMTP settings (without password).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [smtp]
+                properties:
+                  smtp: { $ref: '#/components/schemas/SMTPSettings' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    put:
+      tags: [Cluster]
+      operationId: updateSMTPSettings
+      summary: Update cluster SMTP and notification settings
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SMTPSettingsUpdate' }
+      responses:
+        '200':
+          description: Updated SMTP settings (without password).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [smtp]
+                properties:
+                  smtp: { $ref: '#/components/schemas/SMTPSettings' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/cluster/smtp/test:
+    post:
+      tags: [Cluster]
+      operationId: testSMTPSettings
+      summary: Send a test email using the saved SMTP settings
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SMTPTestRequest' }
+      responses:
+        '200':
+          description: Test email sent.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SMTPTestResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '502': { $ref: '#/components/responses/ServiceUnavailable' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/cluster/oidc-providers:
     get:
       tags: [Cluster]
@@ -1554,6 +1619,11 @@ paths:
       tags: [Tenancy]
       operationId: listProjectVMs
       summary: List project VMs
+      parameters:
+        - name: include_deleted
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
       security:
         - bearerAuth: []
       responses:
@@ -2840,6 +2910,11 @@ paths:
       tags: [Tenancy]
       operationId: listK3sClusters
       summary: List k3s clusters in a project
+      parameters:
+        - name: include_deleted
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -2888,6 +2963,8 @@ paths:
                 scale_up_cpu_percent: { type: integer, minimum: 1, maximum: 100, default: 80 }
                 scale_down_cpu_percent: { type: integer, minimum: 0, maximum: 99, default: 25 }
                 cooldown_seconds: { type: integer, minimum: 0, default: 300 }
+                auto_upgrade_enabled: { type: boolean, default: false }
+                upgrade_channel: { type: string, enum: [stable, latest, patch], default: stable }
                 ssh_authorized_keys:
                   type: array
                   maxItems: 16
@@ -3054,6 +3131,8 @@ paths:
                 scale_up_cpu_percent: { type: integer, minimum: 1, maximum: 100 }
                 scale_down_cpu_percent: { type: integer, minimum: 0, maximum: 99 }
                 cooldown_seconds: { type: integer, minimum: 0 }
+                auto_upgrade_enabled: { type: boolean }
+                upgrade_channel: { type: string, enum: [stable, latest, patch] }
       responses:
         '200':
           description: Cluster desired state updated.
@@ -3243,10 +3322,12 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [invite, token]
+                required: [invite, token, email_sent]
                 properties:
                   invite: { $ref: '#/components/schemas/Invite' }
                   token: { type: string }
+                  email_sent: { type: boolean }
+                  email_error: { type: string }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -3319,10 +3400,12 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [invite, token]
+                required: [invite, token, email_sent]
                 properties:
                   invite: { $ref: '#/components/schemas/Invite' }
                   token: { type: string }
+                  email_sent: { type: boolean }
+                  email_error: { type: string }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -4735,6 +4818,52 @@ components:
           type: array
           maxItems: 16
           items: { type: string, format: uuid }
+    SMTPSettings:
+      type: object
+      required: [enabled, host, port, tls_mode, username, has_password, from_address, from_name, notify_invites, notify_alerts, alert_recipients, min_alert_severity]
+      properties:
+        enabled: { type: boolean }
+        host: { type: string }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        tls_mode: { type: string, enum: [starttls, tls, none] }
+        username: { type: string }
+        has_password: { type: boolean }
+        from_address: { type: string }
+        from_name: { type: string }
+        notify_invites: { type: boolean }
+        notify_alerts: { type: boolean }
+        alert_recipients: { type: array, items: { type: string } }
+        min_alert_severity: { type: string, enum: [info, warning, critical] }
+        updated_at: { type: string, format: date-time }
+    SMTPSettingsUpdate:
+      type: object
+      additionalProperties: false
+      required: [enabled, host, port, tls_mode, username, from_address, from_name, notify_invites, notify_alerts, alert_recipients, min_alert_severity]
+      properties:
+        enabled: { type: boolean }
+        host: { type: string }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        tls_mode: { type: string, enum: [starttls, tls, none] }
+        username: { type: string }
+        password: { type: string }
+        from_address: { type: string }
+        from_name: { type: string }
+        notify_invites: { type: boolean }
+        notify_alerts: { type: boolean }
+        alert_recipients: { type: array, items: { type: string } }
+        min_alert_severity: { type: string, enum: [info, warning, critical] }
+    SMTPTestRequest:
+      type: object
+      additionalProperties: false
+      required: [to]
+      properties:
+        to: { type: string }
+    SMTPTestResponse:
+      type: object
+      required: [ok, recipient]
+      properties:
+        ok: { type: boolean }
+        recipient: { type: string }
     OIDCProvider:
       type: object
       required: [id, name, display_name, preset, issuer, client_id, has_client_secret, redirect_url, scopes, enabled, created_at, updated_at]
@@ -4855,9 +4984,12 @@ components:
         cooldown_seconds: { type: integer }
         last_scaled_at: { type: string, format: date-time }
         last_scale_reason: { type: string }
+        auto_upgrade_enabled: { type: boolean }
+        upgrade_channel: { type: string, enum: [stable, latest, patch] }
+        last_upgraded_at: { type: string, format: date-time }
         api_endpoint: { type: string }
         kubeconfig_ready: { type: boolean }
-        state: { type: string, enum: [creating, reconciling, ready, upgrading, deleting, deleted, error] }
+        state: { type: string, enum: [creating, reconciling, ready, degraded, upgrading, deleting, deleted, error] }
         desired_generation: { type: integer, format: int64 }
         observed_generation: { type: integer, format: int64 }
         last_error: { type: string }
@@ -5412,7 +5544,7 @@ components:
     VMConsoleTicket:
       type: object
       additionalProperties: false
-      required: [wsUrl, token, expiresAt]
+      required: [wsUrl, token, expiresAt, protocol]
       properties:
         wsUrl:
           type: string
@@ -5425,6 +5557,10 @@ components:
         expiresAt:
           type: string
           format: date-time
+        protocol:
+          type: string
+          enum: [vnc, serial]
+          description: Console wire protocol (vnc for libvirt/KVM, serial for Firecracker microVMs).
     Event:
       type: object
       required: [id, actor_issuer, actor_subject, category, action, resource_type, level, created_at]

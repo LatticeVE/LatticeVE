@@ -18,6 +18,7 @@
   import DeployClusterWizard from './DeployClusterWizard.svelte';
   import SetupWizard from './SetupWizard.svelte';
   import OIDCSettings from './OIDCSettings.svelte';
+  import SMTPSettings from './SMTPSettings.svelte';
   import Roles from './Roles.svelte';
   import Operation from './Operation.svelte';
 
@@ -287,6 +288,8 @@
             {#if !me.capabilities || me.capabilities.system_admin}
               <button class="btn primary" onclick={()=>openOIDCCreate=true}><Plus size={16}/>{views['oidc-providers'][2]}</button>
             {/if}
+          {:else if current === 'smtp'}
+            <!-- SMTP settings are edited inline -->
           {:else if current === 'roles'}
             <a class="btn primary" href={scopedHref('/members', catalog.scope)}>Manage members</a>
           {:else if current === 'events'}
@@ -311,6 +314,8 @@
         <Overview {catalog} {canViewSystem} createFirstResource={me.capabilities?.system_admin ? kind=>requestKind(kind, 'create') : undefined}/>
       {:else if current === 'oidc-providers'}
         <OIDCSettings {catalog} {client} {me} {notify} bind:openCreate={openOIDCCreate}/>
+      {:else if current === 'smtp'}
+        <SMTPSettings {client} {me} {notify}/>
       {:else}
         {#if teamAccessKinds.includes(current)}
           <nav class="access-tabs" aria-label="Team and access sections">
