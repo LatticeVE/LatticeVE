@@ -617,7 +617,9 @@ func (c *Client) EnsureLoadBalancer(ctx context.Context, lb LoadBalancerDesiredS
 		return errors.New("invalid load balancer specification")
 	}
 	name := LoadBalancerName(lb.ID)
-	_ = c.run(ctx, "--if-exists", "lb-del", name)
+	if err := c.run(ctx, "--if-exists", "lb-del", name); err != nil {
+		return err
+	}
 	if len(lb.Backends) == 0 {
 		return nil
 	}
@@ -626,7 +628,7 @@ func (c *Client) EnsureLoadBalancer(ctx context.Context, lb LoadBalancerDesiredS
 	for _, b := range lb.Backends {
 		targets = append(targets, fmt.Sprintf("%s:%d", b.IP, b.Port))
 	}
-	if err := c.run(ctx, "--may-exist", "lb-add", name, vip, strings.Join(targets, ","), lb.Protocol); err != nil {
+	if err := c.run(ctx, "lb-add", name, vip, strings.Join(targets, ","), lb.Protocol); err != nil {
 		return err
 	}
 	if err := c.run(ctx, "lr-lb-add", VPCRouterName(lb.VPCID), name); err != nil {
@@ -679,8 +681,14 @@ func BuildACLMatch(pgName string, rule SecurityGroupRule) (dir, match, verdict s
 			}
 		}
 	case "icmp":
+		if !prefix.Addr().Is4() {
+			return "", "", "", fmt.Errorf("icmp requires an IPv4 remote CIDR")
+		}
 		clauses = append(clauses, "icmp4")
 	case "icmpv6":
+		if !prefix.Addr().Is6() {
+			return "", "", "", fmt.Errorf("icmpv6 requires an IPv6 remote CIDR")
+		}
 		clauses = append(clauses, "icmp6")
 	default:
 		return "", "", "", fmt.Errorf("unsupported rule protocol %q", rule.Protocol)

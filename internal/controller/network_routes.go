@@ -104,7 +104,7 @@ func createNetworkPort(ports catalog.NetworkPorts) func(http.ResponseWriter, *ht
 			MAC:       input.MAC,
 		})
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "network not found", http.StatusNotFound)
+			writeProblem(w, "network or port owner not found", http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrInvalidSpecification) {

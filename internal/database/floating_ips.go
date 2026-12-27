@@ -83,7 +83,7 @@ func (c *Catalog) CreateFloatingIP(ctx context.Context, spec catalog.FloatingIPC
 		return catalog.FloatingIP{}, catalog.ErrOfferingUnavailable
 	}
 	endAddr, err := netip.ParseAddr(endText.String)
-	if err != nil || !endAddr.Is4() {
+	if err != nil || !endAddr.Is4() || startAddr.Compare(endAddr) > 0 {
 		return catalog.FloatingIP{}, catalog.ErrOfferingUnavailable
 	}
 
@@ -144,7 +144,7 @@ func (c *Catalog) CreateFloatingIP(ctx context.Context, spec catalog.FloatingIPC
 		}
 		chosen = parsed
 	} else {
-		for cur := startAddr; cur.Compare(endAddr) <= 0; cur = cur.Next() {
+		for cur := startAddr; cur.IsValid() && cur.Compare(endAddr) <= 0; cur = cur.Next() {
 			if _, busy := used[cur]; !busy {
 				chosen = cur
 				break

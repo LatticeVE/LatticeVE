@@ -51,6 +51,23 @@ func TestBuildACLMatch(t *testing.T) {
 		match != "inport == @pg_1 && ip6.dst == 2001:db8::/32 && udp && udp.dst >= 80 && udp.dst <= 443" {
 		t.Fatalf("egress v6 udp match = (%q, %q, %q, %v)", dir, match, verdict, err)
 	}
+
+	_, match, _, err = BuildACLMatch("pg_1", SecurityGroupRule{Direction: "ingress", Action: "allow", Protocol: "icmp", RemoteCIDR: "192.0.2.0/24"})
+	if err != nil || !strings.Contains(match, "icmp4") {
+		t.Fatalf("icmp v4 match = %q err=%v", match, err)
+	}
+	_, match, _, err = BuildACLMatch("pg_1", SecurityGroupRule{Direction: "ingress", Action: "allow", Protocol: "icmpv6", RemoteCIDR: "2001:db8::/32"})
+	if err != nil || !strings.Contains(match, "icmp6") {
+		t.Fatalf("icmpv6 match = %q err=%v", match, err)
+	}
+	for _, rule := range []SecurityGroupRule{
+		{Direction: "ingress", Action: "allow", Protocol: "icmp", RemoteCIDR: "2001:db8::/32"},
+		{Direction: "ingress", Action: "allow", Protocol: "icmpv6", RemoteCIDR: "192.0.2.0/24"},
+	} {
+		if _, _, _, err := BuildACLMatch("pg_1", rule); err == nil {
+			t.Fatalf("expected ICMP CIDR family mismatch to fail for %+v", rule)
+		}
+	}
 }
 
 type fakeOVNStore struct {

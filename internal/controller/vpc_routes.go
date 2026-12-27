@@ -384,7 +384,7 @@ func createLoadBalancer(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Reque
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "load balancer name conflicts or VPC is deleting", http.StatusConflict)
+			writeProblem(w, "load balancer name or VIP conflicts or VPC is deleting", http.StatusConflict)
 			return
 		}
 		if err != nil {

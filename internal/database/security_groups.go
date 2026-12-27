@@ -147,6 +147,9 @@ func (c *Catalog) AddSecurityGroupRule(ctx context.Context, spec catalog.Securit
 	if err != nil {
 		return catalog.SecurityGroupRule{}, catalog.ErrInvalidSpecification
 	}
+	if (spec.Protocol == "icmp" && !prefix.Addr().Is4()) || (spec.Protocol == "icmpv6" && !prefix.Addr().Is6()) {
+		return catalog.SecurityGroupRule{}, catalog.ErrInvalidSpecification
+	}
 	if spec.Protocol == "tcp" || spec.Protocol == "udp" {
 		if spec.PortStart == nil || spec.PortEnd == nil || *spec.PortStart < 1 || *spec.PortStart > 65535 || *spec.PortEnd < *spec.PortStart || *spec.PortEnd > 65535 {
 			return catalog.SecurityGroupRule{}, catalog.ErrInvalidSpecification

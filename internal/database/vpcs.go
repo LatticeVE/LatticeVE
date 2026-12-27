@@ -189,7 +189,7 @@ func allocateVPCSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, provid
 		return netip.Addr{}, catalog.ErrOfferingUnavailable
 	}
 	endAddr, err := netip.ParseAddr(endText.String)
-	if err != nil || !endAddr.Is4() {
+	if err != nil || !endAddr.Is4() || startAddr.Compare(endAddr) > 0 {
 		return netip.Addr{}, catalog.ErrOfferingUnavailable
 	}
 	var quota int64
@@ -236,7 +236,7 @@ func allocateVPCSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, provid
 		}
 		rows.Close()
 	}
-	for cur := startAddr; cur.Compare(endAddr) <= 0; cur = cur.Next() {
+	for cur := startAddr; cur.IsValid() && cur.Compare(endAddr) <= 0; cur = cur.Next() {
 		if _, busy := used[cur]; !busy {
 			return cur, nil
 		}
@@ -541,6 +541,28 @@ func (c *Catalog) ListLoadBalancers(ctx context.Context, projectID string) ([]ca
 	return items, rows.Err()
 }
 
+func usableLoadBalancerVIP(vip netip.Addr, prefix netip.Prefix) bool {
+	if !vip.IsValid() || !vip.Is4() || !prefix.IsValid() || !prefix.Addr().Is4() || !prefix.Contains(vip) {
+		return false
+	}
+	if vip.IsUnspecified() || vip.IsLoopback() || vip.IsMulticast() || vip.IsLinkLocalUnicast() || vip.IsLinkLocalMulticast() ||
+		vip == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return false
+	}
+	if prefix.Bits() < 31 {
+		first := prefix.Masked().Addr()
+		lastBytes := first.As4()
+		hostBits := 32 - prefix.Bits()
+		for i := 0; i < hostBits; i++ {
+			lastBytes[3-i/8] |= 1 << (i % 8)
+		}
+		if vip == first || vip == netip.AddrFrom4(lastBytes) {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalancerSpec) (catalog.LoadBalancer, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
 	vip, err := netip.ParseAddr(strings.TrimSpace(spec.VIP))
@@ -559,14 +581,27 @@ func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalan
 	}
 	defer tx.Rollback(context.Background())
 
-	var zoneID, vpcState string
-	if err := tx.QueryRow(ctx, `SELECT zone_id::text, state FROM latticeve.vpcs WHERE id = $1 AND project_id = $2 FOR SHARE`, spec.VPCID, spec.ProjectID).
-		Scan(&zoneID, &vpcState); errors.Is(err, pgx.ErrNoRows) {
+	var zoneID, vpcState, vpcCIDR string
+	if err := tx.QueryRow(ctx, `SELECT zone_id::text, state, cidr::text FROM latticeve.vpcs WHERE id = $1 AND project_id = $2 FOR UPDATE`, spec.VPCID, spec.ProjectID).
+		Scan(&zoneID, &vpcState, &vpcCIDR); errors.Is(err, pgx.ErrNoRows) {
 		return catalog.LoadBalancer{}, catalog.ErrNotFound
 	} else if err != nil {
 		return catalog.LoadBalancer{}, err
 	}
 	if vpcState == "deleting" {
+		return catalog.LoadBalancer{}, catalog.ErrConflict
+	}
+	prefix, err := netip.ParsePrefix(vpcCIDR)
+	if err != nil || !usableLoadBalancerVIP(vip, prefix) {
+		return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+	}
+	var conflict bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.load_balancers
+		WHERE vpc_id = $1 AND vip = $2::inet AND protocol = $3 AND vip_port = $4 AND state <> 'deleting')`,
+		spec.VPCID, vip.String(), spec.Protocol, spec.VIPPort).Scan(&conflict); err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	if conflict {
 		return catalog.LoadBalancer{}, catalog.ErrConflict
 	}
 
