@@ -61,9 +61,9 @@ type FirecrackerManager struct {
 	Runner             CmdRunner
 	AcquireLock        func(string) (*os.File, error)
 	HTTPClientFactory  func(sockPath string) *http.Client
-	WaitForSocket     func(ctx context.Context, sockPath string) error
-	PrepareJail       func(ctx context.Context, spec FirecrackerSpec, uid, gid int) error
-	CleanupJail       func(ctx context.Context, vmID string) error
+	WaitForSocket      func(ctx context.Context, sockPath string) error
+	PrepareJail        func(ctx context.Context, spec FirecrackerSpec, uid, gid int) error
+	CleanupJail        func(ctx context.Context, vmID string) error
 }
 
 func NewFirecrackerManager(binaryPath, kernelPath, runDir string) *FirecrackerManager {
@@ -387,16 +387,24 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 	_ = os.Remove(m.ConsoleSocketPath(spec.VMID))
 
 	tapNames := make([]string, 0, len(spec.Interfaces))
+	createdIfaces := make([]DomainInterface, 0, len(spec.Interfaces))
 	for _, iface := range spec.Interfaces {
 		tap, err := m.EnsureOVSTAPForUID(ctx, iface, uid, gid)
 		if err != nil {
+			for _, prev := range createdIfaces {
+				_ = m.DeleteOVSTAP(ctx, prev)
+			}
 			return err
 		}
 		tapNames = append(tapNames, tap)
+		createdIfaces = append(createdIfaces, iface)
 	}
 
 	cleanupOnErr := func() {
 		_, _ = m.Runner.Run(ctx, "systemctl", "stop", unit)
+		for _, iface := range createdIfaces {
+			_ = m.DeleteOVSTAP(ctx, iface)
+		}
 		if jailed {
 			_ = m.cleanupJail(ctx, spec.VMID)
 		}
@@ -407,7 +415,7 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 	var childCmd []string
 	if jailed {
 		if err := m.prepareJail(ctx, spec, uid, gid); err != nil {
-			_ = m.cleanupJail(ctx, spec.VMID)
+			cleanupOnErr()
 			return err
 		}
 		kernelImagePath = "/vmlinux"

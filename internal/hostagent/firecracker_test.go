@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -271,5 +272,34 @@ func TestDeterministicJailUIDAndJailedLifecycle(t *testing.T) {
 	}
 	if body, ok := putBodies["/drives/vdb"]; !ok || !strings.Contains(body, `"/drive-vdb.raw"`) || !strings.Contains(body, `"is_root_device":false`) {
 		t.Fatalf("expected /drives/vdb with /drive-vdb.raw, got %q", body)
+	}
+
+	// Verify PrepareJail failure cleans up created TAP/OVS ports.
+	failRunner := &fakeCmdRunner{}
+	failMgr := &FirecrackerManager{
+		BinaryPath:    "/usr/local/bin/firecracker",
+		JailerPath:    "/usr/local/bin/jailer",
+		ChrootBaseDir: chrootBase,
+		KernelPath:    "/var/lib/latticeve/firecracker/vmlinux",
+		RunDir:        t.TempDir(),
+		Runner:        failRunner,
+		PrepareJail:   func(context.Context, FirecrackerSpec, int, int) error { return errors.New("jail setup failed") },
+		CleanupJail:   func(context.Context, string) error { return nil },
+	}
+	if err := failMgr.StartMicroVM(context.Background(), spec); err == nil {
+		t.Fatal("expected StartMicroVM to fail when PrepareJail fails")
+	}
+	var delPort, delLink bool
+	for _, call := range failRunner.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "ovs-vsctl --if-exists del-port br-int tap000000000000") {
+			delPort = true
+		}
+		if strings.Contains(joined, "ip link del tap000000000000") {
+			delLink = true
+		}
+	}
+	if !delPort || !delLink {
+		t.Fatalf("expected TAP cleanup on PrepareJail failure, delPort=%v delLink=%v calls=%v", delPort, delLink, failRunner.calls)
 	}
 }
