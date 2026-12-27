@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"unicode/utf8"
 
@@ -17,15 +19,17 @@ import (
 	"github.com/latticeve/latticeve/internal/k3s"
 )
 
-const k3sClusterColumns = `id::text, project_id::text, network_id::text, name, k3s_version, template_id::text,
+const k3sClusterColumns = `id::text, project_id::text, network_id::text, coalesce(storage_pool_id::text, ''), name, runtime, cni, k3s_version, template_id::text,
 	control_plane_offering_id::text, worker_offering_id::text, control_plane_count, worker_count,
-	api_endpoint, state, desired_generation, observed_generation, last_error, created_at, updated_at`
+	autoscale_enabled, min_workers, max_workers, scale_up_cpu_percent, scale_down_cpu_percent, cooldown_seconds, last_scaled_at, last_scale_reason,
+	api_endpoint, kubeconfig_yaml <> '', state, desired_generation, observed_generation, last_error, created_at, updated_at`
 
 func scanK3sCluster(row interface{ Scan(...any) error }) (catalog.K3sCluster, error) {
 	var c catalog.K3sCluster
-	err := row.Scan(&c.ID, &c.ProjectID, &c.NetworkID, &c.Name, &c.K3sVersion, &c.TemplateID,
+	err := row.Scan(&c.ID, &c.ProjectID, &c.NetworkID, &c.StoragePoolID, &c.Name, &c.Runtime, &c.CNI, &c.K3sVersion, &c.TemplateID,
 		&c.ControlPlaneOfferingID, &c.WorkerOfferingID, &c.ControlPlaneCount, &c.WorkerCount,
-		&c.APIEndpoint, &c.State, &c.DesiredGeneration, &c.ObservedGeneration, &c.LastError,
+		&c.AutoscaleEnabled, &c.MinWorkers, &c.MaxWorkers, &c.ScaleUpCPUPercent, &c.ScaleDownCPUPercent, &c.CooldownSeconds, &c.LastScaledAt, &c.LastScaleReason,
+		&c.APIEndpoint, &c.KubeconfigReady, &c.State, &c.DesiredGeneration, &c.ObservedGeneration, &c.LastError,
 		&c.CreatedAt, &c.UpdatedAt)
 	return c, err
 }
@@ -139,19 +143,54 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 
 	var minCPUs int
 	var minMem int64
-	err = tx.QueryRow(ctx, `SELECT minimum_cpus, minimum_memory_bytes FROM latticeve.templates
-		WHERE id = $1 AND state = 'ready' FOR SHARE`, spec.TemplateID).Scan(&minCPUs, &minMem)
+	var tplFormat string
+	err = tx.QueryRow(ctx, `SELECT minimum_cpus, minimum_memory_bytes, format FROM latticeve.templates
+		WHERE id = $1 AND state = 'ready' AND (project_id IS NULL OR project_id = $2) FOR SHARE`, spec.TemplateID, spec.ProjectID).Scan(&minCPUs, &minMem, &tplFormat)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.K3sCluster{}, "", catalog.ErrNotFound
 	}
 	if err != nil {
 		return catalog.K3sCluster{}, "", err
 	}
+	runtime := strings.TrimSpace(spec.Runtime)
+	if runtime == "" {
+		if tplFormat == "firecracker_ext4" {
+			runtime = "firecracker"
+		} else {
+			runtime = "libvirt"
+		}
+	}
+	if (runtime == "firecracker" && tplFormat != "firecracker_ext4") || (runtime == "libvirt" && tplFormat != "raw") {
+		return catalog.K3sCluster{}, "", catalog.ErrOfferingUnavailable
+	}
+
+	cni := strings.TrimSpace(spec.CNI)
+	if cni == "" {
+		cni = "cilium"
+	}
+	if cni != "cilium" && cni != "flannel" {
+		return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+	}
+
+	var cbSecret [32]byte
+	if _, err := rand.Read(cbSecret[:]); err != nil {
+		return catalog.K3sCluster{}, "", err
+	}
+	callbackToken := base64.RawURLEncoding.EncodeToString(cbSecret[:])
+	callbackHash := sha256.Sum256([]byte(callbackToken))
+	if len(spec.SSHKeyIDs) > 0 {
+		pubKeys, err := resolveProjectSSHKeys(ctx, tx, spec.ProjectID, spec.SSHKeyIDs)
+		if err != nil {
+			return catalog.K3sCluster{}, "", err
+		}
+		spec.SSHAuthorizedKeys = append(append([]string(nil), spec.SSHAuthorizedKeys...), pubKeys...)
+	}
 
 	for _, offID := range []string{spec.ControlPlaneOfferingID, spec.WorkerOfferingID} {
 		var cpus int
 		var mem int64
-		err = tx.QueryRow(ctx, `SELECT cpus, memory_bytes FROM latticeve.vm_offerings WHERE id = $1 AND state = 'enabled' FOR SHARE`, offID).Scan(&cpus, &mem)
+		err = tx.QueryRow(ctx, `SELECT cpus, memory_bytes FROM latticeve.vm_offerings
+			WHERE id = $1 AND state = 'enabled' AND (project_id IS NULL OR project_id = $2) FOR SHARE`, offID, spec.ProjectID).Scan(&cpus, &mem)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.K3sCluster{}, "", catalog.ErrNotFound
 		}
@@ -167,12 +206,59 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 	if err != nil {
 		return catalog.K3sCluster{}, "", err
 	}
+	var poolPtr *string
+	if strings.TrimSpace(spec.StoragePoolID) != "" {
+		if !catalog.ValidUUID(spec.StoragePoolID) {
+			return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+		}
+		var poolState string
+		if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.storage_pools WHERE id = $1 FOR SHARE`, spec.StoragePoolID).Scan(&poolState); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return catalog.K3sCluster{}, "", catalog.ErrNotFound
+			}
+			return catalog.K3sCluster{}, "", err
+		}
+		if poolState != "enabled" {
+			return catalog.K3sCluster{}, "", catalog.ErrConflict
+		}
+		p := spec.StoragePoolID
+		poolPtr = &p
+	}
+	minW := 0
+	if spec.MinWorkers != nil {
+		minW = *spec.MinWorkers
+	}
+	maxW := 5
+	if spec.MaxWorkers != nil {
+		maxW = *spec.MaxWorkers
+	} else if spec.WorkerCount > maxW {
+		maxW = spec.WorkerCount
+	}
+	upCPU := 80
+	if spec.ScaleUpCPUPercent != nil {
+		upCPU = *spec.ScaleUpCPUPercent
+	}
+	downCPU := 25
+	if spec.ScaleDownCPUPercent != nil {
+		downCPU = *spec.ScaleDownCPUPercent
+	}
+	cooldown := 300
+	if spec.CooldownSeconds != nil {
+		cooldown = *spec.CooldownSeconds
+	}
+	if minW < 0 || maxW < minW || maxW > 100 || upCPU < 1 || upCPU > 100 || downCPU < 0 || downCPU >= upCPU || cooldown < 0 ||
+		(spec.AutoscaleEnabled && (spec.WorkerCount < minW || spec.WorkerCount > maxW)) {
+		return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+	}
+
 	cluster, err := scanK3sCluster(tx.QueryRow(ctx, `INSERT INTO latticeve.k3s_clusters
-		(id, project_id, network_id, name, k3s_version, template_id, control_plane_offering_id, worker_offering_id, control_plane_count, worker_count, join_token_hash, join_token, ssh_authorized_keys)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		(id, project_id, network_id, storage_pool_id, name, runtime, cni, k3s_version, template_id, control_plane_offering_id, worker_offering_id, control_plane_count, worker_count, autoscale_enabled, min_workers, max_workers, scale_up_cpu_percent, scale_down_cpu_percent, cooldown_seconds, join_token_hash, join_token, ssh_authorized_keys, callback_token, callback_token_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
 		RETURNING `+k3sClusterColumns,
-		id, spec.ProjectID, spec.NetworkID, name, spec.K3sVersion, spec.TemplateID,
-		spec.ControlPlaneOfferingID, spec.WorkerOfferingID, spec.ControlPlaneCount, spec.WorkerCount, tokenHash[:], joinToken, sshKeys))
+		id, spec.ProjectID, spec.NetworkID, poolPtr, name, runtime, cni, spec.K3sVersion, spec.TemplateID,
+		spec.ControlPlaneOfferingID, spec.WorkerOfferingID, spec.ControlPlaneCount, spec.WorkerCount,
+		spec.AutoscaleEnabled, minW, maxW, upCPU, downCPU, cooldown,
+		tokenHash[:], joinToken, sshKeys, callbackToken, callbackHash[:]))
 	if err != nil {
 		return catalog.K3sCluster{}, "", mapConflict(err)
 	}
@@ -186,7 +272,9 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 	if !validIdentity(actor) || !catalog.ValidUUID(projectID) || !catalog.ValidUUID(clusterID) {
 		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
 	}
-	if spec.ControlPlaneCount == nil && spec.WorkerCount == nil && strings.TrimSpace(spec.K3sVersion) == "" {
+	if spec.ControlPlaneCount == nil && spec.WorkerCount == nil && strings.TrimSpace(spec.K3sVersion) == "" &&
+		spec.AutoscaleEnabled == nil && spec.MinWorkers == nil && spec.MaxWorkers == nil &&
+		spec.ScaleUpCPUPercent == nil && spec.ScaleDownCPUPercent == nil && spec.CooldownSeconds == nil {
 		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
 	}
 	if spec.ControlPlaneCount != nil && *spec.ControlPlaneCount != 1 && *spec.ControlPlaneCount != 3 && *spec.ControlPlaneCount != 5 {
@@ -229,17 +317,53 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 		wCount = *spec.WorkerCount
 	}
 	version := cur.K3sVersion
-	nextState := "reconciling"
+	nextState := cur.State
+	nextGen := cur.DesiredGeneration
+	if spec.ControlPlaneCount != nil || spec.WorkerCount != nil || (spec.K3sVersion != "" && spec.K3sVersion != cur.K3sVersion) {
+		nextState = "reconciling"
+		nextGen++
+	}
 	if spec.K3sVersion != "" && spec.K3sVersion != cur.K3sVersion {
 		version = spec.K3sVersion
 		nextState = "upgrading"
 	}
+	autoEnabled := cur.AutoscaleEnabled
+	if spec.AutoscaleEnabled != nil {
+		autoEnabled = *spec.AutoscaleEnabled
+	}
+	minW := cur.MinWorkers
+	if spec.MinWorkers != nil {
+		minW = *spec.MinWorkers
+	}
+	maxW := cur.MaxWorkers
+	if spec.MaxWorkers != nil {
+		maxW = *spec.MaxWorkers
+	}
+	upCPU := cur.ScaleUpCPUPercent
+	if spec.ScaleUpCPUPercent != nil {
+		upCPU = *spec.ScaleUpCPUPercent
+	}
+	downCPU := cur.ScaleDownCPUPercent
+	if spec.ScaleDownCPUPercent != nil {
+		downCPU = *spec.ScaleDownCPUPercent
+	}
+	cooldown := cur.CooldownSeconds
+	if spec.CooldownSeconds != nil {
+		cooldown = *spec.CooldownSeconds
+	}
+	if minW < 0 || maxW < minW || maxW > 100 || upCPU < 1 || upCPU > 100 || downCPU < 0 || downCPU >= upCPU || cooldown < 0 ||
+		(autoEnabled && (wCount < minW || wCount > maxW)) {
+		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+	}
 
 	updated, err := scanK3sCluster(tx.QueryRow(ctx, `UPDATE latticeve.k3s_clusters
 		SET control_plane_count = $3, worker_count = $4, k3s_version = $5,
-			state = $6, desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+			autoscale_enabled = $6, min_workers = $7, max_workers = $8,
+			scale_up_cpu_percent = $9, scale_down_cpu_percent = $10, cooldown_seconds = $11,
+			state = $12, desired_generation = $13, updated_at = clock_timestamp()
 		WHERE id = $1 AND project_id = $2
-		RETURNING `+k3sClusterColumns, clusterID, projectID, cpCount, wCount, version, nextState))
+		RETURNING `+k3sClusterColumns,
+		clusterID, projectID, cpCount, wCount, version, autoEnabled, minW, maxW, upCPU, downCPU, cooldown, nextState, nextGen))
 	if err != nil {
 		return catalog.K3sCluster{}, err
 	}
@@ -345,12 +469,12 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 	}
 	defer tx.Rollback(context.Background())
 
-	var projectID, networkID, clusterName, version, templateID, cpOffID, wOffID, joinToken string
+	var projectID, networkID, poolID, clusterName, runtime, cni, version, templateID, cpOffID, wOffID, joinToken, callbackToken string
 	var sshKeys []string
-	err = tx.QueryRow(ctx, `SELECT project_id::text, network_id::text, name, k3s_version, template_id::text,
-			control_plane_offering_id::text, worker_offering_id::text, join_token, ssh_authorized_keys
+	err = tx.QueryRow(ctx, `SELECT project_id::text, network_id::text, coalesce(storage_pool_id::text, ''), name, runtime, cni, k3s_version, template_id::text,
+			control_plane_offering_id::text, worker_offering_id::text, join_token, ssh_authorized_keys, callback_token
 		FROM latticeve.k3s_clusters WHERE id = $1 FOR UPDATE`, clusterID).
-		Scan(&projectID, &networkID, &clusterName, &version, &templateID, &cpOffID, &wOffID, &joinToken, &sshKeys)
+		Scan(&projectID, &networkID, &poolID, &clusterName, &runtime, &cni, &version, &templateID, &cpOffID, &wOffID, &joinToken, &sshKeys, &callbackToken)
 	if err != nil {
 		return k3s.NodeState{}, err
 	}
@@ -428,49 +552,102 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 	if err != nil {
 		return k3s.NodeState{}, err
 	}
-	var netCfg string
-	if nodeIP != "" {
-		netCfg = renderCloudInitNetworkConfig(mac, nodeIP, prefixBits, gateway)
-	}
-	var userData string
-	if joinToken != "" {
+	var userData, netCfg, mmdsJSON, bootArgs string
+	if runtime == "firecracker" {
 		isInit := role == "server" && ordinal == 0
 		var serverURL string
-		var sans []string
-		if isInit && nodeIP != "" {
-			sans = []string{nodeIP}
-		} else if !isInit {
+		if !isInit {
 			var server0IP string
 			if err := tx.QueryRow(ctx, `SELECT coalesce(host(node_ip), '') FROM latticeve.k3s_nodes
 				WHERE cluster_id = $1 AND role = 'server' AND ordinal = 0 AND state <> 'deleted' LIMIT 1`, clusterID).Scan(&server0IP); err == nil && server0IP != "" {
 				serverURL = "https://" + server0IP + ":6443"
 			}
 		}
-		if isInit || serverURL != "" {
-			rendered, err := k3s.RenderCloudInitUserData(k3s.NodeBootstrapSpec{
-				ClusterName:       clusterName,
-				NodeName:          vmName,
-				Role:              role,
-				K3sVersion:        version,
-				ServerURL:         serverURL,
-				JoinToken:         joinToken,
-				NodeIP:            nodeIP,
-				IsInitServer:      isInit,
-				SANs:              sans,
-				SSHAuthorizedKeys: sshKeys,
-			})
-			if err != nil {
-				return k3s.NodeState{}, err
+		nodeHost := sanitizeCloudInitHostname(vmName, nodeID)
+		mmds := map[string]any{
+			"role":      role,
+			"token":     joinToken,
+			"node_name": nodeHost,
+			"cni":       cni,
+		}
+		if nodeIP != "" {
+			mmds["node_ip"] = nodeIP
+		}
+		if role == "server" {
+			if nodeIP != "" {
+				mmds["tls_san"] = nodeIP
 			}
-			userData = string(rendered)
+			if isInit {
+				mmds["init"] = "1"
+				if c.publicURL != "" {
+					mmds["callback"] = c.publicURL + "/api/internal/k3s/" + clusterID + "/kubeconfig"
+				}
+				if callbackToken != "" {
+					mmds["callback_token"] = callbackToken
+				}
+			} else if serverURL != "" {
+				mmds["server"] = serverURL
+			}
+		} else if serverURL != "" {
+			mmds["server"] = serverURL
+		}
+		if b, err := json.Marshal(mmds); err == nil {
+			mmdsJSON = string(b)
+		}
+		if nodeIP != "" {
+			mask := net.CIDRMask(prefixBits, 32)
+			netmask := fmt.Sprintf("%d.%d.%d.%d", mask[0], mask[1], mask[2], mask[3])
+			bootArgs = fmt.Sprintf("console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init root=/dev/vda rw ip=%s::%s:%s:%s:eth0:off",
+				nodeIP, gateway, netmask, nodeHost)
+		}
+	} else {
+		if nodeIP != "" {
+			netCfg = renderCloudInitNetworkConfig(mac, nodeIP, prefixBits, gateway)
+		}
+		if joinToken != "" {
+			isInit := role == "server" && ordinal == 0
+			var serverURL string
+			var sans []string
+			if isInit && nodeIP != "" {
+				sans = []string{nodeIP}
+			} else if !isInit {
+				var server0IP string
+				if err := tx.QueryRow(ctx, `SELECT coalesce(host(node_ip), '') FROM latticeve.k3s_nodes
+					WHERE cluster_id = $1 AND role = 'server' AND ordinal = 0 AND state <> 'deleted' LIMIT 1`, clusterID).Scan(&server0IP); err == nil && server0IP != "" {
+					serverURL = "https://" + server0IP + ":6443"
+				}
+			}
+			if isInit || serverURL != "" {
+				rendered, err := k3s.RenderCloudInitUserData(k3s.NodeBootstrapSpec{
+					ClusterName:       clusterName,
+					NodeName:          vmName,
+					Role:              role,
+					CNI:               cni,
+					K3sVersion:        version,
+					ServerURL:         serverURL,
+					JoinToken:         joinToken,
+					NodeIP:            nodeIP,
+					IsInitServer:      isInit,
+					SANs:              sans,
+					SSHAuthorizedKeys: sshKeys,
+				})
+				if err != nil {
+					return k3s.NodeState{}, err
+				}
+				userData = string(rendered)
+			}
 		}
 	}
 
+	var prefPool *string
+	if catalog.ValidUUID(poolID) {
+		prefPool = &poolID
+	}
 	vmName = strings.TrimSpace(vmName)
 	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.virtual_machines
-		(id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes, cloud_init_user_data, cloud_init_network_config)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-		vmID, projectID, vmName, templateID, offeringID, cpus, memBytes, diskBytes, userData, netCfg); err != nil {
+		(id, project_id, name, template_id, offering_id, runtime, cpus, memory_bytes, root_disk_bytes, preferred_storage_pool_id, cloud_init_user_data, cloud_init_network_config, mmds_json, boot_args)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+		vmID, projectID, vmName, templateID, offeringID, runtime, cpus, memBytes, diskBytes, prefPool, userData, netCfg, mmdsJSON, bootArgs); err != nil {
 		return k3s.NodeState{}, err
 	}
 	reqJSON, _ := json.Marshal(struct {
@@ -574,11 +751,11 @@ func (c *Catalog) DeleteK3sNode(ctx context.Context, nodeID string) error {
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET state = 'deleting', updated_at = clock_timestamp() WHERE id = $1`, nodeID); err != nil {
 		return err
 	}
-	if portID != "" {
-		_, _ = tx.Exec(ctx, `UPDATE latticeve.network_ports SET state = 'deleting', updated_at = now() WHERE id = $1 AND state <> 'deleting'`, portID)
-	}
 	if vmState == "deleted" {
-		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET state = 'deleted', updated_at = clock_timestamp() WHERE id = $1`, nodeID); err != nil {
+		if portID != "" {
+			_, _ = tx.Exec(ctx, `UPDATE latticeve.network_ports SET state = 'deleting', updated_at = now() WHERE id = $1 AND state <> 'deleting'`, portID)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET state = 'deleted', port_id = NULL, updated_at = clock_timestamp() WHERE id = $1`, nodeID); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
@@ -678,8 +855,14 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 			apiEndpoint = "https://" + ns.ip + ":6443"
 		}
 		if target != ns.nState {
-			if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET state = $2, updated_at = clock_timestamp() WHERE id = $1`, ns.id, target); err != nil {
-				return err
+			if target == "deleted" {
+				if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET state = $2, port_id = NULL, updated_at = clock_timestamp() WHERE id = $1`, ns.id, target); err != nil {
+					return err
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET state = $2, updated_at = clock_timestamp() WHERE id = $1`, ns.id, target); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -716,4 +899,133 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+func (c *Catalog) RecordK3sKubeconfig(ctx context.Context, clusterID, callbackToken, kubeconfigYAML string) error {
+	if !catalog.ValidUUID(clusterID) || strings.TrimSpace(callbackToken) == "" ||
+		strings.TrimSpace(kubeconfigYAML) == "" || !utf8.ValidString(kubeconfigYAML) || len(kubeconfigYAML) > 256<<10 {
+		return catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+
+	var tokenHash []byte
+	var apiEndpoint, existing string
+	err = tx.QueryRow(ctx, `SELECT callback_token_hash, api_endpoint, kubeconfig_yaml
+		FROM latticeve.k3s_clusters WHERE id = $1 AND state <> 'deleted' FOR UPDATE`, clusterID).
+		Scan(&tokenHash, &apiEndpoint, &existing)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256([]byte(callbackToken))
+	if len(tokenHash) != sha256.Size || subtle.ConstantTimeCompare(sum[:], tokenHash) != 1 {
+		return catalog.ErrForbidden
+	}
+	if existing != "" {
+		return tx.Commit(ctx)
+	}
+	normalized := kubeconfigYAML
+	if apiEndpoint != "" {
+		normalized = strings.ReplaceAll(normalized, "https://127.0.0.1:6443", apiEndpoint)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_clusters
+		SET kubeconfig_yaml = $2, kubeconfig_received_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1`, clusterID, normalized); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (c *Catalog) GetK3sKubeconfig(ctx context.Context, projectID, clusterID string) (string, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(clusterID) {
+		return "", catalog.ErrInvalidSpecification
+	}
+	var kubeconfig string
+	err := c.pool.QueryRow(ctx, `SELECT kubeconfig_yaml FROM latticeve.k3s_clusters
+		WHERE project_id = $1 AND id = $2 AND state <> 'deleted'`, projectID, clusterID).Scan(&kubeconfig)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", catalog.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if kubeconfig == "" {
+		return "", catalog.ErrInvalidState
+	}
+	return kubeconfig, nil
+}
+
+func (c *Catalog) ListK3sClustersForAutoscaling(ctx context.Context) ([]k3s.AutoscaleClusterState, error) {
+	rows, err := c.pool.Query(ctx, `SELECT c.id::text, c.project_id::text, c.name, c.state, c.desired_generation, c.observed_generation,
+			c.worker_count, c.autoscale_enabled, c.min_workers, c.max_workers,
+			c.scale_up_cpu_percent, c.scale_down_cpu_percent, c.cooldown_seconds, c.last_scaled_at, c.kubeconfig_yaml
+		FROM latticeve.k3s_clusters c
+		WHERE c.autoscale_enabled = true AND c.state = 'ready'
+		ORDER BY c.created_at ASC, c.id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []k3s.AutoscaleClusterState
+	for rows.Next() {
+		var item k3s.AutoscaleClusterState
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.State, &item.DesiredGeneration, &item.ObservedGeneration,
+			&item.WorkerCount, &item.AutoscaleEnabled, &item.MinWorkers, &item.MaxWorkers,
+			&item.ScaleUpCPUPercent, &item.ScaleDownCPUPercent, &item.CooldownSeconds, &item.LastScaledAt, &item.KubeconfigYAML); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range out {
+		var nonRunning int
+		var cpuCount int
+		var avgCPU float64
+		if err := c.pool.QueryRow(ctx, `SELECT
+			count(*) FILTER (WHERE n.state <> 'ready' OR vm.state <> 'running'),
+			count(*) FILTER (WHERE n.role = 'agent' AND vm.state = 'running' AND m.observed_at > now() - interval '2 minutes'),
+			coalesce(avg(m.cpu_percent) FILTER (WHERE n.role = 'agent' AND vm.state = 'running' AND m.observed_at > now() - interval '2 minutes'), 0)
+			FROM latticeve.k3s_nodes n
+			LEFT JOIN latticeve.virtual_machines vm ON vm.id = n.vm_id
+			LEFT JOIN latticeve.vm_metrics m ON m.vm_id = vm.id
+			WHERE n.cluster_id = $1::uuid AND n.state <> 'deleted'`, out[i].ID).
+			Scan(&nonRunning, &cpuCount, &avgCPU); err != nil {
+			return nil, err
+		}
+		out[i].AllNodesRunning = nonRunning == 0
+		out[i].HasWorkerMetrics = cpuCount > 0
+		out[i].AvgWorkerCPUPercent = avgCPU
+	}
+	return out, nil
+}
+
+func (c *Catalog) ApplyK3sAutoscaleDecision(ctx context.Context, clusterID string, newWorkerCount int, reason string) error {
+	var projectID, name string
+	err := c.pool.QueryRow(ctx, `UPDATE latticeve.k3s_clusters
+		SET worker_count = $2, state = 'reconciling', desired_generation = desired_generation + 1,
+			last_scaled_at = clock_timestamp(), last_scale_reason = $3, updated_at = clock_timestamp()
+		WHERE id = $1::uuid AND state = 'ready' AND autoscale_enabled = true
+		RETURNING project_id::text, name`, clusterID, newWorkerCount, reason).Scan(&projectID, &name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if eventID, idErr := newUUID(); idErr == nil {
+		_, _ = c.pool.Exec(ctx, `INSERT INTO latticeve.events (id, project_id, actor_subject, action, resource_type, resource_id, status, detail)
+			VALUES ($1, $2::uuid, 'k3s-autoscaler', 'k3s.autoscale', 'k3s_cluster', $3, 'succeeded', $4)`,
+			eventID, projectID, clusterID, fmt.Sprintf("%s worker_count=%d (%s)", name, newWorkerCount, reason))
+	}
+	return nil
 }

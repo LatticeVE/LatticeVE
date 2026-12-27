@@ -1,0 +1,832 @@
+package database
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/latticeve/latticeve/internal/autoscale"
+	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/jobs"
+)
+
+func (c *Catalog) ListInstanceGroups(ctx context.Context, projectID string) ([]catalog.InstanceGroup, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	rows, err := c.pool.Query(ctx, `SELECT g.id, g.project_id, g.name, g.description,
+		COALESCE(array_agg(m.vm_id::text) FILTER (WHERE m.vm_id IS NOT NULL), '{}'),
+		g.created_at, g.updated_at
+		FROM latticeve.instance_groups g
+		LEFT JOIN latticeve.instance_group_members m ON m.instance_group_id = g.id
+		WHERE g.project_id = $1
+		GROUP BY g.id
+		ORDER BY g.created_at DESC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]catalog.InstanceGroup, 0)
+	for rows.Next() {
+		var item catalog.InstanceGroup
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.Description, &item.VMIDs, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if item.VMIDs == nil {
+			item.VMIDs = []string{}
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (c *Catalog) CreateInstanceGroup(ctx context.Context, spec catalog.InstanceGroupSpec) (catalog.InstanceGroup, error) {
+	name := strings.TrimSpace(spec.Name)
+	if !catalog.ValidUUID(spec.ProjectID) || name == "" || len(name) > 128 {
+		return catalog.InstanceGroup{}, catalog.ErrInvalidSpecification
+	}
+	var projExists bool
+	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.projects WHERE id = $1)`, spec.ProjectID).Scan(&projExists); err != nil {
+		return catalog.InstanceGroup{}, err
+	}
+	if !projExists {
+		return catalog.InstanceGroup{}, catalog.ErrNotFound
+	}
+	id, err := newUUID()
+	if err != nil {
+		return catalog.InstanceGroup{}, err
+	}
+	var item catalog.InstanceGroup
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.instance_groups (id, project_id, name, description)
+		VALUES ($1, $2, $3, $4)
+		RETURNING id, project_id, name, description, created_at, updated_at`,
+		id, spec.ProjectID, name, spec.Description).
+		Scan(&item.ID, &item.ProjectID, &item.Name, &item.Description, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return catalog.InstanceGroup{}, catalog.ErrConflict
+		}
+		return catalog.InstanceGroup{}, err
+	}
+	item.VMIDs = []string{}
+	return item, nil
+}
+
+func (c *Catalog) AddInstanceGroupVM(ctx context.Context, projectID, groupID, vmID string) error {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(groupID) || !catalog.ValidUUID(vmID) {
+		return catalog.ErrInvalidSpecification
+	}
+	var ok bool
+	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.instance_groups WHERE id = $1 AND project_id = $2)
+		AND EXISTS (SELECT 1 FROM latticeve.virtual_machines WHERE id = $3 AND project_id = $2 AND state <> 'deleted')`,
+		groupID, projectID, vmID).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return catalog.ErrNotFound
+	}
+	_, err := c.pool.Exec(ctx, `INSERT INTO latticeve.instance_group_members (instance_group_id, vm_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, groupID, vmID)
+	return err
+}
+
+func (c *Catalog) RemoveInstanceGroupVM(ctx context.Context, projectID, groupID, vmID string) error {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(groupID) || !catalog.ValidUUID(vmID) {
+		return catalog.ErrInvalidSpecification
+	}
+	tag, err := c.pool.Exec(ctx, `DELETE FROM latticeve.instance_group_members m
+		USING latticeve.instance_groups g
+		WHERE m.instance_group_id = g.id AND g.id = $1 AND g.project_id = $2 AND m.vm_id = $3`,
+		groupID, projectID, vmID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return catalog.ErrNotFound
+	}
+	return nil
+}
+
+func (c *Catalog) DeleteInstanceGroup(ctx context.Context, projectID, groupID string) error {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(groupID) {
+		return catalog.ErrInvalidSpecification
+	}
+	tag, err := c.pool.Exec(ctx, `DELETE FROM latticeve.instance_groups WHERE id = $1 AND project_id = $2`, groupID, projectID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return catalog.ErrNotFound
+	}
+	return nil
+}
+
+func (c *Catalog) ListAffinityGroups(ctx context.Context, projectID string) ([]catalog.AffinityGroup, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	rows, err := c.pool.Query(ctx, `SELECT g.id, g.project_id, g.name, g.type, g.description,
+		COALESCE(array_agg(m.vm_id::text) FILTER (WHERE m.vm_id IS NOT NULL), '{}'),
+		g.created_at, g.updated_at
+		FROM latticeve.affinity_groups g
+		LEFT JOIN latticeve.affinity_group_members m ON m.affinity_group_id = g.id
+		WHERE g.project_id = $1
+		GROUP BY g.id
+		ORDER BY g.created_at DESC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]catalog.AffinityGroup, 0)
+	for rows.Next() {
+		var item catalog.AffinityGroup
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.Type, &item.Description, &item.VMIDs, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if item.VMIDs == nil {
+			item.VMIDs = []string{}
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (c *Catalog) CreateAffinityGroup(ctx context.Context, spec catalog.AffinityGroupSpec) (catalog.AffinityGroup, error) {
+	name := strings.TrimSpace(spec.Name)
+	if !catalog.ValidUUID(spec.ProjectID) || name == "" || len(name) > 128 {
+		return catalog.AffinityGroup{}, catalog.ErrInvalidSpecification
+	}
+	if spec.Type != "host_anti_affinity" && spec.Type != "host_affinity" {
+		return catalog.AffinityGroup{}, catalog.ErrInvalidSpecification
+	}
+	var projExists bool
+	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.projects WHERE id = $1)`, spec.ProjectID).Scan(&projExists); err != nil {
+		return catalog.AffinityGroup{}, err
+	}
+	if !projExists {
+		return catalog.AffinityGroup{}, catalog.ErrNotFound
+	}
+	id, err := newUUID()
+	if err != nil {
+		return catalog.AffinityGroup{}, err
+	}
+	var item catalog.AffinityGroup
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.affinity_groups (id, project_id, name, type, description)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, project_id, name, type, description, created_at, updated_at`,
+		id, spec.ProjectID, name, spec.Type, spec.Description).
+		Scan(&item.ID, &item.ProjectID, &item.Name, &item.Type, &item.Description, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return catalog.AffinityGroup{}, catalog.ErrConflict
+		}
+		return catalog.AffinityGroup{}, err
+	}
+	item.VMIDs = []string{}
+	return item, nil
+}
+
+func (c *Catalog) AddAffinityGroupVM(ctx context.Context, projectID, groupID, vmID string) error {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(groupID) || !catalog.ValidUUID(vmID) {
+		return catalog.ErrInvalidSpecification
+	}
+	var ok bool
+	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.affinity_groups WHERE id = $1 AND project_id = $2)
+		AND EXISTS (SELECT 1 FROM latticeve.virtual_machines WHERE id = $3 AND project_id = $2 AND state <> 'deleted')`,
+		groupID, projectID, vmID).Scan(&ok); err != nil {
+		return err
+	}
+	if !ok {
+		return catalog.ErrNotFound
+	}
+	_, err := c.pool.Exec(ctx, `INSERT INTO latticeve.affinity_group_members (affinity_group_id, vm_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, groupID, vmID)
+	return err
+}
+
+func (c *Catalog) RemoveAffinityGroupVM(ctx context.Context, projectID, groupID, vmID string) error {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(groupID) || !catalog.ValidUUID(vmID) {
+		return catalog.ErrInvalidSpecification
+	}
+	tag, err := c.pool.Exec(ctx, `DELETE FROM latticeve.affinity_group_members m
+		USING latticeve.affinity_groups g
+		WHERE m.affinity_group_id = g.id AND g.id = $1 AND g.project_id = $2 AND m.vm_id = $3`,
+		groupID, projectID, vmID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return catalog.ErrNotFound
+	}
+	return nil
+}
+
+func (c *Catalog) DeleteAffinityGroup(ctx context.Context, projectID, groupID string) error {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(groupID) {
+		return catalog.ErrInvalidSpecification
+	}
+	tag, err := c.pool.Exec(ctx, `DELETE FROM latticeve.affinity_groups WHERE id = $1 AND project_id = $2`, groupID, projectID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return catalog.ErrNotFound
+	}
+	return nil
+}
+
+func (c *Catalog) ListAutoScaleGroups(ctx context.Context, projectID string) ([]catalog.AutoScaleGroup, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	rows, err := c.pool.Query(ctx, `SELECT g.id, g.project_id, g.name, g.template_id, g.offering_id, COALESCE(g.network_id::text, ''),
+		COALESCE(g.storage_pool_id::text, ''),
+		g.min_members, g.max_members, g.desired_members,
+		COALESCE(array_agg(m.vm_id::text) FILTER (WHERE vm.id IS NOT NULL), '{}'),
+		g.cooldown_seconds, g.scale_up_cpu_percent, g.scale_down_cpu_percent,
+		g.last_avg_cpu_percent, g.last_scaled_at, g.last_scale_action,
+		g.state, g.created_at, g.updated_at
+		FROM latticeve.autoscale_groups g
+		LEFT JOIN latticeve.autoscale_group_members m ON m.autoscale_group_id = g.id
+		LEFT JOIN latticeve.virtual_machines vm ON vm.id = m.vm_id AND vm.state <> 'deleted'
+		WHERE g.project_id = $1
+		GROUP BY g.id
+		ORDER BY g.created_at DESC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]catalog.AutoScaleGroup, 0)
+	for rows.Next() {
+		var item catalog.AutoScaleGroup
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.TemplateID, &item.OfferingID, &item.NetworkID,
+			&item.StoragePoolID,
+			&item.MinMembers, &item.MaxMembers, &item.DesiredMembers, &item.VMIDs,
+			&item.CooldownSeconds, &item.ScaleUpCPUPercent, &item.ScaleDownCPUPercent,
+			&item.LastAvgCPUPercent, &item.LastScaledAt, &item.LastScaleAction,
+			&item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if item.VMIDs == nil {
+			item.VMIDs = []string{}
+		}
+		item.CurrentMembers = len(item.VMIDs)
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (c *Catalog) CreateAutoScaleGroup(ctx context.Context, spec catalog.AutoScaleGroupSpec) (catalog.AutoScaleGroup, error) {
+	name := strings.TrimSpace(spec.Name)
+	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.TemplateID) || !catalog.ValidUUID(spec.OfferingID) || name == "" || len(name) > 128 {
+		return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+	}
+	minM := spec.MinMembers
+	maxM := spec.MaxMembers
+	if maxM == 0 {
+		maxM = 3
+	}
+	desired := spec.DesiredMembers
+	if desired == 0 {
+		desired = minM
+		if desired == 0 {
+			desired = 1
+		}
+	}
+	if minM < 0 || maxM < minM || desired < minM || desired > maxM {
+		return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+	}
+	cooldown := spec.CooldownSeconds
+	if cooldown <= 0 {
+		cooldown = 300
+	}
+	upCPU := spec.ScaleUpCPUPercent
+	if upCPU <= 0 {
+		upCPU = 80
+	}
+	downCPU := spec.ScaleDownCPUPercent
+	if downCPU <= 0 {
+		downCPU = 25
+	}
+	if upCPU > 100 || downCPU >= upCPU {
+		return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+	}
+	var netPtr *string
+	if strings.TrimSpace(spec.NetworkID) != "" {
+		if !catalog.ValidUUID(spec.NetworkID) {
+			return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+		}
+		n := spec.NetworkID
+		netPtr = &n
+	}
+	var poolPtr *string
+	if strings.TrimSpace(spec.StoragePoolID) != "" {
+		if !catalog.ValidUUID(spec.StoragePoolID) {
+			return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+		}
+		p := spec.StoragePoolID
+		poolPtr = &p
+	}
+	id, err := newUUID()
+	if err != nil {
+		return catalog.AutoScaleGroup{}, err
+	}
+	var item catalog.AutoScaleGroup
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.autoscale_groups
+		(id, project_id, name, template_id, offering_id, network_id, storage_pool_id, min_members, max_members, desired_members, cooldown_seconds, scale_up_cpu_percent, scale_down_cpu_percent, state)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'enabled')
+		RETURNING id, project_id, name, template_id, offering_id, COALESCE(network_id::text, ''), COALESCE(storage_pool_id::text, ''), min_members, max_members, desired_members, cooldown_seconds, scale_up_cpu_percent, scale_down_cpu_percent, last_avg_cpu_percent, last_scaled_at, last_scale_action, state, created_at, updated_at`,
+		id, spec.ProjectID, name, spec.TemplateID, spec.OfferingID, netPtr, poolPtr, minM, maxM, desired, cooldown, upCPU, downCPU).
+		Scan(&item.ID, &item.ProjectID, &item.Name, &item.TemplateID, &item.OfferingID, &item.NetworkID, &item.StoragePoolID,
+			&item.MinMembers, &item.MaxMembers, &item.DesiredMembers, &item.CooldownSeconds,
+			&item.ScaleUpCPUPercent, &item.ScaleDownCPUPercent, &item.LastAvgCPUPercent, &item.LastScaledAt, &item.LastScaleAction, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) {
+			if pgErr.Code == "23505" {
+				return catalog.AutoScaleGroup{}, catalog.ErrConflict
+			}
+			if pgErr.Code == "23503" {
+				return catalog.AutoScaleGroup{}, catalog.ErrNotFound
+			}
+		}
+		return catalog.AutoScaleGroup{}, err
+	}
+	item.VMIDs = []string{}
+	return item, nil
+}
+
+func (c *Catalog) ScaleAutoScaleGroup(ctx context.Context, projectID, groupID string, spec catalog.AutoScaleUpdateSpec) (catalog.AutoScaleGroup, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(groupID) {
+		return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return catalog.AutoScaleGroup{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var cur catalog.AutoScaleGroup
+	err = tx.QueryRow(ctx, `SELECT id, project_id, name, template_id, offering_id, COALESCE(network_id::text, ''), COALESCE(storage_pool_id::text, ''),
+		min_members, max_members, desired_members, cooldown_seconds, scale_up_cpu_percent, scale_down_cpu_percent,
+		last_avg_cpu_percent, last_scaled_at, last_scale_action, state, created_at, updated_at
+		FROM latticeve.autoscale_groups WHERE id = $1 AND project_id = $2 FOR UPDATE`, groupID, projectID).
+		Scan(&cur.ID, &cur.ProjectID, &cur.Name, &cur.TemplateID, &cur.OfferingID, &cur.NetworkID, &cur.StoragePoolID,
+			&cur.MinMembers, &cur.MaxMembers, &cur.DesiredMembers, &cur.CooldownSeconds,
+			&cur.ScaleUpCPUPercent, &cur.ScaleDownCPUPercent, &cur.LastAvgCPUPercent, &cur.LastScaledAt, &cur.LastScaleAction, &cur.State, &cur.CreatedAt, &cur.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.AutoScaleGroup{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.AutoScaleGroup{}, err
+	}
+	if spec.MinMembers != nil {
+		cur.MinMembers = *spec.MinMembers
+	}
+	if spec.MaxMembers != nil {
+		cur.MaxMembers = *spec.MaxMembers
+	}
+	if spec.DesiredMembers != nil {
+		cur.DesiredMembers = *spec.DesiredMembers
+	}
+	if strings.TrimSpace(spec.State) != "" {
+		if spec.State != "enabled" && spec.State != "disabled" {
+			return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+		}
+		cur.State = spec.State
+	}
+	if cur.MinMembers < 0 || cur.MaxMembers < cur.MinMembers || cur.DesiredMembers < cur.MinMembers || cur.DesiredMembers > cur.MaxMembers {
+		return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+	}
+	err = tx.QueryRow(ctx, `UPDATE latticeve.autoscale_groups
+		SET min_members = $3, max_members = $4, desired_members = $5, state = $6, updated_at = now()
+		WHERE id = $1 AND project_id = $2
+		RETURNING updated_at`,
+		groupID, projectID, cur.MinMembers, cur.MaxMembers, cur.DesiredMembers, cur.State).Scan(&cur.UpdatedAt)
+	if err != nil {
+		return catalog.AutoScaleGroup{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.AutoScaleGroup{}, err
+	}
+	cur.VMIDs = []string{}
+	return cur, nil
+}
+
+func (c *Catalog) DeleteAutoScaleGroup(ctx context.Context, projectID, groupID string) error {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(groupID) {
+		return catalog.ErrInvalidSpecification
+	}
+	tag, err := c.pool.Exec(ctx, `DELETE FROM latticeve.autoscale_groups WHERE id = $1 AND project_id = $2`, groupID, projectID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return catalog.ErrNotFound
+	}
+	return nil
+}
+
+func (c *Catalog) ListEnabledAutoScaleGroups(ctx context.Context) ([]autoscale.GroupState, error) {
+	rows, err := c.pool.Query(ctx, `SELECT id::text, project_id::text, name, template_id::text, offering_id::text,
+		COALESCE(network_id::text, ''), COALESCE(storage_pool_id::text, ''),
+		min_members, max_members, desired_members, cooldown_seconds, scale_up_cpu_percent, scale_down_cpu_percent, last_scaled_at
+		FROM latticeve.autoscale_groups
+		WHERE state = 'enabled'
+		ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var groups []autoscale.GroupState
+	for rows.Next() {
+		var g autoscale.GroupState
+		if err := rows.Scan(&g.ID, &g.ProjectID, &g.Name, &g.TemplateID, &g.OfferingID,
+			&g.NetworkID, &g.StoragePoolID,
+			&g.MinMembers, &g.MaxMembers, &g.DesiredMembers, &g.CooldownSeconds,
+			&g.ScaleUpCPUPercent, &g.ScaleDownCPUPercent, &g.LastScaledAt); err != nil {
+			return nil, err
+		}
+		groups = append(groups, g)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for i := range groups {
+		mRows, err := c.pool.Query(ctx, `SELECT vm.id::text, vm.state,
+			CASE WHEN m.observed_at > now() - interval '2 minutes' THEN m.cpu_percent ELSE NULL END,
+			vm.created_at
+			FROM latticeve.autoscale_group_members gm
+			JOIN latticeve.virtual_machines vm ON vm.id = gm.vm_id
+			LEFT JOIN latticeve.vm_metrics m ON m.vm_id = vm.id
+			WHERE gm.autoscale_group_id = $1::uuid AND vm.state <> 'deleted'
+			ORDER BY vm.created_at ASC, vm.id ASC`, groups[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		for mRows.Next() {
+			var ms autoscale.MemberState
+			if err := mRows.Scan(&ms.VMID, &ms.State, &ms.CPUPercent, &ms.CreatedAt); err != nil {
+				mRows.Close()
+				return nil, err
+			}
+			groups[i].Members = append(groups[i].Members, ms)
+		}
+		if err := mRows.Err(); err != nil {
+			mRows.Close()
+			return nil, err
+		}
+		mRows.Close()
+	}
+	return groups, nil
+}
+
+func (c *Catalog) RecordAutoScaleDecision(ctx context.Context, groupID string, newDesired int, action string, avgCPU *float64) error {
+	if action == "" {
+		_, err := c.pool.Exec(ctx, `UPDATE latticeve.autoscale_groups SET last_avg_cpu_percent = $2, updated_at = now() WHERE id = $1::uuid`,
+			groupID, avgCPU)
+		return err
+	}
+	var projectID, groupName string
+	err := c.pool.QueryRow(ctx, `UPDATE latticeve.autoscale_groups
+		SET desired_members = $2, last_scaled_at = clock_timestamp(), last_scale_action = $3, last_avg_cpu_percent = $4, updated_at = now()
+		WHERE id = $1::uuid
+		RETURNING project_id::text, name`, groupID, newDesired, action, avgCPU).Scan(&projectID, &groupName)
+	if err != nil {
+		return err
+	}
+	eventID, idErr := newUUID()
+	if idErr == nil {
+		_, _ = c.pool.Exec(ctx, `INSERT INTO latticeve.events (id, project_id, actor_subject, action, resource_type, resource_id, status, detail)
+			VALUES ($1, $2::uuid, 'autoscale-reconciler', $3, 'autoscale_group', $4, 'succeeded', $5)`,
+			eventID, projectID, "autoscale."+action, groupID, fmt.Sprintf("%s desired_members=%d", groupName, newDesired))
+	}
+	return nil
+}
+
+func (c *Catalog) ProvisionAutoScaleMember(ctx context.Context, group autoscale.GroupState, index int) (string, error) {
+	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(context.Background())
+
+	var cpus, minCPUs int
+	var memoryBytes, diskBytes, minMemoryBytes int64
+	var tplFormat string
+	err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes, t.format
+		FROM latticeve.vm_offerings o CROSS JOIN latticeve.templates t
+		WHERE o.id=$1::uuid AND o.state='enabled' AND (o.project_id IS NULL OR o.project_id=$3::uuid)
+			AND t.id=$2::uuid AND t.state='ready' AND (t.project_id IS NULL OR t.project_id=$3::uuid) FOR SHARE OF o,t`,
+		group.OfferingID, group.TemplateID, group.ProjectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes, &tplFormat)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", catalog.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if cpus < minCPUs || memoryBytes < minMemoryBytes {
+		return "", catalog.ErrOfferingUnavailable
+	}
+
+	var usedInstances, usedCPUs, usedMemory, usedDisk int64
+	if err := tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(cpus),0), COALESCE(sum(memory_bytes),0), COALESCE(sum(root_disk_bytes),0)
+		FROM latticeve.virtual_machines WHERE project_id=$1::uuid AND state <> 'deleted'`, group.ProjectID).
+		Scan(&usedInstances, &usedCPUs, &usedMemory, &usedDisk); err != nil {
+		return "", err
+	}
+	limits := make(map[string]int64)
+	qRows, err := tx.Query(ctx, `SELECT resource, hard_limit FROM latticeve.project_quotas WHERE project_id=$1::uuid`, group.ProjectID)
+	if err != nil {
+		return "", err
+	}
+	for qRows.Next() {
+		var res string
+		var lim int64
+		if err := qRows.Scan(&res, &lim); err != nil {
+			qRows.Close()
+			return "", err
+		}
+		limits[res] = lim
+	}
+	qRows.Close()
+	if err := qRows.Err(); err != nil {
+		return "", err
+	}
+	if quotaExceeded(limits, "instances", usedInstances, 1) || quotaExceeded(limits, "vcpus", usedCPUs, int64(cpus)) ||
+		quotaExceeded(limits, "memory_bytes", usedMemory, memoryBytes) || quotaExceeded(limits, "storage_bytes", usedDisk, diskBytes) {
+		return "", catalog.ErrQuotaExceeded
+	}
+
+	vmID, err := newUUID()
+	if err != nil {
+		return "", err
+	}
+	vmName := fmt.Sprintf("%s-%d-%s", group.Name, index, vmID[:6])
+	if len(vmName) > 128 {
+		vmName = vmName[:128]
+	}
+
+	var prefPool *string
+	if catalog.ValidUUID(group.StoragePoolID) {
+		p := group.StoragePoolID
+		prefPool = &p
+	}
+
+	var netConfig string
+	var portID, portMAC string
+	if catalog.ValidUUID(group.NetworkID) {
+		portID, err = newUUID()
+		if err != nil {
+			return "", err
+		}
+		portMAC = deterministicPortMAC("latticeve-vm-" + vmID)
+	}
+
+	runtime := "libvirt"
+	if tplFormat == "firecracker_ext4" {
+		runtime = "firecracker"
+	}
+
+	var desiredGen int64
+	if err := tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, runtime, cpus, memory_bytes, root_disk_bytes, preferred_storage_pool_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		RETURNING desired_generation`,
+		vmID, group.ProjectID, vmName, group.TemplateID, group.OfferingID, runtime, cpus, memoryBytes, diskBytes, prefPool).Scan(&desiredGen); err != nil {
+		return "", err
+	}
+	if portID != "" {
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address)
+			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, portID, group.ProjectID, group.NetworkID, vmID, portMAC); err != nil {
+			return "", err
+		}
+		ip, prefixBits, gw, err := allocateAutoPortIPInTx(ctx, tx, group.ProjectID, group.NetworkID, portID)
+		if err != nil {
+			return "", err
+		}
+		if ip != "" {
+			netConfig = renderCloudInitNetworkConfig(portMAC, ip, prefixBits, gw)
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET cloud_init_network_config = $2 WHERE id = $1`, vmID, netConfig); err != nil {
+				return "", err
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.autoscale_group_members (autoscale_group_id, vm_id) VALUES ($1, $2)`, group.ID, vmID); err != nil {
+		return "", err
+	}
+	reqPayload, _ := json.Marshal(map[string]string{"name": vmName, "autoscale_group_id": group.ID})
+	job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{
+		ProjectID:      group.ProjectID,
+		ResourceID:     vmID,
+		Action:         "create",
+		IdempotencyKey: fmt.Sprintf("autoscale-%s-create-%s", group.ID, vmID),
+		Request:        reqPayload,
+	})
+	if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.jobs SET vm_generation=$2 WHERE id=$1`, job.ID, desiredGen); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return vmID, nil
+}
+
+func (c *Catalog) StartAutoScaleMemberVM(ctx context.Context, projectID, vmID string) error {
+	return c.queueAutoScaleVMAction(ctx, projectID, vmID, "start")
+}
+
+func (c *Catalog) DeleteAutoScaleMemberVM(ctx context.Context, projectID, vmID string) error {
+	return c.queueAutoScaleVMAction(ctx, projectID, vmID, "delete")
+}
+
+func (c *Catalog) queueAutoScaleVMAction(ctx context.Context, projectID, vmID, action string) error {
+	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+
+	var pending bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.jobs
+		WHERE project_id = $1::uuid AND resource_type = 'vm' AND resource_id = $2::uuid
+			AND status IN ('queued', 'running') AND attempts < max_attempts
+	)`, projectID, vmID).Scan(&pending); err != nil {
+		return err
+	}
+	if pending {
+		return tx.Commit(ctx)
+	}
+
+	var gen int64
+	if err := tx.QueryRow(ctx, `UPDATE latticeve.virtual_machines
+		SET desired_generation = desired_generation + 1, updated_at = now()
+		WHERE id = $1::uuid AND project_id = $2::uuid AND state <> 'deleted'
+		RETURNING desired_generation`, vmID, projectID).Scan(&gen); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	reqPayload, _ := json.Marshal(map[string]string{"action": action})
+	job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{
+		ProjectID:      projectID,
+		ResourceID:     vmID,
+		Action:         action,
+		IdempotencyKey: fmt.Sprintf("autoscale-%s-%s-%d-%d", action, vmID, gen, time.Now().UnixNano()),
+		Request:        reqPayload,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.jobs SET vm_generation=$2 WHERE id=$1`, job.ID, gen); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (c *Catalog) ListISOs(ctx context.Context, projectID string) ([]catalog.ISO, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	rows, err := c.pool.Query(ctx, `SELECT id, COALESCE(project_id::text, ''), name, url, os_type, bootable, size_bytes, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at
+		FROM latticeve.isos WHERE (project_id = $1 OR project_id IS NULL) AND state <> 'deleted' ORDER BY created_at DESC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]catalog.ISO, 0)
+	for rows.Next() {
+		var item catalog.ISO
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Bootable,
+			&item.SizeBytes, &item.State, &item.AttachedVMID, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (c *Catalog) CreateISO(ctx context.Context, spec catalog.ISOSpec) (catalog.ISO, error) {
+	name := strings.TrimSpace(spec.Name)
+	rawURL := strings.TrimSpace(spec.URL)
+	if !catalog.ValidUUID(spec.ProjectID) || name == "" || len(name) > 128 || rawURL == "" || spec.SizeBytes < 0 {
+		return catalog.ISO{}, catalog.ErrInvalidSpecification
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return catalog.ISO{}, catalog.ErrInvalidSpecification
+	}
+	osType := strings.TrimSpace(spec.OSType)
+	if osType == "" {
+		osType = "linux"
+	}
+	bootable := true
+	if spec.Bootable != nil {
+		bootable = *spec.Bootable
+	}
+	id, err := newUUID()
+	if err != nil {
+		return catalog.ISO{}, err
+	}
+	var item catalog.ISO
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.isos
+		(id, project_id, name, url, os_type, bootable, size_bytes, state)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'ready')
+		RETURNING id, COALESCE(project_id::text, ''), name, url, os_type, bootable, size_bytes, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at`,
+		id, spec.ProjectID, name, rawURL, osType, bootable, spec.SizeBytes).
+		Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Bootable,
+			&item.SizeBytes, &item.State, &item.AttachedVMID, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return catalog.ISO{}, catalog.ErrConflict
+		}
+		return catalog.ISO{}, err
+	}
+	return item, nil
+}
+
+func (c *Catalog) AttachISO(ctx context.Context, projectID, isoID, vmID string) (catalog.ISO, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(isoID) || !catalog.ValidUUID(vmID) {
+		return catalog.ISO{}, catalog.ErrInvalidSpecification
+	}
+	var vmExists bool
+	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 AND state NOT IN ('deleting', 'deleted'))`, vmID, projectID).Scan(&vmExists); err != nil {
+		return catalog.ISO{}, err
+	}
+	if !vmExists {
+		return catalog.ISO{}, catalog.ErrNotFound
+	}
+	var item catalog.ISO
+	err := c.pool.QueryRow(ctx, `UPDATE latticeve.isos
+		SET attached_vm_id = $3, updated_at = now()
+		WHERE id = $1 AND (project_id = $2 OR project_id IS NULL) AND state = 'ready' AND attached_vm_id IS NULL
+		RETURNING id, COALESCE(project_id::text, ''), name, url, os_type, bootable, size_bytes, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at`,
+		isoID, projectID, vmID).
+		Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Bootable,
+			&item.SizeBytes, &item.State, &item.AttachedVMID, &item.CreatedAt, &item.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ISO{}, catalog.ErrConflict
+	}
+	if err != nil {
+		return catalog.ISO{}, err
+	}
+	return item, nil
+}
+
+func (c *Catalog) DetachISO(ctx context.Context, projectID, isoID string) (catalog.ISO, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(isoID) {
+		return catalog.ISO{}, catalog.ErrInvalidSpecification
+	}
+	var item catalog.ISO
+	err := c.pool.QueryRow(ctx, `UPDATE latticeve.isos
+		SET attached_vm_id = NULL, updated_at = now()
+		WHERE id = $1 AND (project_id = $2 OR project_id IS NULL) AND state <> 'deleted' AND attached_vm_id IS NOT NULL
+		RETURNING id, COALESCE(project_id::text, ''), name, url, os_type, bootable, size_bytes, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at`,
+		isoID, projectID).
+		Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Bootable,
+			&item.SizeBytes, &item.State, &item.AttachedVMID, &item.CreatedAt, &item.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ISO{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.ISO{}, err
+	}
+	return item, nil
+}
+
+func (c *Catalog) DeleteISO(ctx context.Context, projectID, isoID string) error {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(isoID) {
+		return catalog.ErrInvalidSpecification
+	}
+	var attached string
+	err := c.pool.QueryRow(ctx, `SELECT COALESCE(attached_vm_id::text, '') FROM latticeve.isos WHERE id = $1 AND project_id = $2 AND state <> 'deleted'`, isoID, projectID).Scan(&attached)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if attached != "" {
+		return catalog.ErrConflict
+	}
+	_, err = c.pool.Exec(ctx, `UPDATE latticeve.isos SET state = 'deleted', updated_at = now() WHERE id = $1`, isoID)
+	return err
+}

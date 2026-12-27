@@ -122,6 +122,7 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 						JOIN latticeve.zones z ON z.id = sp.zone_id
 						WHERE hsp.host_id = $1::uuid AND hsp.state = 'enabled'
 							AND sp.state = 'enabled' AND sp.zone_id = $2::uuid AND z.state = 'enabled'
+							AND (vm.preferred_storage_pool_id IS NULL OR hsp.storage_pool_id = vm.preferred_storage_pool_id)
 							AND hsp.available_bytes >= vm.root_disk_bytes
 							AND sp.capacity_bytes - sp.reserved_bytes >= vm.root_disk_bytes
 					) AND EXISTS (
@@ -129,6 +130,18 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 						WHERE t.id = vm.template_id AND t.state = 'ready'
 							AND t.raw_size_bytes IS NOT NULL AND t.raw_size_bytes <= vm.root_disk_bytes
 							AND vm.root_disk_bytes % 512 = 0
+					) AND NOT EXISTS (
+						SELECT 1 FROM latticeve.affinity_group_members agm
+						JOIN latticeve.affinity_groups ag ON ag.id = agm.affinity_group_id
+						JOIN latticeve.affinity_group_members peer ON peer.affinity_group_id = ag.id AND peer.vm_id <> vm.id
+						JOIN latticeve.virtual_machines pvm ON pvm.id = peer.vm_id AND pvm.state <> 'deleted'
+						WHERE agm.vm_id = vm.id AND ag.type = 'host_anti_affinity' AND pvm.host_id = $1::uuid
+					) AND NOT EXISTS (
+						SELECT 1 FROM latticeve.affinity_group_members agm
+						JOIN latticeve.affinity_groups ag ON ag.id = agm.affinity_group_id
+						JOIN latticeve.affinity_group_members peer ON peer.affinity_group_id = ag.id AND peer.vm_id <> vm.id
+						JOIN latticeve.virtual_machines pvm ON pvm.id = peer.vm_id AND pvm.state <> 'deleted'
+						WHERE agm.vm_id = vm.id AND ag.type = 'host_affinity' AND pvm.host_id IS NOT NULL AND pvm.host_id <> $1::uuid
 					))
 				))
 				OR (j.action IN ('start', 'stop', 'delete') AND COALESCE(vm.host_id, i.host_id) = $1::uuid)
@@ -152,27 +165,34 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		return catalog.HostVMTask{}, false, err
 	}
 
-	var vmPoolID, vmDiskID pgtype.Text
-	var cloudInitUserData, cloudInitNetCfg string
-	if err := tx.QueryRow(ctx, `SELECT name, template_id::text, cpus, memory_bytes, root_disk_bytes,
-			storage_pool_id::text, root_disk_id::text, cloud_init_user_data, cloud_init_network_config
-		FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 FOR UPDATE`,
-		vmID, projectID).Scan(&vmName, &templateID, &cpus, &memoryBytes, &rootDiskBytes, &vmPoolID, &vmDiskID, &cloudInitUserData, &cloudInitNetCfg); err != nil {
+	var vmPoolID, preferredPoolID, vmDiskID pgtype.Text
+	var vmRuntime, tplFormat, cloudInitUserData, cloudInitNetCfg, mmdsJSON, bootArgs string
+	if err := tx.QueryRow(ctx, `SELECT vm.name, vm.template_id::text, t.format, vm.runtime, vm.cpus, vm.memory_bytes, vm.root_disk_bytes,
+			vm.storage_pool_id::text, vm.preferred_storage_pool_id::text, vm.root_disk_id::text, vm.cloud_init_user_data, vm.cloud_init_network_config, vm.mmds_json, vm.boot_args
+		FROM latticeve.virtual_machines vm
+		JOIN latticeve.templates t ON t.id = vm.template_id
+		WHERE vm.id = $1 AND vm.project_id = $2 FOR UPDATE OF vm`,
+		vmID, projectID).Scan(&vmName, &templateID, &tplFormat, &vmRuntime, &cpus, &memoryBytes, &rootDiskBytes, &vmPoolID, &preferredPoolID, &vmDiskID, &cloudInitUserData, &cloudInitNetCfg, &mmdsJSON, &bootArgs); err != nil {
 		return catalog.HostVMTask{}, false, err
 	}
 
 	task := catalog.HostVMTask{
-		JobID:         jobID,
-		Action:        action,
-		VMID:          vmID,
-		VMName:        vmName,
-		Architecture:  arch,
-		CPUs:          cpus,
-		MemoryBytes:   memoryBytes,
-		RootDiskBytes: rootDiskBytes,
-		FencingToken:  fence,
-		VMGeneration:  vmGen,
-		LeaseSeconds:  int(lease.Seconds()),
+		JobID:          jobID,
+		Action:         action,
+		ProjectID:      projectID,
+		VMID:           vmID,
+		VMName:         vmName,
+		Runtime:        vmRuntime,
+		Architecture:   arch,
+		CPUs:           cpus,
+		MemoryBytes:    memoryBytes,
+		RootDiskBytes:  rootDiskBytes,
+		TemplateFormat: tplFormat,
+		MMDSJSON:       mmdsJSON,
+		BootArgs:       bootArgs,
+		FencingToken:   fence,
+		VMGeneration:   vmGen,
+		LeaseSeconds:   int(lease.Seconds()),
 	}
 	if cloudInitUserData != "" || cloudInitNetCfg != "" {
 		task.CloudInit = &catalog.HostVMCloudInit{
@@ -212,7 +232,7 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 	pRows.Close()
 
 	if action == "create" {
-		if err := c.prepareCreateTask(ctx, tx, hostID, zoneID, &task, templateID); err != nil {
+		if err := c.prepareCreateTask(ctx, tx, hostID, zoneID, &task, templateID, preferredPoolID.String); err != nil {
 			return catalog.HostVMTask{}, false, err
 		}
 	} else {
@@ -252,13 +272,40 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		}
 	}
 
+	if (action == "create" || action == "start") && task.StoragePoolID != "" {
+		vRows, err := tx.Query(ctx, `SELECT v.id::text, v.name, v.device_name, v.size_bytes, v.format,
+				COALESCE(v.storage_pool_id::text, $2::text),
+				COALESCE(hsp.local_path, $3::text)
+			FROM latticeve.volumes v
+			LEFT JOIN latticeve.host_storage_pools hsp
+				ON hsp.host_id = $1::uuid AND hsp.storage_pool_id = COALESCE(v.storage_pool_id, $2::uuid) AND hsp.state = 'enabled'
+			WHERE v.attached_vm_id = $4::uuid AND v.state = 'attached'
+			ORDER BY v.device_name ASC`, hostID, task.StoragePoolID, task.PoolPath, vmID)
+		if err != nil {
+			return catalog.HostVMTask{}, false, err
+		}
+		for vRows.Next() {
+			var vol catalog.HostVMVolume
+			if err := vRows.Scan(&vol.VolumeID, &vol.Name, &vol.DeviceName, &vol.SizeBytes, &vol.Format, &vol.StoragePoolID, &vol.PoolPath); err != nil {
+				vRows.Close()
+				return catalog.HostVMTask{}, false, err
+			}
+			task.DataVolumes = append(task.DataVolumes, vol)
+		}
+		if err := vRows.Err(); err != nil {
+			vRows.Close()
+			return catalog.HostVMTask{}, false, err
+		}
+		vRows.Close()
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.HostVMTask{}, false, err
 	}
 	return task, true, nil
 }
 
-func (c *Catalog) prepareCreateTask(ctx context.Context, tx pgx.Tx, hostID, zoneID string, task *catalog.HostVMTask, templateID string) error {
+func (c *Catalog) prepareCreateTask(ctx context.Context, tx pgx.Tx, hostID, zoneID string, task *catalog.HostVMTask, templateID, preferredPoolID string) error {
 	var existingID, existingHost, existingPool, existingJob, existingTemplate string
 	var existingGen, existingSize, rawSize int64
 	var digest []byte
@@ -291,16 +338,21 @@ func (c *Catalog) prepareCreateTask(ctx context.Context, tx pgx.Tx, hostID, zone
 		return nil
 	case errors.Is(err, pgx.ErrNoRows):
 		var poolID, localPath string
+		var prefArg any
+		if catalog.ValidUUID(preferredPoolID) {
+			prefArg = preferredPoolID
+		}
 		err = tx.QueryRow(ctx, `SELECT sp.id::text, hsp.local_path
 			FROM latticeve.host_storage_pools hsp
 			JOIN latticeve.storage_pools sp ON sp.id = hsp.storage_pool_id
 			JOIN latticeve.zones z ON z.id = sp.zone_id
 			WHERE hsp.host_id = $1 AND hsp.state = 'enabled'
 				AND sp.state = 'enabled' AND sp.zone_id = $2 AND z.state = 'enabled'
+				AND ($4::uuid IS NULL OR sp.id = $4::uuid)
 				AND hsp.available_bytes >= $3
 				AND sp.capacity_bytes - sp.reserved_bytes >= $3
 			ORDER BY hsp.available_bytes DESC, sp.id
-			FOR UPDATE OF sp, hsp LIMIT 1`, hostID, zoneID, task.RootDiskBytes).Scan(&poolID, &localPath)
+			FOR UPDATE OF sp, hsp LIMIT 1`, hostID, zoneID, task.RootDiskBytes, prefArg).Scan(&poolID, &localPath)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.ErrInvalidState
 		}
@@ -432,7 +484,14 @@ func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerp
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET state = 'deleting', updated_at = now()
-			WHERE owner_type = 'vm' AND owner_id = $1 AND state <> 'deleting'`, vmID); err != nil {
+			WHERE state <> 'deleting' AND (
+				(owner_type = 'vm' AND owner_id = $1)
+				OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
+			)`, vmID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET port_id = NULL, updated_at = clock_timestamp()
+			WHERE vm_id = $1 AND port_id IS NOT NULL`, vmID); err != nil {
 			return err
 		}
 	}

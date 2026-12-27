@@ -57,8 +57,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 36 {
-		t.Fatalf("LatticeVE schema table count = %d, want 36: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 63 {
+		t.Fatalf("LatticeVE schema table count = %d, want 63: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -86,6 +86,29 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatal("accepted missing CA after installation CA was pinned")
 	}
 	catalogStore := NewCatalog(pool)
+	defaultOfferings, err := catalogStore.ListVMOfferings(ctx)
+	if err != nil || len(defaultOfferings) != 3 {
+		t.Fatalf("default VM offerings = %#v, %v; want 3", defaultOfferings, err)
+	}
+	wantDefaults := map[string]struct {
+		cpus   int
+		memory int64
+		disk   int64
+	}{
+		"small":  {cpus: 1, memory: 2 << 30, disk: 20 << 30},
+		"medium": {cpus: 2, memory: 4 << 30, disk: 40 << 30},
+		"large":  {cpus: 4, memory: 8 << 30, disk: 80 << 30},
+	}
+	for _, offering := range defaultOfferings {
+		want, ok := wantDefaults[offering.Name]
+		if !ok || offering.CPUs != want.cpus || offering.MemoryBytes != want.memory || offering.RootDiskBytes != want.disk || offering.State != "enabled" {
+			t.Fatalf("unexpected default VM offering: %#v", offering)
+		}
+		delete(wantDefaults, offering.Name)
+	}
+	if len(wantDefaults) != 0 {
+		t.Fatalf("missing default VM offerings: %#v", wantDefaults)
+	}
 	createdAccount, err := catalogStore.CreateAccount(ctx, "api-test-account")
 	if err != nil || createdAccount.ID == "" || createdAccount.State != "enabled" {
 		t.Fatalf("create account: %#v, %v", createdAccount, err)
@@ -253,13 +276,22 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || len(templates) != 1 || templates[0].ID != templateRecord.ID {
 		t.Fatalf("list templates: %#v, %v", templates, err)
 	}
-	offeringRecord, err := catalogStore.CreateVMOffering(ctx, catalog.VMOfferingSpec{Name: "small", CPUs: 2, MemoryBytes: 2 << 30, RootDiskBytes: 10 << 30})
+	offeringRecord, err := catalogStore.CreateVMOffering(ctx, catalog.VMOfferingSpec{Name: "integration-custom", CPUs: 2, MemoryBytes: 2 << 30, RootDiskBytes: 10 << 30})
 	if err != nil || offeringRecord.State != "enabled" {
 		t.Fatalf("create VM offering: %#v, %v", offeringRecord, err)
 	}
 	offerings, err := catalogStore.ListVMOfferings(ctx)
-	if err != nil || len(offerings) != 1 || offerings[0].ID != offeringRecord.ID {
+	if err != nil || len(offerings) != 4 {
 		t.Fatalf("list VM offerings: %#v, %v", offerings, err)
+	}
+	foundCustom := false
+	for _, offering := range offerings {
+		if offering.ID == offeringRecord.ID && offering.Name == "integration-custom" {
+			foundCustom = true
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("created VM offering missing from list: %#v", offerings)
 	}
 	accountID, err := newUUID()
 	if err != nil {
@@ -528,11 +560,21 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("create jobs for reserved VM=%d err=%v", createJobCount, err)
 	}
 	jobStatus, err := vmCatalog.GetJob(ctx, vmProjectID, winner.job)
-	if err != nil || jobStatus.Status != "queued" || jobStatus.ResourceID != winner.vm.ID {
+	if err != nil || jobStatus.Status != "queued" || jobStatus.ResourceID != winner.vm.ID ||
+		jobStatus.RetryAt != nil || jobStatus.FailureCategory != "" || jobStatus.FailureReason != "" {
 		t.Fatalf("read VM operation status: %#v err=%v", jobStatus, err)
 	}
 	if _, err := vmCatalog.GetJob(ctx, projectID, winner.job); !errors.Is(err, catalog.ErrNotFound) {
 		t.Fatalf("cross-project job lookup error=%v, want not found", err)
+	}
+	otherJobs, err := vmCatalog.ListJobs(ctx, projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, job := range otherJobs {
+		if job.ID == winner.job {
+			t.Fatalf("cross-project job listing returned job %s", winner.job)
+		}
 	}
 	assertVMState := func(state string, generation int64) {
 		t.Helper()
@@ -1036,17 +1078,66 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		if err != nil || !ok || job.ID != jobID {
 			t.Fatalf("claim failure fixture: %#v %t %v", job, ok, err)
 		}
-		if err := jobStore.Fail(ctx, jobID, "failure-worker", job.FencingToken, errors.New("retryable fixture"), 0); err != nil {
+		const privateError = "lease expired after maximum attempts: virsh output private-fixture-secret"
+		message, wantCategory := "invalid template SHA-256 digest", "template"
+		if mode == "expired" {
+			message, wantCategory = privateError, "execution"
+		}
+		if err := jobStore.Fail(ctx, jobID, "failure-worker", job.FencingToken, errors.New(message), 17*time.Minute); err != nil {
 			t.Fatal(err)
+		}
+		var availableAt time.Time
+		if err := pool.QueryRow(ctx, `SELECT available_at FROM latticeve.jobs WHERE id=$1`, jobID).Scan(&availableAt); err != nil {
+			t.Fatal(err)
+		}
+		retryJob, err := vmCatalog.GetJob(ctx, vmProjectID, jobID)
+		if err != nil || retryJob.Status != "queued" || retryJob.Attempts != 1 ||
+			retryJob.RetryAt == nil || !retryJob.RetryAt.Equal(availableAt) ||
+			retryJob.FailureCategory != wantCategory || retryJob.FailureReason == "" || retryJob.FailureReason == message {
+			t.Fatalf("public retry status: %#v %v", retryJob, err)
+		}
+		listed, err := vmCatalog.ListJobs(ctx, vmProjectID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := json.Marshal(retryJob)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var listBody []byte
+		for _, item := range listed {
+			if item.ID == jobID {
+				listBody, err = json.Marshal(item)
+				if err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		if string(listBody) != string(body) {
+			t.Fatalf("job list/detail differ: list=%s detail=%s", listBody, body)
+		}
+		for _, private := range []string{"private-fixture-secret", "virsh", "last_error", "available_at", "request", "idempotency_key", "fencing_token", "lease_owner", "lease_until"} {
+			if strings.Contains(string(body), private) {
+				t.Fatalf("public job contains %q: %s", private, body)
+			}
 		}
 		pending, err := scanVMRow(pool.QueryRow(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE id=$1`, vm.ID))
 		if err != nil || pending.State != "queued" {
 			t.Fatalf("retry changed VM state: %#v %v", pending, err)
 		}
+		if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET available_at=clock_timestamp() WHERE id=$1`, jobID); err != nil {
+			t.Fatal(err)
+		}
 		job, ok, err = jobStore.Claim(ctx, "failure-worker", time.Minute)
 		if err != nil || !ok || job.ID != jobID || job.Attempts != 2 {
 			t.Fatalf("claim final attempt: %#v %t %v", job, ok, err)
 		}
+		running, err := vmCatalog.GetJob(ctx, vmProjectID, jobID)
+		if err != nil || running.Status != "running" || running.RetryAt != nil || running.FailureCategory != "" || running.FailureReason != "" {
+			t.Fatalf("running attempt must not expose stale retry details: %#v %v", running, err)
+		}
+		wantCategory = "execution"
 		if mode == "reported" {
 			if err := jobStore.Fail(ctx, jobID, "failure-worker", job.FencingToken-1, errors.New("stale"), 0); err != jobs.ErrStaleLease {
 				t.Fatalf("stale failure: %v", err)
@@ -1055,6 +1146,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 		} else {
+			wantCategory = "lease_expired"
 			if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET lease_until=clock_timestamp() WHERE id=$1`, jobID); err != nil {
 				t.Fatal(err)
 			}
@@ -1067,7 +1159,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 			t.Fatalf("terminal %s VM failure: %#v %v", mode, failed, err)
 		}
 		failedJob, err := vmCatalog.GetJob(ctx, vmProjectID, jobID)
-		if err != nil || failedJob.Status != "failed" {
+		if err != nil || failedJob.Status != "failed" || failedJob.RetryAt != nil ||
+			failedJob.FailureCategory != wantCategory || failedJob.FailureReason == "" || strings.Contains(failedJob.FailureReason, "runtime unknown") {
 			t.Fatalf("terminal %s job failure: %#v %v", mode, failedJob, err)
 		}
 		if _, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, vm.ID, "delete", "delete-uncertain-"+mode); !errors.Is(err, catalog.ErrInvalidState) {
@@ -1224,7 +1317,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("ListSecurityGroupsToReconcile = %d err=%v", len(ovnSGs), err)
 	}
 	for _, sg := range ovnSGs {
-		if err := catalogStore.MarkSecurityGroupReconciled(ctx, sg.ID, sg.Generation); err != nil {
+		if err := catalogStore.MarkSecurityGroupReconciled(ctx, sg.ID, sg.Generation, false); err != nil {
 			t.Fatal(err)
 		}
 	}

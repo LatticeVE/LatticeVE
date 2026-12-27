@@ -1,0 +1,621 @@
+package database
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+const vpcColumns = `id::text, project_id::text, zone_id::text, name, cidr::text,
+	coalesce(external_provider_network_id::text, ''), coalesce(host(snat_ip), ''),
+	state, desired_generation, observed_generation, created_at, updated_at`
+
+func scanVPC(row interface{ Scan(...any) error }) (catalog.VPC, error) {
+	var item catalog.VPC
+	err := row.Scan(&item.ID, &item.ProjectID, &item.ZoneID, &item.Name, &item.CIDR,
+		&item.ExternalProviderNetworkID, &item.SNATIP,
+		&item.State, &item.DesiredGeneration, &item.ObservedGeneration, &item.CreatedAt, &item.UpdatedAt)
+	return item, err
+}
+
+func (c *Catalog) ListVPCs(ctx context.Context, projectID string) ([]catalog.VPC, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	rows, err := c.pool.Query(ctx, `SELECT `+vpcColumns+` FROM latticeve.vpcs
+		WHERE project_id = $1 AND state <> 'deleting' ORDER BY name, id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.VPC, 0)
+	for rows.Next() {
+		item, err := scanVPC(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (c *Catalog) GetVPC(ctx context.Context, projectID, vpcID string) (catalog.VPCDetail, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(vpcID) {
+		return catalog.VPCDetail{}, catalog.ErrInvalidSpecification
+	}
+	vpc, err := scanVPC(c.pool.QueryRow(ctx, `SELECT `+vpcColumns+` FROM latticeve.vpcs
+		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'`, vpcID, projectID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VPCDetail{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.VPCDetail{}, err
+	}
+
+	allNets, err := c.ListNetworks(ctx, projectID)
+	if err != nil {
+		return catalog.VPCDetail{}, err
+	}
+	subnets := make([]catalog.Network, 0)
+	for _, n := range allNets {
+		if strings.EqualFold(n.VPCID, vpcID) {
+			subnets = append(subnets, n)
+		}
+	}
+
+	rRows, err := c.pool.Query(ctx, `SELECT id::text, vpc_id::text, project_id::text, destination_cidr::text, host(next_hop), created_at
+		FROM latticeve.vpc_routes WHERE vpc_id = $1 AND project_id = $2 ORDER BY destination_cidr`, vpcID, projectID)
+	if err != nil {
+		return catalog.VPCDetail{}, err
+	}
+	defer rRows.Close()
+	routes := make([]catalog.VPCRoute, 0)
+	for rRows.Next() {
+		var r catalog.VPCRoute
+		if err := rRows.Scan(&r.ID, &r.VPCID, &r.ProjectID, &r.DestinationCIDR, &r.NextHop, &r.CreatedAt); err != nil {
+			return catalog.VPCDetail{}, err
+		}
+		routes = append(routes, r)
+	}
+	if err := rRows.Err(); err != nil {
+		return catalog.VPCDetail{}, err
+	}
+
+	allPeerings, err := c.ListVPCPeerings(ctx, projectID)
+	if err != nil {
+		return catalog.VPCDetail{}, err
+	}
+	peerings := make([]catalog.VPCPeering, 0)
+	for _, p := range allPeerings {
+		if strings.EqualFold(p.VPCAID, vpcID) || strings.EqualFold(p.VPCBID, vpcID) {
+			peerings = append(peerings, p)
+		}
+	}
+
+	allLBs, err := c.ListLoadBalancers(ctx, projectID)
+	if err != nil {
+		return catalog.VPCDetail{}, err
+	}
+	lbs := make([]catalog.LoadBalancer, 0)
+	for _, lb := range allLBs {
+		if strings.EqualFold(lb.VPCID, vpcID) {
+			lbs = append(lbs, lb)
+		}
+	}
+
+	return catalog.VPCDetail{
+		VPC: vpc, Subnets: subnets, Routes: routes, Peerings: peerings, LoadBalancers: lbs,
+	}, nil
+}
+
+func (c *Catalog) CreateVPC(ctx context.Context, spec catalog.VPCSpec) (catalog.VPC, error) {
+	spec.Name = strings.TrimSpace(spec.Name)
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(spec.CIDR))
+	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.ZoneID) || spec.Name == "" ||
+		err != nil || prefix != prefix.Masked() || !prefix.Addr().Is4() || prefix.Bits() < 16 || prefix.Bits() > 28 ||
+		(spec.ExternalProviderNetworkID != "" && !catalog.ValidUUID(spec.ExternalProviderNetworkID)) {
+		return catalog.VPC{}, catalog.ErrInvalidSpecification
+	}
+
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.VPC{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var zoneOK, projOK bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.zones WHERE id = $1 AND state = 'enabled')`, spec.ZoneID).Scan(&zoneOK); err != nil {
+		return catalog.VPC{}, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.projects p JOIN latticeve.accounts a ON a.id = p.account_id
+		WHERE p.id = $1 AND p.state = 'enabled' AND a.state = 'enabled')`, spec.ProjectID).Scan(&projOK); err != nil {
+		return catalog.VPC{}, err
+	}
+	if !zoneOK || !projOK {
+		return catalog.VPC{}, catalog.ErrNotFound
+	}
+
+	var snatIPText any
+	if spec.ExternalProviderNetworkID != "" {
+		snatAddr, err := allocateVPCSNATIP(ctx, tx, spec.ProjectID, spec.ZoneID, spec.ExternalProviderNetworkID)
+		if err != nil {
+			return catalog.VPC{}, err
+		}
+		snatIPText = snatAddr.String()
+	}
+
+	id, err := newUUID()
+	if err != nil {
+		return catalog.VPC{}, err
+	}
+	item, err := scanVPC(tx.QueryRow(ctx, `INSERT INTO latticeve.vpcs
+		(id, project_id, zone_id, name, cidr, external_provider_network_id, snat_ip)
+		VALUES ($1, $2, $3, $4, $5::inet, $6::uuid, $7::inet)
+		RETURNING `+vpcColumns,
+		id, spec.ProjectID, spec.ZoneID, spec.Name, prefix.String(), nullableText(spec.ExternalProviderNetworkID), snatIPText))
+	if err != nil {
+		return catalog.VPC{}, mapConflict(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.VPC{}, err
+	}
+	return item, nil
+}
+
+func allocateVPCSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, providerID string) (netip.Addr, error) {
+	var state string
+	var gwText, startText, endText pgtype.Text
+	err := tx.QueryRow(ctx, `SELECT state, host(ipv4_gateway), host(ipv4_allocation_start), host(ipv4_allocation_end)
+		FROM latticeve.provider_networks WHERE id = $1 AND zone_id = $2 FOR UPDATE`, providerID, zoneID).
+		Scan(&state, &gwText, &startText, &endText)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return netip.Addr{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	if state != "enabled" || !gwText.Valid || !startText.Valid || !endText.Valid {
+		return netip.Addr{}, catalog.ErrOfferingUnavailable
+	}
+	startAddr, err := netip.ParseAddr(startText.String)
+	if err != nil || !startAddr.Is4() {
+		return netip.Addr{}, catalog.ErrOfferingUnavailable
+	}
+	endAddr, err := netip.ParseAddr(endText.String)
+	if err != nil || !endAddr.Is4() {
+		return netip.Addr{}, catalog.ErrOfferingUnavailable
+	}
+	var quota int64
+	if err := tx.QueryRow(ctx, `SELECT coalesce(hard_limit, 0) FROM latticeve.project_quotas
+		WHERE project_id = $1 AND resource = 'public_ipv4'`, projectID).Scan(&quota); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return netip.Addr{}, err
+	}
+	var usedPublic int64
+	if err := tx.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM latticeve.ip_allocations WHERE project_id = $1 AND allocation_type = 'public') +
+		(SELECT count(*) FROM latticeve.floating_ips WHERE project_id = $1 AND state <> 'deleting') +
+		(SELECT count(*) FROM latticeve.networks WHERE project_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting') +
+		(SELECT count(*) FROM latticeve.vpcs WHERE project_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting')`,
+		projectID).Scan(&usedPublic); err != nil {
+		return netip.Addr{}, err
+	}
+	if quota > 0 && usedPublic >= quota {
+		return netip.Addr{}, catalog.ErrQuotaExceeded
+	}
+	used := make(map[netip.Addr]struct{})
+	for _, q := range []string{
+		`SELECT host(a.address) FROM latticeve.ip_allocations a JOIN latticeve.network_provider_bindings b ON b.network_id = a.network_id WHERE b.provider_network_id = $1 AND a.allocation_type = 'public'`,
+		`SELECT host(address) FROM latticeve.floating_ips WHERE provider_network_id = $1`,
+		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
+		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
+	} {
+		rows, err := tx.Query(ctx, q, providerID)
+		if err != nil {
+			return netip.Addr{}, err
+		}
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				rows.Close()
+				return netip.Addr{}, err
+			}
+			if addr, err := netip.ParseAddr(s); err == nil {
+				used[addr.Unmap()] = struct{}{}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return netip.Addr{}, err
+		}
+		rows.Close()
+	}
+	for cur := startAddr; cur.Compare(endAddr) <= 0; cur = cur.Next() {
+		if _, busy := used[cur]; !busy {
+			return cur, nil
+		}
+	}
+	return netip.Addr{}, catalog.ErrConflict
+}
+
+func (c *Catalog) DeleteVPC(ctx context.Context, projectID, vpcID string) (catalog.VPC, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(vpcID) {
+		return catalog.VPC{}, catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.VPC{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var inUse bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.networks WHERE vpc_id = $1 AND state <> 'deleting'
+		UNION ALL
+		SELECT 1 FROM latticeve.vpc_peerings WHERE (vpc_a_id = $1 OR vpc_b_id = $1) AND state <> 'deleting'
+		UNION ALL
+		SELECT 1 FROM latticeve.load_balancers WHERE vpc_id = $1 AND state <> 'deleting'
+	)`, vpcID).Scan(&inUse); err != nil {
+		return catalog.VPC{}, err
+	}
+	if inUse {
+		return catalog.VPC{}, catalog.ErrConflict
+	}
+
+	item, err := scanVPC(tx.QueryRow(ctx, `UPDATE latticeve.vpcs
+		SET state = 'deleting', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'
+		RETURNING `+vpcColumns, vpcID, projectID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VPC{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.VPC{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.VPC{}, err
+	}
+	return item, nil
+}
+
+func (c *Catalog) AddVPCRoute(ctx context.Context, spec catalog.VPCRouteSpec) (catalog.VPCRoute, error) {
+	dest, err := netip.ParsePrefix(strings.TrimSpace(spec.DestinationCIDR))
+	nh, nhErr := netip.ParseAddr(strings.TrimSpace(spec.NextHop))
+	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.VPCID) ||
+		err != nil || dest != dest.Masked() || !dest.Addr().Is4() || nhErr != nil || !nh.Is4() {
+		return catalog.VPCRoute{}, catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.VPCRoute{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var vpcState string
+	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.vpcs WHERE id = $1 AND project_id = $2 FOR UPDATE`, spec.VPCID, spec.ProjectID).Scan(&vpcState); errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VPCRoute{}, catalog.ErrNotFound
+	} else if err != nil {
+		return catalog.VPCRoute{}, err
+	}
+	if vpcState == "deleting" {
+		return catalog.VPCRoute{}, catalog.ErrConflict
+	}
+
+	id, err := newUUID()
+	if err != nil {
+		return catalog.VPCRoute{}, err
+	}
+	var item catalog.VPCRoute
+	err = tx.QueryRow(ctx, `INSERT INTO latticeve.vpc_routes (id, vpc_id, project_id, destination_cidr, next_hop)
+		VALUES ($1, $2, $3, $4::inet, $5::inet)
+		RETURNING id::text, vpc_id::text, project_id::text, destination_cidr::text, host(next_hop), created_at`,
+		id, spec.VPCID, spec.ProjectID, dest.String(), nh.String()).
+		Scan(&item.ID, &item.VPCID, &item.ProjectID, &item.DestinationCIDR, &item.NextHop, &item.CreatedAt)
+	if err != nil {
+		return catalog.VPCRoute{}, mapConflict(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.vpcs SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE id = $1`, spec.VPCID); err != nil {
+		return catalog.VPCRoute{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.vpc_peerings SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE (vpc_a_id = $1 OR vpc_b_id = $1) AND state <> 'deleting'`, spec.VPCID); err != nil {
+		return catalog.VPCRoute{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.VPCRoute{}, err
+	}
+	return item, nil
+}
+
+func (c *Catalog) DeleteVPCRoute(ctx context.Context, projectID, vpcID, routeID string) error {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(vpcID) || !catalog.ValidUUID(routeID) {
+		return catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+
+	tag, err := tx.Exec(ctx, `DELETE FROM latticeve.vpc_routes WHERE id = $1 AND vpc_id = $2 AND project_id = $3`, routeID, vpcID, projectID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return catalog.ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.vpcs SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE id = $1`, vpcID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.vpc_peerings SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE (vpc_a_id = $1 OR vpc_b_id = $1) AND state <> 'deleting'`, vpcID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+const peeringColumns = `id::text, project_id::text, zone_id::text, name, vpc_a_id::text, vpc_b_id::text,
+	transit_cidr::text, state, desired_generation, observed_generation, created_at, updated_at`
+
+func scanVPCPeering(row interface{ Scan(...any) error }) (catalog.VPCPeering, error) {
+	var item catalog.VPCPeering
+	err := row.Scan(&item.ID, &item.ProjectID, &item.ZoneID, &item.Name, &item.VPCAID, &item.VPCBID,
+		&item.TransitCIDR, &item.State, &item.DesiredGeneration, &item.ObservedGeneration, &item.CreatedAt, &item.UpdatedAt)
+	return item, err
+}
+
+func (c *Catalog) ListVPCPeerings(ctx context.Context, projectID string) ([]catalog.VPCPeering, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	rows, err := c.pool.Query(ctx, `SELECT `+peeringColumns+` FROM latticeve.vpc_peerings
+		WHERE project_id = $1 AND state <> 'deleting' ORDER BY name, id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.VPCPeering, 0)
+	for rows.Next() {
+		item, err := scanVPCPeering(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (c *Catalog) CreateVPCPeering(ctx context.Context, spec catalog.VPCPeeringSpec) (catalog.VPCPeering, error) {
+	spec.Name = strings.TrimSpace(spec.Name)
+	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.ZoneID) ||
+		!catalog.ValidUUID(spec.VPCAID) || !catalog.ValidUUID(spec.VPCBID) ||
+		strings.EqualFold(spec.VPCAID, spec.VPCBID) || spec.Name == "" {
+		return catalog.VPCPeering{}, catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.VPCPeering{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var cidrA, cidrB, stateA, stateB string
+	if err := tx.QueryRow(ctx, `SELECT cidr::text, state FROM latticeve.vpcs WHERE id = $1 AND project_id = $2 AND zone_id = $3 FOR SHARE`, spec.VPCAID, spec.ProjectID, spec.ZoneID).Scan(&cidrA, &stateA); errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VPCPeering{}, catalog.ErrNotFound
+	} else if err != nil {
+		return catalog.VPCPeering{}, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT cidr::text, state FROM latticeve.vpcs WHERE id = $1 AND project_id = $2 AND zone_id = $3 FOR SHARE`, spec.VPCBID, spec.ProjectID, spec.ZoneID).Scan(&cidrB, &stateB); errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VPCPeering{}, catalog.ErrNotFound
+	} else if err != nil {
+		return catalog.VPCPeering{}, err
+	}
+	if stateA == "deleting" || stateB == "deleting" {
+		return catalog.VPCPeering{}, catalog.ErrConflict
+	}
+	pA, _ := netip.ParsePrefix(cidrA)
+	pB, _ := netip.ParsePrefix(cidrB)
+	if pA.Overlaps(pB) {
+		return catalog.VPCPeering{}, catalog.ErrConflict
+	}
+
+	used := make(map[string]struct{})
+	rows, err := tx.Query(ctx, `SELECT transit_cidr::text FROM latticeve.vpc_peerings WHERE zone_id = $1 AND state <> 'deleting'`, spec.ZoneID)
+	if err != nil {
+		return catalog.VPCPeering{}, err
+	}
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			rows.Close()
+			return catalog.VPCPeering{}, err
+		}
+		used[s] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return catalog.VPCPeering{}, err
+	}
+	rows.Close()
+
+	var transit string
+	for third := 1; third <= 254 && transit == ""; third++ {
+		for fourth := 0; fourth < 256; fourth += 4 {
+			cand := fmt.Sprintf("169.254.%d.%d/30", third, fourth)
+			if _, ok := used[cand]; !ok {
+				transit = cand
+				break
+			}
+		}
+	}
+	if transit == "" {
+		return catalog.VPCPeering{}, catalog.ErrConflict
+	}
+
+	id, err := newUUID()
+	if err != nil {
+		return catalog.VPCPeering{}, err
+	}
+	item, err := scanVPCPeering(tx.QueryRow(ctx, `INSERT INTO latticeve.vpc_peerings
+		(id, project_id, zone_id, name, vpc_a_id, vpc_b_id, transit_cidr)
+		VALUES ($1, $2, $3, $4, $5, $6, $7::inet)
+		RETURNING `+peeringColumns,
+		id, spec.ProjectID, spec.ZoneID, spec.Name, spec.VPCAID, spec.VPCBID, transit))
+	if err != nil {
+		return catalog.VPCPeering{}, mapConflict(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.VPCPeering{}, err
+	}
+	return item, nil
+}
+
+func (c *Catalog) DeleteVPCPeering(ctx context.Context, projectID, peeringID string) (catalog.VPCPeering, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(peeringID) {
+		return catalog.VPCPeering{}, catalog.ErrInvalidSpecification
+	}
+	item, err := scanVPCPeering(c.pool.QueryRow(ctx, `UPDATE latticeve.vpc_peerings
+		SET state = 'deleting', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'
+		RETURNING `+peeringColumns, peeringID, projectID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VPCPeering{}, catalog.ErrNotFound
+	}
+	return item, err
+}
+
+const lbColumns = `id::text, project_id::text, zone_id::text, vpc_id::text, name, host(vip),
+	protocol, vip_port, backends, state, desired_generation, observed_generation, created_at, updated_at`
+
+func scanLoadBalancer(row interface{ Scan(...any) error }) (catalog.LoadBalancer, error) {
+	var item catalog.LoadBalancer
+	var backendsRaw []byte
+	err := row.Scan(&item.ID, &item.ProjectID, &item.ZoneID, &item.VPCID, &item.Name, &item.VIP,
+		&item.Protocol, &item.VIPPort, &backendsRaw, &item.State, &item.DesiredGeneration,
+		&item.ObservedGeneration, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		return item, err
+	}
+	if len(backendsRaw) > 0 {
+		_ = json.Unmarshal(backendsRaw, &item.Backends)
+	}
+	if item.Backends == nil {
+		item.Backends = []catalog.LoadBalancerBackend{}
+	}
+	return item, nil
+}
+
+func validateLBBackends(backends []catalog.LoadBalancerBackend) ([]byte, error) {
+	clean := make([]catalog.LoadBalancerBackend, 0, len(backends))
+	for _, b := range backends {
+		ip, err := netip.ParseAddr(strings.TrimSpace(b.IP))
+		if err != nil || !ip.Is4() || b.Port < 1 || b.Port > 65535 {
+			return nil, catalog.ErrInvalidSpecification
+		}
+		clean = append(clean, catalog.LoadBalancerBackend{IP: ip.String(), Port: b.Port})
+	}
+	return json.Marshal(clean)
+}
+
+func (c *Catalog) ListLoadBalancers(ctx context.Context, projectID string) ([]catalog.LoadBalancer, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	rows, err := c.pool.Query(ctx, `SELECT `+lbColumns+` FROM latticeve.load_balancers
+		WHERE project_id = $1 AND state <> 'deleting' ORDER BY name, id`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.LoadBalancer, 0)
+	for rows.Next() {
+		item, err := scanLoadBalancer(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalancerSpec) (catalog.LoadBalancer, error) {
+	spec.Name = strings.TrimSpace(spec.Name)
+	vip, err := netip.ParseAddr(strings.TrimSpace(spec.VIP))
+	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.VPCID) || spec.Name == "" ||
+		err != nil || !vip.Is4() || (spec.Protocol != "tcp" && spec.Protocol != "udp") ||
+		spec.VIPPort < 1 || spec.VIPPort > 65535 {
+		return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+	}
+	backendsJSON, err := validateLBBackends(spec.Backends)
+	if err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var zoneID, vpcState string
+	if err := tx.QueryRow(ctx, `SELECT zone_id::text, state FROM latticeve.vpcs WHERE id = $1 AND project_id = $2 FOR SHARE`, spec.VPCID, spec.ProjectID).
+		Scan(&zoneID, &vpcState); errors.Is(err, pgx.ErrNoRows) {
+		return catalog.LoadBalancer{}, catalog.ErrNotFound
+	} else if err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	if vpcState == "deleting" {
+		return catalog.LoadBalancer{}, catalog.ErrConflict
+	}
+
+	id, err := newUUID()
+	if err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	item, err := scanLoadBalancer(tx.QueryRow(ctx, `INSERT INTO latticeve.load_balancers
+		(id, project_id, zone_id, vpc_id, name, vip, protocol, vip_port, backends)
+		VALUES ($1, $2, $3, $4, $5, $6::inet, $7, $8, $9::jsonb)
+		RETURNING `+lbColumns,
+		id, spec.ProjectID, zoneID, spec.VPCID, spec.Name, vip.String(), spec.Protocol, spec.VIPPort, backendsJSON))
+	if err != nil {
+		return catalog.LoadBalancer{}, mapConflict(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	return item, nil
+}
+
+func (c *Catalog) UpdateLoadBalancerBackends(ctx context.Context, projectID, lbID string, backends []catalog.LoadBalancerBackend) (catalog.LoadBalancer, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(lbID) {
+		return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+	}
+	backendsJSON, err := validateLBBackends(backends)
+	if err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	item, err := scanLoadBalancer(c.pool.QueryRow(ctx, `UPDATE latticeve.load_balancers
+		SET backends = $3::jsonb, desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'
+		RETURNING `+lbColumns, lbID, projectID, backendsJSON))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.LoadBalancer{}, catalog.ErrNotFound
+	}
+	return item, err
+}
+
+func (c *Catalog) DeleteLoadBalancer(ctx context.Context, projectID, lbID string) (catalog.LoadBalancer, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(lbID) {
+		return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+	}
+	item, err := scanLoadBalancer(c.pool.QueryRow(ctx, `UPDATE latticeve.load_balancers
+		SET state = 'deleting', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'
+		RETURNING `+lbColumns, lbID, projectID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.LoadBalancer{}, catalog.ErrNotFound
+	}
+	return item, err
+}

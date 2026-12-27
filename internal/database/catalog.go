@@ -24,10 +24,15 @@ import (
 )
 
 type Catalog struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	publicURL string
 }
 
 func NewCatalog(pool *pgxpool.Pool) *Catalog { return &Catalog{pool: pool} }
+
+func (c *Catalog) SetPublicURL(url string) {
+	c.publicURL = strings.TrimRight(strings.TrimSpace(url), "/")
+}
 
 func ValidateHostAgentCA(ctx context.Context, pool *pgxpool.Pool, fingerprint []byte) error {
 	tx, err := pool.Begin(ctx)
@@ -560,6 +565,21 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 			return catalog.Host{}, err
 		}
 	}
+	for _, m := range heartbeat.VMMetrics {
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.vm_metrics (vm_id, host_id, cpu_percent, memory_used_bytes, memory_total_bytes, observed_at)
+			SELECT vm.id, $2::uuid, $3, $4, $5, clock_timestamp()
+			FROM latticeve.virtual_machines vm
+			WHERE vm.id = $1::uuid AND vm.host_id = $2::uuid AND vm.state <> 'deleted'
+			ON CONFLICT (vm_id) DO UPDATE SET
+				host_id=EXCLUDED.host_id,
+				cpu_percent=EXCLUDED.cpu_percent,
+				memory_used_bytes=EXCLUDED.memory_used_bytes,
+				memory_total_bytes=EXCLUDED.memory_total_bytes,
+				observed_at=clock_timestamp()`,
+			m.VMID, host.ID, m.CPUPercent, m.MemoryUsedBytes, m.MemoryTotalBytes); err != nil {
+			return catalog.Host{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Host{}, err
 	}
@@ -630,8 +650,20 @@ func (c *Catalog) CreateStoragePool(ctx context.Context, spec catalog.StoragePoo
 }
 
 func (c *Catalog) ListTemplates(ctx context.Context) ([]catalog.Template, error) {
-	rows, err := c.pool.Query(ctx, `SELECT id::text, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at
-		FROM latticeve.templates ORDER BY name, id`)
+	return c.listTemplatesQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at
+		FROM latticeve.templates WHERE project_id IS NULL ORDER BY name, id`)
+}
+
+func (c *Catalog) ListProjectTemplates(ctx context.Context, projectID string) ([]catalog.Template, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	return c.listTemplatesQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at
+		FROM latticeve.templates WHERE project_id IS NULL OR project_id = $1::uuid ORDER BY (project_id IS NULL), name, id`, projectID)
+}
+
+func (c *Catalog) listTemplatesQuery(ctx context.Context, query string, args ...any) ([]catalog.Template, error) {
+	rows, err := c.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -639,7 +671,7 @@ func (c *Catalog) ListTemplates(ctx context.Context) ([]catalog.Template, error)
 	items := make([]catalog.Template, 0)
 	for rows.Next() {
 		var item catalog.Template
-		if err := rows.Scan(&item.ID, &item.Name, &item.ImageRef, &item.OSType, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -651,8 +683,32 @@ func (c *Catalog) ListTemplates(ctx context.Context) ([]catalog.Template, error)
 }
 
 func (c *Catalog) CreateTemplate(ctx context.Context, spec catalog.TemplateSpec) (catalog.Template, error) {
+	return c.createTemplateInternal(ctx, spec)
+}
+
+func (c *Catalog) CreateProjectTemplate(ctx context.Context, spec catalog.TemplateSpec) (catalog.Template, error) {
+	if !catalog.ValidUUID(spec.ProjectID) {
+		return catalog.Template{}, catalog.ErrInvalidSpecification
+	}
+	return c.createTemplateInternal(ctx, spec)
+}
+
+func (c *Catalog) TemplateOwnedByProject(ctx context.Context, projectID, templateID string) (bool, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(templateID) {
+		return false, catalog.ErrInvalidSpecification
+	}
+	var owned bool
+	err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.templates WHERE id = $1 AND project_id = $2)`, templateID, projectID).Scan(&owned)
+	return owned, err
+}
+
+func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.TemplateSpec) (catalog.Template, error) {
 	spec.Name, spec.ImageRef, spec.OSType = strings.TrimSpace(spec.Name), strings.TrimSpace(spec.ImageRef), strings.TrimSpace(spec.OSType)
-	if spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.ImageRef == "" || len(spec.ImageRef) > 2048 || spec.OSType == "" || len([]rune(spec.OSType)) > 128 || spec.MinimumCPUs <= 0 || spec.MinimumMemoryBytes <= 0 {
+	spec.Format = strings.TrimSpace(spec.Format)
+	if spec.Format == "" {
+		spec.Format = "raw"
+	}
+	if spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.ImageRef == "" || len(spec.ImageRef) > 2048 || spec.OSType == "" || len([]rune(spec.OSType)) > 128 || (spec.Format != "raw" && spec.Format != "firecracker_ext4") || spec.MinimumCPUs <= 0 || spec.MinimumMemoryBytes <= 0 {
 		return catalog.Template{}, errors.New("invalid template specification")
 	}
 	id, err := newUUID()
@@ -660,10 +716,11 @@ func (c *Catalog) CreateTemplate(ctx context.Context, spec catalog.TemplateSpec)
 		return catalog.Template{}, err
 	}
 	var item catalog.Template
-	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.templates (id, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, state)
-		VALUES ($1, $2, $3, $4, $5, $6, 'preparing')
-		RETURNING id::text, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at`, id, spec.Name, spec.ImageRef, spec.OSType, spec.MinimumCPUs, spec.MinimumMemoryBytes).
-		Scan(&item.ID, &item.Name, &item.ImageRef, &item.OSType, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.templates (id, project_id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state)
+		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, 'preparing')
+		RETURNING id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at`,
+		id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes).
+		Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.State, &item.CreatedAt, &item.UpdatedAt)
 	if err != nil {
 		return catalog.Template{}, mapConflict(err)
 	}
@@ -671,8 +728,20 @@ func (c *Catalog) CreateTemplate(ctx context.Context, spec catalog.TemplateSpec)
 }
 
 func (c *Catalog) ListVMOfferings(ctx context.Context) ([]catalog.VMOffering, error) {
-	rows, err := c.pool.Query(ctx, `SELECT id::text, name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at
-		FROM latticeve.vm_offerings ORDER BY name, id`)
+	return c.listVMOfferingsQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at
+		FROM latticeve.vm_offerings WHERE project_id IS NULL ORDER BY name, id`)
+}
+
+func (c *Catalog) ListProjectVMOfferings(ctx context.Context, projectID string) ([]catalog.VMOffering, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	return c.listVMOfferingsQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at
+		FROM latticeve.vm_offerings WHERE project_id IS NULL OR project_id = $1::uuid ORDER BY (project_id IS NULL), name, id`, projectID)
+}
+
+func (c *Catalog) listVMOfferingsQuery(ctx context.Context, query string, args ...any) ([]catalog.VMOffering, error) {
+	rows, err := c.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -680,7 +749,7 @@ func (c *Catalog) ListVMOfferings(ctx context.Context) ([]catalog.VMOffering, er
 	items := make([]catalog.VMOffering, 0)
 	for rows.Next() {
 		var item catalog.VMOffering
-		if err := rows.Scan(&item.ID, &item.Name, &item.CPUs, &item.MemoryBytes, &item.RootDiskBytes, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.CPUs, &item.MemoryBytes, &item.RootDiskBytes, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -692,6 +761,17 @@ func (c *Catalog) ListVMOfferings(ctx context.Context) ([]catalog.VMOffering, er
 }
 
 func (c *Catalog) CreateVMOffering(ctx context.Context, spec catalog.VMOfferingSpec) (catalog.VMOffering, error) {
+	return c.createVMOfferingInternal(ctx, spec)
+}
+
+func (c *Catalog) CreateProjectVMOffering(ctx context.Context, spec catalog.VMOfferingSpec) (catalog.VMOffering, error) {
+	if !catalog.ValidUUID(spec.ProjectID) {
+		return catalog.VMOffering{}, catalog.ErrInvalidSpecification
+	}
+	return c.createVMOfferingInternal(ctx, spec)
+}
+
+func (c *Catalog) createVMOfferingInternal(ctx context.Context, spec catalog.VMOfferingSpec) (catalog.VMOffering, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
 	if spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.CPUs <= 0 || spec.MemoryBytes <= 0 || spec.RootDiskBytes <= 0 {
 		return catalog.VMOffering{}, errors.New("invalid VM offering specification")
@@ -701,10 +781,11 @@ func (c *Catalog) CreateVMOffering(ctx context.Context, spec catalog.VMOfferingS
 		return catalog.VMOffering{}, err
 	}
 	var item catalog.VMOffering
-	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.vm_offerings (id, name, cpus, memory_bytes, root_disk_bytes)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id::text, name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at`, id, spec.Name, spec.CPUs, spec.MemoryBytes, spec.RootDiskBytes).
-		Scan(&item.ID, &item.Name, &item.CPUs, &item.MemoryBytes, &item.RootDiskBytes, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.vm_offerings (id, project_id, name, cpus, memory_bytes, root_disk_bytes)
+		VALUES ($1, $2::uuid, $3, $4, $5, $6)
+		RETURNING id::text, coalesce(project_id::text, ''), name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at`,
+		id, nullableText(spec.ProjectID), spec.Name, spec.CPUs, spec.MemoryBytes, spec.RootDiskBytes).
+		Scan(&item.ID, &item.ProjectID, &item.Name, &item.CPUs, &item.MemoryBytes, &item.RootDiskBytes, &item.State, &item.CreatedAt, &item.UpdatedAt)
 	if err != nil {
 		return catalog.VMOffering{}, mapConflict(err)
 	}
@@ -729,14 +810,18 @@ func (c *Catalog) CreateNetwork(ctx context.Context, spec catalog.NetworkSpec) (
 		return catalog.Network{}, err
 	}
 	item, err := networking.NewStore(c.pool).CreateNetwork(ctx, networking.NetworkSpec{
-		ID: id, ProjectID: spec.ProjectID, ZoneID: spec.ZoneID, OfferingID: spec.OfferingID, Name: spec.Name,
-		IPv4CIDR: spec.IPv4CIDR, IPv4Gateway: spec.IPv4Gateway, IPv6Prefix: spec.IPv6Prefix, IPv6Gateway: spec.IPv6Gateway, ProviderNetworkID: spec.ProviderNetworkID,
+		ID: id, ProjectID: spec.ProjectID, ZoneID: spec.ZoneID, OfferingID: spec.OfferingID, VPCID: spec.VPCID, Name: spec.Name,
+		IPv4CIDR: spec.IPv4CIDR, IPv4Gateway: spec.IPv4Gateway, IPv6Prefix: spec.IPv6Prefix, IPv6Gateway: spec.IPv6Gateway,
+		ProviderNetworkID: spec.ProviderNetworkID, ExternalProviderNetworkID: spec.ExternalProviderNetworkID,
 	})
 	if errors.Is(err, networking.ErrInvalidSpecification) {
 		return catalog.Network{}, catalog.ErrInvalidSpecification
 	}
 	if errors.Is(err, networking.ErrNotFound) {
 		return catalog.Network{}, catalog.ErrNotFound
+	}
+	if errors.Is(err, networking.ErrQuotaExceeded) {
+		return catalog.Network{}, catalog.ErrQuotaExceeded
 	}
 	if errors.Is(err, networking.ErrOfferingUnavailable) || errors.Is(err, networking.ErrProviderUnavailable) {
 		return catalog.Network{}, catalog.ErrOfferingUnavailable
@@ -750,8 +835,29 @@ func (c *Catalog) CreateNetwork(ctx context.Context, spec catalog.NetworkSpec) (
 	return catalogNetwork(item), nil
 }
 
+func (c *Catalog) DeleteNetwork(ctx context.Context, projectID, networkID string) (catalog.Network, error) {
+	item, err := networking.NewStore(c.pool).DeleteNetwork(ctx, projectID, networkID)
+	if err != nil {
+		return catalog.Network{}, mapNetworkingErr(err)
+	}
+	return catalogNetwork(item), nil
+}
+
 func (c *Catalog) ListNetworkOfferings(ctx context.Context) ([]catalog.NetworkOffering, error) {
-	rows, err := c.pool.Query(ctx, `SELECT id::text, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at FROM latticeve.network_offerings ORDER BY name, id`)
+	return c.listNetworkOfferingsQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at
+		FROM latticeve.network_offerings WHERE project_id IS NULL ORDER BY name, id`)
+}
+
+func (c *Catalog) ListProjectNetworkOfferings(ctx context.Context, projectID string) ([]catalog.NetworkOffering, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	return c.listNetworkOfferingsQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at
+		FROM latticeve.network_offerings WHERE project_id IS NULL OR project_id = $1::uuid ORDER BY (project_id IS NULL), name, id`, projectID)
+}
+
+func (c *Catalog) listNetworkOfferingsQuery(ctx context.Context, query string, args ...any) ([]catalog.NetworkOffering, error) {
+	rows, err := c.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -759,7 +865,7 @@ func (c *Catalog) ListNetworkOfferings(ctx context.Context) ([]catalog.NetworkOf
 	items := make([]catalog.NetworkOffering, 0)
 	for rows.Next() {
 		var item catalog.NetworkOffering
-		if err := rows.Scan(&item.ID, &item.Name, &item.Topology, &item.IPv4Enabled, &item.IPv6Enabled, &item.DHCP4Enabled, &item.DHCP6Enabled, &item.RAEnabled, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.Topology, &item.IPv4Enabled, &item.IPv6Enabled, &item.DHCP4Enabled, &item.DHCP6Enabled, &item.RAEnabled, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -771,6 +877,17 @@ func (c *Catalog) ListNetworkOfferings(ctx context.Context) ([]catalog.NetworkOf
 }
 
 func (c *Catalog) CreateNetworkOffering(ctx context.Context, spec catalog.NetworkOfferingSpec) (catalog.NetworkOffering, error) {
+	return c.createNetworkOfferingInternal(ctx, spec)
+}
+
+func (c *Catalog) CreateProjectNetworkOffering(ctx context.Context, spec catalog.NetworkOfferingSpec) (catalog.NetworkOffering, error) {
+	if !catalog.ValidUUID(spec.ProjectID) {
+		return catalog.NetworkOffering{}, catalog.ErrInvalidSpecification
+	}
+	return c.createNetworkOfferingInternal(ctx, spec)
+}
+
+func (c *Catalog) createNetworkOfferingInternal(ctx context.Context, spec catalog.NetworkOfferingSpec) (catalog.NetworkOffering, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
 	if spec.Name == "" || len([]rune(spec.Name)) > 128 || (spec.Topology != "l2" && spec.Topology != "routed") || !spec.IPv4Enabled && !spec.IPv6Enabled || spec.DHCP4Enabled && !spec.IPv4Enabled || spec.DHCP6Enabled && !spec.IPv6Enabled || spec.RAEnabled && !spec.IPv6Enabled {
 		return catalog.NetworkOffering{}, errors.New("invalid network offering specification")
@@ -780,10 +897,10 @@ func (c *Catalog) CreateNetworkOffering(ctx context.Context, spec catalog.Networ
 		return catalog.NetworkOffering{}, err
 	}
 	var item catalog.NetworkOffering
-	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.network_offerings (id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id::text, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at`,
-		id, spec.Name, spec.Topology, spec.IPv4Enabled, spec.IPv6Enabled, spec.DHCP4Enabled, spec.DHCP6Enabled, spec.RAEnabled).
-		Scan(&item.ID, &item.Name, &item.Topology, &item.IPv4Enabled, &item.IPv6Enabled, &item.DHCP4Enabled, &item.DHCP6Enabled, &item.RAEnabled, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.network_offerings (id, project_id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled)
+		VALUES ($1,$2::uuid,$3,$4,$5,$6,$7,$8,$9) RETURNING id::text, coalesce(project_id::text, ''), name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at`,
+		id, nullableText(spec.ProjectID), spec.Name, spec.Topology, spec.IPv4Enabled, spec.IPv6Enabled, spec.DHCP4Enabled, spec.DHCP6Enabled, spec.RAEnabled).
+		Scan(&item.ID, &item.ProjectID, &item.Name, &item.Topology, &item.IPv4Enabled, &item.IPv6Enabled, &item.DHCP4Enabled, &item.DHCP6Enabled, &item.RAEnabled, &item.State, &item.CreatedAt, &item.UpdatedAt)
 	if err != nil {
 		return catalog.NetworkOffering{}, mapConflict(err)
 	}
@@ -919,9 +1036,27 @@ func lastAddr(prefix netip.Prefix) netip.Addr {
 }
 
 func catalogNetwork(item networking.Network) catalog.Network {
-	return catalog.Network{ID: item.ID, ProjectID: item.ProjectID, ZoneID: item.ZoneID, OfferingID: item.OfferingID, Name: item.Name,
+	return catalog.Network{ID: item.ID, ProjectID: item.ProjectID, ZoneID: item.ZoneID, OfferingID: item.OfferingID, VPCID: item.VPCID, Name: item.Name,
 		IPv4CIDR: item.IPv4CIDR, IPv4Gateway: item.IPv4Gateway, IPv6Prefix: item.IPv6Prefix, IPv6Gateway: item.IPv6Gateway,
-		ProviderNetworkID: item.ProviderNetworkID, State: item.State, DesiredGeneration: item.Generation, CreatedAt: item.CreatedAt}
+		ProviderNetworkID: item.ProviderNetworkID, ExternalProviderNetworkID: item.ExternalProviderNetworkID, SNATIP: item.SNATIP,
+		State: item.State, DesiredGeneration: item.Generation, CreatedAt: item.CreatedAt}
+}
+
+func (c *Catalog) ListAccounts(ctx context.Context) ([]catalog.Account, error) {
+	rows, err := c.pool.Query(ctx, `SELECT id::text, name, state, created_at FROM latticeve.accounts ORDER BY name, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.Account, 0)
+	for rows.Next() {
+		var a catalog.Account
+		if err := rows.Scan(&a.ID, &a.Name, &a.State, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, a)
+	}
+	return items, rows.Err()
 }
 
 func (c *Catalog) CreateAccount(ctx context.Context, name string) (catalog.Account, error) {

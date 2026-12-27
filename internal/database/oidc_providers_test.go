@@ -1,0 +1,72 @@
+package database
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"testing"
+
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+func TestOIDCSecretEncryptionRoundTrip(t *testing.T) {
+	key := sha256.Sum256([]byte("test-cluster-secret"))
+	enc, err := encryptSecret(key, "super-secret-value")
+	if err != nil {
+		t.Fatalf("encryptSecret: %v", err)
+	}
+	if bytes.Contains(enc, []byte("super-secret-value")) {
+		t.Fatal("ciphertext contains plaintext")
+	}
+	got, err := decryptSecret(key, enc)
+	if err != nil || got != "super-secret-value" {
+		t.Fatalf("decryptSecret = %q, err=%v", got, err)
+	}
+	enc[len(enc)-1] ^= 0xff
+	if _, err := decryptSecret(key, enc); err == nil {
+		t.Fatal("expected tampered ciphertext to fail decryption")
+	}
+}
+
+func TestNormalizeOIDCSpecValidation(t *testing.T) {
+	norm, scopes, err := normalizeOIDCSpec(catalog.OIDCProviderSpec{
+		Name:         "keycloak",
+		Preset:       "keycloak",
+		Issuer:       "https://idp.example.com/realms/main",
+		ClientID:     "latticeve",
+		ClientSecret: "sec",
+		RedirectURL:  "https://ctrl.example.com/auth/callback",
+	}, true)
+	if err != nil || scopes != "openid profile email" || norm.Issuer != "https://idp.example.com/realms/main" {
+		t.Fatalf("normalizeOIDCSpec valid failed: norm=%+v scopes=%q err=%v", norm, scopes, err)
+	}
+
+	normWellKnown, _, err := normalizeOIDCSpec(catalog.OIDCProviderSpec{
+		Name:         "klock",
+		Issuer:       "https://idp.example.com/realms/main/.well-known/openid-configuration",
+		ClientID:     "latticeve",
+		ClientSecret: "sec",
+		RedirectURL:  "https://ctrl.example.com/auth/callback",
+	}, true)
+	if err != nil || normWellKnown.Issuer != "https://idp.example.com/realms/main" {
+		t.Fatalf("normalizeOIDCSpec well-known suffix failed: norm=%+v err=%v", normWellKnown, err)
+	}
+
+	if _, _, err := normalizeOIDCSpec(catalog.OIDCProviderSpec{
+		Name:         "bad",
+		Issuer:       "http://idp.example.com",
+		ClientID:     "id",
+		ClientSecret: "sec",
+		RedirectURL:  "https://ctrl.example.com/auth/callback",
+	}, true); err == nil {
+		t.Fatal("expected http issuer to be rejected")
+	}
+
+	if _, _, err := normalizeOIDCSpec(catalog.OIDCProviderSpec{
+		Name:        "no-sec",
+		Issuer:      "https://idp.example.com",
+		ClientID:    "id",
+		RedirectURL: "https://ctrl.example.com/auth/callback",
+	}, true); err == nil {
+		t.Fatal("expected missing secret on create to be rejected")
+	}
+}

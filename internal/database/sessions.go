@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/catalog"
 )
@@ -44,14 +45,17 @@ func (c *Catalog) CreateBrowserSession(ctx context.Context, tokenHash []byte, se
 	if len(tokenHash) != sha256.Size || session.Issuer == "" || session.Subject == "" || (session.PrincipalType != "user" && session.PrincipalType != "service") || len(session.CSRFToken) < 32 {
 		return catalog.ErrInvalidSpecification
 	}
-	_, err := c.pool.Exec(ctx, `INSERT INTO latticeve.browser_sessions
+	return insertBrowserSession(ctx, c.pool, tokenHash, session)
+}
+
+func insertBrowserSession(ctx context.Context, db interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, tokenHash []byte, session authn.BrowserSession) error {
+	_, err := db.Exec(ctx, `INSERT INTO latticeve.browser_sessions
 		(token_hash, issuer, subject, principal_type, csrf_token, expires_at)
 		VALUES ($1, $2, $3, $4, $5, $6)`,
 		tokenHash, session.Issuer, session.Subject, session.PrincipalType, session.CSRFToken, session.ExpiresAt)
-	if err != nil {
-		return mapConflict(err)
-	}
-	return nil
+	return mapConflict(err)
 }
 
 func (c *Catalog) GetBrowserSession(ctx context.Context, tokenHash []byte) (authn.BrowserSession, error) {

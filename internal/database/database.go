@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaVersion = 21
+const schemaVersion = 34
 
 // Migrate initializes only LatticeVE's namespace and serializes competing
 // migrations. Existing or unknown schema versions are never overwritten.
@@ -158,6 +158,71 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 				return fmt.Errorf("apply schema version 21: %w", err)
 			}
 			version = 21
+		case 21:
+			if _, err = tx.Exec(ctx, firecrackerK3sSchemaV22); err != nil {
+				return fmt.Errorf("apply schema version 22: %w", err)
+			}
+			version = 22
+		case 22:
+			if _, err = tx.Exec(ctx, k3sCNISchemaV23); err != nil {
+				return fmt.Errorf("apply schema version 23: %w", err)
+			}
+			version = 23
+		case 23:
+			if _, err = tx.Exec(ctx, hardMultiTenancySchemaV24); err != nil {
+				return fmt.Errorf("apply schema version 24: %w", err)
+			}
+			version = 24
+		case 24:
+			if _, err = tx.Exec(ctx, vpcSchemaV25); err != nil {
+				return fmt.Errorf("apply schema version 25: %w", err)
+			}
+			version = 25
+		case 25:
+			if _, err = tx.Exec(ctx, paritySchemaV26); err != nil {
+				return fmt.Errorf("apply schema version 26: %w", err)
+			}
+			version = 26
+		case 26:
+			if _, err = tx.Exec(ctx, ssoSchemaV27); err != nil {
+				return fmt.Errorf("apply schema version 27: %w", err)
+			}
+			version = 27
+		case 27:
+			if _, err = tx.Exec(ctx, localAccessSchemaV28); err != nil {
+				return fmt.Errorf("apply schema version 28: %w", err)
+			}
+			version = 28
+		case 28:
+			if _, err = tx.Exec(ctx, opsSchemaV29); err != nil {
+				return fmt.Errorf("apply schema version 29: %w", err)
+			}
+			version = 29
+		case 29:
+			if _, err = tx.Exec(ctx, storageSchemaV30); err != nil {
+				return fmt.Errorf("apply schema version 30: %w", err)
+			}
+			version = 30
+		case 30:
+			if _, err = tx.Exec(ctx, computeGroupsSchemaV31); err != nil {
+				return fmt.Errorf("apply schema version 31: %w", err)
+			}
+			version = 31
+		case 31:
+			if _, err = tx.Exec(ctx, advancedNetSchemaV32); err != nil {
+				return fmt.Errorf("apply schema version 32: %w", err)
+			}
+			version = 32
+		case 32:
+			if _, err = tx.Exec(ctx, defaultVMOfferingsSchemaV33); err != nil {
+				return fmt.Errorf("apply schema version 33: %w", err)
+			}
+			version = 33
+		case 33:
+			if _, err = tx.Exec(ctx, storageAutoscaleSchemaV34); err != nil {
+				return fmt.Errorf("apply schema version 34: %w", err)
+			}
+			version = 34
 		default:
 			return fmt.Errorf("no migration path from LatticeVE schema version %d", version)
 		}

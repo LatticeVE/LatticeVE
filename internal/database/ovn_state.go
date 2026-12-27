@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"unicode/utf8"
@@ -104,6 +105,7 @@ func catalogPort(p networking.Port) catalog.Port {
 	return catalog.Port{
 		ID: p.ID, ProjectID: p.ProjectID, NetworkID: p.NetworkID,
 		OwnerType: p.OwnerType, OwnerID: p.OwnerID, MAC: p.MAC,
+		IPAddresses: p.IPAddresses, FloatingIP: p.FloatingIP,
 		State: p.State, Generation: p.Generation, CreatedAt: p.CreatedAt,
 	}
 }
@@ -134,15 +136,18 @@ func mapNetworkingErr(err error) error {
 }
 
 func (c *Catalog) ListNetworksToReconcile(ctx context.Context) ([]ovn.NetworkDesiredState, error) {
-	rows, err := c.pool.Query(ctx, `SELECT n.id::text, n.zone_id::text, o.topology,
+	rows, err := c.pool.Query(ctx, `SELECT n.id::text, n.zone_id::text, coalesce(n.vpc_id::text, ''), o.topology,
 			coalesce(n.ipv4_cidr::text, ''), coalesce(host(n.ipv4_gateway), ''),
 			coalesce(n.ipv6_prefix::text, ''), coalesce(host(n.ipv6_gateway), ''),
 			coalesce(pn.physical_network, ''), coalesce(pn.vlan_id, 0), coalesce(pn.mtu, 0),
-			n.state, n.desired_generation
+			coalesce(n.external_provider_network_id::text, ''), coalesce(epn.physical_network, ''),
+			coalesce(epn.vlan_id, 0), coalesce(epn.ipv4_cidr::text, ''), coalesce(host(epn.ipv4_gateway), ''),
+			coalesce(host(n.snat_ip), ''), n.state, n.desired_generation
 		FROM latticeve.networks n
 		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
+		LEFT JOIN latticeve.provider_networks epn ON epn.id = n.external_provider_network_id
 		WHERE n.observed_generation < n.desired_generation OR n.state = 'deleting'
 		ORDER BY n.created_at, n.id`)
 	if err != nil {
@@ -150,16 +155,47 @@ func (c *Catalog) ListNetworksToReconcile(ctx context.Context) ([]ovn.NetworkDes
 	}
 	defer rows.Close()
 	items := make([]ovn.NetworkDesiredState, 0)
+	zoneHosts := make(map[string][]string)
 	for rows.Next() {
 		var item ovn.NetworkDesiredState
-		if err := rows.Scan(&item.ID, &item.ZoneID, &item.Topology, &item.IPv4CIDR, &item.IPv4Gateway,
+		if err := rows.Scan(&item.ID, &item.ZoneID, &item.VPCID, &item.Topology, &item.IPv4CIDR, &item.IPv4Gateway,
 			&item.IPv6Prefix, &item.IPv6Gateway, &item.PhysicalNetwork, &item.VLANID, &item.MTU,
+			&item.ExternalProviderNetworkID, &item.ExternalPhysicalNetwork, &item.ExternalVLANID,
+			&item.ExternalIPv4CIDR, &item.ExternalIPv4Gateway, &item.SNATIP,
 			&item.State, &item.Generation); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
+		if item.ExternalProviderNetworkID != "" {
+			zoneHosts[item.ZoneID] = nil
+		}
 	}
-	return items, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for zoneID := range zoneHosts {
+		hRows, err := c.pool.Query(ctx, `SELECT name FROM latticeve.hosts WHERE zone_id = $1::uuid AND state = 'enabled' ORDER BY name, id`, zoneID)
+		if err != nil {
+			return nil, err
+		}
+		var names []string
+		for hRows.Next() {
+			var name string
+			if err := hRows.Scan(&name); err != nil {
+				hRows.Close()
+				return nil, err
+			}
+			names = append(names, name)
+		}
+		hRows.Close()
+		zoneHosts[zoneID] = names
+	}
+	for i := range items {
+		if items[i].ExternalProviderNetworkID != "" {
+			items[i].GatewayChassis = zoneHosts[items[i].ZoneID]
+		}
+	}
+	return items, nil
 }
 
 func (c *Catalog) MarkNetworkReconciled(ctx context.Context, id string, generation int64, deleted bool) error {
@@ -207,8 +243,19 @@ func (c *Catalog) ListPortsToReconcile(ctx context.Context) ([]ovn.PortDesiredSt
 
 func (c *Catalog) MarkPortReconciled(ctx context.Context, id string, generation int64, deleted bool) error {
 	if deleted {
-		_, err := c.pool.Exec(ctx, `DELETE FROM latticeve.network_ports WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation)
-		return err
+		tx, err := c.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(context.Background())
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET port_id = NULL, updated_at = clock_timestamp()
+			WHERE port_id = $1 AND state IN ('deleting', 'deleted')`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM latticeve.network_ports WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	}
 	_, err := c.pool.Exec(ctx, `UPDATE latticeve.network_ports
 		SET state = 'ready', observed_generation = $2, ovn_error = '', updated_at = clock_timestamp()
@@ -224,11 +271,11 @@ func (c *Catalog) MarkPortError(ctx context.Context, id string, generation int64
 }
 
 func (c *Catalog) ListSecurityGroupsToReconcile(ctx context.Context) ([]ovn.SecurityGroupDesiredState, error) {
-	rows, err := c.pool.Query(ctx, `SELECT sg.id::text, sg.desired_generation,
+	rows, err := c.pool.Query(ctx, `SELECT sg.id::text, sg.state, sg.desired_generation,
 			coalesce(array_agg(DISTINCT psg.port_id::text) FILTER (WHERE psg.port_id IS NOT NULL), '{}')
 		FROM latticeve.security_groups sg
 		LEFT JOIN latticeve.port_security_groups psg ON psg.security_group_id = sg.id
-		WHERE sg.observed_generation < sg.desired_generation
+		WHERE sg.observed_generation < sg.desired_generation OR sg.state = 'deleting'
 		GROUP BY sg.id
 		ORDER BY sg.created_at, sg.id`)
 	if err != nil {
@@ -238,7 +285,7 @@ func (c *Catalog) ListSecurityGroupsToReconcile(ctx context.Context) ([]ovn.Secu
 	items := make([]ovn.SecurityGroupDesiredState, 0)
 	for rows.Next() {
 		var item ovn.SecurityGroupDesiredState
-		if err := rows.Scan(&item.ID, &item.Generation, &item.PortIDs); err != nil {
+		if err := rows.Scan(&item.ID, &item.State, &item.Generation, &item.PortIDs); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -247,6 +294,9 @@ func (c *Catalog) ListSecurityGroupsToReconcile(ctx context.Context) ([]ovn.Secu
 		return nil, err
 	}
 	for i := range items {
+		if items[i].State == "deleting" {
+			continue
+		}
 		ruleRows, err := c.pool.Query(ctx, `SELECT direction, priority, action, protocol, remote_cidr::text, port_start, port_end
 			FROM latticeve.security_group_rules WHERE security_group_id = $1 ORDER BY direction, priority, id`, items[i].ID)
 		if err != nil {
@@ -278,10 +328,233 @@ func (c *Catalog) ListSecurityGroupsToReconcile(ctx context.Context) ([]ovn.Secu
 	return items, nil
 }
 
-func (c *Catalog) MarkSecurityGroupReconciled(ctx context.Context, id string, generation int64) error {
+func (c *Catalog) MarkSecurityGroupReconciled(ctx context.Context, id string, generation int64, deleted bool) error {
+	if deleted {
+		_, err := c.pool.Exec(ctx, `DELETE FROM latticeve.security_groups WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation)
+		return err
+	}
 	_, err := c.pool.Exec(ctx, `UPDATE latticeve.security_groups
 		SET observed_generation = $2, updated_at = clock_timestamp()
-		WHERE id = $1 AND desired_generation = $2 AND observed_generation < $2`, id, generation)
+		WHERE id = $1 AND state <> 'deleting' AND desired_generation = $2 AND observed_generation < $2`, id, generation)
+	return err
+}
+
+func (c *Catalog) ListFloatingIPsToReconcile(ctx context.Context) ([]ovn.FloatingIPDesiredState, error) {
+	rows, err := c.pool.Query(ctx, `SELECT f.id::text, coalesce(f.network_id::text, ''), coalesce(n.vpc_id::text, ''), host(f.address), coalesce(host(f.fixed_ip), ''), f.state, f.desired_generation
+		FROM latticeve.floating_ips f
+		LEFT JOIN latticeve.networks n ON n.id = f.network_id
+		WHERE f.observed_generation < f.desired_generation OR f.state = 'deleting'
+		ORDER BY f.created_at, f.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ovn.FloatingIPDesiredState, 0)
+	for rows.Next() {
+		var item ovn.FloatingIPDesiredState
+		if err := rows.Scan(&item.ID, &item.NetworkID, &item.VPCID, &item.Address, &item.FixedIP, &item.State, &item.Generation); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (c *Catalog) MarkFloatingIPReconciled(ctx context.Context, id string, generation int64, deleted bool) error {
+	if deleted {
+		_, err := c.pool.Exec(ctx, `DELETE FROM latticeve.floating_ips WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation)
+		return err
+	}
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.floating_ips
+		SET state = 'ready', observed_generation = $2, ovn_error = '', updated_at = clock_timestamp()
+		WHERE id = $1 AND state <> 'deleting' AND desired_generation = $2 AND observed_generation < $2`, id, generation)
+	return err
+}
+
+func (c *Catalog) MarkFloatingIPError(ctx context.Context, id string, generation int64, message string) error {
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.floating_ips
+		SET state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'error' END, ovn_error = $3, updated_at = clock_timestamp()
+		WHERE id = $1 AND desired_generation = $2`, id, generation, sanitizeOVNError(message))
+	return err
+}
+
+func (c *Catalog) ListVPCsToReconcile(ctx context.Context) ([]ovn.VPCDesiredState, error) {
+	rows, err := c.pool.Query(ctx, `SELECT v.id::text, v.zone_id::text, v.cidr::text,
+			coalesce(v.external_provider_network_id::text, ''), coalesce(epn.physical_network, ''),
+			coalesce(epn.vlan_id, 0), coalesce(epn.ipv4_cidr::text, ''), coalesce(host(epn.ipv4_gateway), ''),
+			coalesce(host(v.snat_ip), ''), v.state, v.desired_generation
+		FROM latticeve.vpcs v
+		LEFT JOIN latticeve.provider_networks epn ON epn.id = v.external_provider_network_id
+		WHERE v.observed_generation < v.desired_generation OR v.state = 'deleting'
+		ORDER BY v.created_at, v.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ovn.VPCDesiredState, 0)
+	zoneHosts := make(map[string][]string)
+	for rows.Next() {
+		var item ovn.VPCDesiredState
+		if err := rows.Scan(&item.ID, &item.ZoneID, &item.CIDR,
+			&item.ExternalProviderNetworkID, &item.ExternalPhysicalNetwork, &item.ExternalVLANID,
+			&item.ExternalIPv4CIDR, &item.ExternalIPv4Gateway, &item.SNATIP,
+			&item.State, &item.Generation); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+		if item.ExternalProviderNetworkID != "" {
+			zoneHosts[item.ZoneID] = nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for zoneID := range zoneHosts {
+		hRows, err := c.pool.Query(ctx, `SELECT name FROM latticeve.hosts WHERE zone_id = $1::uuid AND state = 'enabled' ORDER BY name, id`, zoneID)
+		if err != nil {
+			return nil, err
+		}
+		var names []string
+		for hRows.Next() {
+			var name string
+			if err := hRows.Scan(&name); err != nil {
+				hRows.Close()
+				return nil, err
+			}
+			names = append(names, name)
+		}
+		hRows.Close()
+		zoneHosts[zoneID] = names
+	}
+	for i := range items {
+		if items[i].ExternalProviderNetworkID != "" {
+			items[i].GatewayChassis = zoneHosts[items[i].ZoneID]
+		}
+		if items[i].State == "deleting" {
+			continue
+		}
+		rRows, err := c.pool.Query(ctx, `SELECT destination_cidr::text, host(next_hop)
+			FROM latticeve.vpc_routes WHERE vpc_id = $1 ORDER BY destination_cidr`, items[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		for rRows.Next() {
+			var r ovn.VPCRouteDesiredState
+			if err := rRows.Scan(&r.DestinationCIDR, &r.NextHop); err != nil {
+				rRows.Close()
+				return nil, err
+			}
+			items[i].Routes = append(items[i].Routes, r)
+		}
+		rRows.Close()
+	}
+	return items, nil
+}
+
+func (c *Catalog) MarkVPCReconciled(ctx context.Context, id string, generation int64, deleted bool) error {
+	if deleted {
+		_, err := c.pool.Exec(ctx, `DELETE FROM latticeve.vpcs WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation)
+		return err
+	}
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.vpcs
+		SET state = 'ready', observed_generation = $2, ovn_error = '', updated_at = clock_timestamp()
+		WHERE id = $1 AND state <> 'deleting' AND desired_generation = $2 AND observed_generation < $2`, id, generation)
+	return err
+}
+
+func (c *Catalog) MarkVPCError(ctx context.Context, id string, generation int64, message string) error {
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.vpcs
+		SET state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'error' END, ovn_error = $3, updated_at = clock_timestamp()
+		WHERE id = $1 AND desired_generation = $2`, id, generation, sanitizeOVNError(message))
+	return err
+}
+
+func (c *Catalog) ListVPCPeeringsToReconcile(ctx context.Context) ([]ovn.VPCPeeringDesiredState, error) {
+	rows, err := c.pool.Query(ctx, `SELECT p.id::text, p.vpc_a_id::text, p.vpc_b_id::text, va.cidr::text, vb.cidr::text,
+			p.transit_cidr::text, p.state, p.desired_generation
+		FROM latticeve.vpc_peerings p
+		JOIN latticeve.vpcs va ON va.id = p.vpc_a_id
+		JOIN latticeve.vpcs vb ON vb.id = p.vpc_b_id
+		WHERE p.observed_generation < p.desired_generation OR p.state = 'deleting'
+		ORDER BY p.created_at, p.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ovn.VPCPeeringDesiredState, 0)
+	for rows.Next() {
+		var item ovn.VPCPeeringDesiredState
+		if err := rows.Scan(&item.ID, &item.VPCAID, &item.VPCBID, &item.VPCACIDR, &item.VPCBCIDR,
+			&item.TransitCIDR, &item.State, &item.Generation); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (c *Catalog) MarkVPCPeeringReconciled(ctx context.Context, id string, generation int64, deleted bool) error {
+	if deleted {
+		_, err := c.pool.Exec(ctx, `DELETE FROM latticeve.vpc_peerings WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation)
+		return err
+	}
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.vpc_peerings
+		SET state = 'ready', observed_generation = $2, ovn_error = '', updated_at = clock_timestamp()
+		WHERE id = $1 AND state <> 'deleting' AND desired_generation = $2 AND observed_generation < $2`, id, generation)
+	return err
+}
+
+func (c *Catalog) MarkVPCPeeringError(ctx context.Context, id string, generation int64, message string) error {
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.vpc_peerings
+		SET state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'error' END, ovn_error = $3, updated_at = clock_timestamp()
+		WHERE id = $1 AND desired_generation = $2`, id, generation, sanitizeOVNError(message))
+	return err
+}
+
+func (c *Catalog) ListLoadBalancersToReconcile(ctx context.Context) ([]ovn.LoadBalancerDesiredState, error) {
+	rows, err := c.pool.Query(ctx, `SELECT lb.id::text, lb.vpc_id::text, host(lb.vip), lb.protocol, lb.vip_port,
+			lb.backends, lb.state, lb.desired_generation,
+			coalesce(array_agg(DISTINCT n.id::text) FILTER (WHERE n.id IS NOT NULL AND n.state <> 'deleting'), '{}')
+		FROM latticeve.load_balancers lb
+		LEFT JOIN latticeve.networks n ON n.vpc_id = lb.vpc_id
+		WHERE lb.observed_generation < lb.desired_generation OR lb.state = 'deleting'
+		GROUP BY lb.id
+		ORDER BY lb.created_at, lb.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ovn.LoadBalancerDesiredState, 0)
+	for rows.Next() {
+		var item ovn.LoadBalancerDesiredState
+		var backendsRaw []byte
+		if err := rows.Scan(&item.ID, &item.VPCID, &item.VIP, &item.Protocol, &item.VIPPort,
+			&backendsRaw, &item.State, &item.Generation, &item.SubnetIDs); err != nil {
+			return nil, err
+		}
+		if len(backendsRaw) > 0 {
+			_ = json.Unmarshal(backendsRaw, &item.Backends)
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (c *Catalog) MarkLoadBalancerReconciled(ctx context.Context, id string, generation int64, deleted bool) error {
+	if deleted {
+		_, err := c.pool.Exec(ctx, `DELETE FROM latticeve.load_balancers WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation)
+		return err
+	}
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.load_balancers
+		SET state = 'ready', observed_generation = $2, ovn_error = '', updated_at = clock_timestamp()
+		WHERE id = $1 AND state <> 'deleting' AND desired_generation = $2 AND observed_generation < $2`, id, generation)
+	return err
+}
+
+func (c *Catalog) MarkLoadBalancerError(ctx context.Context, id string, generation int64, message string) error {
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.load_balancers
+		SET state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'error' END, ovn_error = $3, updated_at = clock_timestamp()
+		WHERE id = $1 AND desired_generation = $2`, id, generation, sanitizeOVNError(message))
 	return err
 }
 

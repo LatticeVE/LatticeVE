@@ -12,14 +12,14 @@ import (
 	"github.com/latticeve/latticeve/internal/jobs"
 )
 
-const vmColumns = `id::text, project_id::text, name, template_id::text, offering_id::text,
-	state, cpus, memory_bytes, root_disk_bytes, coalesce(host_id::text, ''), coalesce(storage_pool_id::text, ''), coalesce(root_disk_id::text, ''),
+const vmColumns = `id::text, project_id::text, name, template_id::text, offering_id::text, runtime,
+	state, cpus, memory_bytes, root_disk_bytes, coalesce(host_id::text, ''), coalesce(storage_pool_id::text, ''), coalesce(preferred_storage_pool_id::text, ''), coalesce(root_disk_id::text, ''),
 	desired_generation, observed_generation, created_at`
 
 func scanVMRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
 	var vm catalog.VM
-	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.OfferingID,
-		&vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.HostID, &vm.StoragePoolID, &vm.RootDiskID,
+	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.OfferingID, &vm.Runtime,
+		&vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.HostID, &vm.StoragePoolID, &vm.PreferredStoragePoolID, &vm.RootDiskID,
 		&vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt)
 	if err != nil {
 		return catalog.VM{}, err
@@ -30,6 +30,7 @@ func scanVMRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
 func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, projectID string, spec catalog.VMCreateSpec) (catalog.VM, string, error) {
 	if !validIdentity(actor) || !catalog.ValidUUID(projectID) || !catalog.ValidUUID(spec.TemplateID) || !catalog.ValidUUID(spec.OfferingID) ||
 		(spec.NetworkID != "" && !catalog.ValidUUID(spec.NetworkID)) ||
+		(spec.StoragePoolID != "" && !catalog.ValidUUID(spec.StoragePoolID)) ||
 		!utf8.ValidString(spec.CloudInitUserData) || strings.ContainsRune(spec.CloudInitUserData, '\x00') || len(spec.CloudInitUserData) > 32768 ||
 		!utf8.ValidString(spec.Name) || strings.ContainsRune(spec.Name, '\x00') || strings.TrimSpace(spec.Name) == "" || len([]rune(spec.Name)) > 128 ||
 		!utf8.ValidString(spec.IdempotencyKey) || strings.ContainsRune(spec.IdempotencyKey, '\x00') || strings.TrimSpace(spec.IdempotencyKey) == "" || len([]rune(spec.IdempotencyKey)) > 200 {
@@ -40,8 +41,9 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		TemplateID        string `json:"template_id"`
 		OfferingID        string `json:"offering_id"`
 		NetworkID         string `json:"network_id,omitempty"`
+		StoragePoolID     string `json:"storage_pool_id,omitempty"`
 		CloudInitUserData string `json:"cloud_init_user_data,omitempty"`
-	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, spec.NetworkID, spec.CloudInitUserData})
+	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, spec.NetworkID, spec.StoragePoolID, spec.CloudInitUserData})
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
@@ -82,8 +84,9 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	var memoryBytes, diskBytes, minMemoryBytes int64
 	err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes
 		FROM latticeve.vm_offerings o CROSS JOIN latticeve.templates t
-		WHERE o.id=$1 AND o.state='enabled' AND t.id=$2 AND t.state='ready' FOR SHARE OF o,t`,
-		spec.OfferingID, spec.TemplateID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes)
+		WHERE o.id=$1 AND o.state='enabled' AND (o.project_id IS NULL OR o.project_id=$3)
+			AND t.id=$2 AND t.state='ready' AND (t.project_id IS NULL OR t.project_id=$3) FOR SHARE OF o,t`,
+		spec.OfferingID, spec.TemplateID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.VM{}, "", catalog.ErrNotFound
 	}
@@ -148,10 +151,33 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		}
 		portMAC = deterministicPortMAC("latticeve-vm-" + vmID)
 	}
+	var preferredPool *string
+	if spec.StoragePoolID != "" {
+		var poolState string
+		err = tx.QueryRow(ctx, `SELECT state FROM latticeve.storage_pools WHERE id = $1 FOR SHARE`, spec.StoragePoolID).Scan(&poolState)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.VM{}, "", catalog.ErrNotFound
+		}
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		if poolState != "enabled" {
+			return catalog.VM{}, "", catalog.ErrConflict
+		}
+		preferredPool = &spec.StoragePoolID
+	}
+	userData := spec.CloudInitUserData
+	if len(spec.SSHKeyIDs) > 0 {
+		pubKeys, err := resolveProjectSSHKeys(ctx, tx, projectID, spec.SSHKeyIDs)
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		userData = injectCloudInitSSHKeys(userData, pubKeys)
+	}
 	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
-		(id,project_id,name,template_id,offering_id,cpus,memory_bytes,root_disk_bytes,cloud_init_user_data,cloud_init_network_config)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING `+vmColumns,
-		vmID, projectID, strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, cpus, memoryBytes, diskBytes, spec.CloudInitUserData, netConfig))
+		(id,project_id,name,template_id,offering_id,cpus,memory_bytes,root_disk_bytes,preferred_storage_pool_id,cloud_init_user_data,cloud_init_network_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING `+vmColumns,
+		vmID, projectID, strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, cpus, memoryBytes, diskBytes, preferredPool, userData, netConfig))
 	if err != nil {
 		return catalog.VM{}, "", mapConflict(err)
 	}
@@ -288,17 +314,127 @@ func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, 
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(items) > 0 {
+		ipRows, err := c.pool.Query(ctx, `SELECT coalesce(kn.vm_id::text, p.owner_id::text) AS vm_id,
+				coalesce(array_agg(DISTINCT host(a.address)) FILTER (WHERE a.address IS NOT NULL), '{}'),
+				coalesce(array_agg(DISTINCT host(f.address)) FILTER (WHERE f.address IS NOT NULL AND f.state <> 'deleting'), '{}')
+			FROM latticeve.network_ports p
+			LEFT JOIN latticeve.k3s_nodes kn ON kn.port_id = p.id
+			LEFT JOIN latticeve.ip_allocations a ON a.port_id = p.id
+			LEFT JOIN latticeve.floating_ips f ON f.port_id = p.id
+			WHERE p.project_id = $1 AND (p.owner_type = 'vm' OR kn.vm_id IS NOT NULL)
+			GROUP BY coalesce(kn.vm_id::text, p.owner_id::text)`, projectID)
+		if err == nil {
+			ipMap := make(map[string][]string)
+			fipMap := make(map[string][]string)
+			for ipRows.Next() {
+				var id string
+				var ips, fips []string
+				if err := ipRows.Scan(&id, &ips, &fips); err == nil {
+					if len(ips) > 0 {
+						ipMap[id] = append(ipMap[id], ips...)
+					}
+					if len(fips) > 0 {
+						fipMap[id] = append(fipMap[id], fips...)
+					}
+				}
+			}
+			ipRows.Close()
+			for i := range items {
+				items[i].IPAddresses = ipMap[items[i].ID]
+				items[i].FloatingIPs = fipMap[items[i].ID]
+			}
+		}
+		mRows, err := c.pool.Query(ctx, `SELECT m.vm_id::text, m.cpu_percent, m.memory_used_bytes
+			FROM latticeve.vm_metrics m
+			JOIN latticeve.virtual_machines vm ON vm.id = m.vm_id
+			WHERE vm.project_id = $1 AND m.observed_at > now() - interval '5 minutes'`, projectID)
+		if err == nil {
+			cpuMap := make(map[string]float64)
+			memMap := make(map[string]int64)
+			for mRows.Next() {
+				var id string
+				var cpu float64
+				var mem int64
+				if err := mRows.Scan(&id, &cpu, &mem); err == nil {
+					cpuMap[id] = cpu
+					memMap[id] = mem
+				}
+			}
+			mRows.Close()
+			for i := range items {
+				if cpu, ok := cpuMap[items[i].ID]; ok {
+					cVal := cpu
+					mVal := memMap[items[i].ID]
+					items[i].CPUPercent = &cVal
+					items[i].MemoryUsedBytes = &mVal
+				}
+			}
+		}
+	}
 	return items, nil
+}
+
+const projectJobColumns = `id::text, project_id::text, resource_type, resource_id::text, action, status,
+	attempts, max_attempts, created_at, updated_at, last_error,
+	CASE WHEN status = 'queued' AND attempts > 0 THEN available_at END`
+
+func scanProjectJob(row pgx.Row) (catalog.Job, error) {
+	var job catalog.Job
+	var lastError string
+	err := row.Scan(&job.ID, &job.ProjectID, &job.ResourceType, &job.ResourceID, &job.Action, &job.Status,
+		&job.Attempts, &job.MaxAttempts, &job.CreatedAt, &job.UpdatedAt, &lastError, &job.RetryAt)
+	if err != nil {
+		return catalog.Job{}, err
+	}
+	if job.Status == "failed" || job.RetryAt != nil {
+		job.FailureCategory, job.FailureReason = publicJobFailure(lastError)
+	}
+	return job, nil
+}
+
+func publicJobFailure(message string) (category, reason string) {
+	// Match only exact lifecycle messages. Worker and host errors can include
+	// arbitrary command output, so never echo the stored message.
+	switch message {
+	case "lease expired after maximum attempts":
+		return "lease_expired", "The job lost contact with its executor and exhausted its attempts."
+	case "invalid VM task or executor configuration", "firecracker runtime is not configured on this host":
+		return "configuration", "The host runtime could not run this VM task."
+	case "template downloader is not configured", "invalid template SHA-256 digest", "firecracker create requires ext4 template metadata and downloader":
+		return "template", "The host could not prepare the VM template."
+	default:
+		return "execution", "The executor did not complete the VM operation."
+	}
+}
+
+func (c *Catalog) ListJobs(ctx context.Context, projectID string) ([]catalog.Job, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, errors.New("project ID must be a UUID")
+	}
+	rows, err := c.pool.Query(ctx, `SELECT `+projectJobColumns+`
+		FROM latticeve.jobs WHERE project_id = $1 ORDER BY updated_at DESC, id LIMIT 100`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.Job, 0)
+	for rows.Next() {
+		job, err := scanProjectJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, job)
+	}
+	return items, rows.Err()
 }
 
 func (c *Catalog) GetJob(ctx context.Context, projectID, jobID string) (catalog.Job, error) {
 	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(jobID) {
 		return catalog.Job{}, errors.New("project and job IDs must be UUIDs")
 	}
-	var job catalog.Job
-	err := c.pool.QueryRow(ctx, `SELECT id::text,project_id::text,resource_type,resource_id::text,action,status,attempts,max_attempts,created_at,updated_at
-		FROM latticeve.jobs WHERE project_id=$1 AND id=$2`, projectID, jobID).Scan(
-		&job.ID, &job.ProjectID, &job.ResourceType, &job.ResourceID, &job.Action, &job.Status, &job.Attempts, &job.MaxAttempts, &job.CreatedAt, &job.UpdatedAt)
+	job, err := scanProjectJob(c.pool.QueryRow(ctx, `SELECT `+projectJobColumns+`
+		FROM latticeve.jobs WHERE project_id=$1 AND id=$2`, projectID, jobID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Job{}, catalog.ErrNotFound
 	}
