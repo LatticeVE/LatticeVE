@@ -1,0 +1,25 @@
+[Unit]
+Description=LatticeVE Host Agent
+Documentation=https://github.com/LatticeVE/LatticeVE
+After=network-online.target libvirtd.service openvswitch.service ovn-controller.service
+Wants=network-online.target libvirtd.service openvswitch.service ovn-controller.service
+
+[Service]
+Type=simple
+# Runs as root intentionally: manages systemd-run units for Firecracker and
+# fc-console, virsh/libvirtd, ovs-vsctl, jailer, qemu-img, and host storage.
+EnvironmentFile=-/etc/latticeve/agent.env
+ExecStart=/usr/bin/latticeve-agent
+Restart=on-failure
+RestartSec=5s
+# Keep running Firecracker microVMs and console wrappers alive across agent
+# restarts and package upgrades.
+KillMode=process
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=latticeve-agent
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

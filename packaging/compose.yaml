@@ -1,0 +1,41 @@
+# First-run bootstrap:
+#   export LATTICEVE_SECRET_KEY=$(openssl rand -hex 32)
+#   docker compose -f packaging/compose.yaml run --rm controller init
+#   docker compose -f packaging/compose.yaml up -d
+
+services:
+  postgres:
+    image: postgres:19
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: latticeve
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-latticeve}
+      POSTGRES_DB: latticeve
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U latticeve -d latticeve"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  controller:
+    build:
+      context: ..
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      LATTICEVE_DATABASE_URL: postgres://latticeve:${POSTGRES_PASSWORD:-latticeve}@postgres:5432/latticeve?sslmode=disable
+      LATTICEVE_LISTEN: 0.0.0.0:8080
+      LATTICEVE_SECRET_KEY: ${LATTICEVE_SECRET_KEY:?generate with openssl rand -hex 32}
+      LATTICEVE_TEMPLATE_STORE_DIR: /var/lib/latticeve/templates
+    ports:
+      - "8080:8080"
+    volumes:
+      - latticeve_data:/var/lib/latticeve
+
+volumes:
+  postgres_data:
+  latticeve_data:

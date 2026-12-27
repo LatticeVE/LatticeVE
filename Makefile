@@ -1,0 +1,87 @@
+VERSION ?= 0.1.0
+ARCH ?= amd64
+IMAGE ?= latticeve:$(VERSION)
+DOCKER_BUILD_ARGS ?=
+FIRECRACKER_VERSION ?= 1.19.0
+FIRECRACKER_ARCH = $(if $(filter amd64,$(ARCH)),x86_64,$(if $(filter arm64,$(ARCH)),aarch64,$(ARCH)))
+FIRECRACKER_BASE_URL ?= https://github.com/firecracker-microvm/firecracker/releases/download/v$(FIRECRACKER_VERSION)
+NFPM_VERSION ?= v2.45.0
+NFPM ?= $(shell command -v nfpm 2>/dev/null || echo "go run github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION)")
+
+.PHONY: ui build-controller build-agent build pkg-deb pkg-rpm packages fetch-firecracker pkg-firecracker-deb pkg-firecracker-rpm pkg-firecracker packages-all docker clean
+
+ui:
+	npm --prefix ui run build
+
+build-controller: ui
+	mkdir -p dist/bin/linux-$(ARCH)
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="-s -w" -o dist/bin/linux-$(ARCH)/latticeve ./cmd/latticeve
+
+build-agent:
+	mkdir -p dist/bin/linux-$(ARCH)
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="-s -w" -o dist/bin/linux-$(ARCH)/latticeve-agent ./cmd/latticeve-agent
+
+build: build-controller build-agent
+
+pkg-deb: build
+	mkdir -p dist/packages
+	sed -e 's|\$${ARCH}|$(ARCH)|g' -e 's|\$${VERSION}|$(VERSION)|g' packaging/nfpm-controller.yaml > dist/nfpm-controller-$(ARCH).yaml
+	sed -e 's|\$${ARCH}|$(ARCH)|g' -e 's|\$${VERSION}|$(VERSION)|g' packaging/nfpm-agent.yaml > dist/nfpm-agent-$(ARCH).yaml
+	$(NFPM) package -p deb -f dist/nfpm-controller-$(ARCH).yaml -t dist/packages/
+	$(NFPM) package -p deb -f dist/nfpm-agent-$(ARCH).yaml -t dist/packages/
+
+pkg-rpm: build
+	mkdir -p dist/packages
+	sed -e 's|\$${ARCH}|$(ARCH)|g' -e 's|\$${VERSION}|$(VERSION)|g' packaging/nfpm-controller.yaml > dist/nfpm-controller-$(ARCH).yaml
+	sed -e 's|\$${ARCH}|$(ARCH)|g' -e 's|\$${VERSION}|$(VERSION)|g' packaging/nfpm-agent.yaml > dist/nfpm-agent-$(ARCH).yaml
+	$(NFPM) package -p rpm -f dist/nfpm-controller-$(ARCH).yaml -t dist/packages/
+	$(NFPM) package -p rpm -f dist/nfpm-agent-$(ARCH).yaml -t dist/packages/
+
+packages: pkg-deb pkg-rpm
+
+fetch-firecracker:
+	mkdir -p dist/cache dist/bin/firecracker-$(FIRECRACKER_VERSION)-linux-$(ARCH)
+	@tgz="firecracker-v$(FIRECRACKER_VERSION)-$(FIRECRACKER_ARCH).tgz"; \
+	sha="$${tgz}.sha256.txt"; \
+	if [ ! -f "dist/cache/$$tgz" ]; then \
+		curl -fL -o "dist/cache/$$tgz" "$(FIRECRACKER_BASE_URL)/$$tgz"; \
+	fi; \
+	if [ ! -f "dist/cache/$$sha" ]; then \
+		curl -fL -o "dist/cache/$$sha" "$(FIRECRACKER_BASE_URL)/$$sha"; \
+	fi; \
+	expected=$$(awk 'NR==1 {print $$1}' "dist/cache/$$sha"); \
+	if command -v sha256sum >/dev/null 2>&1; then \
+		actual=$$(sha256sum "dist/cache/$$tgz" | awk '{print $$1}'); \
+	else \
+		actual=$$(shasum -a 256 "dist/cache/$$tgz" | awk '{print $$1}'); \
+	fi; \
+	if [ "$$expected" != "$$actual" ]; then \
+		echo "SHA-256 mismatch for $$tgz: expected $$expected, got $$actual" >&2; \
+		exit 1; \
+	fi; \
+	tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	tar -xzf "dist/cache/$$tgz" -C "$$tmpdir"; \
+	rel="release-v$(FIRECRACKER_VERSION)-$(FIRECRACKER_ARCH)"; \
+	install -m 0755 "$$tmpdir/$$rel/firecracker-v$(FIRECRACKER_VERSION)-$(FIRECRACKER_ARCH)" "dist/bin/firecracker-$(FIRECRACKER_VERSION)-linux-$(ARCH)/firecracker"; \
+	install -m 0755 "$$tmpdir/$$rel/jailer-v$(FIRECRACKER_VERSION)-$(FIRECRACKER_ARCH)" "dist/bin/firecracker-$(FIRECRACKER_VERSION)-linux-$(ARCH)/jailer"
+
+pkg-firecracker-deb: fetch-firecracker
+	mkdir -p dist/packages
+	sed -e 's|\$${ARCH}|$(ARCH)|g' -e 's|\$${FIRECRACKER_VERSION}|$(FIRECRACKER_VERSION)|g' packaging/nfpm-firecracker.yaml > dist/nfpm-firecracker-$(ARCH).yaml
+	$(NFPM) package -p deb -f dist/nfpm-firecracker-$(ARCH).yaml -t dist/packages/
+
+pkg-firecracker-rpm: fetch-firecracker
+	mkdir -p dist/packages
+	sed -e 's|\$${ARCH}|$(ARCH)|g' -e 's|\$${FIRECRACKER_VERSION}|$(FIRECRACKER_VERSION)|g' packaging/nfpm-firecracker.yaml > dist/nfpm-firecracker-$(ARCH).yaml
+	$(NFPM) package -p rpm -f dist/nfpm-firecracker-$(ARCH).yaml -t dist/packages/
+
+pkg-firecracker: pkg-firecracker-deb pkg-firecracker-rpm
+
+packages-all: packages pkg-firecracker
+
+docker:
+	docker build $(DOCKER_BUILD_ARGS) -t $(IMAGE) .
+
+clean:
+	rm -rf dist

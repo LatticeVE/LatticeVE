@@ -1,0 +1,28 @@
+name: latticeve-firecracker
+arch: ${ARCH}
+platform: linux
+version: ${FIRECRACKER_VERSION}
+section: admin
+priority: optional
+maintainer: LatticeVE Maintainers <maintainers@latticeve.dev>
+description: Firecracker VMM and jailer binaries packaged for LatticeVE compute hosts
+homepage: https://firecracker-microvm.github.io/
+license: Apache-2.0
+
+contents:
+  - src: ./dist/bin/firecracker-${FIRECRACKER_VERSION}-linux-${ARCH}/firecracker
+    dst: /usr/bin/firecracker
+    file_info:
+      mode: 0755
+  - src: ./dist/bin/firecracker-${FIRECRACKER_VERSION}-linux-${ARCH}/jailer
+    dst: /usr/bin/jailer
+    file_info:
+      mode: 0755
+  - dst: /srv/jailer
+    type: dir
+    file_info:
+      mode: 0755
+  - dst: /var/lib/latticeve/firecracker
+    type: dir
+    file_info:
+      mode: 0755

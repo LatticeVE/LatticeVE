@@ -1,0 +1,27 @@
+[Unit]
+Description=LatticeVE Control Plane
+Documentation=https://github.com/LatticeVE/LatticeVE
+After=network-online.target postgresql.service ovn-northd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=latticeve
+Group=latticeve
+EnvironmentFile=-/etc/latticeve/controller.env
+ExecStart=/usr/bin/latticeve serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=latticeve
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/latticeve /run/latticeve
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,43 @@
+name: latticeve
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: LatticeVE Maintainers <maintainers@latticeve.dev>
+description: LatticeVE control plane and embedded web UI
+homepage: https://github.com/LatticeVE/LatticeVE
+
+contents:
+  - src: ./dist/bin/linux-${ARCH}/latticeve
+    dst: /usr/bin/latticeve
+    file_info:
+      mode: 0755
+  - src: ./packaging/latticeve.service
+    dst: /usr/lib/systemd/system/latticeve.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/latticeve.tmpfiles
+    dst: /usr/lib/tmpfiles.d/latticeve.conf
+    file_info:
+      mode: 0644
+  - src: ./packaging/controller.env.example
+    dst: /etc/latticeve/controller.env
+    type: config|noreplace
+    file_info:
+      mode: 0640
+
+overrides:
+  deb:
+    recommends:
+      - postgresql
+      - ovn-common
+      - ca-certificates
+  rpm:
+    recommends:
+      - postgresql-server
+      - ca-certificates
+
+scripts:
+  postinstall: ./packaging/scripts/postinstall-controller.sh
+  preremove: ./packaging/scripts/preremove-controller.sh

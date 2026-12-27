@@ -1,0 +1,11 @@
+.git
+.local
+bin
+dist
+packaging
+scripts
+docs
+ui/node_modules
+ui/.svelte-kit
+*.test
+.env

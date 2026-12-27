@@ -1,0 +1,66 @@
+name: latticeve-agent
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+section: admin
+priority: optional
+maintainer: LatticeVE Maintainers <maintainers@latticeve.dev>
+description: LatticeVE KVM and Firecracker compute host agent
+homepage: https://github.com/LatticeVE/LatticeVE
+
+contents:
+  - src: ./dist/bin/linux-${ARCH}/latticeve-agent
+    dst: /usr/bin/latticeve-agent
+    file_info:
+      mode: 0755
+  - src: ./packaging/latticeve-agent.service
+    dst: /usr/lib/systemd/system/latticeve-agent.service
+    file_info:
+      mode: 0644
+  - src: ./packaging/latticeve-agent.tmpfiles
+    dst: /usr/lib/tmpfiles.d/latticeve-agent.conf
+    file_info:
+      mode: 0644
+  - src: ./packaging/agent.env.example
+    dst: /etc/latticeve/agent.env
+    type: config|noreplace
+    file_info:
+      mode: 0600
+
+overrides:
+  deb:
+    depends:
+      - iproute2
+      - qemu-utils
+      - xorriso
+      - ca-certificates
+      - e2fsprogs
+    recommends:
+      - qemu-kvm
+      - libvirt-daemon-system
+      - libvirt-clients
+      - openvswitch-switch
+      - ovn-host
+      - nfs-common
+    suggests:
+      - latticeve-firecracker
+      - ceph-common
+  rpm:
+    depends:
+      - iproute
+      - qemu-img
+      - xorriso
+      - ca-certificates
+      - e2fsprogs
+    recommends:
+      - qemu-kvm
+      - libvirt-daemon-kvm
+      - libvirt-client
+      - nfs-utils
+    suggests:
+      - latticeve-firecracker
+      - ceph-common
+
+scripts:
+  postinstall: ./packaging/scripts/postinstall-agent.sh
+  preremove: ./packaging/scripts/preremove-agent.sh
