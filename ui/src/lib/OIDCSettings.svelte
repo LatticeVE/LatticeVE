@@ -539,5 +539,5 @@
   .sign-in-check:not(.error) { color: var(--warning); }
   .empty-badge { width: 46px; height: 46px; border-radius: 12px; display: grid; place-items: center; background: var(--raised); border: 1px solid var(--line); color: var(--muted); }
   .danger-outline { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 35%, var(--border-strong)); }
-  .danger-outline:enabled:hover { background: color-mix(in srgb, var(--danger) 12%, var(--raised)); color: var(--danger); }
+  .danger-outline:enabled:hover { background: color-mix(in srgb, var(--danger) 12%, var(--raised)); border-color: var(--danger); color: var(--danger); }
 </style>

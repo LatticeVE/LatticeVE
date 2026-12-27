@@ -203,7 +203,8 @@
   .btn.danger { background:var(--danger); border-color:var(--danger); }
   .btn.primary:hover:not(:disabled) { background:var(--primary-hover); border-color:var(--primary-hover); color:#fff; }
   .btn.primary:active:not(:disabled) { background:var(--cs-primary-active); border-color:var(--cs-primary-active); }
-  .btn.danger:enabled:hover { filter:brightness(1.08); color:#fff; }
+  .btn.danger:enabled:hover { background:var(--danger); border-color:var(--danger); filter:brightness(1.08); color:#fff; }
+  .btn.danger:enabled:active { background:var(--danger); border-color:var(--danger); filter:brightness(0.95); color:#fff; }
   .input { width:100%; padding:6px 10px; color:var(--fg); font:inherit; background:var(--panel); border:1px solid var(--border-strong); border-radius:4px; }
   .input:focus { outline:1px solid var(--accent); border-color:var(--accent); }
   .error { color:var(--danger); background:color-mix(in srgb, var(--danger) 7%,transparent); padding:12px; border:1px solid color-mix(in srgb,var(--danger) 25%,transparent); border-radius:6px; overflow-wrap:anywhere;white-space:pre-line; }
