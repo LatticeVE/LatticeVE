@@ -472,6 +472,14 @@ func createProjectTemplate(pc catalog.ProjectCatalog) func(http.ResponseWriter, 
 			writeProblem(w, "template name already exists in project", http.StatusConflict)
 			return
 		}
+		if errors.Is(err, catalog.ErrQuotaExceeded) {
+			writeProblem(w, "project template limit reached", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "project not found", http.StatusNotFound)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "template catalog unavailable", http.StatusInternalServerError)
 			return

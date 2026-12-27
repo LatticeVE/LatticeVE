@@ -19,6 +19,31 @@ func hostLeaseOwner(hostID string) string {
 	return "host:" + strings.ToLower(hostID)
 }
 
+func (c *Catalog) HostCanDownloadTemplate(ctx context.Context, hostID string, fingerprint []byte, templateID string) error {
+	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || !catalog.ValidUUID(templateID) {
+		return catalog.ErrInvalidSpecification
+	}
+	if err := c.VerifyHostCertificate(ctx, hostID, fingerprint); err != nil {
+		return err
+	}
+	var allowed bool
+	err := c.pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.vm_root_disk_intents i
+		JOIN latticeve.virtual_machines vm ON vm.id = i.vm_id
+		WHERE (i.host_id = $1::uuid OR vm.host_id = $1::uuid)
+			AND i.template_id = $2::uuid
+			AND i.released_at IS NULL
+			AND vm.state <> 'deleted'
+	)`, hostID, templateID).Scan(&allowed)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return catalog.ErrForbidden
+	}
+	return nil
+}
+
 func (c *Catalog) VerifyHostCertificate(ctx context.Context, hostID string, fingerprint []byte) error {
 	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size {
 		return catalog.ErrNotFound

@@ -106,6 +106,10 @@ func (c *Catalog) RecordVerifiedRawTemplate(ctx context.Context, templateID stri
 		return catalog.ErrInvalidState
 	}
 	if projectID != "" {
+		var lockedProject string
+		if err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.projects WHERE id=$1 FOR UPDATE`, projectID).Scan(&lockedProject); err != nil {
+			return err
+		}
 		hasLimit, remaining, err := templateQuotaRemaining(ctx, tx, projectID, templateID)
 		if err != nil {
 			return err

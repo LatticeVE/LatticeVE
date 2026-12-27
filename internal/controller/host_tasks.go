@@ -106,7 +106,36 @@ func importRawTemplate(store TemplateContentStore, recorder catalog.RawTemplateR
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Now().Add(30 * time.Minute))
 		_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Minute))
-		sizeBytes, digest, created, err := store.ImportRaw(r.Context(), templateID, r.Body, maxBytes)
+		limit := maxBytes
+		quotaLimited := false
+		if provider, ok := recorder.(interface {
+			TemplateUploadLimit(context.Context, string) (int64, error)
+		}); ok {
+			limitCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			remaining, limitErr := provider.TemplateUploadLimit(limitCtx, templateID)
+			cancel()
+			if errors.Is(limitErr, catalog.ErrQuotaExceeded) {
+				writeProblem(w, "project template storage quota would be exceeded", http.StatusConflict)
+				return
+			}
+			if errors.Is(limitErr, catalog.ErrNotFound) {
+				writeProblem(w, "template not found", http.StatusNotFound)
+				return
+			}
+			if limitErr != nil {
+				writeProblem(w, "template quota check failed", http.StatusInternalServerError)
+				return
+			}
+			if remaining > 0 && remaining < limit {
+				limit = remaining
+				quotaLimited = true
+			}
+		}
+		sizeBytes, digest, created, err := store.ImportRaw(r.Context(), templateID, r.Body, limit)
+		if quotaLimited && errors.Is(err, catalog.ErrTemplateTooLarge) {
+			writeProblem(w, "project template storage quota would be exceeded", http.StatusConflict)
+			return
+		}
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
 			writeProblem(w, "raw template must be non-empty, sector-aligned, and within size limits", http.StatusBadRequest)
 			return
@@ -128,6 +157,10 @@ func importRawTemplate(store TemplateContentStore, recorder catalog.RawTemplateR
 			}
 			if errors.Is(err, catalog.ErrInvalidState) {
 				writeProblem(w, "template is not in preparing state or has conflicting metadata", http.StatusConflict)
+				return
+			}
+			if errors.Is(err, catalog.ErrQuotaExceeded) {
+				writeProblem(w, "project template storage quota would be exceeded", http.StatusConflict)
 				return
 			}
 			if errors.Is(err, catalog.ErrInvalidSpecification) {

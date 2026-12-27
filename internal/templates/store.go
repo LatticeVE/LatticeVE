@@ -80,6 +80,19 @@ func (s *Store) ImportRaw(ctx context.Context, templateID string, src io.Reader,
 	finalName := rawFilename(templateID)
 	err = s.root.Link(tmpName, finalName)
 	if errors.Is(err, fs.ErrExist) {
+		info, statErr := s.root.Stat(finalName)
+		if statErr != nil {
+			return 0, zero, false, statErr
+		}
+		if info.Size() != sizeBytes {
+			return 0, zero, false, catalog.ErrConflict
+		}
+		if existingDigest, ok := s.cachedDigest(templateID, info); ok {
+			if existingDigest != digest {
+				return 0, zero, false, catalog.ErrConflict
+			}
+			return sizeBytes, digest, false, nil
+		}
 		existingSize, existingDigest, checkErr := s.hashExisting(finalName)
 		if checkErr != nil {
 			return 0, zero, false, checkErr
@@ -87,6 +100,7 @@ func (s *Store) ImportRaw(ctx context.Context, templateID string, src io.Reader,
 		if existingSize != sizeBytes || existingDigest != digest {
 			return 0, zero, false, catalog.ErrConflict
 		}
+		_ = s.writeDigestSidecar(templateID, existingDigest, info)
 		return sizeBytes, digest, false, nil
 	}
 	if err != nil {
@@ -94,6 +108,9 @@ func (s *Store) ImportRaw(ctx context.Context, templateID string, src io.Reader,
 	}
 	if err := syncRootDir(s.root); err != nil {
 		return 0, zero, true, err
+	}
+	if info, statErr := s.root.Stat(finalName); statErr == nil {
+		_ = s.writeDigestSidecar(templateID, digest, info)
 	}
 	return sizeBytes, digest, true, nil
 }
