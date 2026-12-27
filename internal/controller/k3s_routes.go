@@ -18,7 +18,11 @@ func listK3sClusters(clusters catalog.K3sClusters) http.HandlerFunc {
 			writeProblem(w, "k3s lifecycle is not configured", http.StatusServiceUnavailable)
 			return
 		}
-		items, err := clusters.ListK3sClusters(r.Context(), r.PathValue("projectID"))
+		ctx := r.Context()
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_deleted")), "true") {
+			ctx = catalog.WithIncludeDeleted(ctx, true)
+		}
+		items, err := clusters.ListK3sClusters(ctx, r.PathValue("projectID"))
 		if err != nil {
 			writeProblem(w, "k3s cluster catalog unavailable", http.StatusInternalServerError)
 			return
@@ -86,6 +90,8 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 			ScaleUpCPUPercent      *int     `json:"scale_up_cpu_percent"`
 			ScaleDownCPUPercent    *int     `json:"scale_down_cpu_percent"`
 			CooldownSeconds        *int     `json:"cooldown_seconds"`
+			AutoUpgradeEnabled     bool     `json:"auto_upgrade_enabled"`
+			UpgradeChannel         string   `json:"upgrade_channel"`
 			SSHAuthorizedKeys      []string `json:"ssh_authorized_keys"`
 			SSHKeyIDs              []string `json:"ssh_key_ids"`
 		}
@@ -98,11 +104,13 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 		}
 		input.Runtime = strings.TrimSpace(input.Runtime)
 		input.CNI = strings.TrimSpace(input.CNI)
+		input.UpgradeChannel = strings.TrimSpace(input.UpgradeChannel)
 		if !ok || !catalog.ValidUUID(input.NetworkID) || !catalog.ValidUUID(input.TemplateID) ||
 			(input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID)) ||
 			!catalog.ValidUUID(input.ControlPlaneOfferingID) || !catalog.ValidUUID(input.WorkerOfferingID) ||
 			(input.Runtime != "" && input.Runtime != "libvirt" && input.Runtime != "firecracker") ||
 			(input.CNI != "" && input.CNI != "cilium" && input.CNI != "flannel") ||
+			(input.UpgradeChannel != "" && !k3s.ValidUpgradeChannel(input.UpgradeChannel)) ||
 			!k3s.ValidK3sVersion(strings.TrimSpace(input.K3sVersion)) ||
 			(input.ControlPlaneCount != 1 && input.ControlPlaneCount != 3 && input.ControlPlaneCount != 5) ||
 			input.WorkerCount < 0 || input.WorkerCount > 100 || len(input.SSHAuthorizedKeys) > 16 || len(input.SSHKeyIDs) > 16 {
@@ -142,6 +150,8 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 				ScaleUpCPUPercent:      input.ScaleUpCPUPercent,
 				ScaleDownCPUPercent:    input.ScaleDownCPUPercent,
 				CooldownSeconds:        input.CooldownSeconds,
+				AutoUpgradeEnabled:     input.AutoUpgradeEnabled,
+				UpgradeChannel:         input.UpgradeChannel,
 				SSHAuthorizedKeys:      input.SSHAuthorizedKeys,
 				SSHKeyIDs:              input.SSHKeyIDs,
 			})
@@ -178,14 +188,18 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			ScaleUpCPUPercent   *int   `json:"scale_up_cpu_percent"`
 			ScaleDownCPUPercent *int   `json:"scale_down_cpu_percent"`
 			CooldownSeconds     *int   `json:"cooldown_seconds"`
+			AutoUpgradeEnabled  *bool  `json:"auto_upgrade_enabled"`
+			UpgradeChannel      string `json:"upgrade_channel"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
 		}
 		input.K3sVersion = strings.TrimSpace(input.K3sVersion)
+		input.UpgradeChannel = strings.TrimSpace(input.UpgradeChannel)
 		if input.ControlPlaneCount == nil && input.WorkerCount == nil && input.K3sVersion == "" &&
 			input.AutoscaleEnabled == nil && input.MinWorkers == nil && input.MaxWorkers == nil &&
-			input.ScaleUpCPUPercent == nil && input.ScaleDownCPUPercent == nil && input.CooldownSeconds == nil {
+			input.ScaleUpCPUPercent == nil && input.ScaleDownCPUPercent == nil && input.CooldownSeconds == nil &&
+			input.AutoUpgradeEnabled == nil && input.UpgradeChannel == "" {
 			writeProblem(w, "at least one cluster field is required", http.StatusBadRequest)
 			return
 		}
@@ -201,6 +215,10 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			writeProblem(w, "k3s_version is invalid", http.StatusBadRequest)
 			return
 		}
+		if input.UpgradeChannel != "" && !k3s.ValidUpgradeChannel(input.UpgradeChannel) {
+			writeProblem(w, "upgrade_channel must be stable, latest, or patch", http.StatusBadRequest)
+			return
+		}
 		cluster, err := clusters.ScaleOrUpgradeK3sCluster(r.Context(),
 			catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type},
 			r.PathValue("projectID"), clusterID,
@@ -214,6 +232,8 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 				ScaleUpCPUPercent:   input.ScaleUpCPUPercent,
 				ScaleDownCPUPercent: input.ScaleDownCPUPercent,
 				CooldownSeconds:     input.CooldownSeconds,
+				AutoUpgradeEnabled:  input.AutoUpgradeEnabled,
+				UpgradeChannel:      input.UpgradeChannel,
 			})
 		if mapK3sError(w, err) {
 			return
@@ -251,7 +271,10 @@ func mapK3sError(w http.ResponseWriter, err error) bool {
 	if err == nil {
 		return false
 	}
+	var verr *k3s.VersionError
 	switch {
+	case errors.As(err, &verr):
+		writeProblem(w, verr.Message, http.StatusBadRequest)
 	case errors.Is(err, catalog.ErrForbidden):
 		writeProblem(w, "forbidden", http.StatusForbidden)
 	case errors.Is(err, catalog.ErrNotFound):

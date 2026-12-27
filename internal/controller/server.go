@@ -215,7 +215,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/invites", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listInvites(opts.Extras, "project")(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/invites", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createInvite(opts.Extras, "project")))
+		mux.Handle("POST /api/v1/projects/{projectID}/invites", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createInvite(opts.Extras, "project", opts.SMTP, opts.Mailer, opts.PublicURL)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/invites/{inviteID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, revokeInvite(opts.Extras, "project")))
 		mux.Handle("POST /api/v1/invites/accept", requireAuthenticationWithSessions(authenticator, sessions, acceptInvite(opts.Extras)))
 		if accounts != nil {
@@ -225,7 +225,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			mux.Handle("GET /api/v1/accounts/{accountID}/invites", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 				listInvites(opts.Extras, "account")(w, r)
 			}))
-			mux.Handle("POST /api/v1/accounts/{accountID}/invites", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createInvite(opts.Extras, "account")))
+			mux.Handle("POST /api/v1/accounts/{accountID}/invites", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createInvite(opts.Extras, "account", opts.SMTP, opts.Mailer, opts.PublicURL)))
 			mux.Handle("DELETE /api/v1/accounts/{accountID}/invites/{inviteID}", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, revokeInvite(opts.Extras, "account")))
 			if memberships != nil {
 				mux.Handle("GET /api/v1/accounts/{accountID}/members", requireAccountWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
@@ -266,7 +266,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if opts.Ops != nil {
 		mux.Handle("GET /api/v1/events", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listEvents(opts.Ops, false)))
 		mux.Handle("GET /api/v1/alerts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listAlerts(opts.Ops)))
-		mux.Handle("POST /api/v1/alerts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createAlert(opts.Ops)))
+		mux.Handle("POST /api/v1/alerts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createAlert(opts.Ops, opts.SMTP, opts.Mailer)))
 		mux.Handle("POST /api/v1/alerts/{alertID}/acknowledge", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			p, _, ok := authenticateHTTPRequest(w, r, authenticator, sessions)
 			if ok {
@@ -287,6 +287,11 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/api-keys", requireAuthenticationWithSessions(authenticator, sessions, listAPIKeys(opts.Ops)))
 		mux.Handle("POST /api/v1/api-keys", requireAuthenticationWithSessions(authenticator, sessions, createAPIKey(opts.Ops)))
 		mux.Handle("DELETE /api/v1/api-keys/{keyID}", requireAuthenticationWithSessions(authenticator, sessions, revokeAPIKey(opts.Ops)))
+	}
+	if opts.SMTP != nil {
+		mux.Handle("GET /api/v1/cluster/smtp", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, getSMTPSettings(opts.SMTP)))
+		mux.Handle("PUT /api/v1/cluster/smtp", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateSMTPSettings(opts.SMTP)))
+		mux.Handle("POST /api/v1/cluster/smtp/test", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, testSMTPSettings(opts.SMTP, opts.Mailer)))
 	}
 	if opts.Storage != nil && accountAuthorizer != nil {
 		mux.Handle("GET /api/v1/projects/{projectID}/volumes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
@@ -481,9 +486,25 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 			writeProblem(w, "host heartbeat could not be recorded", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, struct {
-			Host catalog.Host `json:"host"`
-		}{host})
+		resp := struct {
+			Host                 catalog.Host `json:"host"`
+			AssignedVMIDs        []string     `json:"assigned_vm_ids,omitempty"`
+			FailoverDelaySeconds int          `json:"failover_delay_seconds,omitempty"`
+		}{Host: host}
+		if provider, ok := enrollment.(AssignedVMProvider); ok {
+			if ids, listErr := provider.ListHostAssignedVMIDs(r.Context(), hostID); listErr == nil {
+				if ids == nil {
+					ids = []string{}
+				}
+				resp.AssignedVMIDs = ids
+			}
+		}
+		if provider, ok := enrollment.(FailoverDelayProvider); ok {
+			if secs := int(provider.FailoverDelay().Seconds()); secs > 0 {
+				resp.FailoverDelaySeconds = secs
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 
@@ -1182,7 +1203,11 @@ func joinHost(enrollment HostEnrollment) http.HandlerFunc {
 
 func listVMs(projects catalog.Projects) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		vms, err := projects.ListVMs(r.Context(), r.PathValue("projectID"))
+		ctx := r.Context()
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_deleted")), "true") {
+			ctx = catalog.WithIncludeDeleted(ctx, true)
+		}
+		vms, err := projects.ListVMs(ctx, r.PathValue("projectID"))
 		if err != nil {
 			writeProblem(w, "VM catalog unavailable", http.StatusInternalServerError)
 			return

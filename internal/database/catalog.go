@@ -25,14 +25,55 @@ import (
 )
 
 type Catalog struct {
-	pool      *pgxpool.Pool
-	publicURL string
+	pool              *pgxpool.Pool
+	publicURL         string
+	deletedVisibility time.Duration
+	failoverDelay     time.Duration
+	onAlert           func(catalog.Alert)
 }
 
-func NewCatalog(pool *pgxpool.Pool) *Catalog { return &Catalog{pool: pool} }
+func NewCatalog(pool *pgxpool.Pool) *Catalog {
+	return &Catalog{
+		pool:              pool,
+		deletedVisibility: time.Hour,
+		failoverDelay:     90 * time.Second,
+	}
+}
 
 func (c *Catalog) SetPublicURL(url string) {
 	c.publicURL = strings.TrimRight(strings.TrimSpace(url), "/")
+}
+
+func (c *Catalog) SetDeletedVisibility(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	c.deletedVisibility = d
+}
+
+func (c *Catalog) SetFailoverDelay(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	c.failoverDelay = d
+}
+
+func (c *Catalog) FailoverDelay() time.Duration {
+	if c == nil {
+		return 90 * time.Second
+	}
+	return c.failoverDelay
+}
+
+func (c *Catalog) SetOnAlert(fn func(catalog.Alert)) {
+	c.onAlert = fn
+}
+
+func (c *Catalog) deletedVisibilityWindow() time.Duration {
+	if c == nil {
+		return time.Hour
+	}
+	return c.deletedVisibility
 }
 
 func ValidateHostAgentCA(ctx context.Context, pool *pgxpool.Pool, fingerprint []byte) error {
@@ -87,26 +128,31 @@ func (c *Catalog) MarkStaleHostsUnreachable(ctx context.Context, olderThan time.
 	if err != nil {
 		return 0, err
 	}
-	if err := c.failoverUnreachableHostVMs(ctx); err != nil {
+	failoverAfter := olderThan
+	if c.failoverDelay > failoverAfter {
+		failoverAfter = c.failoverDelay
+	}
+	if err := c.failoverUnreachableHostVMs(ctx, failoverAfter); err != nil {
 		return tag.RowsAffected(), err
 	}
 	return tag.RowsAffected(), nil
 }
 
-func (c *Catalog) failoverUnreachableHostVMs(ctx context.Context) error {
+func (c *Catalog) failoverUnreachableHostVMs(ctx context.Context, failoverAfter time.Duration) error {
 	rows, err := c.pool.Query(ctx, `SELECT vm.id::text, vm.project_id::text, h.zone_id::text, h.id::text, vm.storage_pool_id::text
 		FROM latticeve.virtual_machines vm
 		JOIN latticeve.hosts h ON h.id = vm.host_id
 		JOIN latticeve.storage_pools sp ON sp.id = vm.storage_pool_id
 		WHERE vm.state = 'running'
 			AND h.state = 'unreachable'
+			AND (h.last_heartbeat_at IS NULL OR h.last_heartbeat_at < clock_timestamp() - ($1::double precision * interval '1 microsecond'))
 			AND sp.shared = true
 			AND sp.state = 'enabled'
 			AND NOT EXISTS (
 				SELECT 1 FROM latticeve.jobs j
 				WHERE j.project_id = vm.project_id AND j.resource_id = vm.id AND j.status IN ('queued', 'running')
 			)
-		ORDER BY vm.created_at, vm.id`)
+		ORDER BY vm.created_at, vm.id`, failoverAfter.Microseconds())
 	if err != nil {
 		return err
 	}
@@ -476,6 +522,28 @@ func (c *Catalog) RegisterRenewedHostCertificate(ctx context.Context, hostID str
 		return mapConflict(err)
 	}
 	return tx.Commit(ctx)
+}
+
+func (c *Catalog) ListHostAssignedVMIDs(ctx context.Context, hostID string) ([]string, error) {
+	if !catalog.ValidUUID(hostID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	rows, err := c.pool.Query(ctx, `SELECT id::text FROM latticeve.virtual_machines
+		WHERE host_id = $1 AND state IN ('queued', 'provisioning', 'running', 'stopped', 'deleting', 'error')
+		ORDER BY id`, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, fingerprint []byte, heartbeat catalog.HostHeartbeat) (catalog.Host, error) {

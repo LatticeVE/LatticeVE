@@ -32,6 +32,7 @@ import (
 	"github.com/latticeve/latticeve/internal/database"
 	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/k3s"
+	"github.com/latticeve/latticeve/internal/mailer"
 	"github.com/latticeve/latticeve/internal/ovn"
 	"github.com/latticeve/latticeve/internal/templates"
 	"github.com/latticeve/latticeve/ui"
@@ -122,6 +123,20 @@ func run() error {
 	}
 	catalogStore := database.NewCatalog(pool)
 	catalogStore.SetPublicURL(os.Getenv("LATTICEVE_PUBLIC_URL"))
+	if rawVis := strings.TrimSpace(os.Getenv("LATTICEVE_DELETED_VISIBILITY")); rawVis != "" {
+		vis, err := time.ParseDuration(rawVis)
+		if err != nil || vis < 0 {
+			return errors.New("LATTICEVE_DELETED_VISIBILITY must be a non-negative duration")
+		}
+		catalogStore.SetDeletedVisibility(vis)
+	}
+	if rawDelay := strings.TrimSpace(os.Getenv("LATTICEVE_HA_FAILOVER_DELAY")); rawDelay != "" {
+		delay, err := time.ParseDuration(rawDelay)
+		if err != nil || delay < 30*time.Second || delay > time.Hour {
+			return errors.New("LATTICEVE_HA_FAILOVER_DELAY must be between 30s and 1h")
+		}
+		catalogStore.SetFailoverDelay(delay)
+	}
 	if loadedCA != nil {
 		syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
 		err = database.SyncActiveHostAgentCA(syncCtx, pool, loadedCA.CertificatePEM(), agentCAFingerprint, loadedCA.NotAfter())
@@ -180,6 +195,23 @@ func run() error {
 			return err
 		}
 	}
+	alertMailer := mailer.New()
+	catalogStore.SetOnAlert(func(alert catalog.Alert) {
+		go func(a catalog.Alert) {
+			mailCtx, mailCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer mailCancel()
+			cfg, cfgErr := catalogStore.LoadSMTPConfig(mailCtx)
+			if cfgErr != nil || !cfg.Enabled || !cfg.NotifyAlerts || len(cfg.AlertRecipients) == 0 {
+				return
+			}
+			if !mailer.SeverityMeetsThreshold(a.Severity, cfg.MinAlertSeverity) {
+				return
+			}
+			if sendErr := alertMailer.SendAlert(mailCtx, cfg, a); sendErr != nil {
+				log.Printf("alert email delivery failed: %v", sendErr)
+			}
+		}(alert)
+	})
 	k3sReconciler, err := k3s.NewReconciler(catalogStore)
 	if err != nil {
 		return err
@@ -289,6 +321,9 @@ func run() error {
 	}
 	opts.OIDCProviders = catalogStore
 	opts.OnOIDCChange = reloadOIDC
+	opts.SMTP = catalogStore
+	opts.Mailer = mailer.New()
+	opts.PublicURL = os.Getenv("LATTICEVE_PUBLIC_URL")
 	if authenticator != nil || oidcManager != nil {
 		opts.Sessions = catalogStore
 	}

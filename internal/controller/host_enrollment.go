@@ -18,6 +18,14 @@ type HostEnrollmentRepository interface {
 	RecordHostHeartbeat(context.Context, string, []byte, catalog.HostHeartbeat) (catalog.Host, error)
 }
 
+type AssignedVMProvider interface {
+	ListHostAssignedVMIDs(context.Context, string) ([]string, error)
+}
+
+type FailoverDelayProvider interface {
+	FailoverDelay() time.Duration
+}
+
 type HostEnrollment interface {
 	Register(context.Context, catalog.HostSpec) (catalog.Host, string, string, error)
 	Renew(context.Context, string, []byte, []byte) ([]byte, error)
@@ -74,4 +82,18 @@ func (s *HostEnrollmentService) Redeem(ctx context.Context, token string, csr []
 
 func (s *HostEnrollmentService) Heartbeat(ctx context.Context, hostID string, fingerprint []byte, heartbeat catalog.HostHeartbeat) (catalog.Host, error) {
 	return s.repository.RecordHostHeartbeat(ctx, hostID, fingerprint, heartbeat)
+}
+
+func (s *HostEnrollmentService) ListHostAssignedVMIDs(ctx context.Context, hostID string) ([]string, error) {
+	if provider, ok := s.repository.(AssignedVMProvider); ok {
+		return provider.ListHostAssignedVMIDs(ctx, hostID)
+	}
+	return nil, nil
+}
+
+func (s *HostEnrollmentService) FailoverDelay() time.Duration {
+	if provider, ok := s.repository.(FailoverDelayProvider); ok {
+		return provider.FailoverDelay()
+	}
+	return 90 * time.Second
 }

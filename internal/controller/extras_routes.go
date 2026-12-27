@@ -1,9 +1,11 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/catalog"
@@ -165,7 +167,7 @@ func listInvites(extras catalog.PlatformExtras, scope string) http.HandlerFunc {
 	}
 }
 
-func createInvite(extras catalog.PlatformExtras, scope string) func(http.ResponseWriter, *http.Request, authn.Principal) {
+func createInvite(extras catalog.PlatformExtras, scope string, smtpStore catalog.SMTPStore, sender MailSender, publicURL string) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
 		if extras == nil {
 			writeProblem(w, "invites are not configured", http.StatusServiceUnavailable)
@@ -204,10 +206,26 @@ func createInvite(extras catalog.PlatformExtras, scope string) func(http.Respons
 			writeProblem(w, "invite could not be persisted", http.StatusInternalServerError)
 			return
 		}
+		var emailSent bool
+		var emailErr string
+		if smtpStore != nil && sender != nil {
+			if cfg, cfgErr := smtpStore.LoadSMTPConfig(r.Context()); cfgErr == nil && cfg.Enabled && cfg.NotifyInvites {
+				mailCtx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+				sendErr := sender.SendInvite(mailCtx, cfg, publicURL, item, rawToken)
+				cancel()
+				if sendErr != nil {
+					emailErr = sendErr.Error()
+				} else {
+					emailSent = true
+				}
+			}
+		}
 		writeJSON(w, http.StatusCreated, struct {
-			Invite catalog.Invite `json:"invite"`
-			Token  string         `json:"token"`
-		}{item, rawToken})
+			Invite     catalog.Invite `json:"invite"`
+			Token      string         `json:"token"`
+			EmailSent  bool           `json:"email_sent"`
+			EmailError string         `json:"email_error,omitempty"`
+		}{item, rawToken, emailSent, emailErr})
 	}
 }
 

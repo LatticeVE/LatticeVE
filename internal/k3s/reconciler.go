@@ -3,6 +3,7 @@ package k3s
 import (
 	"context"
 	"errors"
+	"sort"
 	"time"
 )
 
@@ -13,6 +14,7 @@ type NodeState struct {
 	Ordinal    int
 	VMID       string
 	VMState    string
+	NodeName   string
 	NodeIP     string
 	K3sVersion string
 	State      string
@@ -28,6 +30,7 @@ type ClusterState struct {
 	WorkerCount       int
 	State             string
 	DesiredGeneration int64
+	KubeconfigYAML    string
 	Nodes             []NodeState
 }
 
@@ -40,29 +43,64 @@ type Store interface {
 }
 
 type Reconciler struct {
-	store          Store
-	autoscaleStore AutoscaleStore
-	pendingPodsFn  func(ctx context.Context, kubeconfigYAML string) (int, error)
-	now            func() time.Time
+	store                  Store
+	autoscaleStore         AutoscaleStore
+	autoUpgradeStore       AutoUpgradeStore
+	healthStore            HealthStore
+	healthFailureThreshold int
+	healthFailures         map[string]int
+	upgradeClient          UpgradeClient
+	pendingPodsFn          func(ctx context.Context, kubeconfigYAML string) (int, error)
+	channelsFn             func(ctx context.Context) (map[string]string, error)
+	now                    func() time.Time
 }
 
 func NewReconciler(store Store) (*Reconciler, error) {
 	if store == nil {
 		return nil, errors.New("k3s reconciler requires a store")
 	}
+	feed := NewChannelFeed()
 	r := &Reconciler{
-		store:         store,
-		pendingPodsFn: CountUnschedulablePendingPods,
-		now:           time.Now,
+		store:                  store,
+		healthFailureThreshold: 3,
+		healthFailures:         make(map[string]int),
+		upgradeClient:          HTTPUpgradeClient{},
+		pendingPodsFn:          CountUnschedulablePendingPods,
+		channelsFn:             feed.FetchChannels,
+		now:                    time.Now,
 	}
 	if as, ok := store.(AutoscaleStore); ok {
 		r.autoscaleStore = as
+	}
+	if au, ok := store.(AutoUpgradeStore); ok {
+		r.autoUpgradeStore = au
+	}
+	if hs, ok := store.(HealthStore); ok {
+		r.healthStore = hs
 	}
 	return r, nil
 }
 
 func (r *Reconciler) SetAutoscaleStore(as AutoscaleStore) {
 	r.autoscaleStore = as
+}
+
+func (r *Reconciler) SetAutoUpgradeStore(au AutoUpgradeStore) {
+	r.autoUpgradeStore = au
+}
+
+func (r *Reconciler) SetHealthStore(hs HealthStore) {
+	r.healthStore = hs
+}
+
+func (r *Reconciler) SetHealthFailureThreshold(n int) {
+	if n > 0 {
+		r.healthFailureThreshold = n
+	}
+}
+
+func (r *Reconciler) SetUpgradeClient(client UpgradeClient) {
+	r.upgradeClient = client
 }
 
 func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
@@ -78,6 +116,75 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	if r.autoscaleStore != nil {
 		if err := r.reconcileAutoscaling(ctx); err != nil {
 			return err
+		}
+	}
+	if r.autoUpgradeStore != nil {
+		if err := r.reconcileAutoUpgrade(ctx); err != nil {
+			return err
+		}
+	}
+	if r.healthStore != nil {
+		if err := r.reconcileHealth(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Reconciler) reconcileHealth(ctx context.Context) error {
+	clusters, err := r.healthStore.ListK3sClustersForHealthCheck(ctx)
+	if err != nil || len(clusters) == 0 || r.upgradeClient == nil {
+		return err
+	}
+	threshold := r.healthFailureThreshold
+	if threshold <= 0 {
+		threshold = 3
+	}
+	if r.healthFailures == nil {
+		r.healthFailures = make(map[string]int)
+	}
+	for _, c := range clusters {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		ready, probeErr := r.upgradeClient.IsServerAPIReady(probeCtx, c.KubeconfigYAML, "")
+		cancel()
+		if probeErr == nil && ready {
+			r.healthFailures[c.ID] = 0
+			if c.State == "degraded" {
+				if err := r.healthStore.ReportK3sClusterHealth(ctx, c.ID, true, ""); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		r.healthFailures[c.ID]++
+		if r.healthFailures[c.ID] >= threshold && c.State != "degraded" {
+			reason := "Kubernetes API server /readyz check failed"
+			if probeErr != nil {
+				reason = probeErr.Error()
+			}
+			if err := r.healthStore.ReportK3sClusterHealth(ctx, c.ID, false, reason); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Reconciler) reconcileAutoUpgrade(ctx context.Context) error {
+	clusters, err := r.autoUpgradeStore.ListK3sClustersForAutoUpgrade(ctx)
+	if err != nil || len(clusters) == 0 || r.channelsFn == nil {
+		return err
+	}
+	channels, err := r.channelsFn(ctx)
+	if err != nil || len(channels) == 0 {
+		// Offline/air-gapped environments or transient channel fetch errors must not fail reconciliation.
+		return nil
+	}
+	for _, c := range clusters {
+		if target, reason, ok := EvaluateAutoUpgrade(c, channels); ok {
+			if err := r.autoUpgradeStore.ApplyK3sAutoUpgrade(ctx, c.ID, target, reason); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -99,8 +206,8 @@ func (r *Reconciler) reconcileAutoscaling(ctx context.Context) error {
 	}
 	for _, c := range clusters {
 		pending := 0
-		if strings := c.KubeconfigYAML; strings != "" {
-			if n, err := probe(ctx, strings); err == nil {
+		if c.KubeconfigYAML != "" {
+			if n, err := probe(ctx, c.KubeconfigYAML); err == nil {
 				pending = n
 			}
 		}
@@ -111,6 +218,32 @@ func (r *Reconciler) reconcileAutoscaling(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (r *Reconciler) isReplacementReady(ctx context.Context, cluster ClusterState, node NodeState) (bool, error) {
+	if node.VMState != "running" {
+		return false, nil
+	}
+	if cluster.KubeconfigYAML != "" && r.upgradeClient != nil {
+		return r.upgradeClient.IsNodeReadyAtVersion(ctx, cluster.KubeconfigYAML, node.NodeIP, node.NodeName, cluster.K3sVersion)
+	}
+	return node.State == "ready", nil
+}
+
+func (r *Reconciler) drainAndDelete(ctx context.Context, cluster ClusterState, node NodeState, survivingServerIP string) error {
+	if cluster.KubeconfigYAML != "" && r.upgradeClient != nil {
+		drained, err := r.upgradeClient.CordonAndDrainNode(ctx, cluster.KubeconfigYAML, node.NodeIP, node.NodeName)
+		if err != nil || !drained {
+			return err
+		}
+		if node.Role == "server" && survivingServerIP != "" {
+			ready, err := r.upgradeClient.IsServerAPIReady(ctx, cluster.KubeconfigYAML, survivingServerIP)
+			if err != nil || !ready {
+				return err
+			}
+		}
+	}
+	return r.store.DeleteK3sNode(ctx, node.ID)
 }
 
 func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState) error {
@@ -128,67 +261,196 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 		return r.store.SyncK3sClusterState(ctx, cluster.ID)
 	}
 
-	existingServers := make(map[int]NodeState)
-	existingAgents := make(map[int]NodeState)
+	// Auto-start stopped node VMs so existing and surged replacement nodes boot.
+	for _, node := range cluster.Nodes {
+		if node.State != "deleted" && node.State != "deleting" && node.VMState == "stopped" {
+			if err := r.store.StartK3sNodeVM(ctx, node.ID); err != nil {
+				return err
+			}
+		}
+	}
+
+	var activeServers, deletingServers []NodeState
+	var activeAgents, deletingAgents []NodeState
 	for _, n := range cluster.Nodes {
 		if n.State == "deleted" {
 			continue
 		}
 		if n.Role == "server" {
-			existingServers[n.Ordinal] = n
+			if n.State == "deleting" {
+				deletingServers = append(deletingServers, n)
+			} else {
+				activeServers = append(activeServers, n)
+			}
 		} else {
-			existingAgents[n.Ordinal] = n
+			if n.State == "deleting" {
+				deletingAgents = append(deletingAgents, n)
+			} else {
+				activeAgents = append(activeAgents, n)
+			}
+		}
+	}
+	sort.Slice(activeServers, func(i, j int) bool { return activeServers[i].Ordinal < activeServers[j].Ordinal })
+	sort.Slice(activeAgents, func(i, j int) bool { return activeAgents[i].Ordinal < activeAgents[j].Ordinal })
+
+	var outdatedServers, updatedServers []NodeState
+	for _, n := range activeServers {
+		if cluster.K3sVersion != "" && n.K3sVersion != "" && n.K3sVersion != cluster.K3sVersion {
+			outdatedServers = append(outdatedServers, n)
+		} else {
+			updatedServers = append(updatedServers, n)
+		}
+	}
+	var outdatedAgents, updatedAgents []NodeState
+	for _, n := range activeAgents {
+		if cluster.K3sVersion != "" && n.K3sVersion != "" && n.K3sVersion != cluster.K3sVersion {
+			outdatedAgents = append(outdatedAgents, n)
+		} else {
+			updatedAgents = append(updatedAgents, n)
 		}
 	}
 
-	// Provision missing control-plane servers (0..ControlPlaneCount-1) and workers (0..WorkerCount-1).
-	for ord := 0; ord < cluster.ControlPlaneCount; ord++ {
-		if _, ok := existingServers[ord]; !ok {
-			created, err := r.store.ProvisionK3sNode(ctx, cluster.ID, "server", ord)
-			if err != nil {
+	// Phase 1: Zero-downtime control-plane rolling upgrade (maxSurge=1, maxUnavailable=0).
+	if len(outdatedServers) > 0 {
+		if len(deletingServers) > 0 {
+			return r.store.SyncK3sClusterState(ctx, cluster.ID)
+		}
+		if len(activeServers) <= cluster.ControlPlaneCount {
+			nextOrd := nextSurgeOrdinal(activeServers, deletingServers)
+			if _, err := r.store.ProvisionK3sNode(ctx, cluster.ID, "server", nextOrd); err != nil {
 				return err
 			}
-			existingServers[ord] = created
+			return r.store.SyncK3sClusterState(ctx, cluster.ID)
 		}
-	}
-	for ord := 0; ord < cluster.WorkerCount; ord++ {
-		if _, ok := existingAgents[ord]; !ok {
-			created, err := r.store.ProvisionK3sNode(ctx, cluster.ID, "agent", ord)
-			if err != nil {
-				return err
-			}
-			existingAgents[ord] = created
-		}
-	}
-
-	// Scale down excess workers first, then excess servers (never delete ordinal 0).
-	for ord, node := range existingAgents {
-		if ord >= cluster.WorkerCount {
-			if err := r.store.DeleteK3sNode(ctx, node.ID); err != nil {
-				return err
-			}
-		}
-	}
-	for ord, node := range existingServers {
-		if ord > 0 && ord >= cluster.ControlPlaneCount {
-			if err := r.store.DeleteK3sNode(ctx, node.ID); err != nil {
-				return err
-			}
-		}
-	}
-
-	// Auto-start stopped node VMs.
-	for _, m := range []map[int]NodeState{existingServers, existingAgents} {
-		for _, node := range m {
-			if node.State != "deleting" && node.VMState == "stopped" {
-				if err := r.store.StartK3sNodeVM(ctx, node.ID); err != nil {
+		if len(updatedServers) > 0 {
+			allUpdatedReady := true
+			for _, srv := range updatedServers {
+				ready, err := r.isReplacementReady(ctx, cluster, srv)
+				if err != nil {
 					return err
 				}
+				if !ready {
+					allUpdatedReady = false
+					break
+				}
+			}
+			if allUpdatedReady {
+				if err := r.drainAndDelete(ctx, cluster, outdatedServers[0], updatedServers[0].NodeIP); err != nil {
+					return err
+				}
+			}
+		}
+		return r.store.SyncK3sClusterState(ctx, cluster.ID)
+	}
+
+	// Wait for any control-plane deletion before touching workers.
+	if len(deletingServers) > 0 {
+		return r.store.SyncK3sClusterState(ctx, cluster.ID)
+	}
+
+	// Phase 2: Zero-downtime worker rolling upgrade (maxSurge=1, maxUnavailable=0).
+	if len(outdatedAgents) > 0 {
+		for _, srv := range activeServers {
+			if srv.VMState != "running" {
+				return r.store.SyncK3sClusterState(ctx, cluster.ID)
+			}
+		}
+		if len(deletingAgents) > 0 {
+			return r.store.SyncK3sClusterState(ctx, cluster.ID)
+		}
+		if len(activeAgents) <= cluster.WorkerCount {
+			nextOrd := nextSurgeOrdinal(activeAgents, deletingAgents)
+			if _, err := r.store.ProvisionK3sNode(ctx, cluster.ID, "agent", nextOrd); err != nil {
+				return err
+			}
+			return r.store.SyncK3sClusterState(ctx, cluster.ID)
+		}
+		if len(updatedAgents) > 0 {
+			allUpdatedReady := true
+			for _, ag := range updatedAgents {
+				ready, err := r.isReplacementReady(ctx, cluster, ag)
+				if err != nil {
+					return err
+				}
+				if !ready {
+					allUpdatedReady = false
+					break
+				}
+			}
+			if allUpdatedReady {
+				if err := r.drainAndDelete(ctx, cluster, outdatedAgents[0], ""); err != nil {
+					return err
+				}
+			}
+		}
+		return r.store.SyncK3sClusterState(ctx, cluster.ID)
+	}
+
+	// Normal scale-up / scale-down when no active nodes are outdated.
+	for count := len(activeServers); count < cluster.ControlPlaneCount; count++ {
+		ord := lowestFreeOrdinal(activeServers, deletingServers)
+		created, err := r.store.ProvisionK3sNode(ctx, cluster.ID, "server", ord)
+		if err != nil {
+			return err
+		}
+		activeServers = append(activeServers, created)
+	}
+	for count := len(activeAgents); count < cluster.WorkerCount; count++ {
+		ord := lowestFreeOrdinal(activeAgents, deletingAgents)
+		created, err := r.store.ProvisionK3sNode(ctx, cluster.ID, "agent", ord)
+		if err != nil {
+			return err
+		}
+		activeAgents = append(activeAgents, created)
+	}
+
+	// Scale down excess workers first, then excess servers (never delete the last server).
+	if len(deletingAgents) == 0 && len(activeAgents) > cluster.WorkerCount {
+		for i := len(activeAgents) - 1; i >= cluster.WorkerCount; i-- {
+			if err := r.drainAndDelete(ctx, cluster, activeAgents[i], ""); err != nil {
+				return err
+			}
+		}
+	}
+	if len(deletingServers) == 0 && len(activeServers) > cluster.ControlPlaneCount && len(activeServers) > 1 {
+		for i := len(activeServers) - 1; i >= cluster.ControlPlaneCount && i > 0; i-- {
+			if err := r.drainAndDelete(ctx, cluster, activeServers[i], activeServers[0].NodeIP); err != nil {
+				return err
 			}
 		}
 	}
 
 	return r.store.SyncK3sClusterState(ctx, cluster.ID)
+}
+
+func nextSurgeOrdinal(active, deleting []NodeState) int {
+	maxOrd := -1
+	for _, n := range active {
+		if n.Ordinal > maxOrd {
+			maxOrd = n.Ordinal
+		}
+	}
+	for _, n := range deleting {
+		if n.Ordinal > maxOrd {
+			maxOrd = n.Ordinal
+		}
+	}
+	return maxOrd + 1
+}
+
+func lowestFreeOrdinal(active, deleting []NodeState) int {
+	used := make(map[int]struct{}, len(active)+len(deleting))
+	for _, n := range active {
+		used[n.Ordinal] = struct{}{}
+	}
+	for _, n := range deleting {
+		used[n.Ordinal] = struct{}{}
+	}
+	for ord := 0; ; ord++ {
+		if _, exists := used[ord]; !exists {
+			return ord
+		}
+	}
 }
 
 func (r *Reconciler) Run(ctx context.Context, interval time.Duration, reportError func(error)) error {

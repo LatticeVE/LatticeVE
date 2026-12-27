@@ -542,6 +542,9 @@ type K3sCluster struct {
 	CooldownSeconds        int        `json:"cooldown_seconds"`
 	LastScaledAt           *time.Time `json:"last_scaled_at,omitempty"`
 	LastScaleReason        string     `json:"last_scale_reason,omitempty"`
+	AutoUpgradeEnabled     bool       `json:"auto_upgrade_enabled"`
+	UpgradeChannel         string     `json:"upgrade_channel"`
+	LastUpgradedAt         *time.Time `json:"last_upgraded_at,omitempty"`
 	APIEndpoint            string     `json:"api_endpoint,omitempty"`
 	KubeconfigReady        bool       `json:"kubeconfig_ready"`
 	State                  string     `json:"state"`
@@ -586,6 +589,8 @@ type K3sClusterCreateSpec struct {
 	ScaleUpCPUPercent      *int
 	ScaleDownCPUPercent    *int
 	CooldownSeconds        *int
+	AutoUpgradeEnabled     bool
+	UpgradeChannel         string
 	SSHAuthorizedKeys      []string
 	SSHKeyIDs              []string
 }
@@ -600,6 +605,8 @@ type K3sClusterScaleSpec struct {
 	ScaleUpCPUPercent   *int
 	ScaleDownCPUPercent *int
 	CooldownSeconds     *int
+	AutoUpgradeEnabled  *bool
+	UpgradeChannel      string
 }
 
 type K3sClusters interface {
@@ -1328,6 +1335,62 @@ type OIDCProviders interface {
 	CreateOIDCProvider(context.Context, OIDCProviderSpec) (OIDCProvider, error)
 	UpdateOIDCProvider(context.Context, string, OIDCProviderSpec) (OIDCProvider, error)
 	DeleteOIDCProvider(context.Context, string) error
+}
+
+type includeDeletedKey struct{}
+
+// WithIncludeDeleted returns a child context that requests deleted resources
+// outside the default visibility window from list queries.
+func WithIncludeDeleted(ctx context.Context, include bool) context.Context {
+	return context.WithValue(ctx, includeDeletedKey{}, include)
+}
+
+// IncludeDeleted reports whether the context opted into listing all deleted resources.
+func IncludeDeleted(ctx context.Context) bool {
+	v, _ := ctx.Value(includeDeletedKey{}).(bool)
+	return v
+}
+
+type SMTPSettings struct {
+	Enabled          bool       `json:"enabled"`
+	Host             string     `json:"host"`
+	Port             int        `json:"port"`
+	TLSMode          string     `json:"tls_mode"`
+	Username         string     `json:"username"`
+	HasPassword      bool       `json:"has_password"`
+	FromAddress      string     `json:"from_address"`
+	FromName         string     `json:"from_name"`
+	NotifyInvites    bool       `json:"notify_invites"`
+	NotifyAlerts     bool       `json:"notify_alerts"`
+	AlertRecipients  []string   `json:"alert_recipients"`
+	MinAlertSeverity string     `json:"min_alert_severity"`
+	UpdatedAt        *time.Time `json:"updated_at,omitempty"`
+}
+
+type SMTPSettingsUpdateSpec struct {
+	Enabled          bool     `json:"enabled"`
+	Host             string   `json:"host"`
+	Port             int      `json:"port"`
+	TLSMode          string   `json:"tls_mode"`
+	Username         string   `json:"username"`
+	Password         *string  `json:"password,omitempty"`
+	FromAddress      string   `json:"from_address"`
+	FromName         string   `json:"from_name"`
+	NotifyInvites    bool     `json:"notify_invites"`
+	NotifyAlerts     bool     `json:"notify_alerts"`
+	AlertRecipients  []string `json:"alert_recipients"`
+	MinAlertSeverity string   `json:"min_alert_severity"`
+}
+
+type SMTPConfig struct {
+	SMTPSettings
+	Password string
+}
+
+type SMTPStore interface {
+	GetSMTPSettings(ctx context.Context) (SMTPSettings, error)
+	UpsertSMTPSettings(ctx context.Context, spec SMTPSettingsUpdateSpec) (SMTPSettings, error)
+	LoadSMTPConfig(ctx context.Context) (SMTPConfig, error)
 }
 
 // ValidUUID reports whether value is a canonical 36-character hexadecimal UUID string.

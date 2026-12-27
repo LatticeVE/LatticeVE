@@ -57,8 +57,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 63 {
-		t.Fatalf("LatticeVE schema table count = %d, want 63: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 64 {
+		t.Fatalf("LatticeVE schema table count = %d, want 64: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -1418,5 +1418,278 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if _, err := catalogStore.DeleteK3sCluster(ctx, adminIdentity, projectID, cluster.ID); err != nil {
 		t.Fatalf("DeleteK3sCluster: %v", err)
+	}
+
+	// Verify deleting a running VM and an error VM with observed_generation > 0,
+	// plus deleting a K3s node whose VM failed after initial creation.
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.jobs WHERE resource_id = $1`, aNode.VMID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'running', observed_generation = desired_generation WHERE id = $1`, aNode.VMID); err != nil {
+		t.Fatal(err)
+	}
+	if runningDel, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, projectID, aNode.VMID, "delete", "vm-delete-running"); err != nil || runningDel.State != "deleting" {
+		t.Fatalf("delete running VM: %#v err=%v", runningDel, err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.jobs WHERE resource_id = $1`, sNode.VMID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'error', observed_generation = 1, desired_generation = 2, host_id = $2 WHERE id = $1`, sNode.VMID, host.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.DeleteK3sNode(ctx, sNode.ID); err != nil {
+		t.Fatalf("DeleteK3sNode on error VM: %v", err)
+	}
+	var sNodeState, sVMState string
+	if err := pool.QueryRow(ctx, `SELECT n.state, vm.state FROM latticeve.k3s_nodes n JOIN latticeve.virtual_machines vm ON vm.id = n.vm_id WHERE n.id = $1`, sNode.ID).Scan(&sNodeState, &sVMState); err != nil {
+		t.Fatal(err)
+	}
+	if sNodeState != "deleting" || sVMState != "deleting" {
+		t.Fatalf("DeleteK3sNode state=(%s, %s), want (deleting, deleting)", sNodeState, sVMState)
+	}
+	if err := catalogStore.SyncK3sClusterState(ctx, cluster.ID); err != nil {
+		t.Fatalf("SyncK3sClusterState while deleting: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.k3s_nodes WHERE id = $1`, sNode.ID).Scan(&sNodeState); err != nil {
+		t.Fatal(err)
+	}
+	if sNodeState != "deleting" {
+		t.Fatalf("SyncK3sClusterState flipped deleting node to %q", sNodeState)
+	}
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id = $1`, sNode.VMID).Scan(&sVMState); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.jobs WHERE resource_id = $1`, sNode.VMID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'error', observed_generation = 1, desired_generation = 2, host_id = $2 WHERE id = $1`, sNode.VMID, host.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.jobs WHERE resource_id = $1`, sNode.VMID); err != nil {
+		t.Fatal(err)
+	}
+	if errDel, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, projectID, sNode.VMID, "delete", "vm-delete-error-observed"); err != nil || errDel.State != "deleting" {
+		t.Fatalf("delete error VM with observed_generation > 0: %#v err=%v", errDel, err)
+	}
+
+	// Verify 1-hour deleted visibility window on ListVMs and ListK3sClusters.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'deleted', observed_generation = desired_generation, updated_at = clock_timestamp() WHERE id = $1`, aNode.VMID); err != nil {
+		t.Fatal(err)
+	}
+	recentVMs, err := vmCatalog.ListVMs(ctx, projectID)
+	if err != nil {
+		t.Fatalf("ListVMs recent deleted: %v", err)
+	}
+	foundRecentVM := false
+	for _, item := range recentVMs {
+		if item.ID == aNode.VMID {
+			foundRecentVM = true
+			break
+		}
+	}
+	if !foundRecentVM {
+		t.Fatalf("expected recently deleted VM %s within 1h window", aNode.VMID)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET updated_at = clock_timestamp() - interval '2 hours' WHERE id = $1`, aNode.VMID); err != nil {
+		t.Fatal(err)
+	}
+	agedVMs, err := vmCatalog.ListVMs(ctx, projectID)
+	if err != nil {
+		t.Fatalf("ListVMs aged deleted: %v", err)
+	}
+	for _, item := range agedVMs {
+		if item.ID == aNode.VMID {
+			t.Fatalf("expected aged deleted VM %s (>1h) to be hidden by default", aNode.VMID)
+		}
+	}
+	allVMs, err := vmCatalog.ListVMs(catalog.WithIncludeDeleted(ctx, true), projectID)
+	if err != nil {
+		t.Fatalf("ListVMs include_deleted: %v", err)
+	}
+	foundAllVM := false
+	for _, item := range allVMs {
+		if item.ID == aNode.VMID {
+			foundAllVM = true
+			break
+		}
+	}
+	if !foundAllVM {
+		t.Fatalf("expected deleted VM %s when IncludeDeleted is set", aNode.VMID)
+	}
+
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_clusters SET state = 'deleted', updated_at = clock_timestamp() WHERE id = $1`, cluster.ID); err != nil {
+		t.Fatal(err)
+	}
+	recentClusters, err := catalogStore.ListK3sClusters(ctx, projectID)
+	if err != nil {
+		t.Fatalf("ListK3sClusters recent deleted: %v", err)
+	}
+	if len(recentClusters) == 0 || recentClusters[0].ID != cluster.ID {
+		t.Fatalf("expected recently deleted K3s cluster %s within 1h window, got %#v", cluster.ID, recentClusters)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_clusters SET updated_at = clock_timestamp() - interval '2 hours' WHERE id = $1`, cluster.ID); err != nil {
+		t.Fatal(err)
+	}
+	agedClusters, err := catalogStore.ListK3sClusters(ctx, projectID)
+	if err != nil {
+		t.Fatalf("ListK3sClusters aged deleted: %v", err)
+	}
+	if len(agedClusters) != 0 {
+		t.Fatalf("expected aged deleted K3s cluster to be hidden, got %#v", agedClusters)
+	}
+	allClusters, err := catalogStore.ListK3sClusters(catalog.WithIncludeDeleted(ctx, true), projectID)
+	if err != nil {
+		t.Fatalf("ListK3sClusters include_deleted: %v", err)
+	}
+	if len(allClusters) == 0 {
+		t.Fatal("expected deleted K3s cluster when IncludeDeleted is set")
+	}
+
+	// Verify SMTP settings persistence, secret encryption/preservation/clearing.
+	defSMTP, err := catalogStore.GetSMTPSettings(ctx)
+	if err != nil || defSMTP.Enabled || defSMTP.Port != 587 || defSMTP.TLSMode != "starttls" {
+		t.Fatalf("GetSMTPSettings default = %#v err=%v", defSMTP, err)
+	}
+	pw := "smtp-secret-pw"
+	savedSMTP, err := catalogStore.UpsertSMTPSettings(ctx, catalog.SMTPSettingsUpdateSpec{
+		Enabled:          true,
+		Host:             "smtp.example.com",
+		Port:             587,
+		TLSMode:          "starttls",
+		Username:         "mailer",
+		Password:         &pw,
+		FromAddress:      "noreply@example.com",
+		FromName:         "LatticeVE",
+		NotifyInvites:    true,
+		NotifyAlerts:     true,
+		AlertRecipients:  []string{"ops@example.com", "OPS@example.com"},
+		MinAlertSeverity: "warning",
+	})
+	if err != nil || !savedSMTP.HasPassword || len(savedSMTP.AlertRecipients) != 1 {
+		t.Fatalf("UpsertSMTPSettings = %#v err=%v", savedSMTP, err)
+	}
+	preservedSMTP, err := catalogStore.UpsertSMTPSettings(ctx, catalog.SMTPSettingsUpdateSpec{
+		Enabled:          true,
+		Host:             "smtp.example.com",
+		Port:             587,
+		TLSMode:          "starttls",
+		Username:         "mailer",
+		Password:         nil,
+		FromAddress:      "noreply@example.com",
+		FromName:         "LatticeVE",
+		NotifyInvites:    true,
+		NotifyAlerts:     true,
+		AlertRecipients:  []string{"ops@example.com"},
+		MinAlertSeverity: "critical",
+	})
+	if err != nil || !preservedSMTP.HasPassword {
+		t.Fatalf("UpsertSMTPSettings preserve password = %#v err=%v", preservedSMTP, err)
+	}
+	loadedSMTP, err := catalogStore.LoadSMTPConfig(ctx)
+	if err != nil || loadedSMTP.Password != "smtp-secret-pw" || loadedSMTP.MinAlertSeverity != "critical" {
+		t.Fatalf("LoadSMTPConfig = %#v err=%v", loadedSMTP, err)
+	}
+	emptyPW := ""
+	clearedSMTP, err := catalogStore.UpsertSMTPSettings(ctx, catalog.SMTPSettingsUpdateSpec{
+		Enabled:          false,
+		Host:             "smtp.example.com",
+		Port:             587,
+		TLSMode:          "starttls",
+		Username:         "mailer",
+		Password:         &emptyPW,
+		FromAddress:      "noreply@example.com",
+		FromName:         "LatticeVE",
+		NotifyInvites:    true,
+		NotifyAlerts:     true,
+		AlertRecipients:  []string{},
+		MinAlertSeverity: "warning",
+	})
+	if err != nil || clearedSMTP.HasPassword {
+		t.Fatalf("UpsertSMTPSettings clear password = %#v err=%v", clearedSMTP, err)
+	}
+
+	// Verify ListHostAssignedVMIDs, failoverDelay gating, and ReportK3sClusterHealth.
+	assignedIDs, err := catalogStore.ListHostAssignedVMIDs(ctx, host.ID)
+	if err != nil {
+		t.Fatalf("ListHostAssignedVMIDs: %v", err)
+	}
+	_ = assignedIDs
+
+	// Restore cluster to ready with api_endpoint + kubeconfig for health reporting test.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_clusters
+		SET state = 'ready', api_endpoint = 'https://192.0.2.50:6443', kubeconfig_yaml = 'apiVersion: v1'
+		WHERE id = $1`, cluster.ID); err != nil {
+		t.Fatal(err)
+	}
+	healthList, err := catalogStore.ListK3sClustersForHealthCheck(ctx)
+	if err != nil || len(healthList) == 0 {
+		t.Fatalf("ListK3sClustersForHealthCheck = %#v err=%v", healthList, err)
+	}
+	var alertEmitted int
+	catalogStore.SetOnAlert(func(catalog.Alert) { alertEmitted++ })
+	if err := catalogStore.ReportK3sClusterHealth(ctx, cluster.ID, false, "etcd timeout"); err != nil {
+		t.Fatalf("ReportK3sClusterHealth unhealthy: %v", err)
+	}
+	var degradedState string
+	var openAlerts int
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&degradedState); err != nil || degradedState != "degraded" {
+		t.Fatalf("cluster state after unhealthy = %q err=%v", degradedState, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.alerts WHERE category='k3s' AND resource_id=$1 AND state='open'`, cluster.ID).Scan(&openAlerts); err != nil || openAlerts != 1 || alertEmitted != 1 {
+		t.Fatalf("open k3s alerts=%d emitted=%d err=%v", openAlerts, alertEmitted, err)
+	}
+	if err := catalogStore.ReportK3sClusterHealth(ctx, cluster.ID, true, ""); err != nil {
+		t.Fatalf("ReportK3sClusterHealth healthy: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&degradedState); err != nil || degradedState != "ready" {
+		t.Fatalf("cluster state after recovery = %q err=%v", degradedState, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.alerts WHERE category='k3s' AND resource_id=$1 AND state='open'`, cluster.ID).Scan(&openAlerts); err != nil || openAlerts != 0 {
+		t.Fatalf("expected k3s alert resolved, open=%d err=%v", openAlerts, err)
+	}
+
+	// Verify failoverDelay prevents premature failover when host is only 45s stale (< 90s default).
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, state, cpus, memory_bytes, architecture, kvm_available, libvirt_version, agent_version, last_heartbeat_at)
+		VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', $1, 'ha-old', '192.0.2.81', 'enabled', 4, 8589934592, 'amd64', true, '10.0.0', '0.1.0', clock_timestamp() - interval '45 seconds'),
+		       ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', $1, 'ha-new', '192.0.2.82', 'enabled', 4, 8589934592, 'amd64', true, '10.0.0', '0.1.0', clock_timestamp())
+		ON CONFLICT DO NOTHING`, zone.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.host_storage_pools (host_id, storage_pool_id, local_path, capacity_bytes, available_bytes, state)
+		VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', $1, '/pool', 1000000, 900000, 'enabled'),
+		       ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', $1, '/pool', 1000000, 900000, 'enabled')
+		ON CONFLICT DO NOTHING`, execPool.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.storage_pools SET shared = true, state = 'enabled' WHERE id = $1`, execPool.ID); err != nil {
+		t.Fatal(err)
+	}
+	haVMID := "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines (id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes, host_id, storage_pool_id, state)
+		VALUES ($1, $2, 'ha-delay-vm', $3, $4, 1, 536870912, 1073741824, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', $5, 'running')`,
+		haVMID, projectID, vmTemplateID, vmOfferingID, execPool.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.MarkStaleHostsUnreachable(ctx, 30*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	var haHostID string
+	if err := pool.QueryRow(ctx, `SELECT host_id::text FROM latticeve.virtual_machines WHERE id = $1`, haVMID).Scan(&haHostID); err != nil {
+		t.Fatal(err)
+	}
+	if haHostID != "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+		t.Fatalf("VM failed over prematurely before failoverDelay: host_id=%s", haHostID)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.hosts SET last_heartbeat_at = clock_timestamp() - interval '2 minutes' WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.MarkStaleHostsUnreachable(ctx, 30*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT host_id::text FROM latticeve.virtual_machines WHERE id = $1`, haVMID).Scan(&haHostID); err != nil {
+		t.Fatal(err)
+	}
+	if haHostID == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
+		t.Fatalf("VM did not fail over after failoverDelay elapsed: host_id=%s", haHostID)
 	}
 }

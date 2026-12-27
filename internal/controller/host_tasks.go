@@ -61,6 +61,9 @@ type HandlerOptions struct {
 	AdvancedNet       catalog.AdvancedNetworkStore
 	OIDCProviders     catalog.OIDCProviders
 	OnOIDCChange      func(context.Context) error
+	SMTP              catalog.SMTPStore
+	Mailer            MailSender
+	PublicURL         string
 	Console           *ConsoleHub
 	UI                fs.FS
 }

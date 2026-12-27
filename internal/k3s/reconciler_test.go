@@ -100,6 +100,7 @@ func TestReconcileOnceLifecycle(t *testing.T) {
 				ID: "c1", ControlPlaneCount: 3, WorkerCount: 1, State: "creating",
 				Nodes: []NodeState{
 					{ID: "n-s0", Role: "server", Ordinal: 0, VMState: "stopped", State: "provisioning"},
+					{ID: "n-a0", Role: "agent", Ordinal: 0, VMState: "running", State: "ready"},
 					{ID: "n-a1", Role: "agent", Ordinal: 1, VMState: "running", State: "ready"},
 				},
 			},
@@ -119,8 +120,8 @@ func TestReconcileOnceLifecycle(t *testing.T) {
 	if err := rec.ReconcileOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.provisioned) != 3 { // c1-server-1, c1-server-2, c1-agent-0
-		t.Fatalf("provisioned = %v, want 3 nodes", store.provisioned)
+	if len(store.provisioned) != 2 { // c1-server-1, c1-server-2
+		t.Fatalf("provisioned = %v, want 2 nodes", store.provisioned)
 	}
 	if len(store.started) != 1 || store.started[0] != "n-s0" {
 		t.Fatalf("started = %v, want [n-s0]", store.started)

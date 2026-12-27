@@ -266,7 +266,7 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 		return catalog.VM{}, "", catalog.ErrConflict
 	}
 	valid := action == "start" && vm.State == "stopped" || action == "stop" && vm.State == "running" ||
-		action == "delete" && (vm.State == "stopped" || vm.State == "error" && vm.ObservedGeneration == vm.DesiredGeneration)
+		action == "delete" && (vm.State == "stopped" || vm.State == "running" || (vm.State == "error" && (vm.ObservedGeneration == vm.DesiredGeneration || vm.ObservedGeneration > 0)))
 	if !valid {
 		return catalog.VM{}, "", catalog.ErrInvalidState
 	}
@@ -298,7 +298,21 @@ func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, 
 	if !catalog.ValidUUID(projectID) {
 		return nil, errors.New("project ID must be a UUID")
 	}
-	rows, err := c.pool.Query(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE project_id=$1 ORDER BY name,id`, projectID)
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	window := c.deletedVisibilityWindow()
+	switch {
+	case catalog.IncludeDeleted(ctx):
+		rows, err = c.pool.Query(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE project_id=$1 ORDER BY name,id`, projectID)
+	case window <= 0:
+		rows, err = c.pool.Query(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE project_id=$1 AND state <> 'deleted' ORDER BY name,id`, projectID)
+	default:
+		rows, err = c.pool.Query(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines
+			WHERE project_id=$1 AND (state <> 'deleted' OR updated_at >= clock_timestamp() - make_interval(secs => $2::double precision))
+			ORDER BY name,id`, projectID, window.Seconds())
+	}
 	if err != nil {
 		return nil, err
 	}

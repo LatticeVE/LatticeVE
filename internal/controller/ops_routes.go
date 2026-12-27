@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/mailer"
 )
 
 type auditPrincipalKey struct{}
@@ -238,7 +240,7 @@ func listAlerts(ops catalog.OpsStore) http.HandlerFunc {
 	}
 }
 
-func createAlert(ops catalog.OpsStore) http.HandlerFunc {
+func createAlert(ops catalog.OpsStore, smtpStore catalog.SMTPStore, sender MailSender) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if ops == nil {
 			writeProblem(w, "alerts are not configured", http.StatusServiceUnavailable)
@@ -276,6 +278,22 @@ func createAlert(ops catalog.OpsStore) http.HandlerFunc {
 		if err != nil {
 			writeProblem(w, "alert could not be created", http.StatusInternalServerError)
 			return
+		}
+		if smtpStore != nil && sender != nil {
+			go func(alert catalog.Alert) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				cfg, cfgErr := smtpStore.LoadSMTPConfig(ctx)
+				if cfgErr != nil || !cfg.Enabled || !cfg.NotifyAlerts || len(cfg.AlertRecipients) == 0 {
+					return
+				}
+				if !mailer.SeverityMeetsThreshold(alert.Severity, cfg.MinAlertSeverity) {
+					return
+				}
+				if sendErr := sender.SendAlert(ctx, cfg, alert); sendErr != nil {
+					log.Printf("alert email delivery failed: %v", sendErr)
+				}
+			}(item)
 		}
 		w.Header().Set("Location", "/api/v1/alerts/"+item.ID)
 		writeJSON(w, http.StatusCreated, struct {
