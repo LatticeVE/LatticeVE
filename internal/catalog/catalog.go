@@ -13,6 +13,10 @@ var ErrQuotaExceeded = errors.New("project quota exceeded")
 var ErrOfferingUnavailable = errors.New("template or offering unavailable or incompatible")
 var ErrInvalidSpecification = errors.New("invalid resource specification")
 var ErrInvalidState = errors.New("invalid resource state transition")
+var ErrNotImplemented = errors.New("operation is not implemented")
+var ErrSecretKeyMissing = errors.New("LATTICEVE_SECRET_KEY is required to encrypt secrets")
+var ErrRateLimited = errors.New("request rate limited")
+var ErrTemplateTooLarge = errors.New("raw template exceeds size limit")
 
 type Zone struct {
 	ID          string    `json:"id"`
@@ -488,6 +492,7 @@ type HostVMTask struct {
 
 type HostTasks interface {
 	VerifyHostCertificate(context.Context, string, []byte) error
+	HostCanDownloadTemplate(context.Context, string, []byte, string) error
 	ClaimHostVMTask(context.Context, string, []byte, time.Duration) (HostVMTask, bool, error)
 	RenewHostVMTask(context.Context, string, []byte, string, int64, time.Duration) error
 	CompleteHostVMTask(context.Context, string, []byte, string, int64) error

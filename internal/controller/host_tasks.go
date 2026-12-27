@@ -161,13 +161,21 @@ func downloadRawTemplate(tasks catalog.HostTasks, store TemplateContentStore) ht
 			writeProblem(w, "templateID must be a UUID", http.StatusBadRequest)
 			return
 		}
-		err := tasks.VerifyHostCertificate(r.Context(), hostID, fingerprint)
+		err := tasks.HostCanDownloadTemplate(r.Context(), hostID, fingerprint, templateID)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
 			writeProblem(w, "host is disabled or in maintenance", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "template is not assigned to this host", http.StatusForbidden)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "templateID must be a UUID", http.StatusBadRequest)
 			return
 		}
 		if err != nil {

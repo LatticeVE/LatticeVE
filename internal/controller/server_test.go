@@ -1017,6 +1017,7 @@ func (r *fakeTemplateRecorder) RecordVerifiedRawTemplate(_ context.Context, id s
 
 type fakeHostTasks struct {
 	verifyErr   error
+	templateErr error
 	claimTask   catalog.HostVMTask
 	claimed     bool
 	claimErr    error
@@ -1028,6 +1029,9 @@ type fakeHostTasks struct {
 
 func (f *fakeHostTasks) VerifyHostCertificate(context.Context, string, []byte) error {
 	return f.verifyErr
+}
+func (f *fakeHostTasks) HostCanDownloadTemplate(context.Context, string, []byte, string) error {
+	return f.templateErr
 }
 func (f *fakeHostTasks) ClaimHostVMTask(context.Context, string, []byte, time.Duration) (catalog.HostVMTask, bool, error) {
 	return f.claimTask, f.claimed, f.claimErr
@@ -1109,6 +1113,15 @@ func TestTemplateImportAndHostTaskEndpoints(t *testing.T) {
 	if w.Code != http.StatusOK || w.Body.String() != rawPayload {
 		t.Fatalf("agent template download: status=%d len=%d", w.Code, w.Body.Len())
 	}
+	tasks.templateErr = catalog.ErrForbidden
+	req = httptest.NewRequest(http.MethodGet, "/api/agent/v1/templates/"+templateID+"/raw", nil)
+	req.TLS = tlsState
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("unassigned template download: status=%d body=%s", w.Code, w.Body.String())
+	}
+	tasks.templateErr = nil
 
 	// Claim: 204 when empty, 200 when claimed.
 	req = httptest.NewRequest(http.MethodPost, "/api/agent/v1/tasks/claim", strings.NewReader(`{"lease_seconds":60}`))

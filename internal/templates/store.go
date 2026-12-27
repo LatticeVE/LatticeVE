@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/latticeve/latticeve/internal/catalog"
@@ -60,7 +62,10 @@ func (s *Store) ImportRaw(ctx context.Context, templateID string, src io.Reader,
 	if err != nil {
 		return 0, zero, false, err
 	}
-	if sizeBytes == 0 || sizeBytes > maxBytes || sizeBytes%512 != 0 {
+	if sizeBytes > maxBytes {
+		return 0, zero, false, errors.Join(catalog.ErrInvalidSpecification, catalog.ErrTemplateTooLarge)
+	}
+	if sizeBytes == 0 || sizeBytes%512 != 0 {
 		return 0, zero, false, catalog.ErrInvalidSpecification
 	}
 	if err := file.Sync(); err != nil {
@@ -123,6 +128,9 @@ func (s *Store) Delete(templateID string) error {
 	if err := s.root.Remove(rawFilename(templateID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
+	if err := s.root.Remove(digestFilename(templateID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	return syncRootDir(s.root)
 }
 
@@ -152,6 +160,63 @@ func (s *Store) hashExisting(name string) (int64, [sha256.Size]byte, error) {
 
 func rawFilename(templateID string) string {
 	return strings.ToLower(templateID) + ".raw"
+}
+
+func digestFilename(templateID string) string {
+	return strings.ToLower(templateID) + ".sha256"
+}
+
+func (s *Store) cachedDigest(templateID string, info fs.FileInfo) ([sha256.Size]byte, bool) {
+	var zero [sha256.Size]byte
+	raw, err := s.root.ReadFile(digestFilename(templateID))
+	if err != nil {
+		return zero, false
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) != 3 {
+		return zero, false
+	}
+	var digest [sha256.Size]byte
+	decoded, err := hex.DecodeString(fields[0])
+	if err != nil || len(decoded) != sha256.Size {
+		return zero, false
+	}
+	copy(digest[:], decoded)
+	if fields[1] != strconv.FormatInt(info.Size(), 10) || fields[2] != strconv.FormatInt(info.ModTime().UnixNano(), 10) {
+		return zero, false
+	}
+	return digest, true
+}
+
+func (s *Store) writeDigestSidecar(templateID string, digest [sha256.Size]byte, info fs.FileInfo) error {
+	if info == nil {
+		return catalog.ErrInvalidSpecification
+	}
+	content := fmt.Sprintf("%x %d %d\n", digest, info.Size(), info.ModTime().UnixNano())
+	tmpName := ".digest-" + rand.Text()
+	file, err := s.root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(file, content); err != nil {
+		_ = file.Close()
+		_ = s.root.Remove(tmpName)
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = s.root.Remove(tmpName)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = s.root.Remove(tmpName)
+		return err
+	}
+	if err := s.root.Rename(tmpName, digestFilename(templateID)); err != nil {
+		_ = s.root.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func syncRootDir(root *os.Root) error {

@@ -753,12 +753,7 @@ func (c *Catalog) storageSecretKey(ctx context.Context) ([32]byte, error) {
 	if envKey := os.Getenv("LATTICEVE_SECRET_KEY"); envKey != "" {
 		return sha256.Sum256([]byte(envKey)), nil
 	}
-	var clusterID string
-	err := c.pool.QueryRow(ctx, `SELECT cluster_id::text FROM latticeve.installation_identity WHERE singleton = true`).Scan(&clusterID)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return sha256.Sum256([]byte("latticeve-storage-secret-v1:" + clusterID)), nil
+	return [32]byte{}, catalog.ErrSecretKeyMissing
 }
 
 func decodeStoragePoolBackendConfig(raw []byte) (*catalog.StoragePoolBackendConfig, error) {
@@ -828,6 +823,12 @@ func (c *Catalog) TemplateOwnedByProject(ctx context.Context, projectID, templat
 	return owned, err
 }
 
+func scanInsertedTemplate(row pgx.Row) (catalog.Template, error) {
+	var item catalog.Template
+	err := row.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	return item, err
+}
+
 func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.TemplateSpec) (catalog.Template, error) {
 	spec.Name, spec.ImageRef, spec.OSType = strings.TrimSpace(spec.Name), strings.TrimSpace(spec.ImageRef), strings.TrimSpace(spec.OSType)
 	spec.Format = strings.TrimSpace(spec.Format)
@@ -841,12 +842,42 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 	if err != nil {
 		return catalog.Template{}, err
 	}
-	var item catalog.Template
-	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.templates (id, project_id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state)
+	const insertTemplate = `INSERT INTO latticeve.templates (id, project_id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state)
 		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, 'preparing')
-		RETURNING id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at`,
-		id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes).
-		Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.State, &item.CreatedAt, &item.UpdatedAt)
+		RETURNING id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at`
+	if spec.ProjectID != "" {
+		tx, err := c.pool.Begin(ctx)
+		if err != nil {
+			return catalog.Template{}, err
+		}
+		defer tx.Rollback(context.Background())
+		var lockedProject string
+		err = tx.QueryRow(ctx, `SELECT id::text FROM latticeve.projects WHERE id=$1 FOR UPDATE`, spec.ProjectID).Scan(&lockedProject)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.Template{}, catalog.ErrNotFound
+		}
+		if err != nil {
+			return catalog.Template{}, err
+		}
+		var count int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM latticeve.templates WHERE project_id=$1`, spec.ProjectID).Scan(&count); err != nil {
+			return catalog.Template{}, err
+		}
+		if count >= maxProjectTemplates {
+			return catalog.Template{}, catalog.ErrQuotaExceeded
+		}
+		item, err := scanInsertedTemplate(tx.QueryRow(ctx, insertTemplate,
+			id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes))
+		if err != nil {
+			return catalog.Template{}, mapConflict(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return catalog.Template{}, err
+		}
+		return item, nil
+	}
+	item, err := scanInsertedTemplate(c.pool.QueryRow(ctx, insertTemplate,
+		id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes))
 	if err != nil {
 		return catalog.Template{}, mapConflict(err)
 	}

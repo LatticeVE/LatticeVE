@@ -43,6 +43,12 @@ func (c *Catalog) GetProjectQuotas(ctx context.Context, projectID string) ([]cat
 		return nil, err
 	}
 	usedDisk += usedVolumeDisk
+	var usedTemplateDisk int64
+	if err := c.pool.QueryRow(ctx, `SELECT COALESCE(sum(raw_size_bytes),0) FROM latticeve.templates WHERE project_id = $1 AND raw_size_bytes IS NOT NULL`, projectID).
+		Scan(&usedTemplateDisk); err != nil {
+		return nil, err
+	}
+	usedDisk += usedTemplateDisk
 
 	var usedPublicIPs int64
 	if err := c.pool.QueryRow(ctx, `SELECT

@@ -204,11 +204,11 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 	}
 	pRows, err := tx.Query(ctx, `SELECT id::text, mac_address::text
 		FROM latticeve.network_ports
-		WHERE state <> 'deleting' AND (
+		WHERE project_id = $2 AND state <> 'deleting' AND (
 			(owner_type = 'vm' AND owner_id = $1)
 			OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
 		)
-		ORDER BY created_at, id`, vmID)
+		ORDER BY created_at, id`, vmID, projectID)
 	if err != nil {
 		return catalog.HostVMTask{}, false, err
 	}
@@ -484,14 +484,14 @@ func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerp
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET state = 'deleting', updated_at = now()
-			WHERE state <> 'deleting' AND (
+			WHERE project_id = $2 AND state <> 'deleting' AND (
 				(owner_type = 'vm' AND owner_id = $1)
 				OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
-			)`, vmID); err != nil {
+			)`, vmID, projectID); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET port_id = NULL, updated_at = clock_timestamp()
-			WHERE vm_id = $1 AND port_id IS NOT NULL`, vmID); err != nil {
+			WHERE project_id = $2 AND vm_id = $1 AND port_id IS NOT NULL`, vmID, projectID); err != nil {
 			return err
 		}
 	}

@@ -6,13 +6,16 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/latticeve/latticeve/internal/catalog"
 )
 
 func TestStoreImportOpenAndDelete(t *testing.T) {
-	store, err := OpenStore(t.TempDir())
+	dir := t.TempDir()
+	store, err := OpenStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -25,6 +28,9 @@ func TestStoreImportOpenAndDelete(t *testing.T) {
 	size, digest, created, err := store.ImportRaw(context.Background(), id, bytes.NewReader(payload), int64(len(payload)))
 	if err != nil || !created || size != int64(len(payload)) || digest != wantDigest {
 		t.Fatalf("ImportRaw = size=%d created=%t err=%v", size, created, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, digestFilename(id))); err != nil {
+		t.Fatalf("digest sidecar missing: %v", err)
 	}
 
 	// Idempotent re-import of identical bytes succeeds with created=false.
@@ -63,6 +69,8 @@ func TestStoreImportOpenAndDelete(t *testing.T) {
 	} {
 		if _, _, _, err := store.ImportRaw(context.Background(), otherID, bytes.NewReader(tc.data), tc.max); !errors.Is(err, catalog.ErrInvalidSpecification) {
 			t.Fatalf("%s: err = %v, want ErrInvalidSpecification", tc.name, err)
+		} else if tc.name == "oversized" && !errors.Is(err, catalog.ErrTemplateTooLarge) {
+			t.Fatalf("oversized err = %v, want ErrTemplateTooLarge", err)
 		}
 	}
 
@@ -71,5 +79,8 @@ func TestStoreImportOpenAndDelete(t *testing.T) {
 	}
 	if _, _, err := store.OpenRaw(id); !errors.Is(err, catalog.ErrNotFound) {
 		t.Fatalf("OpenRaw after delete err = %v, want ErrNotFound", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, digestFilename(id))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("digest sidecar after delete err = %v, want not exist", err)
 	}
 }
