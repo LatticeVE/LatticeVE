@@ -1,178 +1,238 @@
-# LatticeVE
+<div align="center">
+  <img src="ui/static/mark.svg" alt="LatticeVE Logo" width="64" height="64" />
+  <h1>LatticeVE</h1>
+  <p><strong>Multi-tenant private cloud control plane &amp; Kubernetes orchestration platform</strong></p>
+  <p>Go 1.27 · PostgreSQL · OVN SDN · KVM / libvirt · Firecracker · SvelteKit 5</p>
+</div>
 
-LatticeVE is an early-stage, fresh-install-only private cloud control plane. The
-initial target is a single controller, PostgreSQL, OVN networking and QEMU/KVM
-hosts. The controller supports pull-based mTLS VM lifecycle execution on Linux
-KVM/libvirt hosts, raw template import/distribution, storage capacity
-tracking/reservation, OVN northbound reconciliation + public IP allocation
-when `LATTICEVE_OVN_NB_DB` is configured, PostgreSQL-backed controller leader
-election (`LATTICEVE_CONTROLLER_ID`), zero-downtime in-place host-agent CA
-rotation (`agent-ca stage|promote|retire`), and k3s cluster lifecycle
-orchestration.
+---
 
-## Controller foundation
+## Overview
 
-Set `LATTICEVE_DATABASE_URL` to a PostgreSQL connection URL for a dedicated
-development database and set `LATTICEVE_LISTEN` to a loopback address such as
-`127.0.0.1:8080`. For a remotely reachable listener, also configure OAuth2
-introspection and `LATTICEVE_TLS_CERT_FILE` / `LATTICEVE_TLS_KEY_FILE`; TLS 1.3
-is required. Host enrollment also requires a dedicated CA configured with
-`LATTICEVE_AGENT_CA_CERT_FILE` and `LATTICEVE_AGENT_CA_KEY_FILE`.
+**LatticeVE** is a self-hosted IaaS and Kubernetes control plane designed to deliver a clean, multi-tenant private cloud experience in a single controller binary (with an embedded web console) and a pull-based mTLS Linux host agent.
 
-Generate the host-agent CA once for the installation with
-`go run ./cmd/latticeve agent-ca init /etc/latticeve/pki`. Back up the private
-key securely and reuse this CA when adding hosts or controllers; do not generate
-a new CA for each node. Copy only `host-agent-ca.crt` to joining hosts.
-Then run:
+It combines **KVM/libvirt virtual machines**, **Firecracker microVMs**, **OVN software-defined networking**, **shared NFSv4/local storage**, **managed k3s Kubernetes clusters**, and **dynamic OIDC/RBAC governance** behind a unified OpenAPI contract and web dashboard.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  User["Web Console / OpenAPI / CLI"] -->|HTTPS TLS 1.3 + OIDC / API Key| Ctrl["latticeve Controller"]
+  subgraph ControlPlane["Control Plane"]
+    Ctrl --> DB["PostgreSQL (Catalog · Leader Election · Jobs)"]
+    Ctrl --> OVN["OVN Northbound Reconciler"]
+    Ctrl --> Loops["K3s & AutoScale Reconcilers"]
+  end
+  Agent["latticeve-agent (Linux Host)"] -->|mTLS Pull Tasks, Heartbeats & VM Metrics| Ctrl
+  subgraph ComputeHost["Compute Host"]
+    Agent --> KVM["KVM / libvirt + noVNC"]
+    Agent --> FC["Firecracker + Jailer"]
+    Agent --> OVS["OVS / OVN br-int"]
+    Agent --> Pool["NFSv4 / Local Storage Pools"]
+  end
+```
+
+---
+
+## Key Features
+
+### Compute & Virtualization
+- **Dual Runtimes:** Run full virtual machines on **KVM / libvirt** (`qcow2` + VirtIO) and lightweight microVMs on **Firecracker** (`ext4` + optional Jailer chroot/UID/GID isolation).
+- **Provisioning & Access:** Cloud-init (`NoCloud` ISO) and Firecracker MMDS metadata injection, project **SSH keypairs**, **noVNC** browser console proxy, and **ISO** image registration.
+- **Grouping & Placement:** **Instance groups**, **host affinity / anti-affinity groups** enforced by the scheduler, and **AutoScaling Groups** driven by live per-VM CPU utilization, min/max bounds, and cooldowns.
+
+### Managed Kubernetes (`k3s`)
+- **HA Control Planes & Workers:** Provision 1, 3, or 5 control-plane nodes and 0–100 worker nodes on either **Firecracker** or **KVM/libvirt**.
+- **Cilium & Flannel CNI:** Defaults to **Cilium** (with kube-proxy replacement) or **Flannel**, with automated kubeconfig callback registration and TLS SAN configuration.
+- **Native Worker Autoscaling:** Optional per-cluster `min_workers` / `max_workers` policies that watch unschedulable `Pending` pods and worker CPU utilization to scale worker nodes automatically.
+
+### Software-Defined Networking (OVN)
+- **Tenant VPCs & Subnets:** Isolated OVN logical routers, dual-stack IPv4/IPv6 tenant networks, **SNAT** gateways, **Floating IPs** (1:1 NAT), and **VPC peering**.
+- **Edge & Security Services:** OVN **L4 Load Balancers**, **Port Forwarding**, **Site-to-Site VPN** (IPsec / WireGuard), **BGP Peers**, and ordered **Security Group** ACLs.
+- **Provider Networks:** Explicit VLAN / flat `localnet` physical bridge mappings with transactional `public_ipv4` quota enforcement.
+
+### Storage & Images
+- **Storage Pools & Placement:** Real filesystem capacity reporting from host agents for **NFSv4 shared** and **local** pools. Supports explicit pool selection or automatic most-free-space placement, with per-project on-disk isolation.
+- **Data Volumes & Snapshots:** Standalone data volumes (`raw` and `qcow2`, attached as `vdb`+ on KVM and `raw` drives on Firecracker), **volume snapshots**, and **instance snapshots**.
+- **Verified Templates:** Streaming raw & `firecracker_ext4` template uploads (`POST /api/v1/templates/{templateID}/import`) with SHA-256 verification.
+
+### Multi-Tenancy, Security & Operations
+- **Tenancy & RBAC:** Accounts, Projects, transactional resource quotas (`instances`, `vcpus`, `memory_bytes`, `storage_bytes`, `public_ipv4`), project/account invites, and scoped role bindings.
+- **SSO & Authentication:** Dynamic **OIDC / SSO** providers (Authorization Code + PKCE `S256` with PostgreSQL sessions and CSRF protection, live-reloaded via UI/API), local JWT/JWKS validation, RFC 7662 introspection, and `lve_ak_` **API keys**.
+- **CA Rotation & Observability:** Zero-downtime in-place host-agent CA rotation (`stage` / `promote` / `retire`), automatic audit **Events**, **Alerts**, **Usage metering** snapshots, and an embedded **SvelteKit 5** web console.
+
+---
+
+## Prerequisites
+
+### Controller & Development
+- **Go** 1.27+ (when building from source)
+- **PostgreSQL** 19 (16+ supported; dedicated database where the configured user can create the `latticeve` schema)
+- **OVN Central** (`ovn-northd`, `ovn-nbctl`) — required when `LATTICEVE_OVN_NB_DB` is configured for SDN reconciliation
+- **Node.js** 26 LTS+ — only required when modifying or rebuilding the frontend in `ui/`
+
+### Linux Compute Hosts (`latticeve-agent`)
+- **Linux (`amd64` / `arm64`) with KVM** (`/dev/kvm` enabled)
+- **QEMU / KVM & libvirt:** `qemu-kvm`, `qemu-img`, `libvirtd` (`qemu:///system`), and `virsh`
+- **Cloud-init ISO tool:** `xorriso`, `genisoimage`, or `mkisofs` (used to build NoCloud `cidata.iso` disks)
+- **Networking:** Open vSwitch (`ovs-vsctl`, `br-int`), `ovn-controller`, and `iproute2` (`ip`)
+- **systemd:** `systemd-run` and `systemctl` (for Firecracker units and cgroup v2 VM metrics)
+- **Firecracker (optional):** `firecracker`, a compatible Linux `vmlinux` kernel (see `LatticeVE-k3s-images`), and optional `jailer` for chroot/UID isolation
+- **Shared Storage (optional, for HA):** NFSv4 client (`nfs-utils` / `nfs-common`) mounted at identical pool paths across hosts
+
+---
+
+## Quick Start (Local Development)
+
+### 1. Migrate and Start the Controller
 
 ```sh
+export LATTICEVE_DATABASE_URL="postgres://latticeve:password@127.0.0.1:5432/latticeve?sslmode=disable"
+export LATTICEVE_LISTEN="127.0.0.1:8080"
+
 go run ./cmd/latticeve migrate
 go run ./cmd/latticeve serve
 ```
 
-On a registered Linux host, set `LATTICEVE_CONTROLLER_URL`,
-`LATTICEVE_CONTROLLER_CA_FILE`, `LATTICEVE_AGENT_CA_CERT_FILE`,
-`LATTICEVE_AGENT_ENROLLMENT_TOKEN`, `LATTICEVE_AGENT_CERT_FILE`, and
-`LATTICEVE_AGENT_KEY_FILE` through a protected provisioning mechanism, then
-run `go run ./cmd/latticeve-agent enroll`. Enrollment verifies the server and
-issued host certificate and never overwrites existing credentials. After
-enrollment, run `go run ./cmd/latticeve-agent` with
-`LATTICEVE_AGENT_VERSION` set. The agent renews host certificates when fewer
-than 30 days remain, using the current mTLS identity and installation CA;
-the prior certificate remains valid until expiry. Heartbeats run every 30
-seconds by default;
-`LATTICEVE_AGENT_HEARTBEAT_INTERVAL` accepts durations from 5 seconds to
-1 minute. The controller marks an enabled host unreachable after 3 minutes
-without a heartbeat by default; `LATTICEVE_HOST_UNREACHABLE_AFTER` accepts
-30 seconds to 1 hour and should be set to more than twice the agent interval.
-The agent requires `/dev/kvm` and `virsh` for a host to become compute-enabled.
-Configure `LATTICEVE_TEMPLATE_STORE_DIR` on the controller to enable raw
-template uploads (`POST /api/v1/templates/{templateID}/import`) and agent
-streaming downloads (`GET /api/agent/v1/templates/{templateID}/raw`). Configure
-`LATTICEVE_AGENT_STORAGE_POOLS` (`<pool-uuid>=<abs-path>,...`) on the host
-agent to report real filesystem capacity in heartbeats and run the mTLS VM task
-worker (`create`, `start`, `stop`, `delete` via `qemu-img` and `virsh`).
+`migrate` initializes the `latticeve` schema and seeds three global VM offerings when unused: `small` (1 vCPU, 2 GiB RAM, 20 GiB disk), `medium` (2 vCPU, 4 GiB RAM, 40 GiB disk), and `large` (4 vCPU, 8 GiB RAM, 80 GiB disk).
 
-`migrate` creates the `latticeve` schema and advances its versioned catalog
-tables for zones, hosts, one-time enrollment tokens and agent certificate
-identities, storage pools, templates, VM offerings, accounts,
-projects, quotas, and durable VM operation jobs. System administrators can
-create accounts; account administrators can create projects with transactional
-quota limits. Jobs support idempotent
-submission, bounded retries, worker leases, and fencing tokens; no worker
-executes host actions yet. An executor-independent lease-renewing worker
-runner exists for tests and adapter development, but is not started by the
-controller because there is no trusted Linux host executor. Project-scoped VM creation validates offerings and
-templates, reserves quotas, and atomically commits queued VM desired state with
-its idempotent create job. Lifecycle jobs created under schema v12 bind to a
-specific VM generation; successful completion commits both the job and VM state
-under the current worker lease. Exhausted retries put the matching VM in
-`error` without advancing its observed generation. Lifecycle operations remain
-blocked on that VM until runtime ownership and state can be reconciled.
-Older jobs are not automatically bound to a VM
-generation. There is no host agent to launch guests yet.
-The controller has an internal root-disk intent store for future provisioning.
-It records a stable disk ID and placement under the current create-job lease so
-retries cannot silently choose a different disk or host. It does not reserve
-physical storage capacity, authorize host operations, or create or clean up files.
-The host agent also has a read-only disk inspector for that future executor. It
-compares a versioned ownership manifest with the disk intent, distinguishes
-missing and partial artifacts from ownership conflicts. A bounded, read-only
-QCOW2 header check rejects the wrong virtual size, backing-file references, and
-unsupported image features. A passing header is not proof of image integrity or
-that the disk is unattached.
-The separate libvirt observer checks active system QEMU domains for local file
-references, including backing chains and mirrors. No observed reference is not
-proof that a disk is unattached: inventory can race with changes and does not
-cover processes outside system libvirt. No cleanup path is enabled.
-The agent has a per-disk advisory lock for cooperating operations on a trusted
-local filesystem. Disk initialization uses it to publish ownership metadata
-without replacing existing files. A directory left without ownership metadata
-is not adopted on retry. No executor uses this initializer yet; the local lock
-does not fence other hosts, non-cooperating processes, or already-running guests.
-An internal helper can create a blank QCOW2 image in that directory using
-`qemu-img`. It requires a read-only consistency check, then syncs the staged
-image before publishing it without replacement. A separate internal helper
-imports trusted, size- and SHA-256-pinned raw templates into standalone QCOW2
-images through the same publication path. New disk intents snapshot the
-verified template ID, raw byte size, and digest. Existing intents without a
-snapshot are not automatically adopted. There is no template upload workflow
-or VM executor using these helpers yet; neither helper adopts leftover images.
-Networking catalog tables include network
-offerings, explicit provider networks and bindings, tenant networks, durable
-ports/IP allocations, and ordered security-group rules attached to ports.
-Private dual-stack and public provider-network IP allocations (enforcing
-`public_ipv4` project quotas) are transactional; configuring `LATTICEVE_OVN_NB_DB`
-runs the `ovn-nbctl` desired-state reconciler for logical switches, zone routers,
-localnet provider ports, port security, and port-group ACLs. The controller does not provision hosts or adopt any existing
-application schema. The database user must be authorized to create a schema.
-`serve` refuses a missing or unexpected schema version and exposes health and
-readiness endpoints, authenticated project listing, account/project and
-membership management, queued VM create/start/stop/delete intents and project-scoped job
-status, zone catalog APIs, host and storage-pool inventory APIs, and VM template
-and offering catalogs, plus project-scoped network creation and listing.
-System administrators can configure network offerings and register provider
-network mappings. Provider mappings remain disabled until their host bridge
-mapping and external path are verified. Project operators can create desired
-networks that remain pending until a networking reconciler is available.
-System administrators can register a host and receive its short-lived,
-one-time enrollment token atomically through the zone host join API. Only token
-hashes are stored, CSRs are signature-checked, and the installation's dedicated
-host-agent CA issues host-bound client certificates. Nodes joining an existing
-installation trust that installation's CA; they do not create a separate CA.
-The installation UUID and CA certificate fingerprint are persisted; controllers
-must present the pinned CA to serve host-agent endpoints. In-place CA rotation
-is supported via `latticeve agent-ca stage|promote|retire` and `/api/v1/cluster/agent-ca/*`,
-with agents automatically fetching `/api/agent/v1/ca-bundle` and renewing
-certificates onto the newly promoted CA. Hosts remain `discovered` until a verified mTLS heartbeat matches the
-certificate fingerprint and host URI. Host CPU and memory start at zero and are
-populated only by that authenticated heartbeat, not by admin-provided estimates.
-Hosts without usable KVM/libvirt remain discovered; disabled and maintenance
-hosts cannot be re-enabled by heartbeat.
-The project list is filtered in PostgreSQL to the authenticated principal's
-project/account/system roles. Zone creation and host registration are catalog
-operations, not provisioning: a trusted agent heartbeat is required before a
-host is enabled; storage pools remain unreachable
-with no reported free capacity until verified by an agent. Template registration
-leaves images `preparing`; an image import and verification workflow is still
-needed before a template can be used. These endpoints require OAuth2
-token introspection and system role bindings; without them they fail closed.
-Without TLS credentials the listener remains loopback-only.
+### 2. First-Time Local Administrator Setup
 
-This is not a production release. There is no controller failover, OVN
-reconciler, executable VM lifecycle, or k3s lifecycle. Hosts enroll with
-one-time credentials and remain unschedulable until a trusted heartbeat
-confirms Linux architecture, usable KVM, and libvirt.
-Do not point this early-stage controller at an existing application database
-or infrastructure installation.
-
-OpenID Connect browser login (Authorization Code + PKCE `S256` with PostgreSQL-backed
-`HttpOnly`/`SameSite=Lax` sessions and `X-CSRF-Token` protection), local JWT/JWKS
-validation (`RS*`/`ES*`/`EdDSA`), and multi-issuer authentication via
-`LATTICEVE_AUTH_PROVIDERS_FILE` are implemented alongside RFC 7662 introspection.
-Schema v19 includes issuer/subject principals, scoped role bindings, one-time
-host enrollment tokens, agent certificate identities, immutable membership audit
-logs, host storage pool capacity tracking, VM placement/reservation state,
-OIDC auth states / browser sessions, OVN reconciliation / public IP state,
-controller leader leases, installation CA rotation state, and k3s clusters/nodes. Account and project administrators can manage
-members through scope-checked APIs; the zone catalog enforces system roles
-using introspected OAuth2 access tokens. See
-[docs/AUTHENTICATION.md](docs/AUTHENTICATION.md).
-
-The implemented HTTP contract is in [api/openapi.yaml](api/openapi.yaml). It
-describes only existing routes and reflects the current loopback-only,
-pre-production security boundary.
-
-## PostgreSQL Integration Test
-
-The migration integration test uses only a disposable database. With a local
-Docker-compatible engine running, run:
+Open `http://127.0.0.1:8080/` and generate a one-time 10-minute setup code:
 
 ```sh
-./scripts/test-postgres-integration.sh
+go run ./cmd/latticeve setup-token
 ```
 
-The script uses the selected Docker CLI context, requires its endpoint to be a
-local Unix socket, publishes PostgreSQL on an ephemeral loopback port, and
-removes its temporary container on exit. It does not depend on Colima or a
-persistent database volume.
+Paste the token into **Set up LatticeVE** to bootstrap the initial local administrator. For subsequent local sign-ins on loopback (or when `LATTICEVE_LOCAL_ADMIN=true`), run:
+
+```sh
+go run ./cmd/latticeve login-token
+```
+
+> **Note:** Loopback listeners enable local administrator sign-in by default. Remote listeners require TLS 1.3 (`LATTICEVE_TLS_CERT_FILE` / `LATTICEVE_TLS_KEY_FILE`) and either OAuth2/OIDC or `LATTICEVE_LOCAL_ADMIN=true`. See [docs/AUTHENTICATION.md](docs/AUTHENTICATION.md).
+
+---
+
+## Multi-Host Deployment
+
+### 1. Initialize the Host-Agent CA
+
+Generate the dedicated mTLS Certificate Authority once on the controller and distribute only `host-agent-ca.crt` (never the private key) to compute hosts:
+
+```sh
+go run ./cmd/latticeve agent-ca init /etc/latticeve/pki
+```
+
+Zero-downtime CA rotation is supported in-place via `latticeve agent-ca stage|promote|retire` (or `/api/v1/cluster/agent-ca/*`); enrolled agents automatically fetch `/api/agent/v1/ca-bundle` and renew onto the promoted CA.
+
+### 2. Enroll and Run `latticeve-agent`
+
+Register a host in a zone (via the UI or API) to obtain a short-lived enrollment token, then enroll on the Linux compute host:
+
+```sh
+export LATTICEVE_CONTROLLER_URL="https://controller.example.com:8443"
+export LATTICEVE_CONTROLLER_CA_FILE="/etc/latticeve/pki/controller-ca.crt"
+export LATTICEVE_AGENT_CA_CERT_FILE="/etc/latticeve/pki/host-agent-ca.crt"
+export LATTICEVE_AGENT_ENROLLMENT_TOKEN="<one-time-token>"
+export LATTICEVE_AGENT_CERT_FILE="/etc/latticeve/pki/agent.crt"
+export LATTICEVE_AGENT_KEY_FILE="/etc/latticeve/pki/agent.key"
+
+latticeve-agent enroll
+```
+
+Start the agent with storage pool mappings (`<pool-uuid>=<abs-path>,...`) and optional Firecracker runtime configuration:
+
+```sh
+export LATTICEVE_AGENT_VERSION="0.1.0"
+export LATTICEVE_AGENT_STORAGE_POOLS="<pool-uuid>=/var/lib/latticeve/pools/shared-nfs"
+# Optional Firecracker support:
+# export LATTICEVE_FIRECRACKER_BIN="/usr/local/bin/firecracker"
+# export LATTICEVE_FIRECRACKER_KERNEL="/var/lib/latticeve/vmlinux"
+# export LATTICEVE_FIRECRACKER_JAILER_BIN="/usr/local/bin/jailer"
+
+latticeve-agent
+```
+
+The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `enabled`, and automatically renews its client certificate when fewer than 30 days remain.
+
+---
+
+## Configuration Reference
+
+### Controller (`latticeve`)
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `LATTICEVE_DATABASE_URL` | Yes | PostgreSQL connection string for a dedicated LatticeVE database. |
+| `LATTICEVE_LISTEN` | No | Listen address (`host:port`), defaults to loopback. |
+| `LATTICEVE_TLS_CERT_FILE` / `LATTICEVE_TLS_KEY_FILE` | Remote | TLS 1.3 certificate and key pair (required for non-loopback listeners). |
+| `LATTICEVE_PUBLIC_URL` | No | External base URL advertised to k3s nodes for kubeconfig callbacks. |
+| `LATTICEVE_LOCAL_ADMIN` | No | Set `true` to allow local login-token sign-in on non-loopback listeners. |
+| `LATTICEVE_AGENT_CA_CERT_FILE` / `LATTICEVE_AGENT_CA_KEY_FILE` | Agents | Dedicated CA certificate and key used to issue/verify host-agent mTLS certs. |
+| `LATTICEVE_TEMPLATE_STORE_DIR` | Images | Directory for staging and streaming verified raw/`ext4` templates. |
+| `LATTICEVE_OVN_NB_DB` | SDN | OVN Northbound DB connection string (enables `ovn-nbctl` reconciler). |
+| `LATTICEVE_CONTROLLER_ID` | No | Explicit holder ID for PostgreSQL-backed controller leader election. |
+| `LATTICEVE_HOST_UNREACHABLE_AFTER` | No | Duration (`30s`–`1h`, default `3m`) before silent hosts become `unreachable`. |
+| `LATTICEVE_AUTH_PROVIDERS_FILE` | No | JSON file defining static multi-issuer JWT/JWKS/OIDC auth providers. |
+| `LATTICEVE_OAUTH2_*` | No | Legacy single-issuer introspection (`INTROSPECTION_URL`, `CLIENT_ID`, `CLIENT_SECRET`, `ISSUER`, `AUDIENCE`). |
+| `LATTICEVE_SECRET_KEY` | No | Optional key for encrypting stored OIDC client secrets (defaults to cluster-derived key). |
+
+### Host Agent (`latticeve-agent`)
+
+| Variable | Required | Description |
+| --- | --- | --- |
+| `LATTICEVE_CONTROLLER_URL` | Yes | Controller HTTPS URL (`https://host:port`). |
+| `LATTICEVE_CONTROLLER_CA_FILE` | Yes | CA bundle used to verify the controller TLS certificate. |
+| `LATTICEVE_AGENT_CA_CERT_FILE` | Yes | Cluster host-agent CA bundle path (updated automatically on CA rotation). |
+| `LATTICEVE_AGENT_CERT_FILE` / `LATTICEVE_AGENT_KEY_FILE` | Yes | Host-bound mTLS client certificate and private key. |
+| `LATTICEVE_AGENT_ENROLLMENT_TOKEN` | Enroll | One-time token issued by zone host join (`latticeve-agent enroll`). |
+| `LATTICEVE_AGENT_VERSION` | Run | Reported agent version string. |
+| `LATTICEVE_AGENT_STORAGE_POOLS` | Compute | Comma-separated `<pool-uuid>=<abs-path>` storage pool mounts. |
+| `LATTICEVE_AGENT_HEARTBEAT_INTERVAL` | No | Heartbeat interval (`5s`–`1m`, default `30s`). |
+| `LATTICEVE_FIRECRACKER_KERNEL` | No | Path to Firecracker `vmlinux` kernel (enables Firecracker runtime on host). |
+| `LATTICEVE_FIRECRACKER_BIN` | No | Path to `firecracker` binary (defaults to `firecracker` in `PATH`). |
+| `LATTICEVE_FIRECRACKER_JAILER_BIN` | No | Path to `jailer` binary (enables per-microVM chroot/UID/GID isolation). |
+| `LATTICEVE_FIRECRACKER_CHROOT_BASE` | No | Base directory for Firecracker jailer chroots (default `/srv/jailer`). |
+
+---
+
+## Repository Layout
+
+```text
+.
+├── api/          OpenAPI 3.1 contract (openapi.yaml)
+├── cmd/          Entrypoints: latticeve (controller) and latticeve-agent (host agent)
+├── docs/         Authentication & deployment documentation
+├── internal/     authn, authz, autoscale, catalog, controller, database, hostagent, jobs, k3s, networking, ovn, templates
+├── scripts/      Test & verification helpers
+└── ui/           SvelteKit 5 web console (embedded into controller binary via go:embed)
+```
+
+- **`LatticeVE-k3s-images`** — AlmaLinux 10 + Firecracker kernel and rootfs image builders.
+
+---
+
+## API & Testing
+
+- **HTTP Contract:** Full API specification is maintained in [api/openapi.yaml](api/openapi.yaml).
+- **Go Unit Tests:**
+  ```sh
+  go test ./...
+  ```
+- **PostgreSQL Integration Tests** (uses an ephemeral local Docker PostgreSQL container):
+  ```sh
+  ./scripts/test-postgres-integration.sh
+  ```
+- **Frontend Typecheck & Production Build:**
+  ```sh
+  cd ui && npm run check && npm run build
+  ```
+
+---
+
+## Status
+
+LatticeVE is under active pre-1.0 development and targets **fresh installations** (`migrate` creates and owns the `latticeve` schema). Do not point it at an existing unrelated database.

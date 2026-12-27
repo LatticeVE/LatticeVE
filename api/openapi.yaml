@@ -7,7 +7,7 @@ info:
     it does not imply VM, OVN, or Kubernetes lifecycle support.
 servers:
   - url: http://127.0.0.1:8080
-    description: Local development only; production TLS is not implemented.
+    description: Loopback controller example. Remotely reachable listeners use HTTPS.
 tags:
   - name: Health
   - name: Authentication
@@ -49,6 +49,52 @@ paths:
                   providers:
                     type: array
                     items: { type: string }
+  /auth/setup:
+    get:
+      tags: [Authentication]
+      operationId: getInstallationSetup
+      summary: Check whether initial setup or local administrator sign-in is available
+      responses:
+        '200':
+          description: Installation access status. No token or principal details are returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [setup_required, local_sign_in]
+                properties:
+                  setup_required: { type: boolean }
+                  local_sign_in: { type: boolean }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Authentication]
+      operationId: completeInstallationSetup
+      summary: Redeem the controller-issued setup code to create the first local system administrator
+      requestBody:
+        $ref: '#/components/requestBodies/LocalAccessCode'
+      responses:
+        '204': { description: The first administrator was created and an HttpOnly browser session cookie was set. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /auth/local-login:
+    post:
+      tags: [Authentication]
+      operationId: createLocalAdministratorSession
+      summary: Redeem a controller-issued local administrator sign-in code
+      requestBody:
+        $ref: '#/components/requestBodies/LocalAccessCode'
+      responses:
+        '204': { description: An HttpOnly browser session cookie was set. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /auth/login:
     get:
       tags: [Authentication]
@@ -104,6 +150,40 @@ paths:
                   issuer: { type: string }
                   subject: { type: string }
                   principal_type: { type: string, enum: [user, service] }
+                  capabilities:
+                    type: object
+                    required: [system_view, system_admin]
+                    properties:
+                      system_view: { type: boolean }
+                      system_admin: { type: boolean }
+                  csrf_token: { type: string }
+                  expires_at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /auth/session:
+    post:
+      tags: [Authentication]
+      operationId: createBrowserSession
+      summary: Exchange an OAuth2 bearer token for an HttpOnly browser session cookie
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Browser session created and authenticated principal details returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [issuer, subject, principal_type]
+                properties:
+                  issuer: { type: string }
+                  subject: { type: string }
+                  principal_type: { type: string, enum: [user, service] }
+                  capabilities:
+                    type: object
+                    required: [system_view, system_admin]
+                    properties:
+                      system_view: { type: boolean }
+                      system_admin: { type: boolean }
                   csrf_token: { type: string }
                   expires_at: { type: string, format: date-time }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -146,6 +226,28 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
   /api/v1/accounts:
+    get:
+      tags: [Tenancy]
+      operationId: listAccounts
+      summary: List accounts
+      description: Requires system_view or higher.
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Accounts returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accounts]
+                properties:
+                  accounts:
+                    type: array
+                    items: { $ref: '#/components/schemas/Account' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
     post:
       tags: [Tenancy]
       operationId: createAccount
@@ -809,6 +911,126 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/cluster/oidc-providers:
+    get:
+      tags: [Cluster]
+      operationId: listOIDCProviders
+      summary: List configured SSO/OIDC providers
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Configured OIDC providers (without client secrets).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [oidc_providers]
+                properties:
+                  oidc_providers:
+                    type: array
+                    items: { $ref: '#/components/schemas/OIDCProvider' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Cluster]
+      operationId: createOIDCProvider
+      summary: Create an SSO/OIDC provider and hot-reload browser login
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OIDCProviderCreate' }
+      responses:
+        '201':
+          description: Provider created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [oidc_provider]
+                properties:
+                  oidc_provider: { $ref: '#/components/schemas/OIDCProvider' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/cluster/oidc-providers/test:
+    post:
+      tags: [Cluster]
+      operationId: testOIDCDiscovery
+      summary: Test OIDC discovery for an issuer URL
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [issuer]
+              properties:
+                issuer: { type: string }
+      responses:
+        '200':
+          description: Discovery metadata returned by the identity provider.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [discovery]
+                properties:
+                  discovery: { $ref: '#/components/schemas/OIDCDiscoveryResult' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/cluster/oidc-providers/{providerID}:
+    parameters:
+      - name: providerID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Cluster]
+      operationId: updateOIDCProvider
+      summary: Update an SSO/OIDC provider and hot-reload browser login
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OIDCProviderUpdate' }
+      responses:
+        '200':
+          description: Provider updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [oidc_provider]
+                properties:
+                  oidc_provider: { $ref: '#/components/schemas/OIDCProvider' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      tags: [Cluster]
+      operationId: deleteOIDCProvider
+      summary: Delete an SSO/OIDC provider
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Provider deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/cluster/agent-ca:
     get:
       tags: [Infrastructure]
@@ -1153,6 +1375,20 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/agent/v1/console/ws:
+    get:
+      tags: [Infrastructure]
+      operationId: openHostAgentConsoleChannel
+      summary: Open an outbound console relay channel for this host
+      description: Requires a verified host-agent mTLS certificate. The agent connects outbound and negotiates the `binary` subprotocol. While idle, the controller may send a text frame containing a VM UUID; the agent replies with the text frame `ready` after connecting to the local VNC display, then relays binary RFB frames until either side closes. Agents must keep VNC bound to loopback and never expose it on a network interface.
+      security: [{ hostAgentMTLS: [] }]
+      responses:
+        '101':
+          description: WebSocket upgrade. Control text frames and binary RFB frames follow.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/vm-offerings:
     get:
       tags: [Infrastructure]
@@ -1337,6 +1573,42 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: createProjectVM
+      summary: Persist a VM request and enqueue its create operation
+      description: Requires project_operator or higher within the project. This response reports queued desired state, not a running guest.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 200 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateVMInput' }
+      responses:
+        '202':
+          description: VM desired state and durable job were committed atomically.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMSubmission' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422':
+          description: Offering does not meet the selected template's minimum requirements.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/vms/{vmID}/actions:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -1382,6 +1654,61 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vms/{vmID}/console:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: createVMConsoleTicket
+      summary: Issue a short-lived single-use ticket for a VM graphical console
+      description: Requires project_operator or higher. The VM must be running on a libvirt host. The ticket is bound to the authenticated principal, project, VM, and host, expires after 30 seconds, and can be redeemed once. When authenticating with a session cookie, send the X-CSRF-Token header.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Console ticket issued. Redeem it once on the console WebSocket route.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMConsoleTicket' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vms/{vmID}/console/ws:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: token
+        in: query
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 256 }
+    get:
+      tags: [Tenancy]
+      operationId: openVMConsole
+      summary: Upgrade to a binary WebSocket relay for a VM VNC console
+      description: Redeems a single-use console ticket before the upgrade. The connection negotiates the `binary` subprotocol; afterwards both directions carry raw RFB bytes and the hypervisor display address is never exposed. Close codes are 1000 for a normal end, 1001 for controller shutdown, 1008 for revoked access or invalid protocol, and 1011 when the display or proxy fails.
+      security: []
+      responses:
+        '101':
+          description: WebSocket upgrade. Binary RFB frames are relayed after the handshake.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/networks:
@@ -1444,6 +1771,405 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/networks/{networkID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: networkID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteProjectNetwork
+      summary: Delete a project network
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: Network marked for deletion.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [network]
+                properties:
+                  network: { $ref: '#/components/schemas/Network' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vpcs:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listVPCs
+      summary: List project VPCs
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: VPCs returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vpcs]
+                properties:
+                  vpcs:
+                    type: array
+                    items: { $ref: '#/components/schemas/VPC' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: createVPC
+      summary: Create a multi-subnet VPC
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [zone_id, name, cidr]
+              properties:
+                zone_id: { type: string, format: uuid }
+                name: { type: string, minLength: 1, maxLength: 128 }
+                cidr: { type: string, format: ipv4-cidr }
+                external_provider_network_id: { type: string, format: uuid }
+      responses:
+        '201':
+          description: VPC created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vpc]
+                properties:
+                  vpc: { $ref: '#/components/schemas/VPC' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vpcs/{vpcID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vpcID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: getVPC
+      summary: Get VPC details (subnets, routes, peerings, load balancers)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: VPC detail returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VPCDetail' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteVPC
+      summary: Delete a VPC
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: VPC marked for deletion.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vpc]
+                properties:
+                  vpc: { $ref: '#/components/schemas/VPC' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vpcs/{vpcID}/routes:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vpcID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: addVPCRoute
+      summary: Add a custom static route to a VPC
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [destination_cidr, next_hop]
+              properties:
+                destination_cidr: { type: string, format: ipv4-cidr }
+                next_hop: { type: string, format: ipv4 }
+      responses:
+        '201':
+          description: VPC route created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [route]
+                properties:
+                  route: { $ref: '#/components/schemas/VPCRoute' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vpcs/{vpcID}/routes/{routeID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vpcID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: routeID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteVPCRoute
+      summary: Delete a VPC static route
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: VPC route deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vpc-peerings:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listVPCPeerings
+      summary: List project VPC peerings
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: VPC peerings returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vpc_peerings]
+                properties:
+                  vpc_peerings:
+                    type: array
+                    items: { $ref: '#/components/schemas/VPCPeering' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: createVPCPeering
+      summary: Create a peering between two VPCs in the same project and zone
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [zone_id, name, vpc_a_id, vpc_b_id]
+              properties:
+                zone_id: { type: string, format: uuid }
+                name: { type: string, minLength: 1, maxLength: 128 }
+                vpc_a_id: { type: string, format: uuid }
+                vpc_b_id: { type: string, format: uuid }
+      responses:
+        '201':
+          description: VPC peering created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vpc_peering]
+                properties:
+                  vpc_peering: { $ref: '#/components/schemas/VPCPeering' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vpc-peerings/{peeringID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: peeringID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteVPCPeering
+      summary: Delete a VPC peering
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: VPC peering marked for deletion.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vpc_peering]
+                properties:
+                  vpc_peering: { $ref: '#/components/schemas/VPCPeering' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/load-balancers:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listLoadBalancers
+      summary: List project OVN L4 load balancers
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Load balancers returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [load_balancers]
+                properties:
+                  load_balancers:
+                    type: array
+                    items: { $ref: '#/components/schemas/LoadBalancer' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: createLoadBalancer
+      summary: Create an OVN L4 load balancer on a VPC
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vpc_id, name, vip, protocol, vip_port, backends]
+              properties:
+                vpc_id: { type: string, format: uuid }
+                name: { type: string, minLength: 1, maxLength: 128 }
+                vip: { type: string, format: ipv4 }
+                protocol: { type: string, enum: [tcp, udp] }
+                vip_port: { type: integer, minimum: 1, maximum: 65535 }
+                backends:
+                  type: array
+                  items: { $ref: '#/components/schemas/LoadBalancerBackend' }
+      responses:
+        '201':
+          description: Load balancer created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [load_balancer]
+                properties:
+                  load_balancer: { $ref: '#/components/schemas/LoadBalancer' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/load-balancers/{loadBalancerID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: loadBalancerID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    put:
+      tags: [Tenancy]
+      operationId: updateLoadBalancerBackends
+      summary: Update load balancer backend targets
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [backends]
+              properties:
+                backends:
+                  type: array
+                  items: { $ref: '#/components/schemas/LoadBalancerBackend' }
+      responses:
+        '200':
+          description: Load balancer updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [load_balancer]
+                properties:
+                  load_balancer: { $ref: '#/components/schemas/LoadBalancer' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteLoadBalancer
+      summary: Delete a load balancer
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: Load balancer marked for deletion.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [load_balancer]
+                properties:
+                  load_balancer: { $ref: '#/components/schemas/LoadBalancer' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/networks/{networkID}/ports:
     parameters:
@@ -1550,6 +2276,563 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/security-groups:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listSecurityGroups
+      summary: List project security groups
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Project security groups.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [security_groups]
+                properties:
+                  security_groups:
+                    type: array
+                    items: { $ref: '#/components/schemas/SecurityGroup' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Tenancy]
+      operationId: createSecurityGroup
+      summary: Create a project security group
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { $ref: '#/components/schemas/ResourceName' }
+                description: { type: string, maxLength: 512 }
+      responses:
+        '201':
+          description: Security group created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [security_group]
+                properties:
+                  security_group: { $ref: '#/components/schemas/SecurityGroup' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/security-groups/{securityGroupID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: securityGroupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: getSecurityGroup
+      summary: Get a security group, its rules, and attached ports
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Security group details.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [security_group]
+                properties:
+                  security_group: { $ref: '#/components/schemas/SecurityGroup' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteSecurityGroup
+      summary: Mark a security group for deletion
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: Security group deletion initiated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [security_group]
+                properties:
+                  security_group: { $ref: '#/components/schemas/SecurityGroup' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/security-groups/{securityGroupID}/rules:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: securityGroupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: addSecurityGroupRule
+      summary: Add an ingress or egress ACL rule to a security group
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [direction, priority, action, protocol, remote_cidr]
+              properties:
+                direction: { type: string, enum: [ingress, egress] }
+                priority: { type: integer, minimum: 0, maximum: 65535 }
+                action: { type: string, enum: [allow, deny] }
+                protocol: { type: string, enum: [any, tcp, udp, icmp, icmpv6] }
+                remote_cidr: { type: string }
+                port_start: { type: integer, minimum: 1, maximum: 65535 }
+                port_end: { type: integer, minimum: 1, maximum: 65535 }
+      responses:
+        '201':
+          description: Rule added.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rule]
+                properties:
+                  rule: { $ref: '#/components/schemas/SecurityGroupRule' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/security-groups/{securityGroupID}/rules/{ruleID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: securityGroupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: ruleID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteSecurityGroupRule
+      summary: Delete a rule from a security group
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Rule deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/ports/{portID}/security-groups:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: portID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: attachPortSecurityGroup
+      summary: Attach a security group to a network port
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [security_group_id]
+              properties:
+                security_group_id: { type: string, format: uuid }
+      responses:
+        '204': { description: Security group attached. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/ports/{portID}/security-groups/{securityGroupID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: portID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: securityGroupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: detachPortSecurityGroup
+      summary: Detach a security group from a network port
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Security group detached. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/floating-ips:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listFloatingIPs
+      summary: List project floating IPs
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Project floating IPs.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [floating_ips]
+                properties:
+                  floating_ips:
+                    type: array
+                    items: { $ref: '#/components/schemas/FloatingIP' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Tenancy]
+      operationId: createFloatingIP
+      summary: Allocate a floating IP from an enabled provider network
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [zone_id, provider_network_id]
+              properties:
+                zone_id: { type: string, format: uuid }
+                provider_network_id: { type: string, format: uuid }
+                address: { type: string, format: ipv4 }
+                port_id: { type: string, format: uuid }
+      responses:
+        '201':
+          description: Floating IP allocated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [floating_ip]
+                properties:
+                  floating_ip: { $ref: '#/components/schemas/FloatingIP' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422':
+          description: Incompatible provider network or routed VPC.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/floating-ips/{floatingIPID}/associate:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: floatingIPID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: associateFloatingIP
+      summary: Associate a floating IP with a routed VPC port
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [port_id]
+              properties:
+                port_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Floating IP associated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [floating_ip]
+                properties:
+                  floating_ip: { $ref: '#/components/schemas/FloatingIP' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/floating-ips/{floatingIPID}/disassociate:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: floatingIPID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: disassociateFloatingIP
+      summary: Disassociate a floating IP from its port
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Floating IP disassociated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [floating_ip]
+                properties:
+                  floating_ip: { $ref: '#/components/schemas/FloatingIP' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/floating-ips/{floatingIPID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: floatingIPID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteFloatingIP
+      summary: Release a floating IP
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: Floating IP marked for deletion.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [floating_ip]
+                properties:
+                  floating_ip: { $ref: '#/components/schemas/FloatingIP' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/templates:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listProjectTemplates
+      summary: List global and project-private templates
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Templates visible to the project.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates]
+                properties:
+                  templates:
+                    type: array
+                    items: { $ref: '#/components/schemas/Template' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Tenancy]
+      operationId: createProjectTemplate
+      summary: Register a project-private VM template
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTemplateInput' }
+      responses:
+        '201':
+          description: Project template registered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [template]
+                properties:
+                  template: { $ref: '#/components/schemas/Template' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/templates/{templateID}/import:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: templateID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: importProjectTemplate
+      summary: Upload raw or ext4 image bytes for a project-private template
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: Template verified and ready.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [template_id, raw_size_bytes, raw_sha256, state]
+                properties:
+                  template_id: { type: string, format: uuid }
+                  raw_size_bytes: { type: integer, format: int64 }
+                  raw_sha256: { type: string }
+                  state: { type: string, enum: [ready] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/vm-offerings:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listProjectVMOfferings
+      summary: List global and project-private VM offerings
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: VM offerings visible to the project.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offerings]
+                properties:
+                  offerings:
+                    type: array
+                    items: { $ref: '#/components/schemas/VMOffering' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Tenancy]
+      operationId: createProjectVMOffering
+      summary: Create a project-private VM offering
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateVMOfferingInput' }
+      responses:
+        '201':
+          description: Project VM offering created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offering]
+                properties:
+                  offering: { $ref: '#/components/schemas/VMOffering' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/network-offerings:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listProjectNetworkOfferings
+      summary: List global and project-private network offerings
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Network offerings visible to the project.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offerings]
+                properties:
+                  offerings:
+                    type: array
+                    items: { $ref: '#/components/schemas/NetworkOffering' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Tenancy]
+      operationId: createProjectNetworkOffering
+      summary: Create a project-private network offering
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateNetworkOfferingInput' }
+      responses:
+        '201':
+          description: Project network offering created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [offering]
+                properties:
+                  offering: { $ref: '#/components/schemas/NetworkOffering' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/k3s-clusters:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -1590,12 +2873,29 @@ paths:
               properties:
                 name: { $ref: '#/components/schemas/ResourceName' }
                 network_id: { type: string, format: uuid }
+                storage_pool_id: { type: string, format: uuid }
+                runtime: { type: string, enum: [libvirt, firecracker], description: "Defaults from template format ('firecracker' for firecracker_ext4, 'libvirt' for raw)." }
+                cni: { type: string, enum: [cilium, flannel], default: cilium }
                 k3s_version: { type: string, minLength: 8, maxLength: 64 }
                 template_id: { type: string, format: uuid }
                 control_plane_offering_id: { type: string, format: uuid }
                 worker_offering_id: { type: string, format: uuid }
                 control_plane_count: { type: integer, enum: [1, 3, 5], default: 1 }
                 worker_count: { type: integer, minimum: 0, maximum: 100, default: 0 }
+                autoscale_enabled: { type: boolean, default: false }
+                min_workers: { type: integer, minimum: 0, maximum: 100, default: 0 }
+                max_workers: { type: integer, minimum: 0, maximum: 100, default: 5 }
+                scale_up_cpu_percent: { type: integer, minimum: 1, maximum: 100, default: 80 }
+                scale_down_cpu_percent: { type: integer, minimum: 0, maximum: 99, default: 25 }
+                cooldown_seconds: { type: integer, minimum: 0, default: 300 }
+                ssh_authorized_keys:
+                  type: array
+                  maxItems: 16
+                  items: { type: string, minLength: 1, maxLength: 2048 }
+                ssh_key_ids:
+                  type: array
+                  maxItems: 16
+                  items: { type: string, format: uuid }
       responses:
         '201':
           description: Cluster created; join_token is returned once.
@@ -1612,6 +2912,11 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '422':
+          description: VM offering does not meet template requirements or runtime/template format mismatch.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/k3s-clusters/{clusterID}:
     parameters:
@@ -1663,6 +2968,63 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/kubeconfig:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: getK3sKubeconfig
+      summary: Download the kubeconfig YAML for a k3s cluster
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Cluster kubeconfig YAML.
+          headers:
+            Cache-Control: { schema: { type: string, const: 'no-store' } }
+          content:
+            application/yaml:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/internal/k3s/{clusterID}/kubeconfig:
+    parameters:
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: postK3sKubeconfigCallback
+      summary: Receive initial kubeconfig from a control-plane node via MMDS callback
+      parameters:
+        - name: X-Cluster-Token
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/yaml:
+            schema: { type: string, maxLength: 262144 }
+          text/plain:
+            schema: { type: string, maxLength: 262144 }
+      responses:
+        '204': { description: Kubeconfig recorded (idempotent). }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -1686,6 +3048,12 @@ paths:
                 control_plane_count: { type: integer, enum: [1, 3, 5] }
                 worker_count: { type: integer, minimum: 0, maximum: 100 }
                 k3s_version: { type: string, minLength: 8, maxLength: 64 }
+                autoscale_enabled: { type: boolean }
+                min_workers: { type: integer, minimum: 0, maximum: 100 }
+                max_workers: { type: integer, minimum: 0, maximum: 100 }
+                scale_up_cpu_percent: { type: integer, minimum: 1, maximum: 100 }
+                scale_down_cpu_percent: { type: integer, minimum: 0, maximum: 99 }
+                cooldown_seconds: { type: integer, minimum: 0 }
       responses:
         '200':
           description: Cluster desired state updated.
@@ -1702,6 +3070,315 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/jobs:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listProjectJobs
+      summary: List recent project jobs
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Jobs returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jobs]
+                properties:
+                  jobs:
+                    type: array
+                    items: { $ref: '#/components/schemas/Job' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/quotas:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: getProjectQuotas
+      summary: Get project quota usage and limits
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Quota usage returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [quotas]
+                properties:
+                  quotas:
+                    type: array
+                    items: { $ref: '#/components/schemas/QuotaUsage' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/ssh-keys:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listSSHKeys
+      summary: List project SSH keys
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: SSH keys returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ssh_keys]
+                properties:
+                  ssh_keys:
+                    type: array
+                    items: { $ref: '#/components/schemas/SSHKey' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: createSSHKey
+      summary: Import an SSH public key or generate a new Ed25519 keypair
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { $ref: '#/components/schemas/ResourceName' }
+                public_key: { type: string, maxLength: 8192 }
+      responses:
+        '201':
+          description: SSH key created; private_key_pem is returned once if generated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ssh_key]
+                properties:
+                  ssh_key: { $ref: '#/components/schemas/SSHKey' }
+                  private_key_pem: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/ssh-keys/{sshKeyID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: sshKeyID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteSSHKey
+      summary: Delete a project SSH key
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: SSH key deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/invites:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listProjectInvites
+      summary: List project invites
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Invites returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invites]
+                properties:
+                  invites:
+                    type: array
+                    items: { $ref: '#/components/schemas/Invite' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: createProjectInvite
+      summary: Create a project invite
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, role]
+              properties:
+                email: { type: string, minLength: 3, maxLength: 254 }
+                role: { type: string, enum: [project_admin, project_operator, project_reader] }
+                expires_in_hours: { type: integer, minimum: 1, maximum: 720, default: 72 }
+      responses:
+        '201':
+          description: Invite created; token is returned once.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invite, token]
+                properties:
+                  invite: { $ref: '#/components/schemas/Invite' }
+                  token: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/invites/{inviteID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: inviteID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: revokeProjectInvite
+      summary: Revoke a pending project invite
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Invite revoked. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/accounts/{accountID}/invites:
+    parameters:
+      - $ref: '#/components/parameters/AccountID'
+    get:
+      tags: [Tenancy]
+      operationId: listAccountInvites
+      summary: List account invites
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Invites returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invites]
+                properties:
+                  invites:
+                    type: array
+                    items: { $ref: '#/components/schemas/Invite' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: createAccountInvite
+      summary: Create an account invite
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, role]
+              properties:
+                email: { type: string, minLength: 3, maxLength: 254 }
+                role: { type: string, enum: [account_admin, account_reader] }
+                expires_in_hours: { type: integer, minimum: 1, maximum: 720, default: 72 }
+      responses:
+        '201':
+          description: Invite created; token is returned once.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invite, token]
+                properties:
+                  invite: { $ref: '#/components/schemas/Invite' }
+                  token: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/accounts/{accountID}/invites/{inviteID}:
+    parameters:
+      - $ref: '#/components/parameters/AccountID'
+      - name: inviteID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: revokeAccountInvite
+      summary: Revoke a pending account invite
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Invite revoked. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/invites/accept:
+    post:
+      tags: [Tenancy]
+      operationId: acceptInvite
+      summary: Redeem a one-time invite token for the authenticated principal
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Invite accepted and membership created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [invite, member]
+                properties:
+                  invite: { $ref: '#/components/schemas/Invite' }
+                  member: { $ref: '#/components/schemas/Member' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/jobs/{jobID}:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -1732,42 +3409,6 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
-    post:
-      tags: [Tenancy]
-      operationId: createProjectVM
-      summary: Persist a VM request and enqueue its create operation
-      description: Requires project_operator or higher within the project. This response reports queued desired state, not a running guest.
-      security:
-        - bearerAuth: []
-      parameters:
-        - name: Idempotency-Key
-          in: header
-          required: true
-          schema: { type: string, minLength: 1, maxLength: 200 }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/CreateVMInput' }
-      responses:
-        '202':
-          description: VM desired state and durable job were committed atomically.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/VMSubmission' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/Conflict' }
-        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
-        '422':
-          description: Offering does not meet the selected template's minimum requirements.
-          content:
-            application/problem+json:
-              schema: { $ref: '#/components/schemas/Problem' }
-        '503': { $ref: '#/components/responses/ServiceUnavailable' }
-        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/projects/{projectID}/members/{memberID}:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -1786,12 +3427,1229 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/events:
+    get:
+      tags: [Ops]
+      operationId: listEvents
+      summary: List audit events across the installation
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+      responses:
+        '200':
+          description: Events returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events:
+                    type: array
+                    items: { $ref: '#/components/schemas/Event' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/events:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Ops]
+      operationId: listProjectEvents
+      summary: List audit events for a project
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
+      responses:
+        '200':
+          description: Project events returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events]
+                properties:
+                  events:
+                    type: array
+                    items: { $ref: '#/components/schemas/Event' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/alerts:
+    get:
+      tags: [Ops]
+      operationId: listAlerts
+      summary: List system alerts
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: state
+          in: query
+          schema: { type: string, enum: [open, acknowledged, resolved] }
+      responses:
+        '200':
+          description: Alerts returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [alerts]
+                properties:
+                  alerts:
+                    type: array
+                    items: { $ref: '#/components/schemas/Alert' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Ops]
+      operationId: createAlert
+      summary: Create a system alert
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [severity, category, title]
+              properties:
+                zone_id: { type: string, format: uuid }
+                severity: { type: string, enum: [info, warning, critical] }
+                category: { type: string, minLength: 1, maxLength: 64 }
+                title: { type: string, minLength: 1, maxLength: 200 }
+                message: { type: string, maxLength: 2000 }
+                resource_type: { type: string, maxLength: 64 }
+                resource_id: { type: string, maxLength: 128 }
+      responses:
+        '201':
+          description: Alert created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [alert]
+                properties:
+                  alert: { $ref: '#/components/schemas/Alert' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/alerts/{alertID}/acknowledge:
+    parameters:
+      - name: alertID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Ops]
+      operationId: acknowledgeAlert
+      summary: Acknowledge an alert
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Alert acknowledged.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [alert]
+                properties:
+                  alert: { $ref: '#/components/schemas/Alert' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/alerts/{alertID}/resolve:
+    parameters:
+      - name: alertID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Ops]
+      operationId: resolveAlert
+      summary: Resolve an alert
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Alert resolved.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [alert]
+                properties:
+                  alert: { $ref: '#/components/schemas/Alert' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/api-keys:
+    get:
+      tags: [Tenancy]
+      operationId: listAPIKeys
+      summary: List API keys owned by the authenticated principal
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: API keys returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [api_keys]
+                properties:
+                  api_keys:
+                    type: array
+                    items: { $ref: '#/components/schemas/APIKey' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Tenancy]
+      operationId: createAPIKey
+      summary: Create a new API key for the authenticated principal
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128 }
+                expires_in_days: { type: integer, minimum: 1, maximum: 3650 }
+      responses:
+        '201':
+          description: API key created; secret is returned once.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [api_key, secret]
+                properties:
+                  api_key: { $ref: '#/components/schemas/APIKey' }
+                  secret: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/api-keys/{keyID}:
+    parameters:
+      - name: keyID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: revokeAPIKey
+      summary: Revoke an API key owned by the authenticated principal
+      security:
+        - bearerAuth: []
+      responses:
+        '204': { description: API key revoked. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/projects/{projectID}/volumes:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Storage]
+      operationId: listVolumes
+      summary: List project data volumes
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Volumes returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [volumes]
+                properties:
+                  volumes:
+                    type: array
+                    items: { $ref: '#/components/schemas/Volume' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Storage]
+      operationId: createVolume
+      summary: Create a standalone data volume
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, zone_id, size_bytes]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128 }
+                zone_id: { type: string, format: uuid }
+                storage_pool_id: { type: string, format: uuid }
+                source_snapshot_id: { type: string, format: uuid }
+                size_bytes: { type: integer, format: int64, minimum: 1073741824 }
+                format: { type: string, enum: [raw, qcow2], default: raw }
+      responses:
+        '201':
+          description: Volume created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [volume]
+                properties:
+                  volume: { $ref: '#/components/schemas/Volume' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/volumes/{volumeID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: volumeID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Storage]
+      operationId: deleteVolume
+      summary: Delete a detached volume
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Volume deleted. }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/volumes/{volumeID}/attach:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: volumeID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: attachVolume
+      summary: Attach a volume to an instance
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vm_id]
+              properties:
+                vm_id: { type: string, format: uuid }
+                device_name: { type: string, pattern: '^vd[b-z]$' }
+      responses:
+        '200':
+          description: Volume attached.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [volume]
+                properties:
+                  volume: { $ref: '#/components/schemas/Volume' }
+  /api/v1/projects/{projectID}/volumes/{volumeID}/detach:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: volumeID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: detachVolume
+      summary: Detach a volume from its instance
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Volume detached.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [volume]
+                properties:
+                  volume: { $ref: '#/components/schemas/Volume' }
+  /api/v1/projects/{projectID}/volumes/{volumeID}/resize:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: volumeID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: resizeVolume
+      summary: Grow a volume to a larger size
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [size_bytes]
+              properties:
+                size_bytes: { type: integer, format: int64, minimum: 1073741824 }
+      responses:
+        '200':
+          description: Volume resized.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [volume]
+                properties:
+                  volume: { $ref: '#/components/schemas/Volume' }
+  /api/v1/projects/{projectID}/volume-snapshots:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Storage]
+      operationId: listVolumeSnapshots
+      summary: List project volume snapshots
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Volume snapshots returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshots]
+                properties:
+                  snapshots:
+                    type: array
+                    items: { $ref: '#/components/schemas/VolumeSnapshot' }
+    post:
+      tags: [Storage]
+      operationId: createVolumeSnapshot
+      summary: Create a snapshot of a volume
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [volume_id, name]
+              properties:
+                volume_id: { type: string, format: uuid }
+                name: { type: string, minLength: 1, maxLength: 128 }
+                description: { type: string, maxLength: 1024 }
+      responses:
+        '201':
+          description: Volume snapshot created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot]
+                properties:
+                  snapshot: { $ref: '#/components/schemas/VolumeSnapshot' }
+  /api/v1/projects/{projectID}/volume-snapshots/{snapshotID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: snapshotID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Storage]
+      operationId: deleteVolumeSnapshot
+      summary: Delete a volume snapshot
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Volume snapshot deleted. }
+  /api/v1/projects/{projectID}/vm-snapshots:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Storage]
+      operationId: listVMSnapshots
+      summary: List project instance snapshots
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Instance snapshots returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshots]
+                properties:
+                  snapshots:
+                    type: array
+                    items: { $ref: '#/components/schemas/VMSnapshot' }
+    post:
+      tags: [Storage]
+      operationId: createVMSnapshot
+      summary: Create a snapshot of an instance
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vm_id, name]
+              properties:
+                vm_id: { type: string, format: uuid }
+                name: { type: string, minLength: 1, maxLength: 128 }
+                description: { type: string, maxLength: 1024 }
+                include_memory: { type: boolean, default: false }
+                quiesce: { type: boolean, default: false }
+      responses:
+        '201':
+          description: Instance snapshot created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot]
+                properties:
+                  snapshot: { $ref: '#/components/schemas/VMSnapshot' }
+  /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/revert:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: snapshotID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: revertVMSnapshot
+      summary: Revert a stopped instance to a snapshot
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Instance reverted to snapshot.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot]
+                properties:
+                  snapshot: { $ref: '#/components/schemas/VMSnapshot' }
+  /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: snapshotID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Storage]
+      operationId: deleteVMSnapshot
+      summary: Delete an instance snapshot
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Instance snapshot deleted. }
+  /api/v1/projects/{projectID}/instance-groups:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Compute]
+      operationId: listInstanceGroups
+      summary: List project instance groups
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Instance groups returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instance_groups]
+                properties:
+                  instance_groups:
+                    type: array
+                    items: { $ref: '#/components/schemas/InstanceGroup' }
+    post:
+      tags: [Compute]
+      operationId: createInstanceGroup
+      summary: Create an instance group
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128 }
+                description: { type: string, maxLength: 1024 }
+      responses:
+        '201':
+          description: Instance group created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instance_group]
+                properties:
+                  instance_group: { $ref: '#/components/schemas/InstanceGroup' }
+  /api/v1/projects/{projectID}/instance-groups/{groupID}/vms:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: groupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Compute]
+      operationId: addInstanceGroupVM
+      summary: Add an instance to an instance group
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vm_id]
+              properties:
+                vm_id: { type: string, format: uuid }
+      responses:
+        '204': { description: Instance added to group. }
+  /api/v1/projects/{projectID}/instance-groups/{groupID}/vms/{vmID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: groupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Compute]
+      operationId: removeInstanceGroupVM
+      summary: Remove an instance from an instance group
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Instance removed from group. }
+  /api/v1/projects/{projectID}/instance-groups/{groupID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: groupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Compute]
+      operationId: deleteInstanceGroup
+      summary: Delete an instance group
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Instance group deleted. }
+  /api/v1/projects/{projectID}/affinity-groups:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Compute]
+      operationId: listAffinityGroups
+      summary: List project affinity groups
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Affinity groups returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [affinity_groups]
+                properties:
+                  affinity_groups:
+                    type: array
+                    items: { $ref: '#/components/schemas/AffinityGroup' }
+    post:
+      tags: [Compute]
+      operationId: createAffinityGroup
+      summary: Create an affinity or anti-affinity group
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, type]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128 }
+                type: { type: string, enum: [host_anti_affinity, host_affinity] }
+                description: { type: string, maxLength: 1024 }
+      responses:
+        '201':
+          description: Affinity group created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [affinity_group]
+                properties:
+                  affinity_group: { $ref: '#/components/schemas/AffinityGroup' }
+  /api/v1/projects/{projectID}/affinity-groups/{groupID}/vms:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: groupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Compute]
+      operationId: addAffinityGroupVM
+      summary: Add an instance to an affinity group
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vm_id]
+              properties:
+                vm_id: { type: string, format: uuid }
+      responses:
+        '204': { description: Instance added to affinity group. }
+  /api/v1/projects/{projectID}/affinity-groups/{groupID}/vms/{vmID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: groupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Compute]
+      operationId: removeAffinityGroupVM
+      summary: Remove an instance from an affinity group
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Instance removed from affinity group. }
+  /api/v1/projects/{projectID}/affinity-groups/{groupID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: groupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Compute]
+      operationId: deleteAffinityGroup
+      summary: Delete an affinity group
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Affinity group deleted. }
+  /api/v1/projects/{projectID}/autoscale-groups:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Compute]
+      operationId: listAutoScaleGroups
+      summary: List project autoscale VM groups
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: AutoScale groups returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [autoscale_groups]
+                properties:
+                  autoscale_groups:
+                    type: array
+                    items: { $ref: '#/components/schemas/AutoScaleGroup' }
+    post:
+      tags: [Compute]
+      operationId: createAutoScaleGroup
+      summary: Create an autoscale VM group
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, template_id, offering_id]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128 }
+                template_id: { type: string, format: uuid }
+                offering_id: { type: string, format: uuid }
+                network_id: { type: string, format: uuid }
+                storage_pool_id: { type: string, format: uuid }
+                min_members: { type: integer, minimum: 0, default: 1 }
+                max_members: { type: integer, minimum: 1, default: 3 }
+                desired_members: { type: integer, minimum: 0, default: 1 }
+                cooldown_seconds: { type: integer, minimum: 0, default: 300 }
+                scale_up_cpu_percent: { type: integer, minimum: 1, maximum: 100, default: 80 }
+                scale_down_cpu_percent: { type: integer, minimum: 0, maximum: 99, default: 25 }
+      responses:
+        '201':
+          description: AutoScale group created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [autoscale_group]
+                properties:
+                  autoscale_group: { $ref: '#/components/schemas/AutoScaleGroup' }
+  /api/v1/projects/{projectID}/autoscale-groups/{groupID}/scale:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: groupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Compute]
+      operationId: scaleAutoScaleGroup
+      summary: Scale or update an autoscale VM group
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                min_members: { type: integer, minimum: 0 }
+                max_members: { type: integer, minimum: 1 }
+                desired_members: { type: integer, minimum: 0 }
+                state: { type: string, enum: [enabled, disabled] }
+      responses:
+        '200':
+          description: AutoScale group updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [autoscale_group]
+                properties:
+                  autoscale_group: { $ref: '#/components/schemas/AutoScaleGroup' }
+  /api/v1/projects/{projectID}/autoscale-groups/{groupID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: groupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Compute]
+      operationId: deleteAutoScaleGroup
+      summary: Delete an autoscale VM group
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: AutoScale group deleted. }
+  /api/v1/projects/{projectID}/isos:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Images]
+      operationId: listISOs
+      summary: List project and global ISOs
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: ISOs returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [isos]
+                properties:
+                  isos:
+                    type: array
+                    items: { $ref: '#/components/schemas/ISO' }
+    post:
+      tags: [Images]
+      operationId: createISO
+      summary: Register a bootable or data ISO
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, url]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128 }
+                url: { type: string, format: uri }
+                os_type: { type: string, default: linux }
+                bootable: { type: boolean, default: true }
+                size_bytes: { type: integer, format: int64, minimum: 0 }
+      responses:
+        '201':
+          description: ISO registered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [iso]
+                properties:
+                  iso: { $ref: '#/components/schemas/ISO' }
+  /api/v1/projects/{projectID}/isos/{isoID}/attach:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: isoID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Images]
+      operationId: attachISO
+      summary: Attach an ISO to an instance
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vm_id]
+              properties:
+                vm_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: ISO attached.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [iso]
+                properties:
+                  iso: { $ref: '#/components/schemas/ISO' }
+  /api/v1/projects/{projectID}/isos/{isoID}/detach:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: isoID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Images]
+      operationId: detachISO
+      summary: Detach an ISO from its instance
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: ISO detached.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [iso]
+                properties:
+                  iso: { $ref: '#/components/schemas/ISO' }
+  /api/v1/projects/{projectID}/isos/{isoID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: isoID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Images]
+      operationId: deleteISO
+      summary: Delete a detached ISO
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: ISO deleted. }
+  /api/v1/projects/{projectID}/port-forwarding:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Network]
+      operationId: listPortForwardingRules
+      summary: List project port forwarding rules
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Rules returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rules]
+                properties:
+                  rules:
+                    type: array
+                    items: { $ref: '#/components/schemas/PortForwardingRule' }
+    post:
+      tags: [Network]
+      operationId: createPortForwardingRule
+      summary: Create a port forwarding rule on a floating IP
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [floating_ip_id, name, protocol, public_port, target_ip, private_port]
+              properties:
+                floating_ip_id: { type: string, format: uuid }
+                name: { type: string, minLength: 1, maxLength: 128 }
+                protocol: { type: string, enum: [tcp, udp] }
+                public_port: { type: integer, minimum: 1, maximum: 65535 }
+                target_ip: { type: string, format: ipv4 }
+                private_port: { type: integer, minimum: 1, maximum: 65535 }
+      responses:
+        '201':
+          description: Port forwarding rule created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rule]
+                properties:
+                  rule: { $ref: '#/components/schemas/PortForwardingRule' }
+  /api/v1/projects/{projectID}/port-forwarding/{ruleID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: ruleID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Network]
+      operationId: deletePortForwardingRule
+      summary: Delete a port forwarding rule
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Rule deleted. }
+  /api/v1/projects/{projectID}/vpn-tunnels:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Network]
+      operationId: listVPNTunnels
+      summary: List project site-to-site VPN tunnels
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: VPN tunnels returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tunnels]
+                properties:
+                  tunnels:
+                    type: array
+                    items: { $ref: '#/components/schemas/VPNTunnel' }
+    post:
+      tags: [Network]
+      operationId: createVPNTunnel
+      summary: Create a site-to-site VPN tunnel on a VPC
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vpc_id, name, peer_gateway_ip, peer_cidr]
+              properties:
+                vpc_id: { type: string, format: uuid }
+                name: { type: string, minLength: 1, maxLength: 128 }
+                protocol: { type: string, enum: [ipsec, wireguard], default: ipsec }
+                peer_gateway_ip: { type: string, format: ipv4 }
+                peer_cidr: { type: string, format: ipv4-cidr }
+                ike_policy: { type: string, default: aes256-sha256-modp2048 }
+                esp_policy: { type: string, default: aes256-sha256 }
+                pre_shared_key: { type: string }
+      responses:
+        '201':
+          description: VPN tunnel created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [tunnel]
+                properties:
+                  tunnel: { $ref: '#/components/schemas/VPNTunnel' }
+  /api/v1/projects/{projectID}/vpn-tunnels/{tunnelID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: tunnelID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Network]
+      operationId: deleteVPNTunnel
+      summary: Delete a site-to-site VPN tunnel
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Tunnel deleted. }
+  /api/v1/projects/{projectID}/bgp-peers:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Network]
+      operationId: listBGPPeers
+      summary: List project BGP peers
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: BGP peers returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [peers]
+                properties:
+                  peers:
+                    type: array
+                    items: { $ref: '#/components/schemas/BGPPeer' }
+    post:
+      tags: [Network]
+      operationId: createBGPPeer
+      summary: Create a BGP peer on a VPC router
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vpc_id, name, local_asn, peer_asn, peer_ip]
+              properties:
+                vpc_id: { type: string, format: uuid }
+                name: { type: string, minLength: 1, maxLength: 128 }
+                local_asn: { type: integer, minimum: 1, maximum: 4294967295 }
+                peer_asn: { type: integer, minimum: 1, maximum: 4294967295 }
+                peer_ip: { type: string, format: ipv4 }
+                hold_time_seconds: { type: integer, minimum: 3, maximum: 65535, default: 90 }
+                advertise_subnets: { type: boolean, default: true }
+      responses:
+        '201':
+          description: BGP peer created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [peer]
+                properties:
+                  peer: { $ref: '#/components/schemas/BGPPeer' }
+  /api/v1/projects/{projectID}/bgp-peers/{peerID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: peerID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Network]
+      operationId: deleteBGPPeer
+      summary: Delete a BGP peer
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: BGP peer deleted. }
+  /api/v1/projects/{projectID}/usage:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Ops]
+      operationId: listUsageRecords
+      summary: List or compute project usage metering records
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Usage records returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [records]
+                properties:
+                  records:
+                    type: array
+                    items: { $ref: '#/components/schemas/UsageRecord' }
+  /api/v1/projects/{projectID}/usage/snapshot:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    post:
+      tags: [Ops]
+      operationId: captureUsageSnapshot
+      summary: Persist a point-in-time usage metering snapshot for a project
+      security: [{ bearerAuth: [] }]
+      responses:
+        '201':
+          description: Usage snapshot persisted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [records]
+                properties:
+                  records:
+                    type: array
+                    items: { $ref: '#/components/schemas/UsageRecord' }
 components:
+  requestBodies:
+    LocalAccessCode:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [code]
+            properties:
+              code:
+                type: string
+                pattern: '^[A-Za-z0-9_-]{43}$'
+                writeOnly: true
+                description: Single-use code generated on the controller, valid for 10 minutes.
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       bearerFormat: OAuth2 access token
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: latticeve_session
+      description: Browser session cookie issued by the OIDC login flow. Mutating requests must also send the X-CSRF-Token header.
     hostAgentMTLS:
       type: mutualTLS
       description: Client certificate must chain to the configured host-agent CA and match a non-revoked host certificate record.
@@ -1870,6 +4728,71 @@ components:
         name: { $ref: '#/components/schemas/ResourceName' }
         template_id: { type: string, format: uuid }
         offering_id: { type: string, format: uuid }
+        network_id: { type: string, format: uuid }
+        storage_pool_id: { type: string, format: uuid }
+        cloud_init_user_data: { type: string, maxLength: 32768 }
+        ssh_key_ids:
+          type: array
+          maxItems: 16
+          items: { type: string, format: uuid }
+    OIDCProvider:
+      type: object
+      required: [id, name, display_name, preset, issuer, client_id, has_client_secret, redirect_url, scopes, enabled, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        display_name: { type: string }
+        preset: { type: string, enum: [oidc, keycloak, authentik, okta, google, azure] }
+        issuer: { type: string }
+        client_id: { type: string }
+        has_client_secret: { type: boolean }
+        redirect_url: { type: string }
+        auth_url: { type: string }
+        token_url: { type: string }
+        jwks_url: { type: string }
+        scopes: { type: array, items: { type: string } }
+        enabled: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    OIDCProviderCreate:
+      type: object
+      required: [name, issuer, client_id, client_secret, redirect_url]
+      properties:
+        name: { type: string }
+        display_name: { type: string }
+        preset: { type: string, enum: [oidc, keycloak, authentik, okta, google, azure] }
+        issuer: { type: string }
+        client_id: { type: string }
+        client_secret: { type: string }
+        redirect_url: { type: string }
+        auth_url: { type: string }
+        token_url: { type: string }
+        jwks_url: { type: string }
+        scopes: { type: array, items: { type: string } }
+        enabled: { type: boolean }
+    OIDCProviderUpdate:
+      type: object
+      properties:
+        name: { type: string }
+        display_name: { type: string }
+        preset: { type: string, enum: [oidc, keycloak, authentik, okta, google, azure] }
+        issuer: { type: string }
+        client_id: { type: string }
+        client_secret: { type: string }
+        redirect_url: { type: string }
+        auth_url: { type: string }
+        token_url: { type: string }
+        jwks_url: { type: string }
+        scopes: { type: array, items: { type: string } }
+        enabled: { type: boolean }
+    OIDCDiscoveryResult:
+      type: object
+      required: [issuer, authorization_endpoint, token_endpoint, jwks_uri]
+      properties:
+        issuer: { type: string }
+        authorization_endpoint: { type: string }
+        token_endpoint: { type: string }
+        jwks_uri: { type: string }
     AgentCARecord:
       type: object
       required: [fingerprint, certificate_pem, state, not_after, created_at, updated_at]
@@ -1890,6 +4813,10 @@ components:
         owner_type: { type: string, enum: [vm, k3s_node, load_balancer] }
         owner_id: { type: string, format: uuid }
         mac_address: { type: string }
+        ip_addresses:
+          type: array
+          items: { type: string }
+        floating_ip: { type: string, format: ipv4 }
         state: { type: string, enum: [pending, ready, error, deleting] }
         desired_generation: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }
@@ -1905,19 +4832,31 @@ components:
         created_at: { type: string, format: date-time }
     K3sCluster:
       type: object
-      required: [id, project_id, network_id, name, k3s_version, template_id, control_plane_offering_id, worker_offering_id, control_plane_count, worker_count, state, desired_generation, observed_generation, created_at, updated_at]
+      required: [id, project_id, network_id, name, runtime, cni, k3s_version, template_id, control_plane_offering_id, worker_offering_id, control_plane_count, worker_count, kubeconfig_ready, state, desired_generation, observed_generation, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         project_id: { type: string, format: uuid }
         network_id: { type: string, format: uuid }
+        storage_pool_id: { type: string, format: uuid }
         name: { type: string }
+        runtime: { type: string, enum: [libvirt, firecracker] }
+        cni: { type: string, enum: [cilium, flannel] }
         k3s_version: { type: string }
         template_id: { type: string, format: uuid }
         control_plane_offering_id: { type: string, format: uuid }
         worker_offering_id: { type: string, format: uuid }
         control_plane_count: { type: integer }
         worker_count: { type: integer }
+        autoscale_enabled: { type: boolean }
+        min_workers: { type: integer }
+        max_workers: { type: integer }
+        scale_up_cpu_percent: { type: integer }
+        scale_down_cpu_percent: { type: integer }
+        cooldown_seconds: { type: integer }
+        last_scaled_at: { type: string, format: date-time }
+        last_scale_reason: { type: string }
         api_endpoint: { type: string }
+        kubeconfig_ready: { type: boolean }
         state: { type: string, enum: [creating, reconciling, ready, upgrading, deleting, deleted, error] }
         desired_generation: { type: integer, format: int64 }
         observed_generation: { type: integer, format: int64 }
@@ -1942,20 +4881,30 @@ components:
         updated_at: { type: string, format: date-time }
     VM:
       type: object
-      required: [id, project_id, name, template_id, offering_id, state, cpus, memory_bytes, root_disk_bytes, desired_generation, observed_generation, created_at]
+      required: [id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes, desired_generation, observed_generation, created_at]
       properties:
         id: { type: string, format: uuid }
         project_id: { type: string, format: uuid }
         name: { type: string }
         template_id: { type: string, format: uuid }
         offering_id: { type: string, format: uuid }
+        runtime: { type: string, enum: [libvirt, firecracker] }
         state: { type: string, enum: [queued, provisioning, running, stopped, error, deleting, deleted] }
         cpus: { type: integer, minimum: 1 }
         memory_bytes: { type: integer, format: int64, minimum: 1 }
         root_disk_bytes: { type: integer, format: int64, minimum: 1 }
         host_id: { type: string, format: uuid }
         storage_pool_id: { type: string, format: uuid }
+        preferred_storage_pool_id: { type: string, format: uuid }
         root_disk_id: { type: string, format: uuid }
+        cpu_percent: { type: number }
+        memory_used_bytes: { type: integer, format: int64 }
+        ip_addresses:
+          type: array
+          items: { type: string }
+        floating_ips:
+          type: array
+          items: { type: string, format: ipv4 }
         desired_generation: { type: integer, format: int64 }
         observed_generation: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }
@@ -1969,14 +4918,65 @@ components:
         capacity_bytes: { type: integer, format: int64, minimum: 1 }
         available_bytes: { type: integer, format: int64, minimum: 0 }
         reachable: { type: boolean }
+    QuotaUsage:
+      type: object
+      required: [resource, used]
+      properties:
+        resource: { type: string }
+        used: { type: integer, format: int64 }
+        limit: { type: integer, format: int64 }
+    SSHKey:
+      type: object
+      required: [id, project_id, name, public_key, fingerprint, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        public_key: { type: string }
+        fingerprint: { type: string }
+        created_at: { type: string, format: date-time }
+    Invite:
+      type: object
+      required: [id, scope, email, role, state, expires_at, invited_by_subject, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        scope: { type: string, enum: [account, project] }
+        account_id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        email: { type: string }
+        role: { type: string }
+        state: { type: string, enum: [pending, accepted, revoked, expired] }
+        expires_at: { type: string, format: date-time }
+        invited_by_subject: { type: string }
+        accepted_by_subject: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    HostVMInterface:
+      type: object
+      required: [port_id, mac_address, bridge, ovn_port]
+      properties:
+        port_id: { type: string, format: uuid }
+        mac_address: { type: string }
+        bridge: { type: string }
+        ovn_port: { type: string }
+    HostVMCloudInit:
+      type: object
+      required: [instance_id, hostname]
+      properties:
+        instance_id: { type: string, format: uuid }
+        hostname: { type: string }
+        user_data: { type: string }
+        network_config: { type: string }
     HostVMTask:
       type: object
       required: [job_id, action, vm_id, vm_name, architecture, cpus, memory_bytes, root_disk_bytes, disk_id, storage_pool_id, pool_path, fencing_token, vm_generation, lease_seconds]
       properties:
         job_id: { type: string, format: uuid }
         action: { type: string, enum: [create, start, stop, delete] }
+        project_id: { type: string, format: uuid }
         vm_id: { type: string, format: uuid }
         vm_name: { type: string }
+        runtime: { type: string, enum: [libvirt, firecracker] }
         architecture: { type: string, enum: [amd64, arm64] }
         cpus: { type: integer, minimum: 1 }
         memory_bytes: { type: integer, format: int64, minimum: 1 }
@@ -1985,10 +4985,19 @@ components:
         storage_pool_id: { type: string, format: uuid }
         pool_path: { type: string }
         template_id: { type: string, format: uuid }
+        template_format: { type: string, enum: [raw, firecracker_ext4] }
         raw_size_bytes: { type: integer, format: int64 }
         raw_sha256: { type: string }
+        interfaces:
+          type: array
+          items: { $ref: '#/components/schemas/HostVMInterface' }
+        cloud_init: { $ref: '#/components/schemas/HostVMCloudInit' }
+        mmds_json: { type: string }
+        boot_args: { type: string }
         fencing_token: { type: integer, format: int64 }
         vm_generation: { type: integer, format: int64 }
+        disk_generation: { type: integer, format: int64 }
+        disk_host_id: { type: string, format: uuid }
         lease_seconds: { type: integer }
     VMSubmission:
       type: object
@@ -2010,6 +5019,17 @@ components:
         max_attempts: { type: integer, minimum: 1 }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+        retry_at:
+          type: string
+          format: date-time
+          description: Earliest time the next attempt can be claimed. Present only while queued after a failed attempt.
+        failure_category:
+          type: string
+          enum: [lease_expired, configuration, template, execution]
+          description: Public failure category, present for failed jobs and jobs queued for another attempt.
+        failure_reason:
+          type: string
+          description: Curated public explanation for the failure category. Never includes worker or host output.
     AccountMemberInput:
       type: object
       additionalProperties: false
@@ -2068,16 +5088,18 @@ components:
       required: [name, backend, capacity_bytes]
       properties:
         name: { type: string, minLength: 1, maxLength: 128 }
-        backend: { type: string, enum: [directory, lvm, ceph] }
+        backend: { type: string, enum: [directory, nfs, lvm, ceph] }
+        shared: { type: boolean }
         capacity_bytes: { type: integer, format: int64, minimum: 1 }
     StoragePool:
       type: object
-      required: [id, zone_id, name, backend, capacity_bytes, available_bytes, reserved_bytes, state, created_at, updated_at]
+      required: [id, zone_id, name, backend, shared, capacity_bytes, available_bytes, reserved_bytes, state, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         zone_id: { type: string, format: uuid }
         name: { type: string }
-        backend: { type: string, enum: [directory, lvm, ceph] }
+        backend: { type: string, enum: [directory, nfs, lvm, ceph] }
+        shared: { type: boolean }
         capacity_bytes: { type: integer, format: int64, minimum: 1 }
         available_bytes: { type: integer, format: int64, minimum: 0 }
         reserved_bytes: { type: integer, format: int64, minimum: 0 }
@@ -2093,16 +5115,19 @@ components:
         name: { type: string, minLength: 1, maxLength: 128 }
         image_ref: { type: string, minLength: 1, maxLength: 2048 }
         os_type: { type: string, minLength: 1, maxLength: 128 }
+        format: { type: string, enum: [raw, firecracker_ext4], default: raw }
         minimum_cpus: { type: integer, minimum: 1 }
         minimum_memory_bytes: { type: integer, format: int64, minimum: 1 }
     Template:
       type: object
-      required: [id, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, state, created_at, updated_at]
+      required: [id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
         name: { type: string }
         image_ref: { type: string }
         os_type: { type: string }
+        format: { type: string, enum: [raw, firecracker_ext4] }
         minimum_cpus: { type: integer, minimum: 1 }
         minimum_memory_bytes: { type: integer, format: int64, minimum: 1 }
         raw_size_bytes: { type: integer, format: int64 }
@@ -2124,6 +5149,7 @@ components:
       required: [id, name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
         name: { type: string }
         cpus: { type: integer, minimum: 1 }
         memory_bytes: { type: integer, format: int64, minimum: 1 }
@@ -2138,12 +5164,14 @@ components:
       properties:
         zone_id: { type: string, format: uuid }
         offering_id: { type: string, format: uuid }
+        vpc_id: { type: string, format: uuid }
         name: { type: string, minLength: 1, maxLength: 128 }
         ipv4_cidr: { type: string, format: ipv4-cidr }
         ipv4_gateway: { type: string, format: ipv4 }
         ipv6_prefix: { type: string, description: Canonical IPv6 /64 prefix }
         ipv6_gateway: { type: string, format: ipv6 }
         provider_network_id: { type: string, format: uuid }
+        external_provider_network_id: { type: string, format: uuid }
     Network:
       type: object
       required: [id, project_id, zone_id, offering_id, name, state, desired_generation, created_at]
@@ -2152,12 +5180,15 @@ components:
         project_id: { type: string, format: uuid }
         zone_id: { type: string, format: uuid }
         offering_id: { type: string, format: uuid }
+        vpc_id: { type: string, format: uuid }
         name: { type: string }
         ipv4_cidr: { type: string, format: ipv4-cidr }
         ipv4_gateway: { type: string, format: ipv4 }
         ipv6_prefix: { type: string, description: Canonical IPv6 /64 prefix }
         ipv6_gateway: { type: string, format: ipv6 }
         provider_network_id: { type: string, format: uuid }
+        external_provider_network_id: { type: string, format: uuid }
+        snat_ip: { type: string, format: ipv4 }
         state: { type: string, enum: [pending, ready, error, deleting] }
         desired_generation: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }
@@ -2178,6 +5209,7 @@ components:
       required: [id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
         name: { type: string }
         topology: { type: string, enum: [l2, routed] }
         ipv4_enabled: { type: boolean }
@@ -2222,6 +5254,374 @@ components:
         state: { type: string, enum: [enabled, disabled, error] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    SecurityGroupRule:
+      type: object
+      required: [id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        security_group_id: { type: string, format: uuid }
+        direction: { type: string, enum: [ingress, egress] }
+        priority: { type: integer }
+        action: { type: string, enum: [allow, deny] }
+        protocol: { type: string, enum: [any, tcp, udp, icmp, icmpv6] }
+        remote_cidr: { type: string }
+        port_start: { type: integer }
+        port_end: { type: integer }
+        created_at: { type: string, format: date-time }
+    SecurityGroup:
+      type: object
+      required: [id, project_id, name, state, desired_generation, observed_generation, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        state: { type: string, enum: [enabled, disabled, deleting] }
+        desired_generation: { type: integer, format: int64 }
+        observed_generation: { type: integer, format: int64 }
+        rules:
+          type: array
+          items: { $ref: '#/components/schemas/SecurityGroupRule' }
+        port_ids:
+          type: array
+          items: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    FloatingIP:
+      type: object
+      required: [id, project_id, zone_id, provider_network_id, address, state, desired_generation, observed_generation, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        provider_network_id: { type: string, format: uuid }
+        network_id: { type: string, format: uuid }
+        address: { type: string, format: ipv4 }
+        port_id: { type: string, format: uuid }
+        fixed_ip: { type: string, format: ipv4 }
+        state: { type: string, enum: [pending, ready, error, deleting] }
+        desired_generation: { type: integer, format: int64 }
+        observed_generation: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    VPC:
+      type: object
+      required: [id, project_id, zone_id, name, cidr, state, desired_generation, observed_generation, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        name: { type: string }
+        cidr: { type: string, format: ipv4-cidr }
+        external_provider_network_id: { type: string, format: uuid }
+        snat_ip: { type: string, format: ipv4 }
+        state: { type: string, enum: [pending, ready, error, deleting] }
+        desired_generation: { type: integer, format: int64 }
+        observed_generation: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    VPCRoute:
+      type: object
+      required: [id, vpc_id, project_id, destination_cidr, next_hop, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        vpc_id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        destination_cidr: { type: string, format: ipv4-cidr }
+        next_hop: { type: string, format: ipv4 }
+        created_at: { type: string, format: date-time }
+    VPCPeering:
+      type: object
+      required: [id, project_id, zone_id, name, vpc_a_id, vpc_b_id, transit_cidr, state, desired_generation, observed_generation, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        name: { type: string }
+        vpc_a_id: { type: string, format: uuid }
+        vpc_b_id: { type: string, format: uuid }
+        transit_cidr: { type: string, format: ipv4-cidr }
+        state: { type: string, enum: [pending, ready, error, deleting] }
+        desired_generation: { type: integer, format: int64 }
+        observed_generation: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    LoadBalancerBackend:
+      type: object
+      required: [ip, port]
+      properties:
+        ip: { type: string, format: ipv4 }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+    LoadBalancer:
+      type: object
+      required: [id, project_id, zone_id, vpc_id, name, vip, protocol, vip_port, backends, state, desired_generation, observed_generation, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        vpc_id: { type: string, format: uuid }
+        name: { type: string }
+        vip: { type: string, format: ipv4 }
+        protocol: { type: string, enum: [tcp, udp] }
+        vip_port: { type: integer, minimum: 1, maximum: 65535 }
+        backends:
+          type: array
+          items: { $ref: '#/components/schemas/LoadBalancerBackend' }
+        state: { type: string, enum: [pending, ready, error, deleting] }
+        desired_generation: { type: integer, format: int64 }
+        observed_generation: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    VPCDetail:
+      type: object
+      required: [vpc, subnets, routes, peerings, load_balancers]
+      properties:
+        vpc: { $ref: '#/components/schemas/VPC' }
+        subnets:
+          type: array
+          items: { $ref: '#/components/schemas/Network' }
+        routes:
+          type: array
+          items: { $ref: '#/components/schemas/VPCRoute' }
+        peerings:
+          type: array
+          items: { $ref: '#/components/schemas/VPCPeering' }
+        load_balancers:
+          type: array
+          items: { $ref: '#/components/schemas/LoadBalancer' }
+    VMConsoleTicket:
+      type: object
+      additionalProperties: false
+      required: [wsUrl, token, expiresAt]
+      properties:
+        wsUrl:
+          type: string
+          description: Same-origin path of the console WebSocket endpoint.
+        token:
+          type: string
+          minLength: 43
+          maxLength: 43
+          description: Single-use opaque ticket presented once in the wsUrl query string.
+        expiresAt:
+          type: string
+          format: date-time
+    Event:
+      type: object
+      required: [id, actor_issuer, actor_subject, category, action, resource_type, level, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        actor_issuer: { type: string }
+        actor_subject: { type: string }
+        category: { type: string }
+        action: { type: string }
+        resource_type: { type: string }
+        resource_id: { type: string }
+        level: { type: string, enum: [info, warning, error] }
+        message: { type: string }
+        created_at: { type: string, format: date-time }
+    Alert:
+      type: object
+      required: [id, severity, category, title, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        severity: { type: string, enum: [info, warning, critical] }
+        category: { type: string }
+        title: { type: string }
+        message: { type: string }
+        resource_type: { type: string }
+        resource_id: { type: string }
+        state: { type: string, enum: [open, acknowledged, resolved] }
+        acknowledged_by: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    APIKey:
+      type: object
+      required: [id, name, key_prefix, issuer, subject, principal_type, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        key_prefix: { type: string }
+        issuer: { type: string }
+        subject: { type: string }
+        principal_type: { type: string, enum: [user, service] }
+        state: { type: string, enum: [active, revoked] }
+        expires_at: { type: string, format: date-time }
+        last_used_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+    Volume:
+      type: object
+      required: [id, project_id, zone_id, name, size_bytes, format, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        zone_id: { type: string, format: uuid }
+        storage_pool_id: { type: string, format: uuid }
+        name: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        format: { type: string, enum: [raw, qcow2] }
+        state: { type: string, enum: [creating, available, attached, error, deleting, deleted] }
+        attached_vm_id: { type: string, format: uuid }
+        device_name: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    VolumeSnapshot:
+      type: object
+      required: [id, project_id, volume_id, name, size_bytes, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        volume_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        state: { type: string, enum: [creating, ready, error, deleting, deleted] }
+        created_at: { type: string, format: date-time }
+    VMSnapshot:
+      type: object
+      required: [id, project_id, vm_id, name, include_memory, quiesce, size_bytes, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        vm_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        include_memory: { type: boolean }
+        quiesce: { type: boolean }
+        size_bytes: { type: integer, format: int64 }
+        state: { type: string, enum: [creating, ready, reverting, error, deleting, deleted] }
+        created_at: { type: string, format: date-time }
+    InstanceGroup:
+      type: object
+      required: [id, project_id, name, vm_ids, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        vm_ids:
+          type: array
+          items: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    AffinityGroup:
+      type: object
+      required: [id, project_id, name, type, vm_ids, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        type: { type: string, enum: [host_anti_affinity, host_affinity] }
+        description: { type: string }
+        vm_ids:
+          type: array
+          items: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    AutoScaleGroup:
+      type: object
+      required: [id, project_id, name, template_id, offering_id, min_members, max_members, desired_members, current_members, vm_ids, cooldown_seconds, scale_up_cpu_percent, scale_down_cpu_percent, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        template_id: { type: string, format: uuid }
+        offering_id: { type: string, format: uuid }
+        network_id: { type: string, format: uuid }
+        storage_pool_id: { type: string, format: uuid }
+        min_members: { type: integer }
+        max_members: { type: integer }
+        desired_members: { type: integer }
+        current_members: { type: integer }
+        vm_ids:
+          type: array
+          items: { type: string, format: uuid }
+        cooldown_seconds: { type: integer }
+        scale_up_cpu_percent: { type: integer }
+        scale_down_cpu_percent: { type: integer }
+        last_avg_cpu_percent: { type: number }
+        last_scaled_at: { type: string, format: date-time }
+        last_scale_action: { type: string }
+        state: { type: string, enum: [enabled, disabled] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ISO:
+      type: object
+      required: [id, name, url, os_type, bootable, size_bytes, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        url: { type: string }
+        os_type: { type: string }
+        bootable: { type: boolean }
+        size_bytes: { type: integer, format: int64 }
+        state: { type: string, enum: [ready, error, deleting, deleted] }
+        attached_vm_id: { type: string, format: uuid }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    PortForwardingRule:
+      type: object
+      required: [id, project_id, floating_ip_id, name, protocol, public_port, target_ip, private_port, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        floating_ip_id: { type: string, format: uuid }
+        name: { type: string }
+        protocol: { type: string, enum: [tcp, udp] }
+        public_port: { type: integer }
+        target_ip: { type: string, format: ipv4 }
+        private_port: { type: integer }
+        state: { type: string, enum: [pending, ready, error, deleting] }
+        created_at: { type: string, format: date-time }
+    VPNTunnel:
+      type: object
+      required: [id, project_id, vpc_id, name, protocol, peer_gateway_ip, peer_cidr, ike_policy, esp_policy, has_psk, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        vpc_id: { type: string, format: uuid }
+        name: { type: string }
+        protocol: { type: string, enum: [ipsec, wireguard] }
+        peer_gateway_ip: { type: string, format: ipv4 }
+        peer_cidr: { type: string, format: ipv4-cidr }
+        ike_policy: { type: string }
+        esp_policy: { type: string }
+        has_psk: { type: boolean }
+        state: { type: string, enum: [pending, ready, down, error, deleting] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    BGPPeer:
+      type: object
+      required: [id, project_id, vpc_id, name, local_asn, peer_asn, peer_ip, hold_time_seconds, advertise_subnets, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        vpc_id: { type: string, format: uuid }
+        name: { type: string }
+        local_asn: { type: integer }
+        peer_asn: { type: integer }
+        peer_ip: { type: string, format: ipv4 }
+        hold_time_seconds: { type: integer }
+        advertise_subnets: { type: boolean }
+        state: { type: string, enum: [active, disabled, deleting] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    UsageRecord:
+      type: object
+      required: [id, project_id, resource_type, metric, quantity, unit, period_start, period_end, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        resource_type: { type: string }
+        metric: { type: string }
+        quantity: { type: integer, format: int64 }
+        unit: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
     HostEnrollmentToken:
       type: object
       required: [token, expires_in_seconds]
@@ -2266,6 +5666,11 @@ components:
           schema: { $ref: '#/components/schemas/Problem' }
     UnsupportedMediaType:
       description: Request Content-Type must be application/json.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    UnprocessableEntity:
+      description: The requested resource does not support the operation.
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }

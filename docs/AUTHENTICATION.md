@@ -1,8 +1,8 @@
 # Authentication And Authorization
 
-Authentication is a release requirement for tenant-facing APIs. The current
-controller must remain bound to loopback until authenticated TLS and the
-remaining authentication workflows are implemented and tested.
+Authentication is a release requirement for tenant-facing APIs. Always enable
+TLS and configured OAuth2/OIDC authentication before binding the controller
+beyond loopback.
 
 ## Implemented So Far
 
@@ -24,19 +24,40 @@ system role bindings: `system_reader` or `system_admin` for reads, and
 system admin and writes the project and its supported quota limits atomically.
 Account and project member APIs list, grant, and revoke scoped roles. Grants
 are restricted to the actor's issuer, recheck administrator privileges in the
-same transaction as the change, and record an immutable audit event. The first
-system administrator still requires trusted database bootstrap; the API never
-grants system roles.
-Configure
+same transaction as the change, and record an immutable audit event. Ordinary
+API requests cannot grant system roles. Initial setup requires a one-time code
+issued from the controller shell with database access.
+Configure `LATTICEVE_AUTH_PROVIDERS_FILE` (for multi-issuer JWT/JWKS, OIDC
+PKCE, or introspection providers) or the legacy
 `LATTICEVE_OAUTH2_INTROSPECTION_URL`, `LATTICEVE_OAUTH2_CLIENT_ID`,
 `LATTICEVE_OAUTH2_CLIENT_SECRET`, `LATTICEVE_OAUTH2_ISSUER`, and
-`LATTICEVE_OAUTH2_AUDIENCE` to enable them. Without all five settings, the
-routes return 503. The controller does not accept unverified JWTs as API
-bearer tokens.
+`LATTICEVE_OAUTH2_AUDIENCE` environment variables to enable federated sign-in.
+The controller does not accept unverified JWTs as API bearer tokens.
 
-No principal is automatically granted a role. Bootstrap the first system
-administrator through a trusted PostgreSQL administrative session after
-confirming the issuer and subject from the configured provider:
+## Initial setup and local sign-in
+
+1. Run `latticeve migrate` and `latticeve serve` with the installation's database configuration.
+2. On the controller shell, run `latticeve setup-token` with the same `LATTICEVE_DATABASE_URL`.
+3. Open the dashboard and paste the code into **Set up LatticeVE**. This creates the first local system administrator and signs you in.
+4. Create the first account, project, and zone from the overview checklist.
+
+For subsequent sessions, use `latticeve login-token` and the dashboard's local
+sign-in form. Codes expire after 10 minutes, are single-use, and replace any
+previous unused code when issued. Treat them as credentials. There is no default
+password and the browser cannot generate a code. An installation with an existing
+system administrator cannot be claimed through setup; deleting a local role
+does not reopen it.
+
+Local administrator access defaults to enabled on loopback. To enable it on a
+remotely reachable TLS listener, explicitly set `LATTICEVE_LOCAL_ADMIN=true`.
+Set `LATTICEVE_LOCAL_ADMIN=false` to disable local sign-in and reject existing
+local sessions while the setting is off. Configured OAuth2/OIDC sign-in is separate.
+
+### Federated administrator bootstrap
+
+To use only a federated identity instead, bootstrap an administrator through a
+trusted PostgreSQL administrative session after confirming the issuer and subject
+from the configured provider:
 
 ```sql
 BEGIN;
@@ -53,9 +74,8 @@ COMMIT;
 Treat this as privileged bootstrap: never use email as the subject and never
 run it with unverified claims.
 
-Browser OIDC Authorization Code + PKCE, ID-token validation, secure sessions,
-OAuth2 JWT/JWKS validation, token introspection against multiple providers,
-and service-principal provisioning are not yet implemented.
+Provider group-claim mapping and self-service service-principal provisioning
+are not yet implemented.
 
 ## Provider Protocols
 
