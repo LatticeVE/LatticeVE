@@ -34,6 +34,7 @@ Usage:
   [LATTICEVE_E2E_CIDR=10.222.0.0/24] \
   [LATTICEVE_E2E_GATEWAY=10.222.0.1] \
   [LATTICEVE_E2E_K3S_VERSION=v1.37.4+k3s1] \
+  [LATTICEVE_E2E_VM_STORAGE=1] \
   [LATTICEVE_E2E_KEEP_ON_FAIL=0] \
   ./scripts/test-live-e2e.sh
 EOF
@@ -53,6 +54,7 @@ KEEP_ON_FAIL="${LATTICEVE_E2E_KEEP_ON_FAIL:-0}"
 K3S_VERSION="${LATTICEVE_E2E_K3S_VERSION:-v1.37.4+k3s1}"
 E2E_CIDR="${LATTICEVE_E2E_CIDR:-10.222.0.0/24}"
 E2E_GATEWAY="${LATTICEVE_E2E_GATEWAY:-10.222.0.1}"
+E2E_VM_STORAGE="${LATTICEVE_E2E_VM_STORAGE:-1}"
 SUFFIX="$(date +%s)-$$"
 
 CURL_ARGS=(-sfS --max-time 15 -H "Authorization: Bearer ${TOKEN}")
@@ -68,8 +70,269 @@ api_post() {
   curl "${CURL_ARGS[@]}" -H "Content-Type: application/json" -d "$2" "${BASE_URL}$1"
 }
 
+api_post_idem() {
+  curl "${CURL_ARGS[@]}" -H "Content-Type: application/json" -H "Idempotency-Key: $3" -d "$2" "${BASE_URL}$1"
+}
+
 api_delete() {
   curl "${CURL_ARGS[@]}" -X DELETE "${BASE_URL}$1"
+}
+
+wait_vm_state() {
+  local vm_id="$1"
+  local want="$2"
+  local resp=""
+  local vm_json=""
+  local st=""
+  local missing=0
+  for _ in $(seq 1 120); do
+    if ! resp=$(api_get "/api/v1/projects/${PROJECT_ID}/vms" 2>/dev/null); then
+      sleep 2
+      continue
+    fi
+    vm_json=$(printf '%s' "$resp" | jq -c --arg id "$vm_id" '[.vms[] | select(.id == $id)][0] // empty')
+    if [[ -z "$vm_json" ]]; then
+      missing=$((missing + 1))
+      if [[ "$missing" -ge 5 ]]; then
+        echo "VM $vm_id not found while waiting for state=$want" >&2
+        return 1
+      fi
+      sleep 2
+      continue
+    fi
+    missing=0
+    st=$(printf '%s' "$vm_json" | jq -r '.state // ""')
+    if [[ "$st" == "error" && "$want" != "error" ]]; then
+      echo "VM $vm_id entered error state: $vm_json" >&2
+      return 1
+    fi
+    if [[ "$st" == "$want" ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "timed out waiting for VM $vm_id state=$want (last=$vm_json)" >&2
+  return 1
+}
+
+delete_vm_and_wait() {
+  local vm_id="$1"
+  local resp=""
+  local vm_json=""
+  local st=""
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${vm_id}/actions" '{"action":"delete"}' "e2e-vm-del-${vm_id}-${SUFFIX}" >/dev/null 2>&1 || true
+  for _ in $(seq 1 90); do
+    if ! resp=$(api_get "/api/v1/projects/${PROJECT_ID}/vms" 2>/dev/null); then
+      sleep 2
+      continue
+    fi
+    vm_json=$(printf '%s' "$resp" | jq -c --arg id "$vm_id" '[.vms[] | select(.id == $id)][0] // empty')
+    if [[ -z "$vm_json" ]]; then
+      return 0
+    fi
+    st=$(printf '%s' "$vm_json" | jq -r '.state // ""')
+    if [[ "$st" == "deleted" ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "timed out waiting for VM $vm_id deletion (last=$vm_json)" >&2
+  return 1
+}
+
+wait_volume_state() {
+  local vol_id="$1"
+  local want="$2"
+  local resp=""
+  local vol_json=""
+  local st=""
+  local missing=0
+  for _ in $(seq 1 90); do
+    if ! resp=$(api_get "/api/v1/projects/${PROJECT_ID}/volumes" 2>/dev/null); then
+      sleep 2
+      continue
+    fi
+    vol_json=$(printf '%s' "$resp" | jq -c --arg id "$vol_id" '[.volumes[] | select(.id == $id)][0] // empty')
+    if [[ -z "$vol_json" ]]; then
+      missing=$((missing + 1))
+      if [[ "$missing" -ge 5 ]]; then
+        echo "Volume $vol_id not found while waiting for state=$want" >&2
+        return 1
+      fi
+      sleep 2
+      continue
+    fi
+    missing=0
+    st=$(printf '%s' "$vol_json" | jq -r '.state // ""')
+    if [[ "$st" == "error" && "$want" != "error" ]]; then
+      echo "Volume $vol_id entered error state: $vol_json" >&2
+      return 1
+    fi
+    if [[ "$st" == "$want" ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "timed out waiting for volume $vol_id state=$want (last=$vol_json)" >&2
+  return 1
+}
+
+wait_volume_deleted() {
+  local vol_id="$1"
+  local resp=""
+  local vol_json=""
+  local st=""
+  for _ in $(seq 1 90); do
+    if ! resp=$(api_get "/api/v1/projects/${PROJECT_ID}/volumes" 2>/dev/null); then
+      sleep 2
+      continue
+    fi
+    vol_json=$(printf '%s' "$resp" | jq -c --arg id "$vol_id" '[.volumes[] | select(.id == $id)][0] // empty')
+    if [[ -z "$vol_json" ]]; then
+      return 0
+    fi
+    st=$(printf '%s' "$vol_json" | jq -r '.state // ""')
+    if [[ "$st" == "deleted" ]]; then
+      return 0
+    fi
+    if [[ "$st" == "error" ]]; then
+      echo "Volume $vol_id entered error state during delete: $vol_json" >&2
+      return 1
+    fi
+    sleep 2
+  done
+  echo "timed out waiting for volume $vol_id deletion (last=$vol_json)" >&2
+  return 1
+}
+
+wait_vol_snap_state() {
+  local snap_id="$1"
+  local want="$2"
+  local resp=""
+  local snap_json=""
+  local st=""
+  local missing=0
+  for _ in $(seq 1 90); do
+    if ! resp=$(api_get "/api/v1/projects/${PROJECT_ID}/volume-snapshots" 2>/dev/null); then
+      sleep 2
+      continue
+    fi
+    snap_json=$(printf '%s' "$resp" | jq -c --arg id "$snap_id" '[.snapshots[] | select(.id == $id)][0] // empty')
+    if [[ -z "$snap_json" ]]; then
+      missing=$((missing + 1))
+      if [[ "$missing" -ge 5 ]]; then
+        echo "Volume snapshot $snap_id not found while waiting for state=$want" >&2
+        return 1
+      fi
+      sleep 2
+      continue
+    fi
+    missing=0
+    st=$(printf '%s' "$snap_json" | jq -r '.state // ""')
+    if [[ "$st" == "error" ]]; then
+      echo "Volume snapshot $snap_id entered error state: $snap_json" >&2
+      return 1
+    fi
+    if [[ "$st" == "$want" ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "timed out waiting for volume snapshot $snap_id state=$want (last=$snap_json)" >&2
+  return 1
+}
+
+wait_vol_snap_deleted() {
+  local snap_id="$1"
+  local resp=""
+  local snap_json=""
+  local st=""
+  for _ in $(seq 1 90); do
+    if ! resp=$(api_get "/api/v1/projects/${PROJECT_ID}/volume-snapshots" 2>/dev/null); then
+      sleep 2
+      continue
+    fi
+    snap_json=$(printf '%s' "$resp" | jq -c --arg id "$snap_id" '[.snapshots[] | select(.id == $id)][0] // empty')
+    if [[ -z "$snap_json" ]]; then
+      return 0
+    fi
+    st=$(printf '%s' "$snap_json" | jq -r '.state // ""')
+    if [[ "$st" == "deleted" ]]; then
+      return 0
+    fi
+    if [[ "$st" == "error" ]]; then
+      echo "Volume snapshot $snap_id entered error state during delete: $snap_json" >&2
+      return 1
+    fi
+    sleep 2
+  done
+  echo "timed out waiting for volume snapshot $snap_id deletion (last=$snap_json)" >&2
+  return 1
+}
+
+wait_vm_snap_state() {
+  local snap_id="$1"
+  local want="$2"
+  local resp=""
+  local snap_json=""
+  local st=""
+  local missing=0
+  for _ in $(seq 1 90); do
+    if ! resp=$(api_get "/api/v1/projects/${PROJECT_ID}/vm-snapshots" 2>/dev/null); then
+      sleep 2
+      continue
+    fi
+    snap_json=$(printf '%s' "$resp" | jq -c --arg id "$snap_id" '[.snapshots[] | select(.id == $id)][0] // empty')
+    if [[ -z "$snap_json" ]]; then
+      missing=$((missing + 1))
+      if [[ "$missing" -ge 5 ]]; then
+        echo "VM snapshot $snap_id not found while waiting for state=$want" >&2
+        return 1
+      fi
+      sleep 2
+      continue
+    fi
+    missing=0
+    st=$(printf '%s' "$snap_json" | jq -r '.state // ""')
+    if [[ "$st" == "error" ]]; then
+      echo "VM snapshot $snap_id entered error state: $snap_json" >&2
+      return 1
+    fi
+    if [[ "$st" == "$want" ]]; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "timed out waiting for VM snapshot $snap_id state=$want (last=$snap_json)" >&2
+  return 1
+}
+
+wait_vm_snap_deleted() {
+  local snap_id="$1"
+  local resp=""
+  local snap_json=""
+  local st=""
+  for _ in $(seq 1 90); do
+    if ! resp=$(api_get "/api/v1/projects/${PROJECT_ID}/vm-snapshots" 2>/dev/null); then
+      sleep 2
+      continue
+    fi
+    snap_json=$(printf '%s' "$resp" | jq -c --arg id "$snap_id" '[.snapshots[] | select(.id == $id)][0] // empty')
+    if [[ -z "$snap_json" ]]; then
+      return 0
+    fi
+    st=$(printf '%s' "$snap_json" | jq -r '.state // ""')
+    if [[ "$st" == "deleted" ]]; then
+      return 0
+    fi
+    if [[ "$st" == "error" ]]; then
+      echo "VM snapshot $snap_id entered error state during delete: $snap_json" >&2
+      return 1
+    fi
+    sleep 2
+  done
+  echo "timed out waiting for VM snapshot $snap_id deletion (last=$snap_json)" >&2
+  return 1
 }
 
 PROJECT_ID=""
@@ -78,6 +341,11 @@ CLUSTER_ID=""
 IG_ID=""
 AG_ID=""
 ASG_ID=""
+E2E_VM_ID=""
+E2E_VOL_ID=""
+E2E_VOL_SNAP_ID=""
+E2E_CLONE_VOL_ID=""
+E2E_VM_SNAP_ID=""
 KUBECONFIG_FILE=""
 FAILED=1
 OWN_NETWORK=0
@@ -101,8 +369,37 @@ cleanup() {
     echo "Keeping E2E resources for debugging (LATTICEVE_E2E_KEEP_ON_FAIL=1): project=$PROJECT_ID cluster=$CLUSTER_ID" >&2
     return
   fi
+  if [[ -n "$E2E_VM_SNAP_ID" && -n "$PROJECT_ID" ]]; then
+    api_delete "/api/v1/projects/${PROJECT_ID}/vm-snapshots/${E2E_VM_SNAP_ID}" >/dev/null 2>&1 || true
+    wait_vm_snap_deleted "$E2E_VM_SNAP_ID" || echo "warning: failed waiting for VM snapshot $E2E_VM_SNAP_ID deletion" >&2
+  fi
+  if [[ -n "$E2E_CLONE_VOL_ID" && -n "$PROJECT_ID" ]]; then
+    api_delete "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_CLONE_VOL_ID}" >/dev/null 2>&1 || true
+    wait_volume_deleted "$E2E_CLONE_VOL_ID" || echo "warning: failed waiting for cloned volume $E2E_CLONE_VOL_ID deletion" >&2
+  fi
+  if [[ -n "$E2E_VOL_SNAP_ID" && -n "$PROJECT_ID" ]]; then
+    api_delete "/api/v1/projects/${PROJECT_ID}/volume-snapshots/${E2E_VOL_SNAP_ID}" >/dev/null 2>&1 || true
+    wait_vol_snap_deleted "$E2E_VOL_SNAP_ID" || echo "warning: failed waiting for volume snapshot $E2E_VOL_SNAP_ID deletion" >&2
+  fi
+  if [[ -n "$E2E_VOL_ID" && -n "$PROJECT_ID" ]]; then
+    if [[ -n "$E2E_VM_ID" ]]; then
+      api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"stop"}' "e2e-vm-cleanup-stop-${SUFFIX}" >/dev/null 2>&1 || true
+      wait_vm_state "$E2E_VM_ID" "stopped" >/dev/null 2>&1 || true
+    fi
+    api_post "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}/detach" '{}' >/dev/null 2>&1 || true
+    wait_volume_state "$E2E_VOL_ID" "available" >/dev/null 2>&1 || true
+    api_delete "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}" >/dev/null 2>&1 || true
+    wait_volume_deleted "$E2E_VOL_ID" || echo "warning: failed waiting for volume $E2E_VOL_ID deletion" >&2
+  fi
+  if [[ -n "$E2E_VM_ID" && -n "$PROJECT_ID" ]]; then
+    delete_vm_and_wait "$E2E_VM_ID" || echo "warning: failed deleting VM $E2E_VM_ID" >&2
+  fi
   if [[ -n "$ASG_ID" && -n "$PROJECT_ID" ]]; then
+    asg_vms=$(api_get "/api/v1/projects/${PROJECT_ID}/autoscale-groups" 2>/dev/null | jq -r --arg id "$ASG_ID" '.autoscale_groups[] | select(.id == $id) | .vm_ids[]?' 2>/dev/null || true)
     api_delete "/api/v1/projects/${PROJECT_ID}/autoscale-groups/${ASG_ID}" >/dev/null 2>&1 || true
+    for vid in $asg_vms; do
+      delete_vm_and_wait "$vid" || echo "warning: failed deleting ASG VM $vid" >&2
+    done
   fi
   if [[ -n "$AG_ID" && -n "$PROJECT_ID" ]]; then
     api_delete "/api/v1/projects/${PROJECT_ID}/affinity-groups/${AG_ID}" >/dev/null 2>&1 || true
@@ -207,7 +504,7 @@ wait_live_nodes() {
   local matched=0
   for _ in $(seq 1 60); do
     if info=$(api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes?refresh=true" 2>/dev/null) &&
-      printf '%s' "$info" | jq -e --argjson n "$expected" '.nodes | length == $n and all(.ready == true)' >/dev/null; then
+      printf '%s' "$info" | jq -e --argjson n "$expected" '.pod_counts_available == true and (.nodes | length == $n) and all(.nodes[]; .ready == true)' >/dev/null; then
       matched=1
       break
     fi
@@ -219,9 +516,12 @@ wait_live_nodes() {
   fi
 }
 
-echo "==> 4. Exercising controller-proxied /live-nodes and /pods endpoints"
+echo "==> 4. Exercising controller-proxied /live-nodes, /pods, and VM cluster ownership"
 wait_live_nodes 2
+FIRST_NODE_NAME=$(api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes" | jq -er '.nodes[0].name')
 api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/pods?namespace=kube-system&refresh=true" | jq -e '.pods | length > 0'
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/pods?node=${FIRST_NODE_NAME}&refresh=true" | jq -e --arg n "$FIRST_NODE_NAME" '(.pods | length > 0) and all(.pods[]; .node_name == $n)'
+api_get "/api/v1/projects/${PROJECT_ID}/vms" | jq -e --arg cid "$CLUSTER_ID" '[.vms[] | select(.k3s_cluster_id == $cid and (.k3s_cluster_name | length > 0))] | length == 2'
 
 echo "==> 5. Running cross-node workload & metrics check via kubeconfig"
 KUBECONFIG_FILE=$(mktemp /tmp/latticeve-e2e-kc.XXXXXX)
@@ -272,6 +572,8 @@ if [[ "$METRICS_READY" -ne 1 ]]; then
   echo "timed out waiting for metrics-server node metrics" >&2
   exit 1
 fi
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes?refresh=true" | jq -e '.metrics_available == true'
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/pods?namespace=kube-system&refresh=true" | jq -e '.metrics_available == true'
 kubectl delete namespace e2e-verify --wait=false
 
 wait_cluster_workers() {
@@ -355,6 +657,12 @@ wait_asg_members() {
         break
       fi
     fi
+    if jq -e --argjson asg "$asg_json" --argjson vms "$vms_json" '
+      any($asg.vm_ids[]; . as $vid | ($vms.vms[] | select(.id == $vid) | .state == "error"))
+    ' -n >/dev/null 2>&1; then
+      echo "autoscale group $ASG_ID member entered error state: asg=$asg_json vms=$vms_json" >&2
+      exit 1
+    fi
     sleep 3
   done
   if [[ "$matched" -ne 1 ]]; then
@@ -370,6 +678,72 @@ api_post "/api/v1/projects/${PROJECT_ID}/autoscale-groups/${ASG_ID}/scale" '{"mi
 wait_asg_members 0
 api_delete "/api/v1/projects/${PROJECT_ID}/autoscale-groups/${ASG_ID}" >/dev/null
 ASG_ID=""
+
+if [[ "$E2E_VM_STORAGE" == "1" ]]; then
+  echo "==> 8. Exercising Standalone VM, Console Ticket, and Storage/Snapshot Lifecycle"
+  VM_BODY=$(jq -nc \
+    --arg name "e2e-vm-${SUFFIX}" \
+    --arg tpl "$TEMPLATE_ID" \
+    --arg off "$OFFERING_ID" \
+    --arg net "$NETWORK_ID" \
+    '{name:$name, template_id:$tpl, offering_id:$off, network_id:$net}')
+  E2E_VM_ID=$(api_post_idem "/api/v1/projects/${PROJECT_ID}/vms" "$VM_BODY" "e2e-vm-create-${SUFFIX}" | jq -er '.vm.id')
+  wait_vm_state "$E2E_VM_ID" "stopped"
+
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"start"}' "e2e-vm-start0-${SUFFIX}" >/dev/null
+  wait_vm_state "$E2E_VM_ID" "running"
+
+  api_post "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/console" '{}' | jq -e '(.token | length > 0) and (.wsUrl | length > 0) and (.protocol == "serial" or .protocol == "vnc")' >/dev/null
+
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"stop"}' "e2e-vm-stop1-${SUFFIX}" >/dev/null
+  wait_vm_state "$E2E_VM_ID" "stopped"
+
+  VOL_BODY=$(jq -nc --arg zone "$ZONE_ID" --arg name "e2e-vol-${SUFFIX}" '{zone_id:$zone, name:$name, size_bytes:1073741824, format:"raw"}')
+  E2E_VOL_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/volumes" "$VOL_BODY" | jq -er '.volume.id')
+  wait_volume_state "$E2E_VOL_ID" "available"
+
+  api_post "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}/attach" "$(jq -nc --arg vm "$E2E_VM_ID" '{vm_id:$vm, device_name:"vdb"}')" >/dev/null
+  wait_volume_state "$E2E_VOL_ID" "attached"
+
+  api_post "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}/resize" '{"size_bytes":2147483648}' >/dev/null
+  wait_volume_state "$E2E_VOL_ID" "attached"
+  api_get "/api/v1/projects/${PROJECT_ID}/volumes" | jq -e --arg id "$E2E_VOL_ID" '[.volumes[] | select(.id == $id and .size_bytes == 2147483648)] | length == 1' >/dev/null
+
+  E2E_VOL_SNAP_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/volume-snapshots" "$(jq -nc --arg v "$E2E_VOL_ID" --arg n "e2e-vsnap-${SUFFIX}" '{volume_id:$v, name:$n}')" | jq -er '.snapshot.id')
+  wait_vol_snap_state "$E2E_VOL_SNAP_ID" "ready"
+
+  CLONE_BODY=$(jq -nc --arg zone "$ZONE_ID" --arg snap "$E2E_VOL_SNAP_ID" --arg n "e2e-vclone-${SUFFIX}" '{zone_id:$zone, source_snapshot_id:$snap, name:$n, size_bytes:2147483648, format:"raw"}')
+  E2E_CLONE_VOL_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/volumes" "$CLONE_BODY" | jq -er '.volume.id')
+  wait_volume_state "$E2E_CLONE_VOL_ID" "available"
+
+  E2E_VM_SNAP_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/vm-snapshots" "$(jq -nc --arg vm "$E2E_VM_ID" --arg n "e2e-vmsnap-${SUFFIX}" '{vm_id:$vm, name:$n, include_memory:false}')" | jq -er '.snapshot.id')
+  wait_vm_snap_state "$E2E_VM_SNAP_ID" "ready"
+  api_post "/api/v1/projects/${PROJECT_ID}/vm-snapshots/${E2E_VM_SNAP_ID}/revert" '{}' >/dev/null
+  wait_vm_snap_state "$E2E_VM_SNAP_ID" "ready"
+
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"start"}' "e2e-vm-start-${SUFFIX}" >/dev/null
+  wait_vm_state "$E2E_VM_ID" "running"
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"stop"}' "e2e-vm-stop2-${SUFFIX}" >/dev/null
+  wait_vm_state "$E2E_VM_ID" "stopped"
+
+  api_post "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}/detach" '{}' >/dev/null
+  wait_volume_state "$E2E_VOL_ID" "available"
+
+  api_delete "/api/v1/projects/${PROJECT_ID}/vm-snapshots/${E2E_VM_SNAP_ID}" >/dev/null
+  wait_vm_snap_deleted "$E2E_VM_SNAP_ID"
+  E2E_VM_SNAP_ID=""
+  api_delete "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_CLONE_VOL_ID}" >/dev/null
+  wait_volume_deleted "$E2E_CLONE_VOL_ID"
+  E2E_CLONE_VOL_ID=""
+  api_delete "/api/v1/projects/${PROJECT_ID}/volume-snapshots/${E2E_VOL_SNAP_ID}" >/dev/null
+  wait_vol_snap_deleted "$E2E_VOL_SNAP_ID"
+  E2E_VOL_SNAP_ID=""
+  api_delete "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}" >/dev/null
+  wait_volume_deleted "$E2E_VOL_ID"
+  E2E_VOL_ID=""
+  delete_vm_and_wait "$E2E_VM_ID"
+  E2E_VM_ID=""
+fi
 
 FAILED=0
 echo "==> Live E2E passed!"
