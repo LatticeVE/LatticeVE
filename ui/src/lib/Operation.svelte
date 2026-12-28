@@ -162,7 +162,7 @@
             failures[id] = message(err);
           }
         }
-        if (count > previous) refresh();
+        if (count > previous || Object.keys(failures).length > 0) refresh();
         if (count < rows.length) {
           error = `${count} of ${rows.length} jobs queued. Retry submits only the failed requests.`;
           return;
@@ -188,6 +188,7 @@
         await showReceipt(result);
       }
     } catch (err) {
+      if (action !== 'track' && action !== 'kubeconfig' && kind !== 'jobs') refresh();
       error = message(err);
     } finally {
       busy = false;

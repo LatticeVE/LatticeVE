@@ -74,8 +74,12 @@ export class Catalog {
     const timer = setInterval(() => {
       if (document.hidden || this.loading) return;
       if (this.active || this.errors.jobs) void this.jobs();
+      const transitional = ['creating', 'reconciling', 'upgrading', 'deleting', 'provisioning', 'queued', 'pending', 'preparing'];
+      const clusterReconciling = this.data.clusters.some(c => ['creating', 'reconciling', 'upgrading', 'deleting'].includes(c.state));
+      const asgReconciling = this.data['autoscale-groups'].some(g => g.state === 'enabled' && g.current_members !== g.desired_members);
       for (const k of ['clusters', 'vpcs', 'networks', 'ports', 'security-groups', 'floating-ips', 'vpc-peerings', 'load-balancers', 'templates', 'vms'] as const) {
-        if (this.data[k].some(row => ['creating', 'reconciling', 'upgrading', 'deleting', 'provisioning', 'queued', 'pending', 'preparing'].includes(row.state))) void this.load(k);
+        const vmNeedsPoll = k === 'vms' && (clusterReconciling || asgReconciling);
+        if (vmNeedsPoll || this.data[k].some(row => transitional.includes(row.state))) void this.load(k);
       }
     }, 5000);
     const refresh = setInterval(() => { if (!document.hidden && !this.loading) void this.refresh(); }, 30000);
