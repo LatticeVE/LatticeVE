@@ -8,6 +8,7 @@
   import { Catalog, message } from '$lib/catalog.svelte';
   import type { ConsoleClient } from './consoleClient';
   import Copy from './Copy.svelte';
+  import ConsoleFooter from './ConsoleFooter.svelte';
 
   type Session = {
     me: Principal; catalog: Catalog; client: Client; bearer: boolean;
@@ -247,57 +248,64 @@
 {#if session}
   {@render children(session)}
 {:else if busy}
-  <div class="h-dvh flex items-center justify-center muted gap-3" role="status"><LoaderCircle class="animate-spin" size={20}/>{busy}</div>
+  <div class="auth-shell">
+    <div class="flex flex-1 items-center justify-center muted gap-3" role="status"><LoaderCircle class="animate-spin" size={20}/>{busy}</div>
+    <ConsoleFooter />
+  </div>
 {:else}
   {const setupRequired = $derived(setup?.setup_required)}
-  <main class="min-h-dvh flex items-center justify-center p-4">
-    <section class={['panel login-card stack w-full p-7', setupRequired ? 'max-w-md' : 'max-w-sm']}>
-      <h1 class="row"><img src="/mark.svg" alt="" width="32"/>LatticeVE</h1>
-      <h2>{setupRequired ? 'Set up LatticeVE' : 'Sign in to LatticeVE'}</h2>
-      {#if notice}<p class="muted" role="status">{notice}</p>{/if}
-      {#if error}<p class="error" role="alert">{error}</p>{/if}
-      {#if setupError}<p class="error" role="alert">{setupError}</p>{/if}
-      {#if setupRequired}
-        <p class="muted">Welcome to LatticeVE. Set up the first system administrator to manage accounts, projects, zones, infrastructure, and access across this controller.</p>
-        <ol class="setup-steps muted">
-          <li>On the controller shell, run {@render controllerCommand('latticeve setup-token')}.</li>
-          <li>Paste the one-time code below. It expires in 10 minutes.</li>
-        </ol>
-        {@render codeForm(true, true)}
-      {:else}
-        {#if providersError}<p class="error" role="alert">{providersError}</p>{/if}
-        {#if providers.length}
-          <div class="providers">
-            {#each providers as provider (provider)}
-              <a class={['btn provider', {primary: providers.length === 1}]} data-sveltekit-reload href={'/auth/login?'+new URLSearchParams({ provider, redirect: location.pathname + location.search + location.hash })}><LogIn size={15}/><span>Sign in with {provider}</span></a>
-            {/each}
-          </div>
-          {#if setup?.local_sign_in}
-            <details class="alternate" open={triedLocalCode}>
-              <summary>Use a controller code</summary>
-              <div class="stack">{@render controllerSignIn(false)}</div>
-            </details>
-          {/if}
-        {:else if setup?.local_sign_in}
-          {@render controllerSignIn(true)}
-        {/if}
-        {#if providers.length || setup?.local_sign_in}
-          <details class="alternate" open={triedBearer}>
-            <summary>Advanced: OAuth2 access token</summary>
-            <div class="stack">{@render bearerSignIn(false)}</div>
-          </details>
+  <div class="auth-shell">
+    <main class="flex flex-1 items-center justify-center p-4">
+      <section class={['panel login-card stack w-full p-7', setupRequired ? 'max-w-md' : 'max-w-sm']}>
+        <h1 class="row"><img src="/mark.svg" alt="" width="32"/>LatticeVE</h1>
+        <h2>{setupRequired ? 'Set up LatticeVE' : 'Sign in to LatticeVE'}</h2>
+        {#if notice}<p class="muted" role="status">{notice}</p>{/if}
+        {#if error}<p class="error" role="alert">{error}</p>{/if}
+        {#if setupError}<p class="error" role="alert">{setupError}</p>{/if}
+        {#if setupRequired}
+          <p class="muted">Welcome to LatticeVE. Set up the first system administrator to manage accounts, projects, zones, infrastructure, and access across this controller.</p>
+          <ol class="setup-steps muted">
+            <li>On the controller shell, run {@render controllerCommand('latticeve setup-token')}.</li>
+            <li>Paste the one-time code below. It expires in 10 minutes.</li>
+          </ol>
+          {@render codeForm(true, true)}
         {:else}
-          {@render bearerSignIn(true)}
+          {#if providersError}<p class="error" role="alert">{providersError}</p>{/if}
+          {#if providers.length}
+            <div class="providers">
+              {#each providers as provider (provider)}
+                <a class={['btn provider', {primary: providers.length === 1}]} data-sveltekit-reload href={'/auth/login?'+new URLSearchParams({ provider, redirect: location.pathname + location.search + location.hash })}><LogIn size={15}/><span>Sign in with {provider}</span></a>
+              {/each}
+            </div>
+            {#if setup?.local_sign_in}
+              <details class="alternate" open={triedLocalCode}>
+                <summary>Use a controller code</summary>
+                <div class="stack">{@render controllerSignIn(false)}</div>
+              </details>
+            {/if}
+          {:else if setup?.local_sign_in}
+            {@render controllerSignIn(true)}
+          {/if}
+          {#if providers.length || setup?.local_sign_in}
+            <details class="alternate" open={triedBearer}>
+              <summary>Advanced: OAuth2 access token</summary>
+              <div class="stack">{@render bearerSignIn(false)}</div>
+            </details>
+          {:else}
+            {@render bearerSignIn(true)}
+          {/if}
         {/if}
-      {/if}
-      {#if retrySession || setupError || providersError}
-        <button class="btn" type="button" onclick={()=>login()}>Retry browser session</button>
-      {/if}
-    </section>
-  </main>
+        {#if retrySession || setupError || providersError}
+          <button class="btn" type="button" onclick={()=>login()}>Retry browser session</button>
+        {/if}
+      </section>
+    </main>
+    <ConsoleFooter />
+  </div>
 {/if}
 
 <style>
+  .auth-shell{min-height:100dvh;display:flex;flex-direction:column}
   .login-card{box-shadow:0 6px 28px rgba(0, 21, 41, 0.08);border-top:3px solid var(--primary)}
   .setup-steps{list-style:decimal;padding-inline-start:1.4em}
   .setup-steps li + li{margin-top:4px}

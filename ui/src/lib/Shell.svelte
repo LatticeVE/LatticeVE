@@ -21,6 +21,7 @@
   import SMTPSettings from './SMTPSettings.svelte';
   import Roles from './Roles.svelte';
   import Operation from './Operation.svelte';
+  import ConsoleFooter from './ConsoleFooter.svelte';
 
   let { current, setup = false, resourceID, routeScope, initialTab, catalog, client, upload, consoleClient, me, signOut }: {
     current?: Kind; setup?: boolean; resourceID?: string; routeScope?: Partial<Scope>; initialTab?: string;
@@ -396,6 +397,7 @@
         {/if}
       {/if}
     {/if}
+    <ConsoleFooter />
   </main>
 </div>
 {#if palette}<Palette data={catalog.data} scope={catalog.scope} {canViewSystem} {inspect} close={()=>palette=false}/>{/if}
@@ -405,10 +407,11 @@
 {/if}
 {#if toast}<div class="floating toast row" role="status">{toast}<button class="icon" aria-label="Dismiss notification" onclick={()=>toast=''}><X size={15}/></button></div>{/if}
 <style>
-  .shell{--rail:256px;--gutter:clamp(18px,2vw,28px);padding-left:var(--rail);transition:padding-left .16s ease}
+  .shell{--rail:256px;--gutter:clamp(18px,2vw,28px);padding-left:var(--rail);transition:padding-left .16s ease;min-height:100dvh;display:flex;flex-direction:column}
   .shell.collapsed{--rail:64px}
   .shell.focused{--rail:0px}
-  main{max-width:1720px;margin:auto;padding:20px var(--gutter) 36px}
+  main{width:100%;max-width:1720px;margin:0 auto;padding:20px var(--gutter) 0;flex:1 0 auto;display:flex;flex-direction:column}
+  main > :global(*){flex-shrink:0}
   .heading,.heading-title,.actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
   .heading{justify-content:space-between;margin-bottom:18px;padding:14px 20px}
   .heading.dashboard-heading{background:transparent;border-color:transparent;box-shadow:none;padding:0}
@@ -443,7 +446,7 @@
   @media(max-width:1200px){.shell{--rail:208px}.shell.focused{--rail:0px}}
   @media(max-width:1050px){.shell,.shell.collapsed,.shell.focused{--rail:0px}}
   @media(max-width:760px){.shell{--gutter:16px}main{padding-top:20px}.heading{margin-bottom:16px}.updated{display:none}h1{font-size:22px}.heading-title{gap:8px}.health{padding-inline:7px;font-size:11px}.actions{gap:6px}.actions .btn{font-size:12px;padding-inline:9px}}
-  .welcome-gate{min-height:calc(100vh - 80px);display:grid;place-items:center;padding:24px 0}
+  .welcome-gate{flex:1 0 auto;display:grid;place-items:center;padding:24px 0}
   .welcome-card{max-width:560px;width:100%;padding:32px;display:grid;gap:14px;justify-items:start}
   .welcome-mark{display:block}
   .welcome-card h1{margin:0;font-size:1.5rem;color:var(--fg)}

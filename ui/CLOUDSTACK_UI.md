@@ -145,3 +145,5 @@ semantic layer; existing `--bg`, `--panel`, `--side`, `--primary` names remain f
   job receipt; no CloudStack-only fields are added.
 - **Status badges:** semantic color comes from the resource state via `tone()`; the label is
   human-readable; monospace/tabular numerals are used for IDs, addresses, capacities and times.
+- **Footer:** centered beneath the canvas with the Apache License 2.0 note, LatticeVE version,
+  GitHub icon and issue link; it stays anchored to the bottom of the viewport on short pages.
