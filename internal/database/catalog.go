@@ -27,6 +27,7 @@ import (
 type Catalog struct {
 	pool              *pgxpool.Pool
 	publicURL         string
+	controllerCAPEM   string
 	deletedVisibility time.Duration
 	failoverDelay     time.Duration
 	onAlert           func(catalog.Alert)
@@ -42,6 +43,10 @@ func NewCatalog(pool *pgxpool.Pool) *Catalog {
 
 func (c *Catalog) SetPublicURL(url string) {
 	c.publicURL = strings.TrimRight(strings.TrimSpace(url), "/")
+}
+
+func (c *Catalog) SetControllerCAPEM(pem string) {
+	c.controllerCAPEM = strings.TrimSpace(pem)
 }
 
 func (c *Catalog) SetDeletedVisibility(d time.Duration) {

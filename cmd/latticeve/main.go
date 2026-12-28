@@ -127,6 +127,7 @@ func run() error {
 	}
 	catalogStore := database.NewCatalog(pool)
 	catalogStore.SetPublicURL(os.Getenv("LATTICEVE_PUBLIC_URL"))
+	catalogStore.SetControllerCAPEM(controllerCAPEM)
 	if rawVis := strings.TrimSpace(os.Getenv("LATTICEVE_DELETED_VISIBILITY")); rawVis != "" {
 		vis, err := time.ParseDuration(rawVis)
 		if err != nil || vis < 0 {

@@ -638,6 +638,9 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 			if c.publicURL != "" {
 				mmds["callback"] = c.publicURL + "/api/internal/k3s/" + clusterID + "/kubeconfig"
 			}
+			if c.controllerCAPEM != "" {
+				mmds["controller_ca"] = c.controllerCAPEM
+			}
 			if callbackToken != "" {
 				mmds["callback_token"] = callbackToken
 			}
