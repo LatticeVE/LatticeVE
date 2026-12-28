@@ -444,6 +444,8 @@ type VM struct {
 	MemoryUsedBytes        *int64    `json:"memory_used_bytes,omitempty"`
 	IPAddresses            []string  `json:"ip_addresses,omitempty"`
 	FloatingIPs            []string  `json:"floating_ips,omitempty"`
+	K3sClusterID           string    `json:"k3s_cluster_id,omitempty"`
+	K3sClusterName         string    `json:"k3s_cluster_name,omitempty"`
 	DesiredGeneration      int64     `json:"desired_generation"`
 	ObservedGeneration     int64     `json:"observed_generation"`
 	CreatedAt              time.Time `json:"created_at"`

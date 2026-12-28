@@ -5,12 +5,12 @@
   import type { ConsoleClient } from './consoleClient';
   import { consoleUnavailable } from './consoleAvailability';
   import {
-    ArrowLeft, ArrowRight, Download, KeyRound, Link2, Pencil,
+    ArrowLeft, ArrowRight, ArrowUpRight, Boxes, ChevronDown, ChevronRight, Download, KeyRound, Link2, Pencil,
     Play, Plus, RefreshCw, Shield, Square, SquareTerminal, Trash2, Unlink
   } from '@lucide/svelte';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
-  import { columns, display } from './columns';
+  import { columns, display, shortKey } from './columns';
   import type { Kind, Row, RequestAction } from './model';
   import { bytes, time, title, nameOf, keyOf, views, sectionOf, systemOnlyKinds } from './model';
   import type { Client } from './api';
@@ -23,6 +23,10 @@
   import VpcTopology from './VpcTopology.svelte';
 
   type Port = components['schemas']['Port'];
+  type LivePod = components['schemas']['K3sLivePod'];
+  type PodsResponse = components['schemas']['K3sPodsResponse'];
+  type LiveNode = components['schemas']['K3sLiveNode'];
+  type LiveNodesResponse = components['schemas']['K3sLiveNodesResponse'];
 
   let {
     kind, row, catalog, client, consoleClient, initialTab, refreshTick = 0, canViewSystem = true,
@@ -39,11 +43,24 @@
   let localTick = $state(0);
   let sgBusy = $state(false);
   let vpcBusy = $state(false);
+  let nodesForceSeq = $state(0);
+  let podsForceSeq = $state(0);
+  let lastLiveNodesSeq = 0;
+  let lastNodePodsSeq = 0;
+  let lastPodsSeq = 0;
+  let liveNodes = $state<Promise<LiveNodesResponse | { error: string }> | undefined>(undefined);
+  let nodeTabPods = $state<Promise<Record<string, PodsResponse | { error: string }>> | undefined>(undefined);
+  let clusterPods = $state<Promise<PodsResponse | { error: string }> | undefined>(undefined);
+  const emptyNodePods: Promise<Record<string, PodsResponse | { error: string }>> = Promise.resolve({});
+  let podNamespace = $state('');
+  let podNode = $state('');
+  let podFilter = $state('');
+  let expandedNodes = $state<Record<string, boolean>>({});
 
   const tabs = $derived([
     ...(kind === 'vpcs' ? ['Topology', 'Details'] : ['Details']),
     ...(kind === 'vms' ? ['Networking', 'Storage', 'Snapshots', 'Events / Jobs', 'Console']
-      : kind === 'clusters' ? ['Nodes']
+      : kind === 'clusters' ? ['Nodes', 'Pods']
       : kind === 'instance-groups' || kind === 'affinity-groups' ? ['Instances']
       : kind === 'security-groups' ? ['Rules', 'Ports']
       : kind === 'vpcs' ? ['Subnets', 'Routes', 'Peerings', 'Load balancers']
@@ -61,6 +78,13 @@
     if (marker !== lastResource) {
       lastResource = marker;
       tab = initialTab && tabs.includes(initialTab) ? initialTab : defaultTab(kind);
+      podNamespace = '';
+      podNode = '';
+      podFilter = '';
+      expandedNodes = {};
+      lastLiveNodesSeq = nodesForceSeq;
+      lastNodePodsSeq = nodesForceSeq;
+      lastPodsSeq = podsForceSeq;
     }
   });
 
@@ -72,7 +96,7 @@
   const sectionName = $derived(sectionOf(kind));
   const fields = $derived(
     Object.entries(row)
-      .filter(([key]) => kind !== 'vms' || !disk.includes(key))
+      .filter(([key]) => (kind !== 'vms' || !disk.includes(key)) && !(kind === 'vms' && key === 'k3s_cluster_name' && row.k3s_cluster_id))
       .flatMap(([key, value]): [string, unknown][] => {
         if (key === 'backend_config' && value && typeof value === 'object' && !Array.isArray(value)) {
           return Object.entries(value as Record<string, unknown>).filter(([, v]) => v !== '' && v != null);
@@ -90,13 +114,17 @@
     account_id: 'accounts', template_id: 'templates', network_id: 'networks', provider_network_id: 'provider-networks',
     external_provider_network_id: 'provider-networks', port_id: 'ports', floating_ip_id: 'floating-ips',
     vpc_id: 'vpcs', vpc_a_id: 'vpcs', vpc_b_id: 'vpcs',
+    k3s_cluster_id: 'clusters',
     volume_id: 'volumes', vm_id: 'vms', attached_vm_id: 'vms', source_snapshot_id: 'volume-snapshots',
     offering_id: kind === 'networks' ? 'network-offerings' : 'vm-offerings',
     worker_offering_id: 'vm-offerings', control_plane_offering_id: 'vm-offerings', resource_id: 'vms'
   });
 
   const summaryFields = $derived(
-    columns[kind].filter(f => !['name', 'state', 'status', 'created_at', 'updated_at', 'id', 'fingerprint'].includes(f.key)).slice(0, 8)
+    columns[kind]
+      .filter(f => !['name', 'state', 'status', 'created_at', 'updated_at', 'id', 'fingerprint'].includes(f.key))
+      .filter(f => f.key !== 'k3s_cluster_id' || !!row.k3s_cluster_id)
+      .slice(0, kind === 'vms' && row.k3s_cluster_id ? 9 : 8)
   );
 
   function refreshAll() {
@@ -127,11 +155,117 @@
 
   const cluster = $derived.by(() => {
     tick;
-    if (tab !== 'Nodes') return undefined;
+    if (kind !== 'clusters' || tab !== 'Nodes') return undefined;
     return unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}', {
       params: { path: { projectID: row.project_id, clusterID: row.id } }
     }));
   });
+
+  $effect(() => {
+    const seq = nodesForceSeq;
+    const force = seq !== lastLiveNodesSeq;
+    lastLiveNodesSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Nodes' || !row.kubeconfig_ready) {
+      liveNodes = undefined;
+      return;
+    }
+    liveNodes = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes', {
+      params: { path: { projectID: row.project_id, clusterID: row.id }, query: force ? { refresh: true } : undefined }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    const seq = nodesForceSeq;
+    const force = seq !== lastNodePodsSeq;
+    lastNodePodsSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Nodes' || !row.kubeconfig_ready) {
+      nodeTabPods = undefined;
+      return;
+    }
+    const expanded = Object.keys(expandedNodes).filter(name => expandedNodes[name]);
+    if (!expanded.length) {
+      nodeTabPods = undefined;
+      return;
+    }
+    nodeTabPods = Promise.all(expanded.map(async (name) => {
+      const res = await unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods', {
+        params: {
+          path: { projectID: row.project_id, clusterID: row.id },
+          query: { node: name, ...(force ? { refresh: true } : {}) }
+        }
+      })).catch((err): { error: string } => ({ error: message(err) }));
+      return [name, res] as const;
+    })).then((entries): Record<string, PodsResponse | { error: string }> => Object.fromEntries(entries));
+  });
+
+  $effect(() => {
+    const seq = podsForceSeq;
+    const force = seq !== lastPodsSeq;
+    lastPodsSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Pods' || !row.kubeconfig_ready) {
+      clusterPods = undefined;
+      return;
+    }
+    clusterPods = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods', {
+      params: {
+        path: { projectID: row.project_id, clusterID: row.id },
+        query: {
+          ...(podNamespace ? { namespace: podNamespace } : {}),
+          ...(podNode ? { node: podNode } : {}),
+          ...(force ? { refresh: true } : {})
+        }
+      }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  function toggleNodePods(nodeName: string) {
+    expandedNodes = { ...expandedNodes, [nodeName]: !expandedNodes[nodeName] };
+  }
+
+  function openNodeInPodsTab(nodeName: string) {
+    podNamespace = '';
+    podNode = nodeName;
+    tab = 'Pods';
+  }
+
+  function podsForNode(res: PodsResponse | { error: string } | undefined, nodeName: string): LivePod[] {
+    if (!res || 'error' in res) return [];
+    return res.pods.filter(p => p.node_name === nodeName);
+  }
+
+  function formatMillicores(m?: number) {
+    if (m == null) return '—';
+    if (m >= 1000) {
+      const cores = Number((m / 1000).toFixed(2));
+      return `${cores} ${cores === 1 ? 'core' : 'cores'}`;
+    }
+    return `${m}m`;
+  }
+
+  function liveResponse(live: LiveNodesResponse | { error: string } | undefined): LiveNodesResponse | undefined {
+    return live && !('error' in live) ? live : undefined;
+  }
+
+  function matchLiveNode(nodes: LiveNode[] | undefined, nodeIP?: string): LiveNode | undefined {
+    if (!nodes?.length || !nodeIP) return undefined;
+    return nodes.find(n => n.internal_ip === nodeIP);
+  }
+
+  function filterPods(pods: LivePod[] | undefined, query: string): LivePod[] {
+    if (!pods?.length) return [];
+    const q = query.trim().toLowerCase();
+    if (!q) return pods;
+    return pods.filter(p =>
+      p.name.toLowerCase().includes(q) ||
+      p.namespace.toLowerCase().includes(q) ||
+      p.phase.toLowerCase().includes(q) ||
+      (p.node_name ?? '').toLowerCase().includes(q) ||
+      (p.pod_ip ?? '').toLowerCase().includes(q)
+    );
+  }
 
   const vpcDetail = $derived.by(() => {
     tick;
@@ -279,20 +413,22 @@
       {const foreign = $derived(targetKind && catalog.data[targetKind].find(r => r.id === value))}
       {const href = $derived(linkable(targetKind, value, foreign || undefined))}
       <div class="property">
-        <dt>{title(key.replace(/_bytes$/, '')).replace(/\b(id|ids|ip|mac|cidr|kvm|cni|mtu|api|vlan|os|ca|sha256|vm|vms|vpc|vpcs|bgp|vpn|iso|isos|ssh|dns|nat|ovn|lb|url|uuid)\b/gi, s => s.toLowerCase() === 'ids' ? 'IDs' : s.toUpperCase()).replace(/cpus/i,'CPUs').replace(/ipv([46])/i,'IPv$1')}</dt>
+        <dt>{title(key.replace(/_bytes$/, '')).replace(/\b(id|ids|ip|mac|cidr|kvm|cni|mtu|api|vlan|os|ca|sha256|vm|vms|vpc|vpcs|bgp|vpn|iso|isos|ssh|dns|nat|ovn|lb|url|uuid|cpu|k3s)\b/gi, s => s.toLowerCase() === 'ids' ? 'IDs' : s.toLowerCase() === 'k3s' ? 'K3s' : s.toUpperCase()).replace(/cpus/i,'CPUs').replace(/ipv([46])/i,'IPv$1')}</dt>
         <dd>
           {#if key === 'state' || key === 'status'}<Badge value={String(value)}/>
           {:else if value == null || value === ''}<span class="muted">—</span>
           {:else if typeof value === 'boolean'}{value ? 'Yes' : 'No'}
           {:else if key.endsWith('_bytes')}<span class="mono" title={String(value)}>{bytes(Number(value))}</span>
+          {:else if key.endsWith('_percent') && typeof value === 'number'}<span class="mono" title={String(value)}>{value.toFixed(1)}%</span>
           {:else if key.endsWith('_at')}<span class="mono" title={String(value)}>{time(String(value))}</span>
           {:else if key.endsWith('_pem')}<pre>{value}</pre>
           {:else if key === 'backends' && Array.isArray(value)}<span class="mono">{value.map((b: { ip: string; port: number }) => `${b.ip}:${b.port}`).join(', ') || '—'}</span>
           {:else}
             {const text = $derived(Array.isArray(value) ? value.join(', ') : String(value))}
-            {#if foreign}
+            {const displayName = $derived(foreign ? nameOf(foreign) : (key === 'k3s_cluster_id' && row.k3s_cluster_name ? String(row.k3s_cluster_name) : ''))}
+            {#if displayName}
               <p class="mb-1">
-                {#if href}<a class="link" {href}>{nameOf(foreign)}</a>{:else}{nameOf(foreign)}{/if}
+                {#if href}<a class="link" {href}>{displayName}</a>{:else}{displayName}{/if}
               </p>
             {/if}
             <div class="copy-value">
@@ -431,48 +567,50 @@
     {#if tab !== 'Console'}
       <aside class="panel info-card">
         <div class="info-head">
-          <div class="info-type">
-            <span class="info-icon"><Icon size={18}/></span>
-            <div class="info-identity">
-              {#if sectionName && sectionName !== views[kind][0]}<p class="text-xs muted">{sectionName}</p>{/if}
-              <p class="font-medium">{views[kind][0]}</p>
-            </div>
-          </div>
           <div class="info-id">
             <span class="text-xs muted">{keyLabel}</span>
             <span class="mono text-xs">{primaryKey}</span>
             <Copy value={primaryKey}/>
           </div>
-        </div>
-        <div class="info-body">
-          {#each summaryFields as f (f.key)}
-            {const raw = $derived(row[f.key])}
-            {const targetKind = $derived(f.reference)}
-            {const refRow = $derived(targetKind && catalog.data[targetKind].find(r => keyOf(r) === raw))}
-            {const href = $derived(linkable(targetKind, raw, refRow || undefined))}
-            <div class="info-row">
-              <span class="info-key text-xs muted">{f.label}</span>
-              <div class="info-val">
-                {#if raw == null || raw === '' || (Array.isArray(raw) && !raw.length)}
-                  <span class="muted">—</span>
-                {:else}
-                  <div class="copy-value">
-                    {#if href && refRow}
-                      <a class="link" {href}>{nameOf(refRow)}</a>
-                    {:else}
-                      <span class={{ mono: !!f.format && f.format !== 'boolean' && f.format !== 'enum' }}>{f.format === 'id' ? raw : display(f, row)}</span>
-                    {/if}
-                    {#if copyable(f.key)}<Copy value={Array.isArray(raw) ? raw.join(', ') : String(raw)}/>{/if}
-                  </div>
-                {/if}
-              </div>
+          {#if row.created_at || row.updated_at}
+            <div class="info-timestamps text-xs muted">
+              {#if row.created_at}<span>Created <span class="mono">{time(row.created_at)}</span></span>{/if}
+              {#if row.updated_at}<span>Updated <span class="mono">{time(row.updated_at)}</span></span>{/if}
             </div>
-          {/each}
+          {/if}
         </div>
-        {#if row.created_at || row.updated_at}
-          <div class="info-foot text-xs muted">
-            {#if row.created_at}<div>Created <span class="mono">{time(row.created_at)}</span></div>{/if}
-            {#if row.updated_at}<div>Updated <span class="mono">{time(row.updated_at)}</span></div>{/if}
+        {#if summaryFields.length}
+          <div class="info-body">
+            {#each summaryFields as f (f.key)}
+              {const raw = $derived(row[f.key])}
+              {const targetKind = $derived(f.reference)}
+              {const refRow = $derived(targetKind && catalog.data[targetKind].find(r => keyOf(r) === raw))}
+              {const href = $derived(linkable(targetKind, raw, refRow || undefined))}
+              <div class="info-row">
+                <span class="info-key text-xs muted">{f.label}</span>
+                <div class="info-val">
+                  {#if raw == null || raw === '' || (Array.isArray(raw) && !raw.length)}
+                    <span class="muted">—</span>
+                  {:else if f.key === 'k3s_cluster_id'}
+                    {const clusterLabel = $derived(refRow ? nameOf(refRow) : (row.k3s_cluster_name ? String(row.k3s_cluster_name) : shortKey(String(raw))))}
+                    {#if href}
+                      <a class="link cluster-link" {href}><Boxes size={14}/><span>{clusterLabel}</span><ArrowUpRight size={13}/></a>
+                    {:else}
+                      <span class="cluster-link"><Boxes size={14}/><span>{clusterLabel}</span></span>
+                    {/if}
+                  {:else}
+                    <div class="copy-value">
+                      {#if href && refRow}
+                        <a class="link" {href}>{nameOf(refRow)}</a>
+                      {:else}
+                        <span class={{ mono: !!f.format && f.format !== 'boolean' && f.format !== 'enum' }}>{f.format === 'id' ? raw : display(f, row)}</span>
+                      {/if}
+                      {#if copyable(f.key)}<Copy value={Array.isArray(raw) ? raw.join(', ') : String(raw)}/>{/if}
+                    </div>
+                  {/if}
+                </div>
+              </div>
+            {/each}
           </div>
         {/if}
       </aside>
@@ -664,25 +802,176 @@
               {#if row.state === 'upgrading'}
                 <div class="panel p-3 mb-4 text-xs muted">Rolling upgrade in progress toward <span class="mono">{row.k3s_version}</span> — surging replacement nodes before draining old nodes.</div>
               {/if}
-              {#await cluster}<p class="muted">Loading nodes…</p>{:then result}
+              {#await Promise.all([cluster, liveNodes ?? Promise.resolve(undefined)])}<p class="muted">Loading nodes…</p>{:then [result, live]}
+                <div class="row mb-3">
+                  {#if live && 'error' in live}
+                    <span class="text-xs muted">Live Kubernetes status unavailable: {live.error}</span>
+                  {:else if liveResponse(live) && !liveResponse(live)?.metrics_available}
+                    <span class="text-xs muted">Kubernetes metrics-server unavailable — showing node status without CPU/memory usage.</span>
+                  {:else if liveResponse(live) && !liveResponse(live)?.pod_counts_available}
+                    <span class="text-xs muted">Live pod counts unavailable.</span>
+                  {:else if liveResponse(live)?.nodes_truncated}
+                    <span class="text-xs muted">Live node list is truncated; only the first 1,000 nodes are shown.</span>
+                  {:else if !row.kubeconfig_ready}
+                    <span class="text-xs muted">Waiting for initial cluster kubeconfig before querying live Kubernetes nodes.</span>
+                  {/if}
+                  <span class="spacer"></span>
+                  {#if row.kubeconfig_ready}
+                    <button class="btn small" type="button" onclick={() => { nodesForceSeq++; localTick++; }}><RefreshCw size={13}/>Refresh</button>
+                  {/if}
+                </div>
                 {#if result?.nodes?.length}
                   <table class="sub-table">
-                    <thead><tr><th>Role</th><th>Ordinal</th><th>Version</th><th>State</th><th>Node IP</th><th>VM</th></tr></thead>
+                    <thead><tr><th>Role</th><th>Ordinal</th><th>Version</th><th>Catalog</th><th>K8s</th><th>Pods</th><th>CPU</th><th>Memory</th><th>Node IP</th><th>VM</th></tr></thead>
                     <tbody>
                       {#each result.nodes as node (node.id)}
+                        {const liveNode = $derived(matchLiveNode(liveResponse(live)?.nodes, node.node_ip))}
                         <tr>
                           <td class="font-medium">{title(node.role)}</td>
                           <td class="mono">{node.ordinal}</td>
-                          <td class="mono">{node.k3s_version || '—'}</td>
+                          <td class="mono">{liveNode?.kubelet_version || node.k3s_version || '—'}</td>
                           <td><Badge value={node.state}/></td>
+                          <td>
+                            {#if liveNode}
+                              <Badge value={liveNode.ready ? 'ready' : 'error'}/>
+                              {#if liveNode.unschedulable}<Badge value="cordoned"/>{/if}
+                            {:else}<span class="muted">—</span>{/if}
+                          </td>
+                          <td class="mono">
+                            {#if liveNode}
+                              <button
+                                class="node-pods-btn"
+                                type="button"
+                                aria-expanded={!!expandedNodes[liveNode.name]}
+                                onclick={() => toggleNodePods(liveNode.name)}
+                              >
+                                {#if expandedNodes[liveNode.name]}
+                                  <ChevronDown size={13}/>
+                                {:else}
+                                  <ChevronRight size={13}/>
+                                {/if}
+                                <span>{liveNode.pod_count ?? '—'}</span>
+                              </button>
+                            {:else}<span class="muted">—</span>{/if}
+                          </td>
+                          <td class="mono text-xs">{liveNode ? `${formatMillicores(liveNode.cpu_usage_millicores)} / ${formatMillicores(liveNode.cpu_capacity_millicores)}` : '—'}</td>
+                          <td class="mono text-xs">{liveNode ? `${liveNode.memory_usage_bytes != null ? bytes(liveNode.memory_usage_bytes) : '—'} / ${liveNode.memory_capacity_bytes ? bytes(liveNode.memory_capacity_bytes) : '—'}` : '—'}</td>
                           <td class="mono">{node.node_ip || '—'}</td>
                           <td class="mono text-xs">{#if node.vm_id}<a class="link" href={resourceHref('vms', node.vm_id)}>{node.vm_id}</a>{:else}<span class="muted">—</span>{/if}</td>
                         </tr>
+                        {#if liveNode && expandedNodes[liveNode.name]}
+                          <tr class="node-pods-row">
+                            <td colspan="10">
+                              <div class="node-pods-panel">
+                                <div class="row mb-2">
+                                  <span class="text-xs font-medium">Pods on <span class="mono">{liveNode.name}</span></span>
+                                  <span class="spacer"></span>
+                                  <button class="btn small" type="button" onclick={() => openNodeInPodsTab(liveNode.name)}>Open in Pods tab<ArrowRight size={13}/></button>
+                                </div>
+                                {#await nodeTabPods ?? emptyNodePods}
+                                  <p class="muted text-xs">Loading pods…</p>
+                                {:then nodePods}
+                                  {const nodePodRes = $derived(nodePods?.[liveNode.name])}
+                                  {#if nodePodRes && 'error' in nodePodRes}
+                                    <p class="error text-xs">Unable to load pods: {nodePodRes.error}</p>
+                                  {:else if !nodePodRes}
+                                    <p class="muted text-xs">Loading pods…</p>
+                                  {:else if nodePodRes.truncated}
+                                    <p class="muted text-xs">Pod list for this node is truncated; narrow by namespace in the Pods tab.</p>
+                                  {/if}
+                                  {#if nodePodRes && !('error' in nodePodRes)}
+                                    {#if podsForNode(nodePodRes, liveNode.name).length}
+                                      <table class="sub-table">
+                                        <thead><tr><th>Namespace</th><th>Name</th><th>Phase</th><th>Ready</th><th>Restarts</th><th>Pod IP</th><th>CPU</th><th>Memory</th></tr></thead>
+                                        <tbody>
+                                          {#each podsForNode(nodePodRes, liveNode.name) as pod (`${pod.namespace}/${pod.name}`)}
+                                            <tr>
+                                              <td class="mono text-xs muted">{pod.namespace}</td>
+                                              <td class="font-medium mono text-xs">{pod.name}</td>
+                                              <td><Badge value={pod.phase.toLowerCase()}/></td>
+                                              <td class="mono">{pod.ready}</td>
+                                              <td class="mono">{pod.restarts}</td>
+                                              <td class="mono text-xs">{pod.pod_ip || '—'}</td>
+                                              <td class="mono text-xs">{formatMillicores(pod.cpu_millicores)}</td>
+                                              <td class="mono text-xs">{pod.memory_bytes != null ? bytes(pod.memory_bytes) : '—'}</td>
+                                            </tr>
+                                          {/each}
+                                        </tbody>
+                                      </table>
+                                    {:else}
+                                      <p class="muted text-xs">No pods scheduled on this node.</p>
+                                    {/if}
+                                  {/if}
+                                {/await}
+                              </div>
+                            </td>
+                          </tr>
+                        {/if}
                       {/each}
                     </tbody>
                   </table>
                 {:else}<p class="muted">No nodes reported.</p>{/if}
               {:catch error}<p class="error">{message(error)}</p>{/await}
+            {:else if label === 'Pods'}
+              {#if !row.kubeconfig_ready}
+                <p class="muted">Kubeconfig is not ready yet; live pods will appear once the control plane initializes.</p>
+              {:else}
+                {#await clusterPods}<p class="muted">Loading pods…</p>{:then res}
+                  {#if res && 'error' in res}
+                    <div class="row mb-3">
+                      <p class="error">Unable to query cluster pods: {res.error}</p>
+                      <span class="spacer"></span>
+                      <button class="btn small" type="button" onclick={() => { podsForceSeq++; localTick++; }}><RefreshCw size={13}/>Retry</button>
+                    </div>
+                  {:else if res}
+                    <div class="row flex-wrap mb-3">
+                      <select class="input small" aria-label="Namespace filter" bind:value={podNamespace}>
+                        <option value="">All namespaces</option>
+                        {#each res.namespaces as ns (ns)}
+                          <option value={ns}>{ns}</option>
+                        {/each}
+                      </select>
+                      <select class="input small" aria-label="Node filter" bind:value={podNode}>
+                        <option value="">All nodes</option>
+                        {#each res.nodes ?? [] as n (n)}
+                          <option value={n}>{n}</option>
+                        {/each}
+                      </select>
+                      <input class="input small" type="search" placeholder="Filter pods, node, IP…" bind:value={podFilter}/>
+                      <span class="spacer"></span>
+                      <span class="text-xs muted">{res.pods.length} pod{res.pods.length === 1 ? '' : 's'}</span>
+                      <button class="btn small" type="button" onclick={() => { podsForceSeq++; localTick++; }}><RefreshCw size={13}/>Refresh</button>
+                    </div>
+                    {#if !res.metrics_available}
+                      <div class="panel p-2 mb-3 text-xs muted">Kubernetes metrics-server unavailable — CPU and memory usage are omitted.</div>
+                    {/if}
+                    {#if res.truncated}
+                      <div class="panel p-2 mb-3 text-xs muted">Pod list is truncated; filter by namespace or node to narrow results.</div>
+                    {/if}
+                    {#if filterPods(res.pods, podFilter).length}
+                      <table class="sub-table">
+                        <thead><tr><th>Namespace</th><th>Name</th><th>Phase</th><th>Ready</th><th>Restarts</th><th>Node</th><th>Pod IP</th><th>CPU</th><th>Memory</th><th>Created</th></tr></thead>
+                        <tbody>
+                          {#each filterPods(res.pods, podFilter) as pod (`${pod.namespace}/${pod.name}`)}
+                            <tr>
+                              <td class="mono text-xs muted">{pod.namespace}</td>
+                              <td class="font-medium mono text-xs">{pod.name}</td>
+                              <td><Badge value={pod.phase.toLowerCase()}/></td>
+                              <td class="mono">{pod.ready}</td>
+                              <td class="mono">{pod.restarts}</td>
+                              <td class="mono text-xs">{pod.node_name || '—'}</td>
+                              <td class="mono text-xs">{pod.pod_ip || '—'}</td>
+                              <td class="mono text-xs">{formatMillicores(pod.cpu_millicores)}</td>
+                              <td class="mono text-xs">{pod.memory_bytes != null ? bytes(pod.memory_bytes) : '—'}</td>
+                              <td class="mono text-xs muted">{pod.created_at ? time(pod.created_at) : '—'}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}<p class="muted">No matching pods found.</p>{/if}
+                  {/if}
+                {/await}
+              {/if}
             {:else if label === 'Rules'}
               <div class="row flex-wrap mb-4">
                 <span class="text-xs muted">Quick ingress:</span>
@@ -960,19 +1249,17 @@
   .danger-outline:enabled:hover { background: color-mix(in srgb, var(--danger) 12%, var(--raised)); border-color: var(--danger); color: var(--danger); }
 
   .detail-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; align-items: start; }
-  .info-head { padding: 18px 18px 14px; border-bottom: 1px solid var(--line); display: grid; gap: 12px; }
-  .info-type { display: flex; align-items: center; gap: 11px; }
-  .info-icon { width: 36px; height: 36px; border-radius: 9px; background: var(--active); color: var(--accent); display: grid; place-items: center; flex: none; }
-  .info-identity { min-width: 0; flex: 1; }
-  .info-id { display: flex; align-items: center; gap: 6px; padding: 6px 9px; border-radius: 7px; background: var(--raised); border: 1px solid var(--line); }
-  .info-id .mono { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .info-body { padding: 6px 18px; }
-  .info-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
-  .info-row:last-child { border-bottom: none; }
-  .info-key { flex: none; max-width: 45%; }
-  .info-val { min-width: 0; text-align: right; font-size: 12.5px; }
-  .info-val .copy-value { justify-content: flex-end; }
-  .info-foot { padding: 12px 18px; border-top: 1px solid var(--line); display: grid; gap: 4px; background: color-mix(in srgb, var(--raised) 50%, transparent); }
+  .info-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 18px; padding: 12px 18px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--raised) 40%, transparent); }
+  .info-head:last-child { border-bottom: none; }
+  .info-id { display: flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: 7px; background: var(--raised); border: 1px solid var(--line); max-width: 100%; }
+  .info-id .mono { min-width: 0; overflow-wrap: anywhere; }
+  .info-timestamps { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; }
+  .info-body { padding: 14px 18px; display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: 14px 20px; }
+  .info-row { display: grid; gap: 3px; align-content: start; min-width: 0; overflow-wrap: anywhere; }
+  .info-key { line-height: 1.3; }
+  .info-val { min-width: 0; font-size: 13px; }
+  .info-val .copy-value { justify-content: flex-start; }
+  .cluster-link { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; }
 
   .detail-main { container: detail-panel / inline-size; min-width: 0; overflow: hidden; }
   .detail-main :global(.detail-tab) { flex: none; padding: 12px 6px; color: var(--muted); font-weight: 500; border-bottom: 2px solid transparent; white-space: nowrap; }
@@ -993,21 +1280,16 @@
   .sub-table th { font-size: 12px; font-weight: 500; color: var(--muted); padding: 8px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
   .sub-table td { padding: 10px; border-bottom: 1px solid var(--line); vertical-align: middle; overflow-wrap: anywhere; }
   .sub-table tbody tr:last-child td { border-bottom: none; }
-  @container detail (min-width: 55rem) {
-    .detail-layout:not(.console-mode) { grid-template-columns: minmax(270px, 320px) minmax(0, 1fr); }
-    @media (min-height: 700px) {
-      .info-card { position: sticky; top: 82px; max-height: calc(100dvh - 100px); overflow: auto; }
-    }
-  }
+  .node-pods-btn { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--raised); color: var(--fg); font: inherit; font-size: 12px; cursor: pointer; }
+  .node-pods-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .node-pods-row > td { padding: 0 10px 12px; background: color-mix(in srgb, var(--raised) 55%, transparent); }
+  .node-pods-panel { padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); margin-top: 6px; }
   @container detail (max-width: 34rem) {
     .detail-title { flex: 1 1 100%; align-items: flex-start; flex-wrap: wrap; }
     .detail-heading { flex: 1 1 10rem; }
     .back-btn span { display: none; }
     .back-btn { width: 34px; padding: 0; }
-    .info-row { display: grid; gap: 4px; }
-    .info-key { max-width: none; }
-    .info-val { text-align: left; }
-    .info-val .copy-value { justify-content: flex-start; }
+    .info-body { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
   }
   @container detail-panel (max-width: 30rem) {
     .property { grid-template-columns: minmax(0, 1fr); gap: 4px; }

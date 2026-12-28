@@ -49,6 +49,7 @@ flowchart LR
 - **HA Control Planes & Workers:** Provision 1, 3, or 5 control-plane nodes and 0–100 worker nodes on either **Firecracker** or **KVM/libvirt**.
 - **Cilium & Flannel CNI:** Defaults to **Cilium** (with kube-proxy replacement) or **Flannel**, with automated kubeconfig callback registration and TLS SAN configuration.
 - **Native Worker Autoscaling:** Optional per-cluster `min_workers` / `max_workers` policies that watch unschedulable `Pending` pods and worker CPU utilization to scale worker nodes automatically.
+- **Live Cluster Inspection:** Read-only, controller-proxied `GET .../live-nodes` and `GET .../pods` endpoints (project `View` RBAC) with `metrics-server` CPU/memory usage, graceful degradation when `metrics-server` is absent, and expandable per-node pod views in the console.
 
 ### Software-Defined Networking (OVN)
 - **Tenant VPCs & Subnets:** Isolated OVN logical routers, dual-stack IPv4/IPv6 tenant networks, **SNAT** gateways, **Floating IPs** (1:1 NAT), and **VPC peering**.
@@ -244,6 +245,11 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
   ```sh
   ./scripts/test-postgres-integration.sh
   ```
+- **Live E2E Suite** (opt-in against a running controller + enabled host, gated by `LATTICEVE_E2E_CONFIRM=1`):
+  ```sh
+  LATTICEVE_E2E_CONFIRM=1 LATTICEVE_E2E_URL=https://192.168.1.190:8443 LATTICEVE_E2E_TOKEN=... ./scripts/test-live-e2e.sh
+  ```
+  Covers K3s cluster lifecycle, `/live-nodes` & `/pods`, cross-node workload + `metrics-server`, worker scaling, and instance/affinity/autoscale groups.
 - **Frontend Typecheck & Production Build:**
   ```sh
   cd ui && npm run check && npm run build

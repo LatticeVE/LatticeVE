@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/latticeve/latticeve/internal/authn"
@@ -362,5 +364,97 @@ func postK3sKubeconfigCallback(clusters catalog.K3sClusters) http.HandlerFunc {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func listK3sClusterPods(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if clusters == nil || inspector == nil {
+			writeProblem(w, "k3s inspection is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		clusterID := r.PathValue("clusterID")
+		if !catalog.ValidUUID(clusterID) {
+			writeProblem(w, "clusterID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		namespace := strings.TrimSpace(r.URL.Query().Get("namespace"))
+		if !k3s.ValidNamespace(namespace) {
+			writeProblem(w, "namespace must be a valid DNS label", http.StatusBadRequest)
+			return
+		}
+		nodeName := strings.TrimSpace(r.URL.Query().Get("node"))
+		if !k3s.ValidNodeName(nodeName) {
+			writeProblem(w, "node must be a valid DNS subdomain", http.StatusBadRequest)
+			return
+		}
+		forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true")
+		kubeconfig, err := clusters.GetK3sKubeconfig(r.Context(), r.PathValue("projectID"), clusterID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "k3s cluster not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidState) {
+			writeProblem(w, "k3s kubeconfig is not ready yet", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "k3s kubeconfig unavailable", http.StatusInternalServerError)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		snap, err := inspector.ListPods(ctx, clusterID, kubeconfig, namespace, nodeName, forceRefresh)
+		if errors.Is(err, k3s.ErrInvalidNamespace) {
+			writeProblem(w, "namespace must be a valid DNS label", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, k3s.ErrInvalidNodeName) {
+			writeProblem(w, "node must be a valid DNS subdomain", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "cluster kubernetes API is unreachable", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, snap)
+	}
+}
+
+func listK3sClusterLiveNodes(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if clusters == nil || inspector == nil {
+			writeProblem(w, "k3s inspection is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		clusterID := r.PathValue("clusterID")
+		if !catalog.ValidUUID(clusterID) {
+			writeProblem(w, "clusterID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true")
+		kubeconfig, err := clusters.GetK3sKubeconfig(r.Context(), r.PathValue("projectID"), clusterID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "k3s cluster not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidState) {
+			writeProblem(w, "k3s kubeconfig is not ready yet", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "k3s kubeconfig unavailable", http.StatusInternalServerError)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		snap, err := inspector.ListLiveNodes(ctx, clusterID, kubeconfig, forceRefresh)
+		if err != nil {
+			writeProblem(w, "cluster kubernetes API is unreachable", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, snap)
 	}
 }

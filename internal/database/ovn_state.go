@@ -200,8 +200,39 @@ func (c *Catalog) ListNetworksToReconcile(ctx context.Context) ([]ovn.NetworkDes
 
 func (c *Catalog) MarkNetworkReconciled(ctx context.Context, id string, generation int64, deleted bool) error {
 	if deleted {
-		_, err := c.pool.Exec(ctx, `DELETE FROM latticeve.networks WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation)
-		return err
+		tx, err := c.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(context.Background())
+		var deleting bool
+		err = tx.QueryRow(ctx, `SELECT state = 'deleting' AND desired_generation = $2
+			FROM latticeve.networks WHERE id = $1 FOR UPDATE`, id, generation).Scan(&deleting)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !deleting {
+			return nil
+		}
+		// Soft-deleted k3s clusters retain a RESTRICT foreign key to their
+		// network, which otherwise prevents deleting the network after the
+		// cluster has fully torn down.
+		if _, err := tx.Exec(ctx, `DELETE FROM latticeve.k3s_nodes
+			WHERE cluster_id IN (
+				SELECT id FROM latticeve.k3s_clusters WHERE network_id = $1 AND state = 'deleted'
+			)`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM latticeve.k3s_clusters WHERE network_id = $1 AND state = 'deleted'`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM latticeve.networks WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	}
 	_, err := c.pool.Exec(ctx, `UPDATE latticeve.networks
 		SET state = 'ready', observed_generation = $2, ovn_error = '', updated_at = clock_timestamp()

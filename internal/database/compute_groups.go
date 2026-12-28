@@ -461,10 +461,11 @@ func (c *Catalog) ScaleAutoScaleGroup(ctx context.Context, projectID, groupID st
 		return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
 	}
 	err = tx.QueryRow(ctx, `UPDATE latticeve.autoscale_groups
-		SET min_members = $3, max_members = $4, desired_members = $5, state = $6, updated_at = now()
+		SET min_members = $3, max_members = $4, desired_members = $5, state = $6,
+			last_scaled_at = clock_timestamp(), updated_at = now()
 		WHERE id = $1 AND project_id = $2
-		RETURNING updated_at`,
-		groupID, projectID, cur.MinMembers, cur.MaxMembers, cur.DesiredMembers, cur.State).Scan(&cur.UpdatedAt)
+		RETURNING updated_at, last_scaled_at`,
+		groupID, projectID, cur.MinMembers, cur.MaxMembers, cur.DesiredMembers, cur.State).Scan(&cur.UpdatedAt, &cur.LastScaledAt)
 	if err != nil {
 		return catalog.AutoScaleGroup{}, err
 	}
@@ -719,6 +720,27 @@ func (c *Catalog) queueAutoScaleVMAction(ctx context.Context, projectID, vmID, a
 	}
 	defer tx.Rollback(context.Background())
 
+	var currentState string
+	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines
+		WHERE id = $1::uuid AND project_id = $2::uuid FOR UPDATE`, vmID, projectID).Scan(&currentState); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	switch action {
+	case "start":
+		if currentState != "stopped" {
+			return nil
+		}
+	case "delete":
+		if currentState == "deleted" || currentState == "deleting" {
+			return nil
+		}
+	default:
+		return catalog.ErrInvalidSpecification
+	}
+
 	var pending bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM latticeve.jobs
@@ -731,11 +753,15 @@ func (c *Catalog) queueAutoScaleVMAction(ctx context.Context, projectID, vmID, a
 		return tx.Commit(ctx)
 	}
 
+	newState := "provisioning"
+	if action == "delete" {
+		newState = "deleting"
+	}
 	var gen int64
 	if err := tx.QueryRow(ctx, `UPDATE latticeve.virtual_machines
-		SET desired_generation = desired_generation + 1, updated_at = now()
-		WHERE id = $1::uuid AND project_id = $2::uuid AND state <> 'deleted'
-		RETURNING desired_generation`, vmID, projectID).Scan(&gen); err != nil {
+		SET state = $3, desired_generation = desired_generation + 1, updated_at = now()
+		WHERE id = $1::uuid AND project_id = $2::uuid
+		RETURNING desired_generation`, vmID, projectID, newState).Scan(&gen); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}

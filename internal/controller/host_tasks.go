@@ -19,6 +19,7 @@ import (
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/jobs"
+	"github.com/latticeve/latticeve/internal/k3s"
 )
 
 const defaultMaxTemplateBytes int64 = 32 << 30 // 32 GiB
@@ -55,6 +56,7 @@ type HandlerOptions struct {
 	NetworkPorts       catalog.NetworkPorts
 	AgentCARotation    catalog.AgentCARotation
 	K3sClusters        catalog.K3sClusters
+	K3sInspector       k3s.ClusterInspector
 	SecurityGroups     catalog.SecurityGroups
 	FloatingIPs        catalog.FloatingIPs
 	ProjectCatalog     catalog.ProjectCatalog

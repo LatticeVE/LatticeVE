@@ -3203,6 +3203,76 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: listK3sClusterPods
+      summary: List live Kubernetes pods and metrics for a k3s cluster
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema: { type: string }
+        - name: node
+          in: query
+          required: false
+          schema: { type: string }
+        - name: refresh
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Live pods snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sPodsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: listK3sClusterLiveNodes
+      summary: List live Kubernetes node readiness and metrics for a k3s cluster
+      parameters:
+        - name: refresh
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Live nodes snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sLiveNodesResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/internal/k3s/{clusterID}/kubeconfig:
     parameters:
       - name: clusterID
@@ -5188,6 +5258,8 @@ components:
         floating_ips:
           type: array
           items: { type: string, format: ipv4 }
+        k3s_cluster_id: { type: string, format: uuid }
+        k3s_cluster_name: { type: string }
         desired_generation: { type: integer, format: int64 }
         observed_generation: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }
@@ -5496,6 +5568,67 @@ components:
         state: { type: string, enum: [pending, ready, error, deleting] }
         desired_generation: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }
+    K3sLivePod:
+      type: object
+      required: [name, namespace, phase, ready, ready_containers, total_containers, restarts]
+      properties:
+        name: { type: string }
+        namespace: { type: string }
+        phase: { type: string }
+        ready: { type: string }
+        ready_containers: { type: integer }
+        total_containers: { type: integer }
+        restarts: { type: integer }
+        node_name: { type: string }
+        pod_ip: { type: string }
+        created_at: { type: string, format: date-time }
+        cpu_millicores: { type: integer, format: int64 }
+        memory_bytes: { type: integer, format: int64 }
+    K3sPodsResponse:
+      type: object
+      required: [pods, namespaces, nodes, metrics_available, observed_at]
+      properties:
+        pods:
+          type: array
+          items: { $ref: '#/components/schemas/K3sLivePod' }
+        namespaces:
+          type: array
+          items: { type: string }
+        nodes:
+          type: array
+          items: { type: string }
+        metrics_available: { type: boolean }
+        truncated: { type: boolean }
+        observed_at: { type: string, format: date-time }
+    K3sLiveNode:
+      type: object
+      required: [name, ready, unschedulable, roles]
+      properties:
+        name: { type: string }
+        internal_ip: { type: string }
+        ready: { type: boolean }
+        unschedulable: { type: boolean }
+        kubelet_version: { type: string }
+        roles:
+          type: array
+          items: { type: string }
+        pod_count: { type: integer }
+        cpu_capacity_millicores: { type: integer, format: int64 }
+        memory_capacity_bytes: { type: integer, format: int64 }
+        cpu_usage_millicores: { type: integer, format: int64 }
+        memory_usage_bytes: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+    K3sLiveNodesResponse:
+      type: object
+      required: [nodes, metrics_available, pod_counts_available, observed_at]
+      properties:
+        nodes:
+          type: array
+          items: { $ref: '#/components/schemas/K3sLiveNode' }
+        metrics_available: { type: boolean }
+        pod_counts_available: { type: boolean }
+        nodes_truncated: { type: boolean }
+        observed_at: { type: string, format: date-time }
     CreateNetworkOfferingInput:
       type: object
       additionalProperties: false
@@ -6028,6 +6161,11 @@ components:
           schema: { $ref: '#/components/schemas/Problem' }
     BadGateway:
       description: Upstream SMTP delivery failed.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    K3sBadGateway:
+      description: Cluster Kubernetes API is unreachable.
       content:
         application/problem+json:
           schema: { $ref: '#/components/schemas/Problem' }

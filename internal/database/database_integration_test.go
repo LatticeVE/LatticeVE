@@ -15,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
+	"github.com/latticeve/latticeve/internal/autoscale"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/jobs"
 	"github.com/latticeve/latticeve/internal/networking"
@@ -1573,6 +1574,32 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || aNode.NodeIP == "" || aNode.VMID == "" {
 		t.Fatalf("ProvisionK3sNode agent = %#v err=%v", aNode, err)
 	}
+	vmsWithK3s, err := catalogStore.ListVMs(ctx, projectID)
+	if err != nil {
+		t.Fatalf("ListVMs with k3s nodes: %v", err)
+	}
+	var sawServer, sawAgent bool
+	for _, v := range vmsWithK3s {
+		switch v.ID {
+		case sNode.VMID:
+			sawServer = true
+			if v.K3sClusterID != cluster.ID || v.K3sClusterName != "k3s-dev" {
+				t.Fatalf("server VM k3s ownership = (%q, %q), want (%q, %q)", v.K3sClusterID, v.K3sClusterName, cluster.ID, "k3s-dev")
+			}
+		case aNode.VMID:
+			sawAgent = true
+			if v.K3sClusterID != cluster.ID || v.K3sClusterName != "k3s-dev" {
+				t.Fatalf("agent VM k3s ownership = (%q, %q), want (%q, %q)", v.K3sClusterID, v.K3sClusterName, cluster.ID, "k3s-dev")
+			}
+		default:
+			if v.K3sClusterID != "" || v.K3sClusterName != "" {
+				t.Fatalf("non-k3s VM %s unexpectedly had k3s ownership (%q, %q)", v.ID, v.K3sClusterID, v.K3sClusterName)
+			}
+		}
+	}
+	if !sawServer || !sawAgent {
+		t.Fatalf("ListVMs missing k3s node VMs: sawServer=%t sawAgent=%t", sawServer, sawAgent)
+	}
 	if _, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, cluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"}); err != nil {
 		t.Fatalf("ScaleOrUpgradeK3sCluster: %v", err)
 	}
@@ -1873,5 +1900,248 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if haHostID == "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
 		t.Fatalf("VM did not fail over after failoverDelay elapsed: host_id=%s", haHostID)
+	}
+
+	// Verify Instance Groups, Affinity Groups (host_anti_affinity / host_affinity), and AutoScale Groups + Reconciler.
+	cgProject, err := catalogStore.CreateProject(ctx, accountID, "cg-integration-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject cg-integration-proj: %v", err)
+	}
+	cgPool, err := catalogStore.CreateStoragePool(ctx, catalog.StoragePoolSpec{
+		ZoneID: zone.ID, Name: "cg-shared-pool", Backend: "directory", Shared: true, CapacityBytes: 100 << 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateStoragePool cg-shared-pool: %v", err)
+	}
+	cgHostA, _, cgTokA, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{
+		ZoneID: zone.ID, Name: "cg-host-a", ManagementAddress: "192.0.2.91",
+	})
+	if err != nil {
+		t.Fatalf("CreateHostAndEnrollment cg-host-a: %v", err)
+	}
+	cgHostB, _, cgTokB, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{
+		ZoneID: zone.ID, Name: "cg-host-b", ManagementAddress: "192.0.2.92",
+	})
+	if err != nil {
+		t.Fatalf("CreateHostAndEnrollment cg-host-b: %v", err)
+	}
+	fpA := sha256.Sum256([]byte("cg-host-a-cert"))
+	fpB := sha256.Sum256([]byte("cg-host-b-cert"))
+	for _, h := range []struct {
+		id  string
+		tok string
+		fp  []byte
+		ser string
+	}{
+		{cgHostA.ID, cgTokA, fpA[:], "cga1"},
+		{cgHostB.ID, cgTokB, fpB[:], "cgb1"},
+	} {
+		if err := catalogStore.ConsumeHostEnrollment(ctx, h.tok, h.id, h.fp, h.ser, time.Now().Add(24*time.Hour)); err != nil {
+			t.Fatalf("ConsumeHostEnrollment %s: %v", h.id, err)
+		}
+		hb := catalog.HostHeartbeat{
+			AgentVersion: "0.1.4", Architecture: "amd64", CPUs: 8, MemoryBytes: 32 << 30,
+			KVMAvailable: true, LibvirtVersion: "10.0.0",
+			StoragePools: []catalog.HostStoragePoolReport{{
+				PoolID: cgPool.ID, LocalPath: "/var/lib/latticeve/pools/cg",
+				CapacityBytes: 100 << 30, AvailableBytes: 100 << 30, Reachable: true,
+			}},
+		}
+		if _, err := catalogStore.RecordHostHeartbeat(ctx, h.id, h.fp, hb); err != nil {
+			t.Fatalf("RecordHostHeartbeat %s: %v", h.id, err)
+		}
+	}
+
+	// Instance Group CRUD + membership + cross-project rejection.
+	ig, err := catalogStore.CreateInstanceGroup(ctx, catalog.InstanceGroupSpec{ProjectID: cgProject.ID, Name: "web-tier", Description: "e2e ig"})
+	if err != nil {
+		t.Fatalf("CreateInstanceGroup: %v", err)
+	}
+	if _, err := catalogStore.CreateInstanceGroup(ctx, catalog.InstanceGroupSpec{ProjectID: cgProject.ID, Name: "web-tier"}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("duplicate CreateInstanceGroup = %v, want ErrConflict", err)
+	}
+	cgVM1, _, err := catalogStore.CreateVM(ctx, adminIdentity, cgProject.ID, catalog.VMCreateSpec{
+		Name: "cg-vm-1", TemplateID: vmTemplateID, OfferingID: vmOfferingID, StoragePoolID: cgPool.ID, IdempotencyKey: "cg-vm-1-create",
+	})
+	if err != nil {
+		t.Fatalf("CreateVM cg-vm-1: %v", err)
+	}
+	if err := catalogStore.AddInstanceGroupVM(ctx, cgProject.ID, ig.ID, cgVM1.ID); err != nil {
+		t.Fatalf("AddInstanceGroupVM: %v", err)
+	}
+	if err := catalogStore.AddInstanceGroupVM(ctx, projectID, ig.ID, cgVM1.ID); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("cross-project AddInstanceGroupVM = %v, want ErrNotFound", err)
+	}
+	if igList, err := catalogStore.ListInstanceGroups(ctx, cgProject.ID); err != nil || len(igList) != 1 || len(igList[0].VMIDs) != 1 || igList[0].VMIDs[0] != cgVM1.ID {
+		t.Fatalf("ListInstanceGroups = %#v err=%v", igList, err)
+	}
+	if err := catalogStore.RemoveInstanceGroupVM(ctx, cgProject.ID, ig.ID, cgVM1.ID); err != nil {
+		t.Fatalf("RemoveInstanceGroupVM: %v", err)
+	}
+	if igList, err := catalogStore.ListInstanceGroups(ctx, cgProject.ID); err != nil || len(igList) != 1 || len(igList[0].VMIDs) != 0 {
+		t.Fatalf("ListInstanceGroups after remove = %#v err=%v", igList, err)
+	}
+	if err := catalogStore.DeleteInstanceGroup(ctx, cgProject.ID, ig.ID); err != nil {
+		t.Fatalf("DeleteInstanceGroup: %v", err)
+	}
+
+	// Claim cg-vm-1 onto cgHostA and mark it running on cgHostA for affinity placement tests.
+	task1, claimed1, err := catalogStore.ClaimHostVMTask(ctx, cgHostA.ID, fpA[:], time.Minute)
+	if err != nil || !claimed1 || task1.VMID != cgVM1.ID {
+		t.Fatalf("ClaimHostVMTask cgHostA vm1 = (%#v, %t, %v)", task1, claimed1, err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, cgHostA.ID, fpA[:], task1.JobID, task1.FencingToken); err != nil {
+		t.Fatalf("CompleteHostVMTask vm1: %v", err)
+	}
+
+	// Affinity Group: host_anti_affinity prevents cgHostA from claiming cg-vm-2, forcing placement onto cgHostB.
+	antiAG, err := catalogStore.CreateAffinityGroup(ctx, catalog.AffinityGroupSpec{ProjectID: cgProject.ID, Name: "spread-ag", Type: "host_anti_affinity"})
+	if err != nil {
+		t.Fatalf("CreateAffinityGroup anti: %v", err)
+	}
+	cgVM2, _, err := catalogStore.CreateVM(ctx, adminIdentity, cgProject.ID, catalog.VMCreateSpec{
+		Name: "cg-vm-2", TemplateID: vmTemplateID, OfferingID: vmOfferingID, StoragePoolID: cgPool.ID, IdempotencyKey: "cg-vm-2-create",
+	})
+	if err != nil {
+		t.Fatalf("CreateVM cg-vm-2: %v", err)
+	}
+	if err := catalogStore.AddAffinityGroupVM(ctx, cgProject.ID, antiAG.ID, cgVM1.ID); err != nil {
+		t.Fatalf("AddAffinityGroupVM vm1: %v", err)
+	}
+	if err := catalogStore.AddAffinityGroupVM(ctx, cgProject.ID, antiAG.ID, cgVM2.ID); err != nil {
+		t.Fatalf("AddAffinityGroupVM vm2: %v", err)
+	}
+	if _, claimedA, err := catalogStore.ClaimHostVMTask(ctx, cgHostA.ID, fpA[:], time.Minute); err != nil || claimedA {
+		t.Fatalf("host_anti_affinity allowed cgHostA to claim peer vm2: claimed=%t err=%v", claimedA, err)
+	}
+	task2, claimedB, err := catalogStore.ClaimHostVMTask(ctx, cgHostB.ID, fpB[:], time.Minute)
+	if err != nil || !claimedB || task2.VMID != cgVM2.ID {
+		t.Fatalf("ClaimHostVMTask cgHostB vm2 = (%#v, %t, %v)", task2, claimedB, err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, cgHostB.ID, fpB[:], task2.JobID, task2.FencingToken); err != nil {
+		t.Fatalf("CompleteHostVMTask vm2: %v", err)
+	}
+
+	// Affinity Group: host_affinity prevents cgHostB from claiming cg-vm-3, forcing placement onto cgHostA.
+	affAG, err := catalogStore.CreateAffinityGroup(ctx, catalog.AffinityGroupSpec{ProjectID: cgProject.ID, Name: "co-locate-ag", Type: "host_affinity"})
+	if err != nil {
+		t.Fatalf("CreateAffinityGroup aff: %v", err)
+	}
+	cgVM3, _, err := catalogStore.CreateVM(ctx, adminIdentity, cgProject.ID, catalog.VMCreateSpec{
+		Name: "cg-vm-3", TemplateID: vmTemplateID, OfferingID: vmOfferingID, StoragePoolID: cgPool.ID, IdempotencyKey: "cg-vm-3-create",
+	})
+	if err != nil {
+		t.Fatalf("CreateVM cg-vm-3: %v", err)
+	}
+	if err := catalogStore.AddAffinityGroupVM(ctx, cgProject.ID, affAG.ID, cgVM1.ID); err != nil {
+		t.Fatalf("AddAffinityGroupVM aff vm1: %v", err)
+	}
+	if err := catalogStore.AddAffinityGroupVM(ctx, cgProject.ID, affAG.ID, cgVM3.ID); err != nil {
+		t.Fatalf("AddAffinityGroupVM aff vm3: %v", err)
+	}
+	if _, claimedB, err := catalogStore.ClaimHostVMTask(ctx, cgHostB.ID, fpB[:], time.Minute); err != nil || claimedB {
+		t.Fatalf("host_affinity allowed cgHostB to claim peer vm3: claimed=%t err=%v", claimedB, err)
+	}
+	task3, claimedA, err := catalogStore.ClaimHostVMTask(ctx, cgHostA.ID, fpA[:], time.Minute)
+	if err != nil || !claimedA || task3.VMID != cgVM3.ID {
+		t.Fatalf("ClaimHostVMTask cgHostA vm3 = (%#v, %t, %v)", task3, claimedA, err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, cgHostA.ID, fpA[:], task3.JobID, task3.FencingToken); err != nil {
+		t.Fatalf("CompleteHostVMTask vm3: %v", err)
+	}
+	if err := catalogStore.RemoveAffinityGroupVM(ctx, cgProject.ID, antiAG.ID, cgVM2.ID); err != nil {
+		t.Fatalf("RemoveAffinityGroupVM: %v", err)
+	}
+	if err := catalogStore.DeleteAffinityGroup(ctx, cgProject.ID, antiAG.ID); err != nil {
+		t.Fatalf("DeleteAffinityGroup anti: %v", err)
+	}
+	if err := catalogStore.DeleteAffinityGroup(ctx, cgProject.ID, affAG.ID); err != nil {
+		t.Fatalf("DeleteAffinityGroup aff: %v", err)
+	}
+
+	// AutoScale Group + Reconciler integration against PostgreSQL.
+	if _, err := catalogStore.CreateAutoScaleGroup(ctx, catalog.AutoScaleGroupSpec{
+		ProjectID: cgProject.ID, Name: "cross-tenant-asg", TemplateID: vmTemplateID, OfferingID: vmOfferingID, NetworkID: networkID,
+	}); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("cross-tenant CreateAutoScaleGroup = %v, want ErrNotFound", err)
+	}
+	asg, err := catalogStore.CreateAutoScaleGroup(ctx, catalog.AutoScaleGroupSpec{
+		ProjectID: cgProject.ID, Name: "cg-asg", TemplateID: vmTemplateID, OfferingID: vmOfferingID,
+		StoragePoolID: cgPool.ID, MinMembers: 1, MaxMembers: 2, DesiredMembers: 1,
+		CooldownSeconds: 1, ScaleUpCPUPercent: 80, ScaleDownCPUPercent: 25,
+	})
+	if err != nil {
+		t.Fatalf("CreateAutoScaleGroup: %v", err)
+	}
+	asReconciler, err := autoscale.NewReconciler(catalogStore)
+	if err != nil {
+		t.Fatalf("autoscale.NewReconciler: %v", err)
+	}
+	if err := asReconciler.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("autoscale ReconcileOnce initial: %v", err)
+	}
+	asgList, err := catalogStore.ListAutoScaleGroups(ctx, cgProject.ID)
+	if err != nil || len(asgList) != 1 || asgList[0].CurrentMembers != 1 || len(asgList[0].VMIDs) != 1 {
+		t.Fatalf("ListAutoScaleGroups after initial reconcile = %#v err=%v", asgList, err)
+	}
+	asgVM1 := asgList[0].VMIDs[0]
+	// Simulate host completion of the initial create/start lifecycle and
+	// verify the autoscale start request enters provisioning before completion.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'stopped', host_id = $2, observed_generation = desired_generation WHERE id = $1`, asgVM1, cgHostA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded' WHERE resource_id = $1 AND action = 'create' AND status = 'queued'`, asgVM1); err != nil {
+		t.Fatal(err)
+	}
+	if err := asReconciler.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("autoscale ReconcileOnce start: %v", err)
+	}
+	var asgStartState string
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id = $1`, asgVM1).Scan(&asgStartState); err != nil || asgStartState != "provisioning" {
+		t.Fatalf("autoscale start member state = %q err=%v, want provisioning", asgStartState, err)
+	}
+	var startJobs int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.jobs WHERE resource_id = $1 AND action = 'start' AND status = 'queued'`, asgVM1).Scan(&startJobs); err != nil || startJobs != 1 {
+		t.Fatalf("queued autoscale start jobs = %d want 1 (err=%v)", startJobs, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'running', observed_generation = desired_generation WHERE id = $1`, asgVM1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded' WHERE resource_id = $1 AND action = 'start' AND status = 'queued'`, asgVM1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.vm_metrics (vm_id, host_id, cpu_percent, memory_used_bytes, observed_at)
+		VALUES ($1, $2, 92.5, 536870912, clock_timestamp())
+		ON CONFLICT (vm_id) DO UPDATE SET host_id = EXCLUDED.host_id, cpu_percent = EXCLUDED.cpu_percent, observed_at = EXCLUDED.observed_at`, asgVM1, cgHostA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := asReconciler.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("autoscale ReconcileOnce scale-up: %v", err)
+	}
+	asgList, err = catalogStore.ListAutoScaleGroups(ctx, cgProject.ID)
+	if err != nil || len(asgList) != 1 || asgList[0].DesiredMembers != 2 || asgList[0].CurrentMembers != 2 || asgList[0].LastScaleAction != "scale_up" {
+		t.Fatalf("ListAutoScaleGroups after scale-up = %#v err=%v", asgList, err)
+	}
+	zero := 0
+	if _, err := catalogStore.ScaleAutoScaleGroup(ctx, cgProject.ID, asg.ID, catalog.AutoScaleUpdateSpec{MinMembers: &zero, DesiredMembers: &zero}); err != nil {
+		t.Fatalf("ScaleAutoScaleGroup to 0: %v", err)
+	}
+	for _, vid := range asgList[0].VMIDs {
+		if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'running', host_id = $2, observed_generation = desired_generation WHERE id = $1`, vid, cgHostA.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded' WHERE resource_id = $1 AND status IN ('queued','running')`, vid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := asReconciler.ReconcileOnce(ctx); err != nil {
+		t.Fatalf("autoscale ReconcileOnce scale-down: %v", err)
+	}
+	var deleteJobs int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.jobs WHERE project_id = $1 AND resource_type = 'vm' AND action = 'delete' AND status = 'queued'`, cgProject.ID).Scan(&deleteJobs); err != nil || deleteJobs != 2 {
+		t.Fatalf("queued autoscale delete jobs = %d, want 2 (err=%v)", deleteJobs, err)
+	}
+	if err := catalogStore.DeleteAutoScaleGroup(ctx, cgProject.ID, asg.ID); err != nil {
+		t.Fatalf("DeleteAutoScaleGroup: %v", err)
 	}
 }

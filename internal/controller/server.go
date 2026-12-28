@@ -18,6 +18,7 @@ import (
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/jobs"
+	"github.com/latticeve/latticeve/internal/k3s"
 	"github.com/latticeve/latticeve/internal/templates"
 )
 
@@ -77,6 +78,10 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	consoleHub := opts.Console
 	if consoleHub == nil {
 		consoleHub = NewConsoleHub()
+	}
+	k3sInspector := opts.K3sInspector
+	if k3sInspector == nil {
+		k3sInspector = k3s.NewInspector(15 * time.Second)
 	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -169,6 +174,12 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		}))
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/kubeconfig", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			getK3sKubeconfig(opts.K3sClusters)(w, r)
+		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listK3sClusterPods(opts.K3sClusters, k3sInspector)(w, r)
+		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listK3sClusterLiveNodes(opts.K3sClusters, k3sInspector)(w, r)
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, scaleK3sCluster(opts.K3sClusters)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/k3s-clusters/{clusterID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteK3sCluster(opts.K3sClusters)))

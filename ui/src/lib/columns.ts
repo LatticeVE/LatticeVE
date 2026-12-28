@@ -19,7 +19,7 @@ type Resources = {
 export type Field = {
   key: string;
   label: string;
-  format?: 'state' | 'bytes' | 'number' | 'date' | 'id' | 'address' | 'mono' | 'enum' | 'role' | 'boolean' | 'list';
+  format?: 'state' | 'bytes' | 'number' | 'percent' | 'date' | 'id' | 'address' | 'mono' | 'enum' | 'role' | 'boolean' | 'list';
   reference?: Kind;
   defaultHidden?: boolean;
 };
@@ -47,7 +47,8 @@ export const columns: Record<Kind, Field[]> = {
   vms: [name, state, { key: 'ip_addresses', label: 'IP addresses', format: 'list' },
     { key: 'floating_ips', label: 'Floating IPs', format: 'list' },
     { key: 'host_id', label: 'Host', format: 'id', reference: 'hosts' },
-    cpus, memory, { key: 'cpu_percent', label: 'CPU %', format: 'number', defaultHidden: true },
+    { key: 'k3s_cluster_id', label: 'Cluster', format: 'id', reference: 'clusters', defaultHidden: true },
+    cpus, memory, { key: 'cpu_percent', label: 'CPU %', format: 'percent', defaultHidden: true },
     { ...disk, defaultHidden: true },
     { key: 'storage_pool_id', label: 'Storage pool', format: 'id', reference: 'storage-pools', defaultHidden: true },
     runtime,
@@ -63,7 +64,7 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'max_workers', label: 'Max workers', format: 'number', defaultHidden: true },
     { key: 'last_scale_reason', label: 'Last scale', defaultHidden: true },
     { key: 'cni', label: 'CNI', defaultHidden: true },
-    { key: 'api_endpoint', label: 'API endpoint', format: 'address', defaultHidden: true }],
+    { key: 'api_endpoint', label: 'API endpoint', format: 'address', defaultHidden: true }, created],
   'ssh-keys': [name, { key: 'fingerprint', label: 'Fingerprint', format: 'mono' }, created],
   'instance-groups': [name, { key: 'vm_ids', label: 'Instances', format: 'list' }, { key: 'description', label: 'Description' }, updated],
   'affinity-groups': [name, { key: 'type', label: 'Policy', format: 'enum' }, { key: 'vm_ids', label: 'Instances', format: 'list' }, { key: 'description', label: 'Description', defaultHidden: true }, updated],
@@ -71,7 +72,7 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'current_members', label: 'Current', format: 'number' },
     { key: 'desired_members', label: 'Desired', format: 'number' },
     { key: 'min_members', label: 'Min', format: 'number' }, { key: 'max_members', label: 'Max', format: 'number' },
-    { key: 'last_avg_cpu_percent', label: 'Avg CPU %', format: 'number' },
+    { key: 'last_avg_cpu_percent', label: 'Avg CPU %', format: 'percent' },
     { key: 'last_scale_action', label: 'Last action', format: 'enum', defaultHidden: true },
     { key: 'storage_pool_id', label: 'Storage pool', format: 'id', reference: 'storage-pools', defaultHidden: true },
     { key: 'template_id', label: 'Template', format: 'id', reference: 'templates', defaultHidden: true },
@@ -196,7 +197,9 @@ export function references(fields: Field[], data: Data) {
 
 export function referencedName(field: Field, row: Row, names: References) {
   if (field.key === 'owner_id' && row.owner_type !== 'vm') return;
-  return field.reference ? names[field.reference]?.get(row[field.key]) : undefined;
+  const name = field.reference ? names[field.reference]?.get(row[field.key]) : undefined;
+  if (!name && field.key === 'k3s_cluster_id' && row.k3s_cluster_name) return row.k3s_cluster_name;
+  return name;
 }
 
 export function shortKey(id: string) {
@@ -215,6 +218,10 @@ export function display(field: Field, row: Row): string {
     case 'enum': return value === 'vm' ? 'VM' : title(value);
     case 'role': return title(value);
     case 'number': return field.key === 'attempts' ? `${value} / ${row.max_attempts}` : String(value);
+    case 'percent': {
+      const n = Number(value);
+      return Number.isFinite(n) ? `${n.toFixed(1)}%` : String(value);
+    }
     default: return String(value);
   }
 }

@@ -344,6 +344,25 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 	return vm, job.ID, nil
 }
 
+const vmListColumns = `vm.id::text, vm.project_id::text, vm.name, vm.template_id::text, vm.offering_id::text, vm.runtime,
+	vm.state, vm.cpus, vm.memory_bytes, vm.root_disk_bytes, coalesce(vm.host_id::text, ''), coalesce(vm.storage_pool_id::text, ''), coalesce(vm.preferred_storage_pool_id::text, ''), coalesce(vm.root_disk_id::text, ''),
+	vm.desired_generation, vm.observed_generation, vm.created_at, coalesce(kn.cluster_id::text, ''), coalesce(kc.name, '')`
+
+const vmListJoins = `FROM latticeve.virtual_machines vm
+	LEFT JOIN latticeve.k3s_nodes kn ON kn.vm_id = vm.id AND kn.project_id = vm.project_id
+	LEFT JOIN latticeve.k3s_clusters kc ON kc.id = kn.cluster_id AND kc.project_id = vm.project_id`
+
+func scanVMListRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
+	var vm catalog.VM
+	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.OfferingID, &vm.Runtime,
+		&vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.HostID, &vm.StoragePoolID, &vm.PreferredStoragePoolID, &vm.RootDiskID,
+		&vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt, &vm.K3sClusterID, &vm.K3sClusterName)
+	if err != nil {
+		return catalog.VM{}, err
+	}
+	return vm, nil
+}
+
 func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, error) {
 	if !catalog.ValidUUID(projectID) {
 		return nil, errors.New("project ID must be a UUID")
@@ -355,13 +374,13 @@ func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, 
 	window := c.deletedVisibilityWindow()
 	switch {
 	case catalog.IncludeDeleted(ctx):
-		rows, err = c.pool.Query(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE project_id=$1 ORDER BY name,id`, projectID)
+		rows, err = c.pool.Query(ctx, `SELECT `+vmListColumns+` `+vmListJoins+` WHERE vm.project_id=$1 ORDER BY vm.name, vm.id`, projectID)
 	case window <= 0:
-		rows, err = c.pool.Query(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines WHERE project_id=$1 AND state <> 'deleted' ORDER BY name,id`, projectID)
+		rows, err = c.pool.Query(ctx, `SELECT `+vmListColumns+` `+vmListJoins+` WHERE vm.project_id=$1 AND vm.state <> 'deleted' ORDER BY vm.name, vm.id`, projectID)
 	default:
-		rows, err = c.pool.Query(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines
-			WHERE project_id=$1 AND (state <> 'deleted' OR updated_at >= clock_timestamp() - make_interval(secs => $2::double precision))
-			ORDER BY name,id`, projectID, window.Seconds())
+		rows, err = c.pool.Query(ctx, `SELECT `+vmListColumns+` `+vmListJoins+`
+			WHERE vm.project_id=$1 AND (vm.state <> 'deleted' OR vm.updated_at >= clock_timestamp() - make_interval(secs => $2::double precision))
+			ORDER BY vm.name, vm.id`, projectID, window.Seconds())
 	}
 	if err != nil {
 		return nil, err
@@ -369,7 +388,7 @@ func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, 
 	defer rows.Close()
 	items := make([]catalog.VM, 0)
 	for rows.Next() {
-		item, err := scanVMRow(rows)
+		item, err := scanVMListRow(rows)
 		if err != nil {
 			return nil, err
 		}
