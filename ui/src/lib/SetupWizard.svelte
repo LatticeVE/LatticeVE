@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import {
     ArrowLeft, ArrowRight, Check, CircleAlert, CircleCheck, Cpu, Disc3,
-    HardDrive, LoaderCircle, MapPin, Network, Rocket, ShieldCheck
+    HardDrive, LoaderCircle, MapPin, Network, RefreshCw, Rocket, ShieldCheck
   } from '@lucide/svelte';
   import { unwrap, type Client } from './api';
   import type { Catalog } from './catalog.svelte';
@@ -18,6 +19,8 @@
   type Host = components['schemas']['Host'];
   type StoragePool = components['schemas']['StoragePool'];
   type NetworkOffering = components['schemas']['NetworkOffering'];
+  type Template = components['schemas']['Template'];
+  type ReadinessReport = components['schemas']['SetupReadinessReport'];
 
   type TaskStatus = 'pending' | 'running' | 'done' | 'error';
   interface LaunchTask {
@@ -121,6 +124,9 @@
   let tplMinMemMB = $state(512);
   let tplFile = $state<File | null>(null);
   let uploadProgress = $state<{ loaded: number; total: number } | null>(null);
+  let tplSourceMode = $state<'upload' | 'url'>('upload');
+  let tplSourceUrl = $state('');
+  let tplSourceSha256 = $state('');
 
   // Step 6: Launch runner state (resumable on retry)
   let launchState = $state<'review' | 'running' | 'error' | 'done'>('review');
@@ -132,8 +138,30 @@
   let createdStoragePoolID = $state('');
   let createdTemplateID = $state('');
   let issuedToken = $state('');
+  let issuedHostID = $state('');
   let issuedHostName = $state('');
+  let issuedControllerFingerprint = $state('');
   let polling = $state(false);
+  let readiness = $state<ReadinessReport | null>(null);
+  let readinessLoading = $state(false);
+  let readinessError = $state('');
+
+  async function refreshReadiness() {
+    if (readinessLoading) return;
+    readinessLoading = true;
+    try {
+      readiness = await unwrap(client.GET('/api/v1/setup/readiness'));
+      readinessError = '';
+    } catch (e) {
+      readinessError = message(e);
+    } finally {
+      readinessLoading = false;
+    }
+  }
+
+  onMount(() => {
+    void refreshReadiness();
+  });
 
   const selectedAccountProjects = $derived(
     accountMode === 'existing'
@@ -177,15 +205,32 @@
     }
   });
 
-  // Poll host/storage status every 5 seconds after launch completes so user sees agent enrollment go live.
+  const finalZoneID = $derived(createdZoneID || (zoneMode === 'existing' ? existingZoneID : ''));
+  const hasComputeHost = $derived(enableHost || (zoneMode === 'existing' && hosts.some(h => h.zone_id === existingZoneID)));
+  const zoneHosts = $derived(hosts.filter(h => !finalZoneID || h.zone_id === finalZoneID));
+  const zonePools = $derived(storagePools.filter(p => !finalZoneID || p.zone_id === finalZoneID));
+  const templates = $derived(catalog.data.templates as Template[]);
+  const issuedHost = $derived(zoneHosts.find(h => (issuedHostID && h.id === issuedHostID) || (issuedHostName && h.name === issuedHostName)));
+  const issuedPool = $derived(zonePools.find(p => p.id === createdStoragePoolID));
+  const issuedTemplate = $derived(templates.find(t => t.id === createdTemplateID));
+  const hostGreen = $derived(!enableHost || (issuedHost?.state === 'enabled' && issuedHost.cpus > 0 && issuedHost.memory_bytes > 0 && issuedHost.kvm_available && issuedHost.last_heartbeat_at !== null));
+  const storageGreen = $derived(!enableStorage || (!!issuedPool && issuedPool.state === 'enabled' && issuedPool.available_bytes > 0));
+  const templateWaiting = $derived(enableTemplate && tplSourceMode === 'url' && launchState === 'done' && !!createdTemplateID && issuedTemplate?.state === 'preparing');
+  const templateError = $derived(enableTemplate && tplSourceMode === 'url' && issuedTemplate?.state === 'error' ? (issuedTemplate.import_error || 'Template import failed') : '');
+  const deployReady = $derived(hostGreen && storageGreen);
+
+  // Poll catalog and readiness while the review step is visible or agents are still reporting.
   $effect(() => {
-    if (launchState !== 'done' || (!enableHost && !enableStorage)) {
+    const shouldPollCatalog = launchState === 'done' && (enableHost || enableStorage) && (!hostGreen || !storageGreen || templateWaiting);
+    const shouldPollReadiness = step === 6 && launchState !== 'running';
+    if (!shouldPollCatalog && !shouldPollReadiness) {
       polling = false;
       return;
     }
     polling = true;
     const id = setInterval(() => {
-      catalog.refresh().catch(() => {});
+      if (shouldPollCatalog) catalog.refresh().catch(() => {});
+      if (shouldPollReadiness) void refreshReadiness();
     }, 5000);
     return () => {
       clearInterval(id);
@@ -193,24 +238,22 @@
     };
   });
 
-  const finalZoneID = $derived(createdZoneID || (zoneMode === 'existing' ? existingZoneID : ''));
-  const hasComputeHost = $derived(enableHost || (zoneMode === 'existing' && hosts.some(h => h.zone_id === existingZoneID)));
-  const zoneHosts = $derived(hosts.filter(h => !finalZoneID || h.zone_id === finalZoneID));
-  const zonePools = $derived(storagePools.filter(p => !finalZoneID || p.zone_id === finalZoneID));
-
-  const enrollSnippet = $derived(
-    `latticeve-agent enroll \\\n` +
-    `  --controller ${typeof window !== 'undefined' ? window.location.origin : 'https://<controller>:8443'} \\\n` +
-    `  --token ${issuedToken || '<ENROLLMENT_TOKEN>'}`
-  );
-  const storageSnippet = $derived(
-    `LATTICEVE_AGENT_STORAGE_POOLS=${createdStoragePoolID || '<POOL_UUID>'}=${poolMountPath.trim() || '/var/lib/latticeve/pools/local-ssd'}`
-  );
+  const enrollSnippet = $derived.by(() => {
+    const args = [
+      `--controller ${typeof window !== 'undefined' ? window.location.origin : 'https://<controller>:8443'}`,
+      `--token ${issuedToken || '<ENROLLMENT_TOKEN>'}`,
+      `--controller-ca-fingerprint ${issuedControllerFingerprint || '<CONTROLLER_CA_SHA256>'}`
+    ];
+    if (enableStorage) {
+      args.push(`--storage-pool ${createdStoragePoolID || '<POOL_UUID>'}=${poolMountPath.trim() || '/var/lib/latticeve/pools/local-ssd'}`);
+    }
+    if (enableProviderNet) {
+      args.push(`--ovn-bridge-mapping ${provPhysNet.trim() || 'physnet1'}:${provBridge.trim() || 'br-ex'}`);
+    }
+    return ['latticeve-agent bootstrap', ...args.map((arg, idx) => `  ${arg}${idx === args.length - 1 ? '' : ' \\'}`)].join('\n');
+  });
   const nfsMountSnippet = $derived(
     `mkdir -p ${poolMountPath.trim() || '/mnt/latticeve-nfs'} && mount -t nfs4 -o ${nfsMountOptions.trim() || 'nfsvers=4.2,hard,timeo=600'} ${nfsServer.trim() || '<nfs-server>'}:${nfsExportPath.trim() || '/export/latticeve'} ${poolMountPath.trim() || '/mnt/latticeve-nfs'}`
-  );
-  const bridgeSnippet = $derived(
-    `ovs-vsctl set Open_vSwitch . external_ids:ovn-bridge-mappings=${provPhysNet.trim() || 'physnet1'}:${provBridge.trim() || 'br-ex'}`
   );
 
   function validateStep(n: number): string {
@@ -259,6 +302,10 @@
       if (enableTemplate) {
         if (!tplName.trim()) return 'Enter a template name.';
         if (!tplImageRef.trim()) return 'Enter a template image reference.';
+        if (tplSourceMode === 'url') {
+          if (!/^https:\/\/\S+$/i.test(tplSourceUrl.trim())) return 'Enter a public HTTPS source URL.';
+          if (tplSourceSha256.trim() && !/^[0-9a-fA-F]{64}$/.test(tplSourceSha256.trim())) return 'SHA-256 checksum must be 64 hex characters.';
+        }
       }
     }
     return '';
@@ -292,7 +339,11 @@
     if (enableProjectNet) list.push({ id: 'project-net', label: `Create project network "${netName.trim()}"`, status: 'pending' });
     if (enableHost) list.push({ id: 'host', label: `Register host "${hostName.trim()}" & issue enrollment token`, status: 'pending' });
     if (enableStorage) list.push({ id: 'storage', label: `Register storage pool "${poolName.trim()}"`, status: 'pending' });
-    if (enableTemplate) list.push({ id: 'template', label: tplFile ? `Register & upload template "${tplName.trim()}"` : `Register template "${tplName.trim()}"`, status: 'pending' });
+    if (enableTemplate) list.push({
+      id: 'template',
+      label: tplSourceMode === 'url' ? `Register template "${tplName.trim()}" & queue URL import` : tplFile ? `Register & upload template "${tplName.trim()}"` : `Register template "${tplName.trim()}"`,
+      status: 'pending'
+    });
     list.push({ id: 'sync', label: 'Sync workspace & zone catalog', status: 'pending' });
     return list;
   }
@@ -356,7 +407,9 @@
         body: { name: hostName.trim(), management_address: hostMgmtAddr.trim() }
       }));
       issuedToken = res.enrollment_token;
+      issuedHostID = res.host.id;
       issuedHostName = res.host.name;
+      issuedControllerFingerprint = res.controller_ca_sha256 ?? '';
     } else if (id === 'storage') {
       const backendConfig = poolBackend === 'directory'
         ? { path: poolMountPath.trim() }
@@ -400,13 +453,17 @@
             os_type: tplOsType.trim() || 'linux',
             format: tplFormat,
             minimum_cpus: Math.max(1, tplMinCpus),
-            minimum_memory_bytes: Math.max(128, tplMinMemMB) * 1024 * 1024
+            minimum_memory_bytes: Math.max(128, tplMinMemMB) * 1024 * 1024,
+            ...(tplSourceMode === 'url' && tplSourceUrl.trim() ? {
+              source_url: tplSourceUrl.trim(),
+              ...(tplSourceSha256.trim() ? { source_sha256: tplSourceSha256.trim() } : {})
+            } : {})
           }
         }));
         tplID = created.id;
         createdTemplateID = tplID;
       }
-      if (tplFile) {
+      if (tplSourceMode === 'upload' && tplFile) {
         await upload(`/api/v1/templates/${encodeURIComponent(tplID)}/import`, tplFile, (loaded, total) => {
           uploadProgress = { loaded, total };
         });
@@ -430,7 +487,9 @@
       createdStoragePoolID = '';
       createdTemplateID = '';
       issuedToken = '';
+      issuedHostID = '';
       issuedHostName = '';
+      issuedControllerFingerprint = '';
       uploadProgress = null;
     }
     error = '';
@@ -730,7 +789,7 @@
 
     {:else if step === 5}
       <h2>5. Boot Image (Optional)</h2>
-      <p class="hint">Optionally register and upload a raw VM image or Firecracker ext4 rootfs during launch.</p>
+      <p class="hint">Optionally register a raw VM image or Firecracker ext4 rootfs. Upload a file now or queue an asynchronous import from a public HTTPS URL.</p>
 
       <div class="subcard">
         <label class="checkbox-row">
@@ -751,9 +810,25 @@
             <label>Min vCPUs <input class="input" type="number" min="1" bind:value={tplMinCpus}/></label>
             <label>Min memory (MiB) <input class="input" type="number" min="128" step="128" bind:value={tplMinMemMB}/></label>
           </div>
-          <label>Image file (optional immediate upload)
-            <input class="input file-input" type="file" onchange={(e) => { tplFile = e.currentTarget.files?.[0] ?? null; }}/>
-          </label>
+          <div class="mode-row">
+            <label class="radio-row"><input type="radio" bind:group={tplSourceMode} value="upload"/> Upload a file now</label>
+            <label class="radio-row"><input type="radio" bind:group={tplSourceMode} value="url"/> Import from HTTPS URL</label>
+          </div>
+          {#if tplSourceMode === 'upload'}
+            <label>Image file (optional immediate upload)
+              <input class="input file-input" type="file" onchange={(e) => { tplFile = e.currentTarget.files?.[0] ?? null; }}/>
+            </label>
+          {:else}
+            <div class="form-grid">
+              <label>Source URL (public HTTPS)
+                <input class="input" type="url" bind:value={tplSourceUrl} placeholder="https://objects.example.com/images/almalinux-10.raw?X-Amz-Signature=..."/>
+              </label>
+              <label>Expected SHA-256 (optional)
+                <input class="input" type="text" bind:value={tplSourceSha256} placeholder="64 hex characters"/>
+              </label>
+            </div>
+            <p class="hint">The controller imports the image in the background, checks size/SSRF/checksum protections, and marks the template ready. Presigned URLs are supported.</p>
+          {/if}
         {:else}
           <p class="hint">Skipped — you can register and upload templates anytime under Compute → Templates.</p>
         {/if}
@@ -764,6 +839,39 @@
 
       {#if launchState === 'review'}
         <p class="hint">Review your configuration below, then click <strong>Launch Setup</strong> to provision everything in sequence.</p>
+        <div class="subcard">
+          <div class="step-title-row">
+            <h3>Controller Readiness Preflight</h3>
+            <button type="button" class="btn small" onclick={() => void refreshReadiness()} disabled={readinessLoading}>
+              <RefreshCw size={13} class={readinessLoading ? 'spin' : ''}/> Refresh
+            </button>
+          </div>
+          {#if readinessError}
+            <p class="task-error">{readinessError}</p>
+          {/if}
+          {#if readiness}
+            <div class="check-list">
+              {#each readiness.checks as check}
+                <div class="check-row">
+                  <span class={['check-icon', check.status]}>
+                    {#if check.status === 'ok'}<CircleCheck size={15}/>{:else}<CircleAlert size={15}/>{/if}
+                  </span>
+                  <div>
+                    <strong>{check.label}</strong>{#if check.required}<span class="hint"> · required</span>{/if}
+                    {#if check.message}<p class="hint">{check.message}</p>{/if}
+                  </div>
+                </div>
+              {/each}
+            </div>
+            {#if !readiness.ready}
+              <p class="task-error">Resolve failed required checks before launching.</p>
+            {:else}
+              <p class="hint">All required controller checks passed.</p>
+            {/if}
+          {:else if !readinessError}
+            <p class="hint"><LoaderCircle size={13} class="spin"/> Running preflight checks…</p>
+          {/if}
+        </div>
         <table class="summary-table">
           <tbody>
             <tr><th>Account</th><td>{summaryAccount}</td></tr>
@@ -773,7 +881,7 @@
             <tr><th>Provider Network</th><td>{enableProviderNet ? `${provNetName.trim()} (${provPhysNet.trim()}, VLAN ${provVlan})` : 'Skipped'}</td></tr>
             <tr><th>Compute Host</th><td>{enableHost ? `${hostName.trim()} (${hostMgmtAddr.trim()})` : 'Skipped'}</td></tr>
             <tr><th>Storage Pool</th><td>{enableStorage ? `${poolName.trim()} (${poolBackend}, ${poolCapacityGB} GiB)` : 'Skipped'}</td></tr>
-            <tr><th>Boot Template</th><td>{enableTemplate ? `${tplName.trim()} (${tplFormat}${tplFile ? `, + ${tplFile.name}` : ''})` : 'Skipped'}</td></tr>
+            <tr><th>Boot Template</th><td>{enableTemplate ? `${tplName.trim()} (${tplFormat}${tplSourceMode === 'url' && tplSourceUrl.trim() ? ', URL import' : tplFile ? `, + ${tplFile.name}` : ''})` : 'Skipped'}</td></tr>
           </tbody>
         </table>
       {:else}
@@ -806,10 +914,12 @@
 
         {#if launchState === 'done'}
           <div class="success-banner">
-            <CircleCheck size={18}/>
+            {#if deployReady}<CircleCheck size={18}/>{:else}<LoaderCircle size={18} class="spin"/>{/if}
             <div>
-              <strong>Zone &amp; workspace setup complete</strong>
-              <p class="hint">Your workspace and zone inventory are ready.</p>
+              <strong>{deployReady ? 'Zone & workspace setup complete' : 'Waiting for compute host and storage agent'}</strong>
+              <p class="hint">{deployReady
+                ? 'Your host, storage pool, and workspace inventory are ready.'
+                : 'Run the bootstrap command below. This page polls until the host reports KVM with a fresh heartbeat and the storage pool reports available capacity.'}</p>
             </div>
           </div>
 
@@ -817,15 +927,56 @@
             <div class="subcard">
               <div class="step-title-row">
                 <h3>Run on your Compute Host</h3>
-                {#if polling}<span class="poll-pill"><LoaderCircle size={13} class="spin"/> Polling host &amp; storage status every 5s</span>{/if}
+                {#if polling}<span class="poll-pill"><LoaderCircle size={13} class="spin"/> Polling host, storage &amp; readiness every 5s</span>{/if}
+              </div>
+
+              <div class="check-list">
+                {#if enableHost}
+                  <div class="check-row">
+                    <span class={['check-icon', hostGreen ? 'ok' : 'warning']}>{#if hostGreen}<CircleCheck size={15}/>{:else}<LoaderCircle size={15} class="spin"/>{/if}</span>
+                    <div>
+                      <strong>Host {issuedHost?.name || issuedHostName || hostName}</strong>
+                      <p class="hint">{hostGreen
+                        ? 'enabled with KVM and a fresh heartbeat'
+                        : issuedHost
+                          ? `waiting for agent heartbeat/KVM (state ${issuedHost.state}, ${issuedHost.cpus} vCPU, ${bytes(issuedHost.memory_bytes)}, KVM ${issuedHost.kvm_available ? 'available' : 'unavailable'})`
+                          : 'waiting for agent bootstrap'}</p>
+                    </div>
+                  </div>
+                {/if}
+                {#if enableStorage}
+                  <div class="check-row">
+                    <span class={['check-icon', storageGreen ? 'ok' : 'warning']}>{#if storageGreen}<CircleCheck size={15}/>{:else}<LoaderCircle size={15} class="spin"/>{/if}</span>
+                    <div>
+                      <strong>Storage pool {issuedPool?.name || poolName}</strong>
+                      <p class="hint">{storageGreen
+                        ? `enabled with ${bytes(issuedPool?.available_bytes ?? 0)} available`
+                        : issuedPool
+                          ? `waiting for host agent storage report (state ${issuedPool.state})`
+                          : 'waiting for agent storage report'}</p>
+                    </div>
+                  </div>
+                {/if}
+                {#if enableTemplate && tplSourceMode === 'url'}
+                  <div class="check-row">
+                    <span class={['check-icon', issuedTemplate?.state === 'ready' ? 'ok' : templateError ? 'error' : 'warning']}>
+                      {#if issuedTemplate?.state === 'ready'}<CircleCheck size={15}/>{:else if templateError}<CircleAlert size={15}/>{:else}<LoaderCircle size={15} class="spin"/>{/if}
+                    </span>
+                    <div>
+                      <strong>Template {tplName}</strong>
+                      <p class="hint">{issuedTemplate?.state === 'ready' ? 'URL import verified and ready' : templateError || 'importing from source URL…'}</p>
+                    </div>
+                  </div>
+                {/if}
               </div>
 
               {#if issuedToken}
                 <div class="snippet-box">
                   <div class="snippet-head">
-                    <strong>Enroll {issuedHostName} (one-time token expires in 15 min)</strong>
+                    <strong>Bootstrap {issuedHostName} (one-time token expires in 15 min)</strong>
                     <Copy value={enrollSnippet}/>
                   </div>
+                  <p class="hint">Run as root on the host. The agent verifies the controller fingerprint, enrolls over mTLS, writes /etc/latticeve/agent.env (mode 0600), and starts latticeve-agent.service.</p>
                   <pre>{enrollSnippet}</pre>
                 </div>
               {/if}
@@ -837,26 +988,6 @@
                     <Copy value={nfsMountSnippet}/>
                   </div>
                   <pre>{nfsMountSnippet}</pre>
-                </div>
-              {/if}
-
-              {#if enableStorage && (poolBackend === 'directory' || poolBackend === 'nfs')}
-                <div class="snippet-box">
-                  <div class="snippet-head">
-                    <strong>Configure storage pool in host agent environment</strong>
-                    <Copy value={storageSnippet}/>
-                  </div>
-                  <pre>{storageSnippet}</pre>
-                </div>
-              {/if}
-
-              {#if enableProviderNet}
-                <div class="snippet-box">
-                  <div class="snippet-head">
-                    <strong>Map OVN bridge on each host</strong>
-                    <Copy value={bridgeSnippet}/>
-                  </div>
-                  <pre>{bridgeSnippet}</pre>
                 </div>
               {/if}
 
@@ -910,7 +1041,7 @@
       <button type="button" class="btn" onclick={() => { error = ''; step -= 1; }}>
         <ArrowLeft size={14}/> Previous
       </button>
-      <button type="button" class="btn primary" onclick={() => runLaunch(false)}>
+      <button type="button" class="btn primary" onclick={() => runLaunch(false)} disabled={readiness !== null && !readiness.ready}>
         <Rocket size={14}/> Launch Setup
       </button>
     {:else if launchState === 'running'}
@@ -929,9 +1060,15 @@
       <button type="button" class="btn" onclick={back}>
         Go to Overview
       </button>
-      <a class="btn primary" href={scopedHref('/vms/new', catalog.scope)}>
-        <CircleCheck size={14}/> Deploy Instance
-      </a>
+      {#if deployReady}
+        <a class="btn primary" href={scopedHref('/vms/new', catalog.scope)}>
+          <CircleCheck size={14}/> Deploy Instance
+        </a>
+      {:else}
+        <button type="button" class="btn primary" disabled>
+          <LoaderCircle size={14} class="spin"/> Waiting for host/storage…
+        </button>
+      {/if}
     {/if}
   </footer>
 </div>
@@ -999,6 +1136,13 @@
     background: color-mix(in srgb, var(--success) 8%, var(--panel)); color: var(--success);
   }
   .success-banner strong { color: var(--fg); }
+  .check-list { display: flex; flex-direction: column; gap: 0.5rem; }
+  .check-row { display: flex; align-items: flex-start; gap: 0.6rem; font-size: 0.85rem; }
+  .check-row > div { display: flex; flex-direction: column; gap: 0.1rem; }
+  .check-icon { display: inline-flex; margin-top: 1px; color: var(--muted); }
+  .check-icon.ok { color: var(--success); }
+  .check-icon.warning { color: var(--warning); }
+  .check-icon.error { color: var(--danger); }
   .snippet-box { border: 1px solid var(--line); border-radius: 6px; padding: 0.75rem; background: var(--panel); }
   .snippet-head { display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.4rem; font-size: 0.82rem; }
   pre { margin: 0; overflow-x: auto; font-size: 0.8rem; line-height: 1.45; }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -387,6 +388,112 @@ forceDestroy:
 		return fmt.Errorf("virsh destroy: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func (m *LibvirtManager) SuspendDomain(ctx context.Context, vmID string) error {
+	if !validUUID(vmID) {
+		return errors.New("invalid VM UUID")
+	}
+	id := strings.ToLower(vmID)
+	state, err := m.DomainState(ctx, id)
+	if err != nil {
+		return err
+	}
+	if state == "paused" {
+		return nil
+	}
+	if state != "running" {
+		return fmt.Errorf("cannot suspend domain %s in state %q", vmID, state)
+	}
+	if out, err := m.runner.Run(ctx, "suspend", id); err != nil {
+		return fmt.Errorf("virsh suspend: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (m *LibvirtManager) ResumeDomain(ctx context.Context, vmID string) error {
+	if !validUUID(vmID) {
+		return errors.New("invalid VM UUID")
+	}
+	id := strings.ToLower(vmID)
+	state, err := m.DomainState(ctx, id)
+	if err != nil {
+		return err
+	}
+	if state == "running" {
+		return nil
+	}
+	if state != "paused" {
+		return fmt.Errorf("cannot resume domain %s in state %q", vmID, state)
+	}
+	if out, err := m.runner.Run(ctx, "resume", id); err != nil {
+		return fmt.Errorf("virsh resume: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (m *LibvirtManager) AttachDisk(ctx context.Context, vmID, diskPath, deviceName, format string) error {
+	if !validUUID(vmID) || !filepath.IsAbs(diskPath) || !validDataDeviceName(deviceName) || (format != "raw" && format != "qcow2") {
+		return errors.New("invalid libvirt disk attach request")
+	}
+	out, err := m.runner.Run(ctx, "attach-disk", strings.ToLower(vmID), diskPath, deviceName,
+		"--live", "--config", "--driver", "qemu", "--subdriver", format, "--targetbus", "virtio")
+	if err != nil {
+		return fmt.Errorf("virsh attach-disk: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (m *LibvirtManager) DetachDisk(ctx context.Context, vmID, deviceName string) error {
+	if !validUUID(vmID) || !validDataDeviceName(deviceName) {
+		return errors.New("invalid libvirt disk detach request")
+	}
+	out, err := m.runner.Run(ctx, "detach-disk", strings.ToLower(vmID), deviceName, "--live", "--config")
+	if err != nil {
+		return fmt.Errorf("virsh detach-disk: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (m *LibvirtManager) BlockResize(ctx context.Context, vmID, deviceName string, sizeBytes int64) error {
+	if !validUUID(vmID) || !validDataDeviceName(deviceName) || sizeBytes <= 0 {
+		return errors.New("invalid libvirt block resize request")
+	}
+	out, err := m.runner.Run(ctx, "blockresize", strings.ToLower(vmID), deviceName, strconv.FormatInt(sizeBytes, 10))
+	if err != nil {
+		return fmt.Errorf("virsh blockresize: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (m *LibvirtManager) FreezeFS(ctx context.Context, vmID string) error {
+	if !validUUID(vmID) {
+		return errors.New("invalid VM UUID")
+	}
+	out, err := m.runner.Run(ctx, "domfsfreeze", strings.ToLower(vmID))
+	if err != nil {
+		return fmt.Errorf("virsh domfsfreeze: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (m *LibvirtManager) ThawFS(ctx context.Context, vmID string) error {
+	if !validUUID(vmID) {
+		return errors.New("invalid VM UUID")
+	}
+	out, err := m.runner.Run(ctx, "domfsthaw", strings.ToLower(vmID))
+	if err != nil {
+		return fmt.Errorf("virsh domfsthaw: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func validDataDeviceName(deviceName string) bool {
+	if len(deviceName) != 3 || !strings.HasPrefix(deviceName, "vd") {
+		return false
+	}
+	c := deviceName[2]
+	return c >= 'b' && c <= 'z'
 }
 
 func (m *LibvirtManager) UndefineDomain(ctx context.Context, vmID string) error {

@@ -18,6 +18,7 @@ import (
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/jobs"
+	"github.com/latticeve/latticeve/internal/templates"
 )
 
 type Check func(context.Context) error
@@ -96,7 +97,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("POST /api/v1/zones", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createZone(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/hosts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listHosts(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createHost(zones)))
-		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/join", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, joinHost(enrollment)))
+		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/join", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, joinHost(enrollment, opts.ControllerCASHA256)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/{hostID}/enrollment", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, issueHostEnrollment(enrollment)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/storage-pools", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listStoragePools(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/storage-pools", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createStoragePool(zones)))
@@ -104,8 +105,9 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("POST /api/v1/zones/{zoneID}/provider-networks", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createProviderNetwork(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/provider-networks/{providerNetworkID}/state", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, setProviderNetworkState(zones)))
 		mux.Handle("GET /api/v1/templates", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listTemplates(zones)))
-		mux.Handle("POST /api/v1/templates", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createTemplate(zones)))
+		mux.Handle("POST /api/v1/templates", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createTemplate(zones, opts.TemplateStore != nil)))
 		mux.Handle("POST /api/v1/templates/{templateID}/import", requireSystemStreamingWithSessions(authenticator, sessions, authorizer, authz.Admin, importRawTemplate(opts.TemplateStore, opts.TemplateRecorder, opts.MaxTemplateBytes)))
+		mux.Handle("POST /api/v1/templates/{templateID}/import-url", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, setTemplateImportSource(opts.TemplateStore, nil, opts.TemplateImports, false)))
 		mux.Handle("GET /api/v1/vm-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listVMOfferings(zones)))
 		mux.Handle("POST /api/v1/vm-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createVMOffering(zones)))
 		mux.Handle("GET /api/v1/network-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listNetworkOfferings(zones)))
@@ -192,8 +194,9 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/templates", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listProjectTemplates(opts.ProjectCatalog)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/templates", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createProjectTemplate(opts.ProjectCatalog)))
+		mux.Handle("POST /api/v1/projects/{projectID}/templates", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createProjectTemplate(opts.ProjectCatalog, opts.TemplateStore != nil)))
 		mux.Handle("POST /api/v1/projects/{projectID}/templates/{templateID}/import", requireProjectStreamingWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, importProjectTemplate(opts.ProjectCatalog, opts.TemplateStore, opts.TemplateRecorder, opts.MaxTemplateBytes)))
+		mux.Handle("POST /api/v1/projects/{projectID}/templates/{templateID}/import-url", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, setProjectTemplateImportSource(opts.TemplateStore, opts.ProjectCatalog, opts.TemplateImports)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vm-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listProjectVMOfferings(opts.ProjectCatalog)(w, r)
 		}))
@@ -253,7 +256,11 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	mux.HandleFunc("GET /auth/me", currentPrincipal(authenticator, sessions, authorizer))
 	mux.HandleFunc("POST /auth/session", authLimiter.wrap(createTokenSession(authenticator, sessions, authorizer, opts.SessionTTL)))
 	mux.HandleFunc("POST /auth/logout", logoutSession(sessions))
-	mux.HandleFunc("POST /api/agent/v1/enroll", authLimiter.wrap(redeemHostEnrollment(enrollment)))
+	if opts.SetupReadiness != nil {
+		mux.Handle("GET /api/v1/setup/readiness", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, getSetupReadiness(opts.SetupReadiness, opts.PublicURL)))
+	}
+	mux.HandleFunc("GET /api/agent/v1/enrollment-ca", getEnrollmentCA(enrollment, opts.ControllerCAPEM, opts.ControllerCASHA256, opts.AgentCAPEM))
+	mux.HandleFunc("POST /api/agent/v1/enroll", authLimiter.wrap(redeemHostEnrollment(enrollment, opts.AgentCAPEM)))
 	mux.HandleFunc("POST /api/agent/v1/renew", authLimiter.wrap(renewHostAgentCertificate(enrollment)))
 	mux.HandleFunc("POST /api/agent/v1/heartbeat", hostAgentHeartbeat(enrollment))
 	mux.HandleFunc("GET /api/agent/v1/ca-bundle", getAgentCABundle(opts.HostTasks, opts.AgentCARotation))
@@ -540,7 +547,45 @@ func issueHostEnrollment(enrollment HostEnrollment) http.HandlerFunc {
 	}
 }
 
-func redeemHostEnrollment(enrollment HostEnrollment) http.HandlerFunc {
+type AgentCAPEMProvider interface {
+	AgentCAPEM() string
+}
+
+func resolveAgentCAPEM(enrollment HostEnrollment, configured string) string {
+	if strings.TrimSpace(configured) != "" {
+		return configured
+	}
+	if provider, ok := enrollment.(AgentCAPEMProvider); ok {
+		return provider.AgentCAPEM()
+	}
+	return ""
+}
+
+func getEnrollmentCA(enrollment HostEnrollment, controllerCAPEM, controllerCASHA256, agentCAPEM string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil {
+			writeProblem(w, "host enrollment requires HTTPS", http.StatusUpgradeRequired)
+			return
+		}
+		if enrollment == nil {
+			writeProblem(w, "host enrollment is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		agentPEM := resolveAgentCAPEM(enrollment, agentCAPEM)
+		if strings.TrimSpace(controllerCAPEM) == "" || strings.TrimSpace(controllerCASHA256) == "" || strings.TrimSpace(agentPEM) == "" {
+			writeProblem(w, "host enrollment CA material is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, struct {
+			ControllerCAPEM    string `json:"controller_ca_pem"`
+			ControllerCASHA256 string `json:"controller_ca_sha256"`
+			AgentCAPEM         string `json:"agent_ca_pem"`
+		}{controllerCAPEM, controllerCASHA256, agentPEM})
+	}
+}
+
+func redeemHostEnrollment(enrollment HostEnrollment, configuredAgentCAPEM ...string) http.HandlerFunc {
 	type request struct {
 		Token string `json:"token"`
 		CSR   string `json:"csr_pem"`
@@ -579,9 +624,17 @@ func redeemHostEnrollment(enrollment HostEnrollment) http.HandlerFunc {
 			writeProblem(w, "host enrollment could not be completed", http.StatusInternalServerError)
 			return
 		}
-		writeJSON(w, http.StatusOK, struct {
+		agentCAPEM := ""
+		if len(configuredAgentCAPEM) > 0 {
+			agentCAPEM = resolveAgentCAPEM(enrollment, configuredAgentCAPEM[0])
+		} else {
+			agentCAPEM = resolveAgentCAPEM(enrollment, "")
+		}
+		response := struct {
 			Certificate string `json:"certificate_pem"`
-		}{string(certificate)})
+			AgentCAPEM  string `json:"agent_ca_pem,omitempty"`
+		}{Certificate: string(certificate), AgentCAPEM: agentCAPEM}
+		writeJSON(w, http.StatusOK, response)
 	}
 }
 
@@ -863,7 +916,7 @@ func listTemplates(store catalog.VMConfigurations) http.HandlerFunc {
 	}
 }
 
-func createTemplate(store catalog.VMConfigurations) http.HandlerFunc {
+func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.HandlerFunc {
 	type request struct {
 		Name               string `json:"name"`
 		ImageRef           string `json:"image_ref"`
@@ -871,6 +924,8 @@ func createTemplate(store catalog.VMConfigurations) http.HandlerFunc {
 		Format             string `json:"format"`
 		MinimumCPUs        int    `json:"minimum_cpus"`
 		MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
+		SourceURL          string `json:"source_url"`
+		SourceSHA256       string `json:"source_sha256"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		var input request
@@ -886,7 +941,23 @@ func createTemplate(store catalog.VMConfigurations) http.HandlerFunc {
 			writeProblem(w, "valid name, image_ref, os_type, format, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
 			return
 		}
-		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, Format: input.Format, MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes})
+		input.SourceURL = strings.TrimSpace(input.SourceURL)
+		sourceSHA, shaOK := templates.ValidSourceSHA256(input.SourceSHA256)
+		if !shaOK {
+			writeProblem(w, "source_sha256 must be a 64-character hex string", http.StatusBadRequest)
+			return
+		}
+		if input.SourceURL != "" {
+			if _, err := templates.ValidateSourceURL(input.SourceURL); err != nil {
+				writeProblem(w, "source_url must be a public HTTPS URL", http.StatusBadRequest)
+				return
+			}
+			if !importAvailable {
+				writeProblem(w, "template URL import is not configured", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, Format: input.Format, MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes, SourceURL: input.SourceURL, SourceSHA256: sourceSHA})
 		if errors.Is(err, catalog.ErrConflict) {
 			writeProblem(w, "template name already exists", http.StatusConflict)
 			return
@@ -1153,7 +1224,7 @@ func createHost(inventory catalog.Hosts) http.HandlerFunc {
 	}
 }
 
-func joinHost(enrollment HostEnrollment) http.HandlerFunc {
+func joinHost(enrollment HostEnrollment, controllerCASHA256 ...string) http.HandlerFunc {
 	type request struct {
 		Name              string `json:"name"`
 		ManagementAddress string `json:"management_address"`
@@ -1197,12 +1268,17 @@ func joinHost(enrollment HostEnrollment) http.HandlerFunc {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Location", "/api/v1/zones/"+zoneID+"/hosts/"+host.ID)
+		fingerprint := ""
+		if len(controllerCASHA256) > 0 {
+			fingerprint = controllerCASHA256[0]
+		}
 		writeJSON(w, http.StatusCreated, struct {
-			ClusterID        string       `json:"cluster_id"`
-			Host             catalog.Host `json:"host"`
-			EnrollmentToken  string       `json:"enrollment_token"`
-			ExpiresInSeconds int          `json:"expires_in_seconds"`
-		}{clusterID, host, token, 900})
+			ClusterID          string       `json:"cluster_id"`
+			Host               catalog.Host `json:"host"`
+			EnrollmentToken    string       `json:"enrollment_token"`
+			ExpiresInSeconds   int          `json:"expires_in_seconds"`
+			ControllerCASHA256 string       `json:"controller_ca_sha256,omitempty"`
+		}{clusterID, host, token, 900, fingerprint})
 	}
 }
 

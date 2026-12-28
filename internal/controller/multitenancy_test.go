@@ -194,8 +194,8 @@ func (f *fakeFIPStore) DeleteFloatingIP(_ context.Context, projectID, fipID stri
 }
 
 type fakeProjCatalog struct {
-	templates   []catalog.Template
-	vmOfferings []catalog.VMOffering
+	templates    []catalog.Template
+	vmOfferings  []catalog.VMOffering
 	netOfferings []catalog.NetworkOffering
 }
 

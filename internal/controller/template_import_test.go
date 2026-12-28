@@ -1,0 +1,365 @@
+package controller
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/latticeve/latticeve/internal/authn"
+	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/templates"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func okDownloadResponse(body string) *http.Response {
+	header := http.Header{}
+	header.Set("Content-Type", "application/octet-stream")
+	return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: header, ContentLength: int64(len(body)), Body: io.NopCloser(strings.NewReader(body))}
+}
+
+type fakeTemplateStore struct {
+	mu        sync.Mutex
+	raw       map[string][]byte
+	limits    []int64
+	deleted   []string
+	importErr error
+}
+
+func (f *fakeTemplateStore) ImportRaw(_ context.Context, templateID string, src io.Reader, maxBytes int64) (int64, [sha256.Size]byte, bool, error) {
+	if f.importErr != nil {
+		return 0, [32]byte{}, false, f.importErr
+	}
+	data, err := io.ReadAll(io.LimitReader(src, maxBytes+1))
+	if err != nil {
+		return 0, [32]byte{}, false, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.raw == nil {
+		f.raw = map[string][]byte{}
+	}
+	f.limits = append(f.limits, maxBytes)
+	f.raw[templateID] = data
+	return int64(len(data)), sha256.Sum256(data), true, nil
+}
+
+func (f *fakeTemplateStore) OpenRaw(string) (*os.File, int64, error) {
+	return nil, 0, errors.New("not used")
+}
+
+func (f *fakeTemplateStore) Delete(templateID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = append(f.deleted, templateID)
+	delete(f.raw, templateID)
+	return nil
+}
+
+type fakeImportCatalog struct {
+	pending       []catalog.TemplateImport
+	limit         int64
+	limitErr      error
+	verified      map[string][32]byte
+	verifiedSizes map[string]int64
+	errorsByID    map[string]string
+}
+
+func newFakeImportCatalog(pending ...catalog.TemplateImport) *fakeImportCatalog {
+	return &fakeImportCatalog{pending: pending, verified: map[string][32]byte{}, verifiedSizes: map[string]int64{}, errorsByID: map[string]string{}}
+}
+
+func (f *fakeImportCatalog) ListPendingTemplateImports(context.Context) ([]catalog.TemplateImport, error) {
+	return f.pending, nil
+}
+
+func (f *fakeImportCatalog) RecordTemplateImportError(_ context.Context, templateID, message string) error {
+	f.errorsByID[templateID] = message
+	return nil
+}
+
+func (f *fakeImportCatalog) RecordVerifiedRawTemplate(_ context.Context, templateID string, sizeBytes int64, digest [32]byte) error {
+	f.verified[templateID] = digest
+	f.verifiedSizes[templateID] = sizeBytes
+	return nil
+}
+
+func (f *fakeImportCatalog) TemplateUploadLimit(context.Context, string) (int64, error) {
+	return f.limit, f.limitErr
+}
+
+func (f *fakeImportCatalog) CreateTemplate(_ context.Context, spec catalog.TemplateSpec) (catalog.Template, error) {
+	return catalog.Template{ID: "template-id", Name: spec.Name, ImageRef: spec.ImageRef, OSType: spec.OSType, State: "preparing"}, nil
+}
+
+func (f *fakeImportCatalog) ListTemplates(context.Context) ([]catalog.Template, error) {
+	return nil, nil
+}
+func (f *fakeImportCatalog) ListVMOfferings(context.Context) ([]catalog.VMOffering, error) {
+	return nil, nil
+}
+func (f *fakeImportCatalog) CreateVMOffering(_ context.Context, spec catalog.VMOfferingSpec) (catalog.VMOffering, error) {
+	return catalog.VMOffering{ID: "offering-id", Name: spec.Name}, nil
+}
+func (f *fakeImportCatalog) ListProjectTemplates(context.Context, string) ([]catalog.Template, error) {
+	return nil, nil
+}
+func (f *fakeImportCatalog) CreateProjectTemplate(_ context.Context, spec catalog.TemplateSpec) (catalog.Template, error) {
+	return catalog.Template{ID: "project-template-id", ProjectID: spec.ProjectID, Name: spec.Name, State: "preparing"}, nil
+}
+func (f *fakeImportCatalog) TemplateOwnedByProject(context.Context, string, string) (bool, error) {
+	return true, nil
+}
+func (f *fakeImportCatalog) ListProjectVMOfferings(context.Context, string) ([]catalog.VMOffering, error) {
+	return nil, nil
+}
+func (f *fakeImportCatalog) CreateProjectVMOffering(_ context.Context, spec catalog.VMOfferingSpec) (catalog.VMOffering, error) {
+	return catalog.VMOffering{ID: "project-offering-id", Name: spec.Name}, nil
+}
+func (f *fakeImportCatalog) ListProjectNetworkOfferings(context.Context, string) ([]catalog.NetworkOffering, error) {
+	return nil, nil
+}
+func (f *fakeImportCatalog) CreateProjectNetworkOffering(_ context.Context, spec catalog.NetworkOfferingSpec) (catalog.NetworkOffering, error) {
+	return catalog.NetworkOffering{ID: "project-net-offering-id", Name: spec.Name}, nil
+}
+
+func TestTemplateImporterProcessedPendingImport(t *testing.T) {
+	payload := []byte("verified-raw-template")
+	digest := sha256.Sum256(payload)
+	templateID := "00000000-0000-4000-8000-000000000901"
+	cat := newFakeImportCatalog(catalog.TemplateImport{
+		TemplateID:   templateID,
+		SourceURL:    "https://objects.example.com/base.raw?X-Amz-Signature=secret",
+		SourceSHA256: hex.EncodeToString(digest[:]),
+	})
+	cat.limit = 4096
+	store := &fakeTemplateStore{}
+	importer := &TemplateImporter{
+		Store:    store,
+		Catalog:  cat,
+		MaxBytes: 2048,
+		Downloader: &templates.Downloader{Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return okDownloadResponse(string(payload)), nil
+		})}},
+	}
+	if err := importer.ProcessPending(context.Background()); err != nil {
+		t.Fatalf("ProcessPending: %v", err)
+	}
+	if got := cat.verified[templateID]; got != digest || cat.verifiedSizes[templateID] != int64(len(payload)) {
+		t.Fatalf("verified digest=%x size=%d", got, cat.verifiedSizes[templateID])
+	}
+	if len(cat.errorsByID) != 0 || len(store.deleted) != 0 {
+		t.Fatalf("unexpected errors=%v deleted=%v", cat.errorsByID, store.deleted)
+	}
+	if len(store.limits) != 1 || store.limits[0] != 2048 {
+		t.Fatalf("store limits=%v, want [2048]", store.limits)
+	}
+
+	// Project quota tighter than maxBytes is passed as the effective limit.
+	cat = newFakeImportCatalog(catalog.TemplateImport{TemplateID: templateID, SourceURL: "https://objects.example.com/base.raw"})
+	cat.limit = 512
+	store = &fakeTemplateStore{}
+	importer.Store, importer.Catalog = store, cat
+	if err := importer.ProcessPending(context.Background()); err != nil {
+		t.Fatalf("ProcessPending quota: %v", err)
+	}
+	if len(store.limits) != 1 || store.limits[0] != 512 {
+		t.Fatalf("quota-limited store limits=%v, want [512]", store.limits)
+	}
+}
+
+func TestTemplateImporterRecordsBoundedErrorsAndDeletesArtifacts(t *testing.T) {
+	payload := []byte("verified-raw-template")
+	templateID := "00000000-0000-4000-8000-000000000902"
+	cat := newFakeImportCatalog(catalog.TemplateImport{
+		TemplateID:   templateID,
+		SourceURL:    "https://objects.example.com/base.raw?X-Amz-Signature=secret",
+		SourceSHA256: strings.Repeat("00", 32),
+	})
+	store := &fakeTemplateStore{}
+	importer := &TemplateImporter{
+		Store:    store,
+		Catalog:  cat,
+		MaxBytes: 4096,
+		Downloader: &templates.Downloader{Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return okDownloadResponse(string(payload)), nil
+		})}},
+	}
+	if err := importer.ProcessPending(context.Background()); err != nil {
+		t.Fatalf("ProcessPending checksum mismatch: %v", err)
+	}
+	if cat.errorsByID[templateID] != "template image SHA-256 checksum does not match" {
+		t.Fatalf("recorded error = %q", cat.errorsByID[templateID])
+	}
+	if len(store.deleted) != 1 || store.deleted[0] != templateID {
+		t.Fatalf("deleted artifacts=%v, want [%s]", store.deleted, templateID)
+	}
+	if len(cat.verified) != 0 {
+		t.Fatalf("unexpected verified records: %v", cat.verified)
+	}
+
+	cat = newFakeImportCatalog(catalog.TemplateImport{TemplateID: templateID, SourceURL: "https://objects.example.com/base.raw"})
+	cat.limitErr = catalog.ErrQuotaExceeded
+	store = &fakeTemplateStore{}
+	importer.Store, importer.Catalog = store, cat
+	if err := importer.ProcessPending(context.Background()); err != nil {
+		t.Fatalf("ProcessPending quota error: %v", err)
+	}
+	if cat.errorsByID[templateID] != "project template storage quota would be exceeded" || len(store.limits) != 0 {
+		t.Fatalf("quota errors=%v limits=%v", cat.errorsByID, store.limits)
+	}
+
+	cat = newFakeImportCatalog(catalog.TemplateImport{TemplateID: templateID, SourceURL: "https://objects.example.com/base.raw"})
+	cat.limitErr = catalog.ErrNotFound
+	importer.Catalog = cat
+	if err := importer.ProcessPending(context.Background()); err != nil {
+		t.Fatalf("ProcessPending deleted template: %v", err)
+	}
+	if len(cat.errorsByID) != 0 || len(cat.verified) != 0 {
+		t.Fatalf("deleted template unexpectedly processed: errors=%v verified=%v", cat.errorsByID, cat.verified)
+	}
+}
+
+type fakeTemplateImportSourceStore struct {
+	gotTemplateID string
+	gotProjectID  string
+	gotURL        string
+	gotSHA        string
+	err           error
+}
+
+func (f *fakeTemplateImportSourceStore) SetTemplateImportSource(_ context.Context, projectID, templateID, sourceURL, sourceSHA256 string) (catalog.Template, error) {
+	f.gotProjectID, f.gotTemplateID, f.gotURL, f.gotSHA = projectID, templateID, sourceURL, sourceSHA256
+	if f.err != nil {
+		return catalog.Template{}, f.err
+	}
+	return catalog.Template{ID: templateID, ProjectID: projectID, State: "preparing"}, nil
+}
+
+func TestSetTemplateImportSourceRoute(t *testing.T) {
+	templateID := "00000000-0000-4000-8000-000000000903"
+	store := &fakeTemplateStore{}
+	record := &fakeTemplateImportSourceStore{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/v1/templates/{templateID}/import-url", setTemplateImportSource(store, nil, record, false))
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := do(http.MethodPost, "/api/v1/templates/"+templateID+"/import-url", `{"url":"http://127.0.0.1/base.raw"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unsafe URL status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = do(http.MethodPost, "/api/v1/templates/"+templateID+"/import-url", `{"url":"https://objects.example.com/base.raw?sig=secret","sha256":"bad"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad sha status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = do(http.MethodPost, "/api/v1/templates/"+templateID+"/import-url", `{"url":"https://objects.example.com/base.raw?sig=secret","sha256":"`+strings.Repeat("AB", 32)+`"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("valid import-url status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if record.gotTemplateID != templateID || record.gotURL == "" || !strings.Contains(record.gotURL, "secret") || record.gotSHA != strings.Repeat("ab", 32) {
+		t.Fatalf("recorded source=%+v", record)
+	}
+	if strings.Contains(rec.Body.String(), "sig=secret") || strings.Contains(rec.Body.String(), "source_url") {
+		t.Fatalf("response leaked source URL: %s", rec.Body.String())
+	}
+	record.err = catalog.ErrConflict
+	rec = do(http.MethodPost, "/api/v1/templates/"+templateID+"/import-url", `{"url":"https://objects.example.com/base.raw"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("conflict status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	record.err = catalog.ErrNotFound
+	rec = do(http.MethodPost, "/api/v1/templates/"+templateID+"/import-url", `{"url":"https://objects.example.com/base.raw"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("not found status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestCreateTemplateSourceURLValidation(t *testing.T) {
+	store := &fakeImportCatalog{}
+	handler := createTemplate(store, true)
+	do := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/templates", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	base := `{"name":"img","image_ref":"local://img","os_type":"linux","minimum_cpus":1,"minimum_memory_bytes":536870912`
+	rec := do(base + `,"source_url":"http://10.0.0.1/image.raw"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("private source URL status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = do(base + `,"source_url":"https://objects.example.com/image.raw","source_sha256":"zz"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad source_sha256 status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := do(base + `,"source_url":"https://objects.example.com/image.raw?sig=secret","source_sha256":"` + strings.Repeat("AB", 32) + `"}`); rec.Code != http.StatusCreated {
+		t.Fatalf("valid source URL status=%d body=%s", rec.Code, rec.Body.String())
+	} else if strings.Contains(rec.Body.String(), "sig=secret") {
+		t.Fatalf("response leaked source URL: %s", rec.Body.String())
+	}
+
+	unavailable := createTemplate(store, false)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/templates", bytes.NewBufferString(base+`,"source_url":"https://objects.example.com/image.raw"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	unavailable.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable store status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSetProjectTemplateImportSourceRequiresOwnership(t *testing.T) {
+	projectID := "00000000-0000-4000-8000-000000000101"
+	templateID := "00000000-0000-4000-8000-000000000904"
+	store := &fakeTemplateStore{}
+	pc := &projectTemplateSourceCatalog{owned: false}
+	record := &fakeTemplateImportSourceStore{}
+	handler := setProjectTemplateImportSource(store, pc, record)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/templates/"+templateID+"/import-url", strings.NewReader(`{"url":"https://objects.example.com/base.raw"}`))
+	req.SetPathValue("projectID", projectID)
+	req.SetPathValue("templateID", templateID)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler(rec, req, authn.Principal{})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("non-owned project template status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	pc.owned = true
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/templates/"+templateID+"/import-url", strings.NewReader(`{"url":"https://objects.example.com/base.raw"}`))
+	req.SetPathValue("projectID", projectID)
+	req.SetPathValue("templateID", templateID)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler(rec, req, authn.Principal{})
+	if rec.Code != http.StatusAccepted || record.gotProjectID != projectID {
+		t.Fatalf("owned project template status=%d body=%s record=%+v", rec.Code, rec.Body.String(), record)
+	}
+	_ = json.Valid(rec.Body.Bytes())
+}
+
+type projectTemplateSourceCatalog struct {
+	owned bool
+	fakeImportCatalog
+}
+
+func (p *projectTemplateSourceCatalog) TemplateOwnedByProject(context.Context, string, string) (bool, error) {
+	return p.owned, nil
+}

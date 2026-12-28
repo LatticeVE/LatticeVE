@@ -8,6 +8,7 @@ import (
 
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/templates"
 )
 
 func listSecurityGroups(sgs catalog.SecurityGroups) http.HandlerFunc {
@@ -433,7 +434,7 @@ func listProjectTemplates(pc catalog.ProjectCatalog) http.HandlerFunc {
 	}
 }
 
-func createProjectTemplate(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+func createProjectTemplate(pc catalog.ProjectCatalog, importAvailable bool) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
@@ -446,6 +447,8 @@ func createProjectTemplate(pc catalog.ProjectCatalog) func(http.ResponseWriter, 
 			Format             string `json:"format"`
 			MinimumCPUs        int    `json:"minimum_cpus"`
 			MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
+			SourceURL          string `json:"source_url"`
+			SourceSHA256       string `json:"source_sha256"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -459,6 +462,22 @@ func createProjectTemplate(pc catalog.ProjectCatalog) func(http.ResponseWriter, 
 			writeProblem(w, "valid name, image_ref, os_type, format, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
 			return
 		}
+		input.SourceURL = strings.TrimSpace(input.SourceURL)
+		sourceSHA, shaOK := templates.ValidSourceSHA256(input.SourceSHA256)
+		if !shaOK {
+			writeProblem(w, "source_sha256 must be a 64-character hex string", http.StatusBadRequest)
+			return
+		}
+		if input.SourceURL != "" {
+			if _, err := templates.ValidateSourceURL(input.SourceURL); err != nil {
+				writeProblem(w, "source_url must be a public HTTPS URL", http.StatusBadRequest)
+				return
+			}
+			if !importAvailable {
+				writeProblem(w, "template URL import is not configured", http.StatusServiceUnavailable)
+				return
+			}
+		}
 		item, err := pc.CreateProjectTemplate(r.Context(), catalog.TemplateSpec{
 			ProjectID:          r.PathValue("projectID"),
 			Name:               input.Name,
@@ -467,6 +486,8 @@ func createProjectTemplate(pc catalog.ProjectCatalog) func(http.ResponseWriter, 
 			Format:             input.Format,
 			MinimumCPUs:        input.MinimumCPUs,
 			MinimumMemoryBytes: input.MinimumMemoryBytes,
+			SourceURL:          input.SourceURL,
+			SourceSHA256:       sourceSHA,
 		})
 		if errors.Is(err, catalog.ErrConflict) {
 			writeProblem(w, "template name already exists in project", http.StatusConflict)

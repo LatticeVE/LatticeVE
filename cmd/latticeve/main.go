@@ -83,6 +83,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	controllerCAPEM, controllerCASHA256, err := controllerEnrollmentCA(os.Getenv("LATTICEVE_TLS_CERT_FILE"), tlsConfig)
+	if err != nil {
+		return err
+	}
 	caCertFile, caKeyFile := os.Getenv("LATTICEVE_AGENT_CA_CERT_FILE"), os.Getenv("LATTICEVE_AGENT_CA_KEY_FILE")
 	var enrollment *controller.HostEnrollmentService
 	var loadedCA *hostagent.CertificateAuthority
@@ -181,9 +185,14 @@ func run() error {
 		return err
 	}
 	var ovnReconciler *ovn.Reconciler
+	var ovnPing func(context.Context) error
 	if ovnDB := os.Getenv("LATTICEVE_OVN_NB_DB"); ovnDB != "" {
 		cli, err := ovn.NewCLI(ovnDB)
 		if err != nil {
+			return err
+		}
+		ovnPing = func(pingCtx context.Context) error {
+			_, err := cli.Run(pingCtx, "show")
 			return err
 		}
 		ovnClient, err := ovn.NewClient(cli)
@@ -220,6 +229,17 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	var templateStore controller.TemplateContentStore
+	var templateImporter *controller.TemplateImporter
+	if templateDir := os.Getenv("LATTICEVE_TEMPLATE_STORE_DIR"); templateDir != "" {
+		opened, err := templates.OpenStore(templateDir)
+		if err != nil {
+			return err
+		}
+		defer opened.Close()
+		templateStore = opened
+		templateImporter = &controller.TemplateImporter{Store: opened, Catalog: catalogStore, Logf: log.Printf}
+	}
 	controllerID := controllerHolderID()
 	go func() {
 		err := controller.RunAsLeader(ctx, catalogStore, "controller-loops", controllerID, 15*time.Second, func(leadCtx context.Context) {
@@ -251,6 +271,17 @@ func run() error {
 					log.Printf("autoscale reconciler stopped: %v", err)
 				}
 			}()
+			if templateImporter != nil {
+				loops.Add(1)
+				go func() {
+					defer loops.Done()
+					if err := templateImporter.Run(leadCtx, func(err error) {
+						log.Printf("template import loop error: %v", err)
+					}); err != nil && leadCtx.Err() == nil {
+						log.Printf("template importer stopped: %v", err)
+					}
+				}()
+			}
 			if ovnReconciler != nil {
 				loops.Add(1)
 				go func() {
@@ -270,15 +301,6 @@ func run() error {
 			log.Printf("controller leader election stopped: %v", err)
 		}
 	}()
-	var templateStore controller.TemplateContentStore
-	if templateDir := os.Getenv("LATTICEVE_TEMPLATE_STORE_DIR"); templateDir != "" {
-		opened, err := templates.OpenStore(templateDir)
-		if err != nil {
-			return err
-		}
-		defer opened.Close()
-		templateStore = opened
-	}
 	uiAssets, err := ui.Assets()
 	if err != nil {
 		return err
@@ -298,6 +320,7 @@ func run() error {
 		HostTasks:         catalogStore,
 		TemplateStore:     templateStore,
 		TemplateRecorder:  catalogStore,
+		TemplateImports:   catalogStore,
 		NetworkPorts:      catalogStore,
 		AgentCARotation:   catalogStore,
 		K3sClusters:       catalogStore,
@@ -315,7 +338,10 @@ func run() error {
 	}
 	if enrollment != nil {
 		opts.Enrollment = enrollment
+		opts.AgentCAPEM = enrollment.AgentCAPEM()
 	}
+	opts.ControllerCAPEM = controllerCAPEM
+	opts.ControllerCASHA256 = controllerCASHA256
 	if oidcManager != nil {
 		opts.OIDC = oidcManager
 	}
@@ -324,6 +350,16 @@ func run() error {
 	opts.SMTP = catalogStore
 	opts.Mailer = mailer.New()
 	opts.PublicURL = os.Getenv("LATTICEVE_PUBLIC_URL")
+	opts.SetupReadiness = &controller.SetupReadinessDependencies{
+		Database:          check,
+		SecretKey:         strings.TrimSpace(os.Getenv("LATTICEVE_SECRET_KEY")) != "",
+		TLS:               useTLS,
+		OVNConfigured:     strings.TrimSpace(os.Getenv("LATTICEVE_OVN_NB_DB")) != "",
+		OVNPing:           ovnPing,
+		AgentCAConfigured: enrollment != nil && loadedCA != nil,
+		ControllerCA:      controllerCAPEM != "" && controllerCASHA256 != "",
+		TemplateStore:     templateStore != nil,
+	}
 	if authenticator != nil || oidcManager != nil {
 		opts.Sessions = catalogStore
 	}
@@ -504,6 +540,44 @@ func hostUnreachableAfter(raw string) (time.Duration, error) {
 		return 0, errors.New("LATTICEVE_HOST_UNREACHABLE_AFTER must be between 30s and 1h")
 	}
 	return duration, nil
+}
+
+func controllerEnrollmentCA(certFile string, config *tls.Config) (string, string, error) {
+	if config == nil {
+		return "", "", nil
+	}
+	if certFile == "" || len(config.Certificates) == 0 || len(config.Certificates[0].Certificate) == 0 {
+		return "", "", errors.New("controller TLS certificate is unavailable for enrollment CA publication")
+	}
+	raw, err := os.ReadFile(certFile)
+	if err != nil {
+		return "", "", fmt.Errorf("read controller TLS certificate for enrollment CA: %w", err)
+	}
+	var bundle strings.Builder
+	rest := raw
+	certificates := 0
+	for {
+		block, next := pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		rest = next
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return "", "", errors.New("controller TLS certificate file contains an invalid certificate")
+		}
+		if err := pem.Encode(&bundle, &pem.Block{Type: "CERTIFICATE", Bytes: block.Bytes}); err != nil {
+			return "", "", err
+		}
+		certificates++
+	}
+	if certificates == 0 {
+		return "", "", errors.New("controller TLS certificate file contains no certificates")
+	}
+	fingerprint := sha256.Sum256(config.Certificates[0].Certificate[0])
+	return bundle.String(), hex.EncodeToString(fingerprint[:]), nil
 }
 
 func httpListenerConfig(address, certFile, keyFile string) (string, *tls.Config, bool, error) {

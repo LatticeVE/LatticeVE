@@ -11,8 +11,8 @@ import (
 
 func TestUIHandler(t *testing.T) {
 	assets := fstest.MapFS{
-		"index.html":                  {Data: []byte("<!doctype html><html><body>LatticeVE</body></html>")},
-		"mark.svg":                    {Data: []byte("<svg></svg>")},
+		"index.html":                    {Data: []byte("<!doctype html><html><body>LatticeVE</body></html>")},
+		"mark.svg":                      {Data: []byte("<svg></svg>")},
 		"_app/immutable/entry/start.js": {Data: []byte("console.log('ok');")},
 	}
 	h := HandlerWithOptions(HandlerOptions{

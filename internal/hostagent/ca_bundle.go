@@ -2,6 +2,7 @@ package hostagent
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -13,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"context"
 
 	"github.com/latticeve/latticeve/internal/catalog"
 )

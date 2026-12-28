@@ -1,0 +1,112 @@
+package database
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+func sanitizeImportError(message string) string {
+	message = strings.ReplaceAll(strings.ToValidUTF8(message, "?"), "\x00", "?")
+	var b strings.Builder
+	for _, r := range message {
+		if r == '\n' || r == '\t' || (r >= 0x20 && r != 0x7f) {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.TrimSpace(b.String())
+	if len(out) > 1024 {
+		out = out[:1024]
+		for !utf8.ValidString(out) && len(out) > 0 {
+			out = out[:len(out)-1]
+		}
+	}
+	return out
+}
+
+func (c *Catalog) ListPendingTemplateImports(ctx context.Context) ([]catalog.TemplateImport, error) {
+	rows, err := c.pool.Query(ctx, `SELECT id::text, coalesce(project_id::text, ''), source_url, source_sha256
+		FROM latticeve.templates
+		WHERE state = 'preparing' AND source_url <> ''
+		ORDER BY updated_at, id LIMIT 16`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]catalog.TemplateImport, 0)
+	for rows.Next() {
+		var item catalog.TemplateImport
+		if err := rows.Scan(&item.TemplateID, &item.ProjectID, &item.SourceURL, &item.SourceSHA256); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (c *Catalog) RecordTemplateImportError(ctx context.Context, templateID, message string) error {
+	if !catalog.ValidUUID(templateID) {
+		return catalog.ErrInvalidSpecification
+	}
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.templates
+		SET state = 'error', import_error = $2, updated_at = clock_timestamp()
+		WHERE id = $1 AND state = 'preparing'`, templateID, sanitizeImportError(message))
+	return err
+}
+
+func (c *Catalog) SetTemplateImportSource(ctx context.Context, projectID, templateID, sourceURL, sourceSHA256 string) (catalog.Template, error) {
+	sourceURL = strings.TrimSpace(sourceURL)
+	sourceSHA256 = strings.ToLower(strings.TrimSpace(sourceSHA256))
+	if !catalog.ValidUUID(templateID) || sourceURL == "" || len(sourceURL) > 2048 || strings.ContainsRune(sourceURL, '\x00') {
+		return catalog.Template{}, catalog.ErrInvalidSpecification
+	}
+	if sourceSHA256 != "" {
+		decoded, err := hex.DecodeString(sourceSHA256)
+		if err != nil || len(decoded) != 32 {
+			return catalog.Template{}, catalog.ErrInvalidSpecification
+		}
+	}
+	if projectID != "" && !catalog.ValidUUID(projectID) {
+		return catalog.Template{}, catalog.ErrInvalidSpecification
+	}
+	var projectArg any
+	if projectID != "" {
+		projectArg = projectID
+	}
+	var item catalog.Template
+	err := c.pool.QueryRow(ctx, `UPDATE latticeve.templates
+		SET source_url = $3, source_sha256 = $4, import_error = '',
+			state = 'preparing', raw_size_bytes = NULL, raw_sha256 = NULL, updated_at = clock_timestamp()
+		WHERE id = $1
+			AND (($2::uuid IS NULL AND project_id IS NULL) OR project_id = $2::uuid)
+			AND state IN ('preparing', 'error')
+		RETURNING id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format,
+			minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0),
+			coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, created_at, updated_at`,
+		templateID, projectArg, sourceURL, sourceSHA256).Scan(
+		&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format,
+		&item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256,
+		&item.ImportError, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		var state string
+		lookupErr := c.pool.QueryRow(ctx, `SELECT state FROM latticeve.templates
+			WHERE id = $1 AND (($2::uuid IS NULL AND project_id IS NULL) OR project_id = $2::uuid)`,
+			templateID, projectArg).Scan(&state)
+		if errors.Is(lookupErr, pgx.ErrNoRows) {
+			return catalog.Template{}, catalog.ErrNotFound
+		}
+		if lookupErr != nil {
+			return catalog.Template{}, lookupErr
+		}
+		return catalog.Template{}, catalog.ErrConflict
+	}
+	if err != nil {
+		return catalog.Template{}, err
+	}
+	return item, nil
+}

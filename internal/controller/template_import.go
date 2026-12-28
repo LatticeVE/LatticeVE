@@ -1,0 +1,251 @@
+package controller
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/latticeve/latticeve/internal/authn"
+	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/templates"
+)
+
+const templateImportTimeout = 30 * time.Minute
+
+type TemplateImportCatalog interface {
+	ListPendingTemplateImports(ctx context.Context) ([]catalog.TemplateImport, error)
+	RecordTemplateImportError(ctx context.Context, templateID, message string) error
+	RecordVerifiedRawTemplate(ctx context.Context, templateID string, sizeBytes int64, digest [32]byte) error
+	TemplateUploadLimit(ctx context.Context, templateID string) (int64, error)
+}
+
+type TemplateImporter struct {
+	Store      TemplateContentStore
+	Catalog    TemplateImportCatalog
+	MaxBytes   int64
+	Downloader *templates.Downloader
+	Interval   time.Duration
+	Timeout    time.Duration
+	Logf       func(string, ...any)
+}
+
+func (i *TemplateImporter) Run(ctx context.Context, report func(error)) error {
+	if i == nil || i.Store == nil || i.Catalog == nil {
+		return errors.New("template importer requires store and catalog")
+	}
+	interval := i.Interval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	if report == nil {
+		report = func(err error) {
+			if i.Logf != nil {
+				i.Logf("template import loop error: %v", err)
+			}
+		}
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
+		}
+		if err := i.ProcessPending(ctx); err != nil && ctx.Err() == nil {
+			report(err)
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (i *TemplateImporter) ProcessPending(ctx context.Context) error {
+	records, err := i.Catalog.ListPendingTemplateImports(ctx)
+	if err != nil {
+		return err
+	}
+	for _, record := range records {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := i.importOne(ctx, record); err != nil {
+			if recordErr := i.Catalog.RecordTemplateImportError(ctx, record.TemplateID, importErrorText(err)); recordErr != nil && ctx.Err() == nil {
+				if i.Logf != nil {
+					i.Logf("record template import error: %v", recordErr)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func importErrorText(err error) string {
+	switch {
+	case errors.Is(err, catalog.ErrQuotaExceeded):
+		return "project template storage quota would be exceeded"
+	case errors.Is(err, catalog.ErrTemplateTooLarge):
+		return "template image exceeds the maximum allowed size"
+	case errors.Is(err, templates.ErrChecksumMismatch):
+		return "template image SHA-256 checksum does not match"
+	case errors.Is(err, templates.ErrUnsafeURL):
+		return "template source URL is not allowed"
+	case errors.Is(err, templates.ErrDownloadFailed):
+		return "template download failed"
+	case errors.Is(err, catalog.ErrConflict):
+		return "template image already exists with different content"
+	case errors.Is(err, catalog.ErrInvalidSpecification):
+		return "raw template must be non-empty, sector-aligned, and within size limits"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "template download timed out"
+	case errors.Is(err, context.Canceled):
+		return "template import canceled"
+	default:
+		return "template import failed"
+	}
+}
+
+func (i *TemplateImporter) importOne(ctx context.Context, record catalog.TemplateImport) error {
+	limit := i.MaxBytes
+	if limit <= 0 {
+		limit = defaultMaxTemplateBytes
+	}
+	quotaLimited := false
+	limitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	remaining, limitErr := i.Catalog.TemplateUploadLimit(limitCtx, record.TemplateID)
+	cancel()
+	if errors.Is(limitErr, catalog.ErrQuotaExceeded) {
+		return catalog.ErrQuotaExceeded
+	}
+	if errors.Is(limitErr, catalog.ErrNotFound) {
+		return nil
+	}
+	if limitErr != nil {
+		return limitErr
+	}
+	if remaining > 0 && remaining < limit {
+		limit = remaining
+		quotaLimited = true
+	}
+	timeout := i.Timeout
+	if timeout <= 0 {
+		timeout = templateImportTimeout
+	}
+	fetchCtx, fetchCancel := context.WithTimeout(ctx, timeout)
+	defer fetchCancel()
+	downloader := i.Downloader
+	if downloader == nil {
+		downloader = &templates.Downloader{}
+	}
+	sizeBytes, digest, created, err := downloader.ImportURL(fetchCtx, record.SourceURL, record.SourceSHA256, record.TemplateID, limit, i.Store)
+	if err != nil {
+		if created {
+			_ = i.Store.Delete(record.TemplateID)
+		}
+		if quotaLimited && errors.Is(err, catalog.ErrTemplateTooLarge) {
+			return catalog.ErrQuotaExceeded
+		}
+		return err
+	}
+	dbCtx, dbCancel := context.WithTimeout(ctx, 10*time.Second)
+	err = i.Catalog.RecordVerifiedRawTemplate(dbCtx, record.TemplateID, sizeBytes, digest)
+	dbCancel()
+	if err != nil {
+		if created {
+			_ = i.Store.Delete(record.TemplateID)
+		}
+		return err
+	}
+	if i.Logf != nil {
+		i.Logf("imported template %s (%d bytes, sha256 %s)", record.TemplateID, sizeBytes, hex.EncodeToString(digest[:]))
+	}
+	return nil
+}
+
+type TemplateImportSourceStore interface {
+	SetTemplateImportSource(ctx context.Context, projectID, templateID, sourceURL, sourceSHA256 string) (catalog.Template, error)
+}
+
+func setProjectTemplateImportSource(store TemplateContentStore, pc catalog.ProjectCatalog, record TemplateImportSourceStore) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	handler := setTemplateImportSource(store, pc, record, true)
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		handler.ServeHTTP(w, r)
+	}
+}
+
+func setTemplateImportSource(store TemplateContentStore, pc catalog.ProjectCatalog, record TemplateImportSourceStore, projectScoped bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if store == nil || record == nil {
+			writeProblem(w, "template import is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		templateID := r.PathValue("templateID")
+		if !catalog.ValidUUID(templateID) {
+			writeProblem(w, "templateID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		projectID := ""
+		if projectScoped {
+			projectID = r.PathValue("projectID")
+			if !catalog.ValidUUID(projectID) {
+				writeProblem(w, "projectID must be a UUID", http.StatusBadRequest)
+				return
+			}
+			if pc == nil {
+				writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+				return
+			}
+			owned, err := pc.TemplateOwnedByProject(r.Context(), projectID, templateID)
+			if err != nil {
+				writeProblem(w, "template ownership check failed", http.StatusInternalServerError)
+				return
+			}
+			if !owned {
+				writeProblem(w, "project-owned template not found", http.StatusNotFound)
+				return
+			}
+		}
+		var input struct {
+			URL    string `json:"url"`
+			SHA256 string `json:"sha256"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.URL = strings.TrimSpace(input.URL)
+		if _, err := templates.ValidateSourceURL(input.URL); err != nil {
+			writeProblem(w, "url must be a public HTTPS URL", http.StatusBadRequest)
+			return
+		}
+		sha, ok := templates.ValidSourceSHA256(input.SHA256)
+		if !ok {
+			writeProblem(w, "sha256 must be a 64-character hex string", http.StatusBadRequest)
+			return
+		}
+		item, err := record.SetTemplateImportSource(r.Context(), projectID, templateID, input.URL, sha)
+		switch {
+		case errors.Is(err, catalog.ErrInvalidSpecification):
+			writeProblem(w, "invalid template import request", http.StatusBadRequest)
+			return
+		case errors.Is(err, catalog.ErrNotFound):
+			writeProblem(w, "template not found", http.StatusNotFound)
+			return
+		case errors.Is(err, catalog.ErrConflict):
+			writeProblem(w, "template is not in a state that accepts URL import", http.StatusConflict)
+			return
+		case err != nil:
+			writeProblem(w, "template import could not be scheduled", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusAccepted, struct {
+			Template catalog.Template `json:"template"`
+		}{item})
+	}
+}

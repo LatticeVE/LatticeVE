@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -118,9 +119,12 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 	if _, err := tx.Exec(ctx, `WITH finished AS (
 		UPDATE latticeve.jobs SET status = 'failed', lease_owner = NULL,
 		lease_until = NULL, last_error = 'lease expired after maximum attempts', updated_at = now()
-		WHERE status = 'running' AND lease_until <= clock_timestamp() AND attempts >= max_attempts
+		WHERE resource_type = 'vm' AND status = 'running' AND lease_until <= clock_timestamp() AND attempts >= max_attempts
 		RETURNING resource_id, project_id, vm_generation, action, status
 	)`+markFailedHostVM); err != nil {
+		return catalog.HostVMTask{}, false, err
+	}
+	if err := failExpiredStorageJobsTx(ctx, tx); err != nil {
 		return catalog.HostVMTask{}, false, err
 	}
 
@@ -181,10 +185,51 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 	RETURNING j.id::text, j.project_id::text, j.action, j.resource_id::text, j.vm_generation, j.fencing_token`,
 		hostID, zoneID, hostLeaseOwner(hostID), lease.Seconds()).Scan(&jobID, &projectID, &action, &vmID, &vmGen, &fence)
 	if errors.Is(err, pgx.ErrNoRows) {
+		var storageJobID, storageProjectID, storageAction, storageResourceID string
+		var storageRequest []byte
+		var storageFence int64
+		err = tx.QueryRow(ctx, `WITH candidate AS (
+			SELECT id AS candidate_id
+			FROM latticeve.jobs
+			WHERE resource_type = 'storage' AND host_id = $1::uuid
+				AND available_at <= clock_timestamp() AND attempts < max_attempts
+				AND (status = 'queued' OR (status = 'running' AND lease_until <= clock_timestamp()))
+			ORDER BY available_at, created_at, id
+			FOR UPDATE SKIP LOCKED LIMIT 1
+		)
+		UPDATE latticeve.jobs AS j SET status = 'running', lease_owner = $2,
+			lease_until = clock_timestamp() + make_interval(secs => $3::double precision),
+			attempts = j.attempts + 1, fencing_token = j.fencing_token + 1, updated_at = now()
+		FROM candidate WHERE j.id = candidate.candidate_id
+		RETURNING j.id::text, j.project_id::text, j.action, j.resource_id::text, j.request, j.fencing_token`,
+			hostID, hostLeaseOwner(hostID), lease.Seconds()).
+			Scan(&storageJobID, &storageProjectID, &storageAction, &storageResourceID, &storageRequest, &storageFence)
+		if errors.Is(err, pgx.ErrNoRows) {
+			if err := tx.Commit(ctx); err != nil {
+				return catalog.HostVMTask{}, false, err
+			}
+			return catalog.HostVMTask{}, false, nil
+		}
+		if err != nil {
+			return catalog.HostVMTask{}, false, err
+		}
+		_ = storageResourceID
+		var storageTask catalog.HostStorageTask
+		if err := json.Unmarshal(storageRequest, &storageTask); err != nil || storageTask.Kind != storageAction {
+			return catalog.HostVMTask{}, false, catalog.ErrInvalidSpecification
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return catalog.HostVMTask{}, false, err
 		}
-		return catalog.HostVMTask{}, false, nil
+		return catalog.HostVMTask{
+			JobID:        storageJobID,
+			Action:       storageAction,
+			ProjectID:    storageProjectID,
+			VMID:         storageTask.VMID,
+			FencingToken: storageFence,
+			LeaseSeconds: int(lease.Seconds()),
+			Storage:      &storageTask,
+		}, true, nil
 	}
 	if err != nil {
 		return catalog.HostVMTask{}, false, err
@@ -457,18 +502,29 @@ func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerp
 	if _, _, err := verifyHostInTx(ctx, tx, hostID, fingerprint, false); err != nil {
 		return err
 	}
-	var projectID, vmID, action string
+	var projectID, vmID, action, resourceType string
 	var generation pgtype.Int8
+	var requestRaw []byte
 	err = tx.QueryRow(ctx, `UPDATE latticeve.jobs SET status = 'succeeded', lease_owner = NULL,
 		lease_until = NULL, last_error = '', updated_at = now()
 		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND fencing_token = $3 AND lease_until > clock_timestamp()
-		RETURNING project_id::text, resource_id::text, action, vm_generation`,
-		jobID, hostLeaseOwner(hostID), fencingToken).Scan(&projectID, &vmID, &action, &generation)
+		RETURNING project_id::text, resource_id::text, action, vm_generation, resource_type, request`,
+		jobID, hostLeaseOwner(hostID), fencingToken).Scan(&projectID, &vmID, &action, &generation, &resourceType, &requestRaw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return jobs.ErrStaleLease
 	}
 	if err != nil {
 		return err
+	}
+	if resourceType == "storage" {
+		var storageTask catalog.HostStorageTask
+		if err := json.Unmarshal(requestRaw, &storageTask); err != nil {
+			return catalog.ErrInvalidSpecification
+		}
+		if err := completeStorageTaskTx(ctx, tx, projectID, action, storageTask); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
 	}
 	if !generation.Valid {
 		return jobs.ErrStaleLease
@@ -537,18 +593,45 @@ func (c *Catalog) FailHostVMTask(ctx context.Context, hostID string, fingerprint
 			message = message[:len(message)-1]
 		}
 	}
-	var count int
-	err := c.pool.QueryRow(ctx, `WITH finished AS (
-		UPDATE latticeve.jobs SET
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+	var projectID, resourceID, action, resourceType, status string
+	var requestRaw []byte
+	var generation pgtype.Int8
+	err = tx.QueryRow(ctx, `UPDATE latticeve.jobs SET
 		status = CASE WHEN attempts < max_attempts THEN 'queued' ELSE 'failed' END,
 		available_at = clock_timestamp() + make_interval(secs => $5::double precision),
 		lease_owner = NULL, lease_until = NULL, last_error = $4, updated_at = now()
 		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND fencing_token = $3 AND lease_until > clock_timestamp()
-		RETURNING resource_id, project_id, vm_generation, action, status
-	), mark_vm AS (`+markFailedHostVM+`)
-	SELECT count(*) FROM finished`, jobID, hostLeaseOwner(hostID), fencingToken, message, retryAfter.Seconds()).Scan(&count)
-	if err == nil && count != 1 {
+		RETURNING project_id::text, resource_id::text, action, resource_type, request, status, vm_generation`,
+		jobID, hostLeaseOwner(hostID), fencingToken, message, retryAfter.Seconds()).
+		Scan(&projectID, &resourceID, &action, &resourceType, &requestRaw, &status, &generation)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return jobs.ErrStaleLease
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if status == "failed" {
+		if resourceType == "storage" {
+			var storageTask catalog.HostStorageTask
+			if err := json.Unmarshal(requestRaw, &storageTask); err != nil {
+				return catalog.ErrInvalidSpecification
+			}
+			if err := markStorageResourceFailedTx(ctx, tx, projectID, action, storageTask, message); err != nil {
+				return err
+			}
+		} else if resourceType == "vm" {
+			if _, err := tx.Exec(ctx, `WITH finished AS (
+				SELECT $1::uuid AS id, $2::uuid AS resource_id, $3::uuid AS project_id,
+					$4::bigint AS vm_generation, $5::text AS action, 'failed'::text AS status
+			)`+markFailedHostVM, jobID, resourceID, projectID, generation.Int64, action); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
 }

@@ -13,6 +13,7 @@ func TestParseInitOptions(t *testing.T) {
 		"--agent-ca-dir", "/etc/latticeve/agent-ca",
 		"--env-file", "/etc/latticeve/controller.env",
 		"--listen", "127.0.0.1:9090",
+		"--public-url", "https://latticeve.example.com",
 		"--force",
 		"--skip-token",
 	})
@@ -23,6 +24,7 @@ func TestParseInitOptions(t *testing.T) {
 		opts.agentCADir != "/etc/latticeve/agent-ca" ||
 		opts.envFile != "/etc/latticeve/controller.env" ||
 		opts.listen != "127.0.0.1:9090" ||
+		opts.publicURL != "https://latticeve.example.com" ||
 		!opts.force || !opts.skipToken {
 		t.Fatalf("unexpected parsed options: %#v", opts)
 	}
@@ -39,6 +41,7 @@ func TestWriteStarterEnvFilePermissionsAndNoOverwrite(t *testing.T) {
 		databaseURL: "postgres://latticeve:secret@127.0.0.1:5432/latticeve",
 		agentCADir:  "/var/lib/latticeve/agent-ca",
 		listen:      "127.0.0.1:8080",
+		publicURL:   "https://latticeve.example.com",
 	}
 	if err := writeStarterEnvFile(envPath, opts); err != nil {
 		t.Fatalf("writeStarterEnvFile: %v", err)
@@ -59,6 +62,7 @@ func TestWriteStarterEnvFilePermissionsAndNoOverwrite(t *testing.T) {
 		"LATTICEVE_DATABASE_URL=" + opts.databaseURL,
 		"LATTICEVE_LISTEN=127.0.0.1:8080",
 		"LATTICEVE_SECRET_KEY=",
+		"LATTICEVE_PUBLIC_URL=https://latticeve.example.com",
 		"LATTICEVE_AGENT_CA_CERT_FILE=/var/lib/latticeve/agent-ca/host-agent-ca.crt",
 		"LATTICEVE_AGENT_CA_KEY_FILE=/var/lib/latticeve/agent-ca/host-agent-ca.key",
 	} {

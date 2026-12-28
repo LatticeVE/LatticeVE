@@ -1,6 +1,16 @@
-# First-run bootstrap:
-#   export LATTICEVE_SECRET_KEY=$(openssl rand -hex 32)
-#   docker compose -f packaging/compose.yaml run --rm controller init
+# LatticeVE production-oriented single-node Compose reference.
+# See docs/PRODUCTION_INSTALL.md for the supported package/systemd path and HA.
+#
+# Required host variables:
+#   export POSTGRES_PASSWORD="$(openssl rand -hex 24)"   # URL-safe characters
+#   export LATTICEVE_SECRET_KEY="$(openssl rand -hex 32)"
+# Place the controller TLS certificate/key in ./config/server.crt and ./config/server.key
+# (or override LATTICEVE_TLS_CERT_FILE / LATTICEVE_TLS_KEY_FILE with mounted paths).
+#
+# First run (migrate database + create persistent agent CA):
+#   mkdir -p config pki
+#   cp /path/to/server.crt config/server.crt && cp /path/to/server.key config/server.key
+#   docker compose -f packaging/compose.yaml run --rm controller init --agent-ca-dir /var/lib/latticeve/pki/agent-ca
 #   docker compose -f packaging/compose.yaml up -d
 
 services:
@@ -9,8 +19,9 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: latticeve
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-latticeve}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD to a strong URL-safe password}
       POSTGRES_DB: latticeve
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
     volumes:
       - postgres_data:/var/lib/postgresql
     healthcheck:
@@ -18,24 +29,47 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    shm_size: 256mb
+    security_opt:
+      - no-new-privileges:true
+    # No host port: PostgreSQL is reachable only by the controller on the Compose network.
 
   controller:
     build:
       context: ..
     restart: unless-stopped
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
     environment:
-      LATTICEVE_DATABASE_URL: postgres://latticeve:${POSTGRES_PASSWORD:-latticeve}@postgres:5432/latticeve?sslmode=disable
-      LATTICEVE_LISTEN: 0.0.0.0:8080
+      LATTICEVE_DATABASE_URL: postgres://latticeve:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD to a strong URL-safe password}@postgres:5432/latticeve?sslmode=disable
+      LATTICEVE_LISTEN: 0.0.0.0:8443
       LATTICEVE_SECRET_KEY: ${LATTICEVE_SECRET_KEY:?generate with openssl rand -hex 32}
+      LATTICEVE_PUBLIC_URL: ${LATTICEVE_PUBLIC_URL:-https://127.0.0.1:8443}
+      LATTICEVE_TLS_CERT_FILE: ${LATTICEVE_TLS_CERT_FILE:-/etc/latticeve/config/server.crt}
+      LATTICEVE_TLS_KEY_FILE: ${LATTICEVE_TLS_KEY_FILE:-/etc/latticeve/config/server.key}
+      LATTICEVE_AGENT_CA_CERT_FILE: ${LATTICEVE_AGENT_CA_CERT_FILE:-/var/lib/latticeve/pki/agent-ca/host-agent-ca.crt}
+      LATTICEVE_AGENT_CA_KEY_FILE: ${LATTICEVE_AGENT_CA_KEY_FILE:-/var/lib/latticeve/pki/agent-ca/host-agent-ca.key}
       LATTICEVE_TEMPLATE_STORE_DIR: /var/lib/latticeve/templates
+      LATTICEVE_OVN_NB_DB: ${LATTICEVE_OVN_NB_DB:-}
+      LATTICEVE_HOST_UNREACHABLE_AFTER: ${LATTICEVE_HOST_UNREACHABLE_AFTER:-3m}
+      LATTICEVE_HA_FAILOVER_DELAY: ${LATTICEVE_HA_FAILOVER_DELAY:-90s}
     ports:
-      - "8080:8080"
+      - "${LATTICEVE_BIND_ADDRESS:-127.0.0.1}:${LATTICEVE_HTTPS_PORT:-8443}:8443"
     volumes:
       - latticeve_data:/var/lib/latticeve
+      - latticeve_pki:/var/lib/latticeve/pki
+      - ${LATTICEVE_CONFIG_DIR:-./config}:/etc/latticeve/config:ro
 
 volumes:
   postgres_data:
   latticeve_data:
+  latticeve_pki:

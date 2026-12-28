@@ -36,6 +36,12 @@ type VMExecutor struct {
 }
 
 func (e *VMExecutor) Execute(ctx context.Context, task catalog.HostVMTask) error {
+	if task.Storage != nil {
+		if e == nil {
+			return errors.New("invalid VM task or executor configuration")
+		}
+		return e.executeStorage(ctx, *task.Storage)
+	}
 	if e == nil || !catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.DiskID) || !catalog.ValidUUID(task.StoragePoolID) {
 		return errors.New("invalid VM task or executor configuration")
 	}

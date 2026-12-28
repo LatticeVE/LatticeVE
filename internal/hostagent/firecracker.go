@@ -570,6 +570,65 @@ func (m *FirecrackerManager) StopMicroVM(ctx context.Context, vmID string, inter
 	return nil
 }
 
+func (m *FirecrackerManager) PauseMicroVM(ctx context.Context, vmID string) error {
+	if m == nil || !validUUID(vmID) {
+		return errors.New("invalid firecracker VM ID")
+	}
+	client := m.HTTPClientFactory(m.SocketPath(vmID))
+	return fcRequestJSON(ctx, client, http.MethodPatch, "/vm", map[string]any{"state": "Paused"})
+}
+
+func (m *FirecrackerManager) ResumeMicroVM(ctx context.Context, vmID string) error {
+	if m == nil || !validUUID(vmID) {
+		return errors.New("invalid firecracker VM ID")
+	}
+	client := m.HTTPClientFactory(m.SocketPath(vmID))
+	return fcRequestJSON(ctx, client, http.MethodPatch, "/vm", map[string]any{"state": "Resumed"})
+}
+
+func (m *FirecrackerManager) AddDrive(ctx context.Context, vmID, driveID, hostPath string) error {
+	if m == nil || !validUUID(vmID) || !validDataDeviceName(driveID) || !filepath.IsAbs(hostPath) {
+		return errors.New("invalid firecracker drive request")
+	}
+	if m.UseJailer() {
+		return errors.New("firecracker online drive attach is not supported with jailer enabled; stop the microVM and restart it to attach the volume")
+	}
+	client := m.HTTPClientFactory(m.SocketPath(vmID))
+	return fcRequestJSON(ctx, client, http.MethodPut, "/drives/"+driveID, map[string]any{
+		"drive_id":       driveID,
+		"path_on_host":   hostPath,
+		"is_root_device": false,
+		"is_read_only":   false,
+	})
+}
+
+func fcRequestJSON(ctx context.Context, client *http.Client, method, path string, body any) error {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	return fcRequestRaw(ctx, client, method, path, payload)
+}
+
+func fcRequestRaw(ctx context.Context, client *http.Client, method, path string, payload []byte) error {
+	req, err := http.NewRequestWithContext(ctx, method, "http://localhost"+path, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("firecracker %s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("firecracker %s %s returned %s: %s", method, path, resp.Status, strings.TrimSpace(string(b)))
+	}
+	return nil
+}
+
 func fcPutJSON(ctx context.Context, client *http.Client, path string, body any) error {
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -579,22 +638,7 @@ func fcPutJSON(ctx context.Context, client *http.Client, path string, body any) 
 }
 
 func fcPutRaw(ctx context.Context, client *http.Client, path string, payload []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "http://localhost"+path, bytes.NewReader(payload))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("firecracker PUT %s: %w", path, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("firecracker PUT %s returned %s: %s", path, resp.Status, strings.TrimSpace(string(b)))
-	}
-	return nil
+	return fcRequestRaw(ctx, client, http.MethodPut, path, payload)
 }
 
 func InspectExt4RootDisk(pool *os.Root, expected DiskIdentity) (DiskArtifactState, error) {

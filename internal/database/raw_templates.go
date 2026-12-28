@@ -119,7 +119,7 @@ func (c *Catalog) RecordVerifiedRawTemplate(ctx context.Context, templateID stri
 		}
 	}
 	tag, err := tx.Exec(ctx, `UPDATE latticeve.templates
-		SET raw_size_bytes=$2,raw_sha256=$3,state='ready',updated_at=clock_timestamp()
+		SET raw_size_bytes=$2,raw_sha256=$3,state='ready',import_error='',updated_at=clock_timestamp()
 		WHERE id=$1`, templateID, sizeBytes, digest[:])
 	if err != nil {
 		return err

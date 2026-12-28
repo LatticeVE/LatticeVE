@@ -30,42 +30,47 @@ type TemplateContentStore interface {
 }
 
 type HandlerOptions struct {
-	Ready             Check
-	Zones             catalog.Infrastructure
-	Projects          catalog.Projects
-	Accounts          catalog.Accounts
-	Memberships       catalog.Memberships
-	Authenticator     TokenAuthenticator
-	Authorizer        SystemAuthorizer
-	AccountAuthorizer AccountAuthorizer
-	Enrollment        HostEnrollment
-	HostTasks         catalog.HostTasks
-	TemplateStore     TemplateContentStore
-	TemplateRecorder  catalog.RawTemplateRecorder
-	MaxTemplateBytes  int64
-	Sessions          SessionStore
-	LocalAccess       LocalAccessStore // Also provides the session store when enabled.
-	OIDC              OIDCAuthenticator
-	SessionTTL        time.Duration
-	NetworkPorts      catalog.NetworkPorts
-	AgentCARotation   catalog.AgentCARotation
-	K3sClusters       catalog.K3sClusters
-	SecurityGroups    catalog.SecurityGroups
-	FloatingIPs       catalog.FloatingIPs
-	ProjectCatalog    catalog.ProjectCatalog
-	VPCs              catalog.VPCs
-	Extras            catalog.PlatformExtras
-	Ops               catalog.OpsStore
-	Storage           catalog.StorageStore
-	ComputeGroups     catalog.ComputeGroupsStore
-	AdvancedNet       catalog.AdvancedNetworkStore
-	OIDCProviders     catalog.OIDCProviders
-	OnOIDCChange      func(context.Context) error
-	SMTP              catalog.SMTPStore
-	Mailer            MailSender
-	PublicURL         string
-	Console           *ConsoleHub
-	UI                fs.FS
+	Ready              Check
+	Zones              catalog.Infrastructure
+	Projects           catalog.Projects
+	Accounts           catalog.Accounts
+	Memberships        catalog.Memberships
+	Authenticator      TokenAuthenticator
+	Authorizer         SystemAuthorizer
+	AccountAuthorizer  AccountAuthorizer
+	Enrollment         HostEnrollment
+	ControllerCAPEM    string
+	ControllerCASHA256 string
+	AgentCAPEM         string
+	SetupReadiness     *SetupReadinessDependencies
+	HostTasks          catalog.HostTasks
+	TemplateStore      TemplateContentStore
+	TemplateRecorder   catalog.RawTemplateRecorder
+	TemplateImports    TemplateImportSourceStore
+	MaxTemplateBytes   int64
+	Sessions           SessionStore
+	LocalAccess        LocalAccessStore // Also provides the session store when enabled.
+	OIDC               OIDCAuthenticator
+	SessionTTL         time.Duration
+	NetworkPorts       catalog.NetworkPorts
+	AgentCARotation    catalog.AgentCARotation
+	K3sClusters        catalog.K3sClusters
+	SecurityGroups     catalog.SecurityGroups
+	FloatingIPs        catalog.FloatingIPs
+	ProjectCatalog     catalog.ProjectCatalog
+	VPCs               catalog.VPCs
+	Extras             catalog.PlatformExtras
+	Ops                catalog.OpsStore
+	Storage            catalog.StorageStore
+	ComputeGroups      catalog.ComputeGroupsStore
+	AdvancedNet        catalog.AdvancedNetworkStore
+	OIDCProviders      catalog.OIDCProviders
+	OnOIDCChange       func(context.Context) error
+	SMTP               catalog.SMTPStore
+	Mailer             MailSender
+	PublicURL          string
+	Console            *ConsoleHub
+	UI                 fs.FS
 }
 
 func requireHostCertificate(w http.ResponseWriter, r *http.Request) (string, []byte, bool) {

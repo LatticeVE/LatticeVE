@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -18,23 +19,44 @@ import (
 	"github.com/latticeve/latticeve/internal/hostagent"
 )
 
+const agentUsage = "usage: latticeve-agent [enroll [--controller <url>] [--token <token>] ... | doctor [--json] | bootstrap [flags] | fc-console --socket <path> [--lock <path>] -- <cmd...>]"
+
 func main() {
-	var err error
-	switch {
-	case len(os.Args) == 1:
-		err = run()
-	case len(os.Args) == 2 && os.Args[1] == "enroll":
-		err = enroll()
-	case len(os.Args) >= 5 && os.Args[1] == "fc-console" && os.Args[2] == "--socket" && os.Args[4] == "--":
-		err = runFCConsole(os.Args[3], "", os.Args[5:])
-	case len(os.Args) >= 7 && os.Args[1] == "fc-console" && os.Args[2] == "--socket" && os.Args[4] == "--lock" && os.Args[6] == "--":
-		err = runFCConsole(os.Args[3], os.Args[5], os.Args[7:])
-	default:
-		err = errors.New("usage: latticeve-agent [enroll | fc-console --socket <path> [--lock <path>] -- <cmd...>]")
+	if len(os.Args) == 1 {
+		if err := run(); err != nil {
+			log.Print(err)
+			os.Exit(1)
+		}
+		return
 	}
-	if err != nil {
+	if err := runCLI(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		log.Print(err)
 		os.Exit(1)
+	}
+}
+
+func runCLI(args []string, stdout, stderr io.Writer) error {
+	switch args[0] {
+	case "enroll":
+		if len(args) == 1 {
+			return enroll()
+		}
+		return runEnrollCommand(args[1:], stdout, stderr)
+	case "doctor":
+		return runDoctorCommand(args[1:], stdout, stderr)
+	case "bootstrap":
+		return runBootstrapCommand(args[1:], stdout, stderr)
+	case "fc-console":
+		sub := args[1:]
+		if len(sub) >= 4 && sub[0] == "--socket" && sub[2] == "--" {
+			return runFCConsole(sub[1], "", sub[3:])
+		}
+		if len(sub) >= 6 && sub[0] == "--socket" && sub[2] == "--lock" && sub[4] == "--" {
+			return runFCConsole(sub[1], sub[3], sub[5:])
+		}
+		return errors.New(agentUsage)
+	default:
+		return errors.New(agentUsage)
 	}
 }
 

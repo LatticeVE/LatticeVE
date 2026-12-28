@@ -20,6 +20,8 @@ func writeStorageErr(w http.ResponseWriter, err error, fallback string) {
 		writeProblem(w, "LATTICEVE_SECRET_KEY is required to encrypt secrets", http.StatusServiceUnavailable)
 	case errors.Is(err, catalog.ErrConflict):
 		writeProblem(w, "storage resource conflicts with existing state", http.StatusConflict)
+	case errors.Is(err, catalog.ErrUnsupportedFeature):
+		writeProblem(w, "storage operation is not supported for this resource or runtime", http.StatusConflict)
 	case errors.Is(err, catalog.ErrNotImplemented):
 		writeProblem(w, "storage operation is not implemented", http.StatusNotImplemented)
 	default:

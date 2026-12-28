@@ -14,6 +14,7 @@ var ErrOfferingUnavailable = errors.New("template or offering unavailable or inc
 var ErrInvalidSpecification = errors.New("invalid resource specification")
 var ErrInvalidState = errors.New("invalid resource state transition")
 var ErrNotImplemented = errors.New("operation is not implemented")
+var ErrUnsupportedFeature = errors.New("requested feature is not supported")
 var ErrSecretKeyMissing = errors.New("LATTICEVE_SECRET_KEY is required to encrypt secrets")
 var ErrRateLimited = errors.New("request rate limited")
 var ErrTemplateTooLarge = errors.New("raw template exceeds size limit")
@@ -216,9 +217,12 @@ type Template struct {
 	MinimumMemoryBytes int64     `json:"minimum_memory_bytes"`
 	RawSizeBytes       int64     `json:"raw_size_bytes,omitempty"`
 	RawSHA256          string    `json:"raw_sha256,omitempty"`
+	ImportError        string    `json:"import_error,omitempty"`
 	State              string    `json:"state"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
+	SourceURL          string    `json:"-"`
+	SourceSHA256       string    `json:"-"`
 }
 
 type TemplateSpec struct {
@@ -229,6 +233,15 @@ type TemplateSpec struct {
 	Format             string
 	MinimumCPUs        int
 	MinimumMemoryBytes int64
+	SourceURL          string
+	SourceSHA256       string
+}
+
+type TemplateImport struct {
+	TemplateID   string
+	ProjectID    string
+	SourceURL    string
+	SourceSHA256 string
 }
 
 type VMOffering struct {
@@ -488,6 +501,40 @@ type HostVMTask struct {
 	DiskGeneration int64             `json:"disk_generation,omitempty"`
 	DiskHostID     string            `json:"disk_host_id,omitempty"`
 	LeaseSeconds   int               `json:"lease_seconds"`
+	Storage        *HostStorageTask  `json:"storage,omitempty"`
+}
+
+type HostStorageDisk struct {
+	Kind          string `json:"kind"`
+	DiskID        string `json:"disk_id,omitempty"`
+	VolumeID      string `json:"volume_id,omitempty"`
+	DeviceName    string `json:"device_name,omitempty"`
+	Format        string `json:"format"`
+	SizeBytes     int64  `json:"size_bytes"`
+	StoragePoolID string `json:"storage_pool_id"`
+	PoolPath      string `json:"pool_path"`
+}
+
+type HostStorageTask struct {
+	Kind             string            `json:"kind"`
+	ProjectID        string            `json:"project_id"`
+	VMID             string            `json:"vm_id,omitempty"`
+	VMName           string            `json:"vm_name,omitempty"`
+	Runtime          string            `json:"runtime,omitempty"`
+	VolumeID         string            `json:"volume_id,omitempty"`
+	DeviceName       string            `json:"device_name,omitempty"`
+	Format           string            `json:"format,omitempty"`
+	SizeBytes        int64             `json:"size_bytes,omitempty"`
+	StoragePoolID    string            `json:"storage_pool_id,omitempty"`
+	PoolPath         string            `json:"pool_path,omitempty"`
+	SnapshotID       string            `json:"snapshot_id,omitempty"`
+	SourceSnapshotID string            `json:"source_snapshot_id,omitempty"`
+	SnapshotFormat   string            `json:"snapshot_format,omitempty"`
+	Quiesce          bool              `json:"quiesce,omitempty"`
+	PauseVM          bool              `json:"pause_vm,omitempty"`
+	WasRunning       bool              `json:"was_running,omitempty"`
+	Disks            []HostStorageDisk `json:"disks,omitempty"`
+	Interfaces       []HostVMInterface `json:"interfaces,omitempty"`
 }
 
 type HostTasks interface {
@@ -1004,14 +1051,18 @@ type VolumeSpec struct {
 }
 
 type VolumeSnapshot struct {
-	ID          string    `json:"id"`
-	ProjectID   string    `json:"project_id"`
-	VolumeID    string    `json:"volume_id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description,omitempty"`
-	SizeBytes   int64     `json:"size_bytes"`
-	State       string    `json:"state"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID            string    `json:"id"`
+	ProjectID     string    `json:"project_id"`
+	VolumeID      string    `json:"volume_id"`
+	Name          string    `json:"name"`
+	Description   string    `json:"description,omitempty"`
+	SizeBytes     int64     `json:"size_bytes"`
+	Format        string    `json:"format,omitempty"`
+	HostID        string    `json:"host_id,omitempty"`
+	StoragePoolID string    `json:"storage_pool_id,omitempty"`
+	Error         string    `json:"error,omitempty"`
+	State         string    `json:"state"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 type VolumeSnapshotSpec struct {
@@ -1021,17 +1072,30 @@ type VolumeSnapshotSpec struct {
 	Description string
 }
 
+type VMSnapshotDisk struct {
+	Kind          string `json:"kind"`
+	DiskID        string `json:"disk_id,omitempty"`
+	VolumeID      string `json:"volume_id,omitempty"`
+	DeviceName    string `json:"device_name,omitempty"`
+	Format        string `json:"format"`
+	SizeBytes     int64  `json:"size_bytes"`
+	StoragePoolID string `json:"storage_pool_id"`
+}
+
 type VMSnapshot struct {
-	ID            string    `json:"id"`
-	ProjectID     string    `json:"project_id"`
-	VMID          string    `json:"vm_id"`
-	Name          string    `json:"name"`
-	Description   string    `json:"description,omitempty"`
-	IncludeMemory bool      `json:"include_memory"`
-	Quiesce       bool      `json:"quiesce"`
-	SizeBytes     int64     `json:"size_bytes"`
-	State         string    `json:"state"`
-	CreatedAt     time.Time `json:"created_at"`
+	ID            string           `json:"id"`
+	ProjectID     string           `json:"project_id"`
+	VMID          string           `json:"vm_id"`
+	Name          string           `json:"name"`
+	Description   string           `json:"description,omitempty"`
+	IncludeMemory bool             `json:"include_memory"`
+	Quiesce       bool             `json:"quiesce"`
+	SizeBytes     int64            `json:"size_bytes"`
+	HostID        string           `json:"host_id,omitempty"`
+	Disks         []VMSnapshotDisk `json:"disks,omitempty"`
+	Error         string           `json:"error,omitempty"`
+	State         string           `json:"state"`
+	CreatedAt     time.Time        `json:"created_at"`
 }
 
 type VMSnapshotSpec struct {

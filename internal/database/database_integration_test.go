@@ -1312,6 +1312,142 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("reserved_bytes after delete = %d, want 0 (err=%v)", reservedAfterDelete, err)
 	}
 
+	// Storage jobs: online volume operations, snapshots, clone, and failure recovery.
+	storageCatalog := NewCatalog(pool)
+	claimStorageTask := func(wantAction string) catalog.HostVMTask {
+		t.Helper()
+		storageTask, ok, err := storageCatalog.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+		if err != nil || !ok || storageTask.Storage == nil || storageTask.Action != wantAction {
+			t.Fatalf("claim storage task %s = %#v ok=%t err=%v", wantAction, storageTask, ok, err)
+		}
+		return storageTask
+	}
+	completeStorageTask := func(wantAction string) {
+		t.Helper()
+		storageTask := claimStorageTask(wantAction)
+		if err := storageCatalog.CompleteHostVMTask(ctx, host.ID, renewedFingerprint[:], storageTask.JobID, storageTask.FencingToken); err != nil {
+			t.Fatalf("complete storage task %s: %v", wantAction, err)
+		}
+	}
+	vol1, err := storageCatalog.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: vmProjectID, ZoneID: zone.ID, StoragePoolID: execPool.ID,
+		Name: "storage-it-source", SizeBytes: 1 << 30, Format: "raw",
+	})
+	if err != nil || vol1.State != "available" {
+		t.Fatalf("create source volume: %#v err=%v", vol1, err)
+	}
+	volSnap, err := storageCatalog.CreateVolumeSnapshot(ctx, catalog.VolumeSnapshotSpec{ProjectID: vmProjectID, VolumeID: vol1.ID, Name: "storage-it-snap", Description: "integration"})
+	if err != nil || volSnap.State != "creating" || volSnap.HostID != host.ID || volSnap.StoragePoolID != execPool.ID {
+		t.Fatalf("create volume snapshot: %#v err=%v", volSnap, err)
+	}
+	completeStorageTask("volume_snapshot_create")
+	volumeSnapshots, err := storageCatalog.ListVolumeSnapshots(ctx, vmProjectID)
+	if err != nil || len(volumeSnapshots) != 1 || volumeSnapshots[0].ID != volSnap.ID || volumeSnapshots[0].State != "ready" || volumeSnapshots[0].Format != "raw" {
+		t.Fatalf("list volume snapshots after create: %#v err=%v", volumeSnapshots, err)
+	}
+	vol2, err := storageCatalog.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: vmProjectID, Name: "storage-it-clone", SourceSnapshotID: volSnap.ID,
+		SizeBytes: 2 << 30, Format: "raw",
+	})
+	if err != nil || vol2.State != "creating" || vol2.ZoneID != zone.ID || vol2.StoragePoolID != execPool.ID || vol2.SizeBytes != 2<<30 {
+		t.Fatalf("create volume clone: %#v err=%v", vol2, err)
+	}
+	completeStorageTask("volume_clone")
+	volumeList, err := storageCatalog.ListVolumes(ctx, vmProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cloneFound catalog.Volume
+	for _, item := range volumeList {
+		if item.ID == vol2.ID {
+			cloneFound = item
+		}
+	}
+	if cloneFound.State != "available" || cloneFound.SizeBytes != 2<<30 {
+		t.Fatalf("clone after job = %#v", cloneFound)
+	}
+	attachVMID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootDiskID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes, root_disk_id, host_id, storage_pool_id, runtime, state)
+		VALUES ($1, $2, 'storage-it-vm', $3, $4, 1, 536870912, 1073741824, $5, $6, $7, 'libvirt', 'running')`,
+		attachVMID, vmProjectID, vmTemplateID, vmOfferingID, rootDiskID, host.ID, execPool.ID); err != nil {
+		t.Fatal("create running VM fixture for storage jobs:", err)
+	}
+	attachedVol, err := storageCatalog.AttachVolume(ctx, vmProjectID, vol2.ID, attachVMID, "vdb")
+	if err != nil || attachedVol.State != "attaching" || attachedVol.AttachedVMID != attachVMID {
+		t.Fatalf("attach running volume: %#v err=%v", attachedVol, err)
+	}
+	completeStorageTask("volume_attach")
+	attachedVol, err = storageCatalog.ResizeVolume(ctx, vmProjectID, vol2.ID, 3<<30)
+	if err != nil || attachedVol.State != "resizing" {
+		t.Fatalf("resize running volume: %#v err=%v", attachedVol, err)
+	}
+	completeStorageTask("volume_resize")
+	vmSnap, err := storageCatalog.CreateVMSnapshot(ctx, catalog.VMSnapshotSpec{ProjectID: vmProjectID, VMID: attachVMID, Name: "storage-it-vm-snap", Quiesce: true})
+	if err != nil || vmSnap.State != "creating" || len(vmSnap.Disks) != 2 || vmSnap.Disks[0].Kind != "root" || vmSnap.Disks[1].VolumeID != vol2.ID {
+		t.Fatalf("create VM snapshot: %#v err=%v", vmSnap, err)
+	}
+	if _, err := storageCatalog.CreateVMSnapshot(ctx, catalog.VMSnapshotSpec{ProjectID: vmProjectID, VMID: attachVMID, Name: "memory-unsupported", IncludeMemory: true}); err != catalog.ErrUnsupportedFeature {
+		t.Fatalf("include_memory error=%v, want ErrUnsupportedFeature", err)
+	}
+	completeStorageTask("vm_snapshot_create")
+	vmSnapshots, err := storageCatalog.ListVMSnapshots(ctx, vmProjectID)
+	if err != nil || len(vmSnapshots) != 1 || vmSnapshots[0].ID != vmSnap.ID || vmSnapshots[0].State != "ready" {
+		t.Fatalf("list VM snapshots after create: %#v err=%v", vmSnapshots, err)
+	}
+	reverting, err := storageCatalog.RevertVMSnapshot(ctx, vmProjectID, vmSnap.ID)
+	if err != nil || reverting.State != "reverting" {
+		t.Fatalf("revert VM snapshot: %#v err=%v", reverting, err)
+	}
+	completeStorageTask("vm_snapshot_revert")
+	var vmStateAfterRevert string
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id=$1`, attachVMID).Scan(&vmStateAfterRevert); err != nil || vmStateAfterRevert != "running" {
+		t.Fatalf("VM state after revert = %q err=%v, want running", vmStateAfterRevert, err)
+	}
+	detachedVol, err := storageCatalog.DetachVolume(ctx, vmProjectID, vol2.ID)
+	if err != nil || detachedVol.State != "detaching" {
+		t.Fatalf("detach running volume: %#v err=%v", detachedVol, err)
+	}
+	completeStorageTask("volume_detach")
+	if err := storageCatalog.DeleteVMSnapshot(ctx, vmProjectID, vmSnap.ID); err != nil {
+		t.Fatalf("delete VM snapshot: %v", err)
+	}
+	completeStorageTask("vm_snapshot_delete")
+	if vmSnapshots, err = storageCatalog.ListVMSnapshots(ctx, vmProjectID); err != nil || len(vmSnapshots) != 0 {
+		t.Fatalf("VM snapshots after delete: %#v err=%v", vmSnapshots, err)
+	}
+	// A failed online attach must restore the volume to available after retries exhaust.
+	failedAttach, err := storageCatalog.AttachVolume(ctx, vmProjectID, vol2.ID, attachVMID, "vdb")
+	if err != nil || failedAttach.State != "attaching" {
+		t.Fatalf("second attach: %#v err=%v", failedAttach, err)
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		failedTask := claimStorageTask("volume_attach")
+		if err := storageCatalog.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], failedTask.JobID, failedTask.FencingToken, errors.New("simulated attach failure"), time.Millisecond); err != nil {
+			t.Fatalf("fail attach attempt %d: %v", attempt, err)
+		}
+	}
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.volumes WHERE id=$1`, vol2.ID).Scan(&detachedVol.State); err != nil || detachedVol.State != "available" {
+		t.Fatalf("volume after failed attach retries = %q err=%v", detachedVol.State, err)
+	}
+	if err := storageCatalog.DeleteVolumeSnapshot(ctx, vmProjectID, volSnap.ID); err != nil {
+		t.Fatalf("delete volume snapshot: %v", err)
+	}
+	completeStorageTask("volume_snapshot_delete")
+	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, vol1.ID); err != nil {
+		t.Fatalf("delete source volume: %v", err)
+	}
+	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, vol2.ID); err != nil {
+		t.Fatalf("delete clone volume: %v", err)
+	}
+
 	// Verify OIDC single-use state and revocable browser sessions.
 	stateHash := sha256.Sum256([]byte("oidc-state-secret"))
 	if err := catalogStore.SaveOIDCState(ctx, stateHash[:], authn.OIDCState{

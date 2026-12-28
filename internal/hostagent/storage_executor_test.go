@@ -1,0 +1,411 @@
+package hostagent
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+const (
+	testProjectID = "00000000-0000-4000-8000-000000001001"
+	testPoolID    = "00000000-0000-4000-8000-000000001002"
+	testVMID      = "00000000-0000-4000-8000-000000001003"
+	testVolumeID  = "00000000-0000-4000-8000-000000001004"
+	testVolume2ID = "00000000-0000-4000-8000-000000001005"
+	testSnapshot  = "00000000-0000-4000-8000-000000001006"
+	testRootDisk  = "00000000-0000-4000-8000-000000001007"
+)
+
+type storageLibvirtRunner struct {
+	state string
+	calls [][]string
+	err   error
+}
+
+func (r *storageLibvirtRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string(nil), args...))
+	if r.err != nil {
+		return []byte(r.err.Error()), r.err
+	}
+	if len(args) == 0 {
+		return nil, nil
+	}
+	switch args[0] {
+	case "domstate":
+		return []byte(r.state + "\n"), nil
+	case "suspend":
+		r.state = "paused"
+	case "resume", "start":
+		r.state = "running"
+	case "shutdown", "destroy":
+		r.state = "shut off"
+	}
+	return nil, nil
+}
+
+type storageCmdRunner struct {
+	calls [][]string
+}
+
+func (r *storageCmdRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string{name}, args...))
+	return nil, nil
+}
+
+func (r *storageLibvirtRunner) hasCall(name string) bool {
+	for _, call := range r.calls {
+		if len(call) > 0 && call[0] == name {
+			return true
+		}
+	}
+	return false
+}
+
+func newStorageTestExecutor(t *testing.T, libvirtState string) (*VMExecutor, *storageLibvirtRunner, string) {
+	t.Helper()
+	poolPath := t.TempDir()
+	root, err := os.OpenRoot(poolPath)
+	if err != nil {
+		t.Fatalf("open pool root: %v", err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	runner := &storageLibvirtRunner{state: libvirtState}
+	executor := &VMExecutor{
+		HostID:    testVMID,
+		Pools:     map[string]*os.Root{strings.ToLower(testPoolID): root},
+		PoolPaths: map[string]string{strings.ToLower(testPoolID): poolPath},
+		Libvirt:   NewLibvirtManager(runner),
+		Runner:    &storageCmdRunner{},
+	}
+	return executor, runner, poolPath
+}
+
+func writeTestFile(t *testing.T, path, contents string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func readTestFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(data)
+}
+
+func TestStorageExecutorVolumeSnapshotCloneAndDelete(t *testing.T) {
+	executor, _, poolPath := newStorageTestExecutor(t, "running")
+	sourcePath, err := volumeArtifactPath(poolPath, testProjectID, testVolumeID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, sourcePath, "volume-original")
+
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &catalog.HostStorageTask{
+		Kind:          "volume_snapshot_create",
+		ProjectID:     testProjectID,
+		VolumeID:      testVolumeID,
+		Format:        "raw",
+		SizeBytes:     1024,
+		StoragePoolID: testPoolID,
+		PoolPath:      poolPath,
+		SnapshotID:    testSnapshot,
+	}}); err != nil {
+		t.Fatalf("volume snapshot create: %v", err)
+	}
+	snapshotPath, err := volumeSnapshotArtifactPath(poolPath, testProjectID, testSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readTestFile(t, snapshotPath); got != "volume-original" {
+		t.Fatalf("snapshot contents = %q", got)
+	}
+
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &catalog.HostStorageTask{
+		Kind:             "volume_clone",
+		ProjectID:        testProjectID,
+		VolumeID:         testVolume2ID,
+		Format:           "raw",
+		SizeBytes:        4096,
+		StoragePoolID:    testPoolID,
+		PoolPath:         poolPath,
+		SourceSnapshotID: testSnapshot,
+		SnapshotFormat:   "raw",
+	}}); err != nil {
+		t.Fatalf("volume clone: %v", err)
+	}
+	clonePath, err := volumeArtifactPath(poolPath, testProjectID, testVolume2ID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(clonePath)
+	if err != nil {
+		t.Fatalf("stat clone: %v", err)
+	}
+	if info.Size() != 4096 {
+		t.Fatalf("clone size = %d, want 4096", info.Size())
+	}
+	if got := readTestFile(t, clonePath); !strings.HasPrefix(got, "volume-original") || len(got) != 4096 {
+		t.Fatalf("clone contents length=%d prefix mismatch", len(got))
+	}
+
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &catalog.HostStorageTask{
+		Kind:          "volume_snapshot_delete",
+		ProjectID:     testProjectID,
+		SnapshotID:    testSnapshot,
+		StoragePoolID: testPoolID,
+		PoolPath:      poolPath,
+	}}); err != nil {
+		t.Fatalf("volume snapshot delete: %v", err)
+	}
+	if _, err := os.Stat(snapshotPath); !os.IsNotExist(err) {
+		t.Fatalf("snapshot artifact still present: %v", err)
+	}
+}
+
+func TestStorageExecutorOnlineVolumeKVMAndFirecrackerRejections(t *testing.T) {
+	executor, runner, poolPath := newStorageTestExecutor(t, "running")
+	attach := catalog.HostStorageTask{
+		Kind:          "volume_attach",
+		ProjectID:     testProjectID,
+		VMID:          testVMID,
+		VMName:        "vm-1",
+		Runtime:       "libvirt",
+		VolumeID:      testVolumeID,
+		DeviceName:    "vdb",
+		Format:        "raw",
+		SizeBytes:     1024,
+		StoragePoolID: testPoolID,
+		PoolPath:      poolPath,
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &attach}); err != nil {
+		t.Fatalf("volume attach: %v", err)
+	}
+	if !runner.hasCall("attach-disk") {
+		t.Fatalf("attach-disk not called: %v", runner.calls)
+	}
+	volPath, err := volumeArtifactPath(poolPath, testProjectID, testVolumeID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(volPath); err != nil || info.Size() != 1024 {
+		t.Fatalf("attached volume file size=%v err=%v", info, err)
+	}
+
+	resize := attach
+	resize.Kind, resize.SizeBytes = "volume_resize", 2048
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &resize}); err != nil {
+		t.Fatalf("volume resize: %v", err)
+	}
+	if !runner.hasCall("blockresize") {
+		t.Fatalf("blockresize not called: %v", runner.calls)
+	}
+	if info, err := os.Stat(volPath); err != nil || info.Size() != 2048 {
+		t.Fatalf("resized volume file size=%v err=%v", info, err)
+	}
+
+	detach := attach
+	detach.Kind = "volume_detach"
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &detach}); err != nil {
+		t.Fatalf("volume detach: %v", err)
+	}
+	if !runner.hasCall("detach-disk") {
+		t.Fatalf("detach-disk not called: %v", runner.calls)
+	}
+
+	unsupported := detach
+	unsupported.Runtime = "firecracker"
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &unsupported}); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("firecracker detach error = %v, want unsupported", err)
+	}
+	unsupported.Kind = "volume_resize"
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &unsupported}); err == nil || !strings.Contains(err.Error(), "not supported") {
+		t.Fatalf("firecracker resize error = %v, want unsupported", err)
+	}
+}
+
+func TestStorageExecutorVMSnapshotCreatePauseRevertAndDelete(t *testing.T) {
+	executor, runner, poolPath := newStorageTestExecutor(t, "running")
+	rootPath, err := executor.resolveRootArtifactPath(executor.Pools[strings.ToLower(testPoolID)], poolPath, testProjectID, testRootDisk, "libvirt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, rootPath, "root-original")
+	dataPath, err := volumeArtifactPath(poolPath, testProjectID, testVolumeID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, dataPath, "data-original")
+
+	disks := []catalog.HostStorageDisk{
+		{Kind: "root", DiskID: testRootDisk, Format: "qcow2", SizeBytes: 1024, StoragePoolID: testPoolID, PoolPath: poolPath},
+		{Kind: "data", VolumeID: testVolumeID, DeviceName: "vdb", Format: "raw", SizeBytes: 1024, StoragePoolID: testPoolID, PoolPath: poolPath},
+	}
+	create := catalog.HostStorageTask{
+		Kind:       "vm_snapshot_create",
+		ProjectID:  testProjectID,
+		VMID:       testVMID,
+		VMName:     "vm-1",
+		Runtime:    "libvirt",
+		SnapshotID: testSnapshot,
+		PauseVM:    true,
+		Quiesce:    true,
+		Disks:      disks,
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &create}); err != nil {
+		t.Fatalf("VM snapshot create: %v", err)
+	}
+	for _, call := range []string{"domfsfreeze", "suspend", "resume", "domfsthaw"} {
+		if !runner.hasCall(call) {
+			t.Fatalf("%s not called: %v", call, runner.calls)
+		}
+	}
+	if runner.state != "running" {
+		t.Fatalf("VM state after snapshot = %q, want running", runner.state)
+	}
+	rootSnap, _ := vmSnapshotArtifactPath(poolPath, testProjectID, testSnapshot, "root")
+	dataSnap, _ := vmSnapshotArtifactPath(poolPath, testProjectID, testSnapshot, "volume-"+testVolumeID)
+	if got := readTestFile(t, rootSnap); got != "root-original" {
+		t.Fatalf("root snapshot contents = %q", got)
+	}
+	if got := readTestFile(t, dataSnap); got != "data-original" {
+		t.Fatalf("data snapshot contents = %q", got)
+	}
+
+	writeTestFile(t, rootPath, "root-changed")
+	writeTestFile(t, dataPath, "data-changed")
+	revert := catalog.HostStorageTask{
+		Kind:       "vm_snapshot_revert",
+		ProjectID:  testProjectID,
+		VMID:       testVMID,
+		VMName:     "vm-1",
+		Runtime:    "libvirt",
+		SnapshotID: testSnapshot,
+		WasRunning: true,
+		Disks:      disks,
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &revert}); err != nil {
+		t.Fatalf("VM snapshot revert: %v", err)
+	}
+	if got := readTestFile(t, rootPath); got != "root-original" {
+		t.Fatalf("root disk after revert = %q", got)
+	}
+	if got := readTestFile(t, dataPath); got != "data-original" {
+		t.Fatalf("data disk after revert = %q", got)
+	}
+	if !runner.hasCall("shutdown") || !runner.hasCall("start") || runner.state != "running" {
+		t.Fatalf("revert did not stop/restart VM: state=%q calls=%v", runner.state, runner.calls)
+	}
+
+	del := catalog.HostStorageTask{
+		Kind:       "vm_snapshot_delete",
+		ProjectID:  testProjectID,
+		SnapshotID: testSnapshot,
+		Disks:      disks,
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &del}); err != nil {
+		t.Fatalf("VM snapshot delete: %v", err)
+	}
+	if _, err := os.Stat(rootSnap); !os.IsNotExist(err) {
+		t.Fatalf("root snapshot still present: %v", err)
+	}
+	if _, err := os.Stat(dataSnap); !os.IsNotExist(err) {
+		t.Fatalf("data snapshot still present: %v", err)
+	}
+}
+
+type firecrackerStorageRT struct {
+	calls []string
+}
+
+func (f *firecrackerStorageRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, _ := io.ReadAll(req.Body)
+	f.calls = append(f.calls, req.Method+" "+req.URL.Path+" "+strings.TrimSpace(string(body)))
+	return &http.Response{StatusCode: http.StatusNoContent, Status: "204 No Content", Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(nil))}, nil
+}
+
+func TestStorageExecutorFirecrackerPauseAndAddDrive(t *testing.T) {
+	executor, _, poolPath := newStorageTestExecutor(t, "running")
+	rt := &firecrackerStorageRT{}
+	executor.Firecracker = &FirecrackerManager{HTTPClientFactory: func(string) *http.Client {
+		return &http.Client{Transport: rt}
+	}}
+	sourcePath, err := volumeArtifactPath(poolPath, testProjectID, testVolumeID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, sourcePath, "raw-data")
+
+	snapshot := catalog.HostStorageTask{
+		Kind:          "volume_snapshot_create",
+		ProjectID:     testProjectID,
+		VMID:          testVMID,
+		Runtime:       "firecracker",
+		VolumeID:      testVolumeID,
+		Format:        "raw",
+		SizeBytes:     1024,
+		StoragePoolID: testPoolID,
+		PoolPath:      poolPath,
+		SnapshotID:    testSnapshot,
+		PauseVM:       true,
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &snapshot}); err != nil {
+		t.Fatalf("firecracker volume snapshot: %v", err)
+	}
+	joined := strings.Join(rt.calls, "\n")
+	if !strings.Contains(joined, "PATCH /vm {\"state\":\"Paused\"}") || !strings.Contains(joined, "PATCH /vm {\"state\":\"Resumed\"}") {
+		t.Fatalf("firecracker pause/resume calls = %v", rt.calls)
+	}
+
+	rt.calls = nil
+	attach := catalog.HostStorageTask{
+		Kind:          "volume_attach",
+		ProjectID:     testProjectID,
+		VMID:          testVMID,
+		Runtime:       "firecracker",
+		VolumeID:      testVolume2ID,
+		DeviceName:    "vdb",
+		Format:        "raw",
+		SizeBytes:     1024,
+		StoragePoolID: testPoolID,
+		PoolPath:      poolPath,
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &attach}); err != nil {
+		t.Fatalf("firecracker volume attach: %v", err)
+	}
+	if len(rt.calls) != 1 || !strings.HasPrefix(rt.calls[0], "PUT /drives/vdb ") || !strings.Contains(rt.calls[0], "data.raw") {
+		t.Fatalf("firecracker add drive calls = %v", rt.calls)
+	}
+
+	executor.Firecracker.JailerPath = "/usr/bin/jailer"
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &attach}); err == nil || !strings.Contains(err.Error(), "jailer") {
+		t.Fatalf("jailed firecracker attach error = %v, want jailer unsupported", err)
+	}
+}
+
+func TestStorageExecutorRejectsPoolPathMismatch(t *testing.T) {
+	executor, _, _ := newStorageTestExecutor(t, "running")
+	err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &catalog.HostStorageTask{
+		Kind:          "volume_snapshot_delete",
+		ProjectID:     testProjectID,
+		SnapshotID:    testSnapshot,
+		StoragePoolID: testPoolID,
+		PoolPath:      "/tmp/not-the-pool",
+	}})
+	if err == nil || !strings.Contains(err.Error(), "not mounted") {
+		t.Fatalf("pool path mismatch error = %v", err)
+	}
+}

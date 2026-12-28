@@ -781,7 +781,7 @@ func decodeStoragePoolBackendConfig(raw []byte) (*catalog.StoragePoolBackendConf
 }
 
 func (c *Catalog) ListTemplates(ctx context.Context) ([]catalog.Template, error) {
-	return c.listTemplatesQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at
+	return c.listTemplatesQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, created_at, updated_at
 		FROM latticeve.templates WHERE project_id IS NULL ORDER BY name, id`)
 }
 
@@ -789,7 +789,7 @@ func (c *Catalog) ListProjectTemplates(ctx context.Context, projectID string) ([
 	if !catalog.ValidUUID(projectID) {
 		return nil, catalog.ErrInvalidSpecification
 	}
-	return c.listTemplatesQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at
+	return c.listTemplatesQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, created_at, updated_at
 		FROM latticeve.templates WHERE project_id IS NULL OR project_id = $1::uuid ORDER BY (project_id IS NULL), name, id`, projectID)
 }
 
@@ -802,7 +802,7 @@ func (c *Catalog) listTemplatesQuery(ctx context.Context, query string, args ...
 	items := make([]catalog.Template, 0)
 	for rows.Next() {
 		var item catalog.Template
-		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.ImportError, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -835,7 +835,7 @@ func (c *Catalog) TemplateOwnedByProject(ctx context.Context, projectID, templat
 
 func scanInsertedTemplate(row pgx.Row) (catalog.Template, error) {
 	var item catalog.Template
-	err := row.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	err := row.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.ImportError, &item.State, &item.CreatedAt, &item.UpdatedAt)
 	return item, err
 }
 
@@ -848,13 +848,18 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 	if spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.ImageRef == "" || len(spec.ImageRef) > 2048 || spec.OSType == "" || len([]rune(spec.OSType)) > 128 || (spec.Format != "raw" && spec.Format != "firecracker_ext4") || spec.MinimumCPUs <= 0 || spec.MinimumMemoryBytes <= 0 {
 		return catalog.Template{}, errors.New("invalid template specification")
 	}
+	spec.SourceURL = strings.TrimSpace(spec.SourceURL)
+	spec.SourceSHA256 = strings.ToLower(strings.TrimSpace(spec.SourceSHA256))
+	if len(spec.SourceURL) > 2048 || strings.ContainsRune(spec.SourceURL, '\x00') || len(spec.SourceSHA256) > 64 || strings.ContainsRune(spec.SourceSHA256, '\x00') {
+		return catalog.Template{}, catalog.ErrInvalidSpecification
+	}
 	id, err := newUUID()
 	if err != nil {
 		return catalog.Template{}, err
 	}
-	const insertTemplate = `INSERT INTO latticeve.templates (id, project_id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state)
-		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, 'preparing')
-		RETURNING id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), state, created_at, updated_at`
+	const insertTemplate = `INSERT INTO latticeve.templates (id, project_id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state, source_url, source_sha256)
+		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, 'preparing', $9, $10)
+		RETURNING id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, created_at, updated_at`
 	if spec.ProjectID != "" {
 		tx, err := c.pool.Begin(ctx)
 		if err != nil {
@@ -877,7 +882,7 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 			return catalog.Template{}, catalog.ErrQuotaExceeded
 		}
 		item, err := scanInsertedTemplate(tx.QueryRow(ctx, insertTemplate,
-			id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes))
+			id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes, spec.SourceURL, spec.SourceSHA256))
 		if err != nil {
 			return catalog.Template{}, mapConflict(err)
 		}
@@ -887,7 +892,7 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 		return item, nil
 	}
 	item, err := scanInsertedTemplate(c.pool.QueryRow(ctx, insertTemplate,
-		id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes))
+		id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes, spec.SourceURL, spec.SourceSHA256))
 	if err != nil {
 		return catalog.Template{}, mapConflict(err)
 	}

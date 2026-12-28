@@ -57,8 +57,8 @@ flowchart LR
 
 ### Storage & Images
 - **Storage Pools & Placement:** Real filesystem capacity reporting from host agents for **NFSv4 shared** and **local** pools. Supports explicit pool selection or automatic most-free-space placement, with per-project on-disk isolation.
-- **Data Volumes:** Standalone data volumes (`raw` and `qcow2`, attached as `vdb`+ on KVM and `raw` drives on Firecracker). Attach, detach, and resize are supported only while the instance is stopped with no active job; hotplug and snapshots are not yet implemented.
-- **Verified Templates:** Streaming raw & `firecracker_ext4` template uploads (`POST /api/v1/templates/{templateID}/import`) with SHA-256 verification.
+- **Volumes & Snapshots:** Standalone data volumes (`raw` and `qcow2`, attached as `vdb`+ on KVM and `raw` drives on Firecracker) with online KVM hotplug attach/detach/resize, asynchronous host-side volume snapshots and cloning, and full VM snapshots (root + attached volumes) with revert and delete. Firecracker online detach/resize and snapshot memory capture are rejected explicitly.
+- **Verified Templates:** Streaming raw & `firecracker_ext4` template uploads (`POST /api/v1/templates/{templateID}/import`) and asynchronous URL/object-store imports with SSRF protections, redirect/DNS public-address checks, SHA-256 verification, size limits, and project quota enforcement.
 
 ### Multi-Tenancy, Security & Operations
 - **Tenancy & RBAC:** Accounts, Projects, transactional resource quotas (`instances`, `vcpus`, `memory_bytes`, `storage_bytes`, `public_ipv4`), project/account invites, and scoped role bindings.
@@ -133,6 +133,8 @@ provider "latticeve" {
 
 The provider reads `LATTICEVE_ENDPOINT`, `LATTICEVE_API_KEY`, and `LATTICEVE_INSECURE` from the environment when arguments are omitted.
 
+For production packaging, TLS/mTLS, PostgreSQL, shared storage, and active/passive controller HA, see [docs/PRODUCTION_INSTALL.md](docs/PRODUCTION_INSTALL.md).
+
 ---
 
 ## Multi-Host Deployment
@@ -149,33 +151,29 @@ Zero-downtime CA rotation is supported in-place via `latticeve agent-ca stage|pr
 
 ### 2. Enroll and Run `latticeve-agent`
 
-Register a host in a zone (via the UI or API) to obtain a short-lived enrollment token, then enroll on the Linux compute host:
+Register a host in a zone (via the UI or API) to obtain a short-lived enrollment token and controller certificate fingerprint, then run preflight checks and pull-based bootstrap on the Linux compute host (as root):
 
 ```sh
-export LATTICEVE_CONTROLLER_URL="https://controller.example.com:8443"
-export LATTICEVE_CONTROLLER_CA_FILE="/etc/latticeve/pki/controller-ca.crt"
-export LATTICEVE_AGENT_CA_CERT_FILE="/etc/latticeve/pki/host-agent-ca.crt"
-export LATTICEVE_AGENT_ENROLLMENT_TOKEN="<one-time-token>"
-export LATTICEVE_AGENT_CERT_FILE="/etc/latticeve/pki/agent.crt"
-export LATTICEVE_AGENT_KEY_FILE="/etc/latticeve/pki/agent.key"
-
-latticeve-agent enroll
+latticeve-agent doctor
+latticeve-agent bootstrap \
+  --controller https://controller.example.com:8443 \
+  --token <one-time-token> \
+  --controller-ca-fingerprint <controller-cert-sha256> \
+  --storage-pool <pool-uuid>=/var/lib/latticeve/pools/shared-nfs \
+  --ovn-bridge-mapping physnet1:br-ex
 ```
 
-Start the agent with storage pool mappings (`<pool-uuid>=<abs-path>,...`) and optional Firecracker runtime configuration:
+Bootstrap verifies the controller fingerprint, fetches the enrollment/agent CA material from the public enrollment CA endpoint, enrolls or reuses the host certificate, writes `/etc/latticeve/agent.env` (mode `0600`, no token retained), prepares storage directories, and enables `latticeve-agent.service`. Optional Firecracker runtime settings can be added to the environment file or via bootstrap flags:
 
 ```sh
 export LATTICEVE_AGENT_VERSION="0.1.0"
-export LATTICEVE_AGENT_STORAGE_POOLS="<pool-uuid>=/var/lib/latticeve/pools/shared-nfs"
 # Optional Firecracker support:
 # export LATTICEVE_FIRECRACKER_BIN="/usr/local/bin/firecracker"
 # export LATTICEVE_FIRECRACKER_KERNEL="/var/lib/latticeve/vmlinux"
 # export LATTICEVE_FIRECRACKER_JAILER_BIN="/usr/local/bin/jailer"
-
-latticeve-agent
 ```
 
-The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `enabled`, and automatically renews its client certificate when fewer than 30 days remain.
+The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `enabled`, and automatically renews its client certificate when fewer than 30 days remain. The Setup Wizard shows live controller readiness (`GET /api/v1/setup/readiness`) and polls until the host and storage pool are green before enabling deployment.
 
 ---
 
@@ -224,7 +222,7 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 .
 ├── api/          OpenAPI 3.1 contract (openapi.yaml)
 ├── cmd/          Entrypoints: latticeve (controller) and latticeve-agent (host agent)
-├── docs/         Authentication & deployment documentation
+├── docs/         Authentication, production install/HA, and deployment documentation
 ├── internal/     authn, authz, autoscale, catalog, controller, database, hostagent, jobs, k3s, networking, ovn, templates
 ├── scripts/      Test & verification helpers
 └── ui/           SvelteKit 5 web console (embedded into controller binary via go:embed)

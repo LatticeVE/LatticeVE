@@ -84,6 +84,13 @@ func (s *HostEnrollmentService) Heartbeat(ctx context.Context, hostID string, fi
 	return s.repository.RecordHostHeartbeat(ctx, hostID, fingerprint, heartbeat)
 }
 
+func (s *HostEnrollmentService) AgentCAPEM() string {
+	if s == nil || s.ca == nil {
+		return ""
+	}
+	return string(s.ca.CertificatePEM())
+}
+
 func (s *HostEnrollmentService) ListHostAssignedVMIDs(ctx context.Context, hostID string) ([]string, error) {
 	if provider, ok := s.repository.(AssignedVMProvider); ok {
 		return provider.ListHostAssignedVMIDs(ctx, hostID)
