@@ -82,11 +82,12 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	}
 	var cpus, minCPUs int
 	var memoryBytes, diskBytes, minMemoryBytes int64
-	err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes
+	var tplFormat string
+	err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes, t.format
 		FROM latticeve.vm_offerings o CROSS JOIN latticeve.templates t
 		WHERE o.id=$1 AND o.state='enabled' AND (o.project_id IS NULL OR o.project_id=$3)
 			AND t.id=$2 AND t.state='ready' AND (t.project_id IS NULL OR t.project_id=$3) FOR SHARE OF o,t`,
-		spec.OfferingID, spec.TemplateID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes)
+		spec.OfferingID, spec.TemplateID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes, &tplFormat)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.VM{}, "", catalog.ErrNotFound
 	}
@@ -179,10 +180,14 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		}
 		userData = injectCloudInitSSHKeys(userData, pubKeys)
 	}
+	runtime := "libvirt"
+	if tplFormat == "firecracker_ext4" {
+		runtime = "firecracker"
+	}
 	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
-		(id,project_id,name,template_id,offering_id,cpus,memory_bytes,root_disk_bytes,preferred_storage_pool_id,cloud_init_user_data,cloud_init_network_config)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING `+vmColumns,
-		vmID, projectID, strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, cpus, memoryBytes, diskBytes, preferredPool, userData, netConfig))
+		(id,project_id,name,template_id,offering_id,runtime,cpus,memory_bytes,root_disk_bytes,preferred_storage_pool_id,cloud_init_user_data,cloud_init_network_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING `+vmColumns,
+		vmID, projectID, strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, runtime, cpus, memoryBytes, diskBytes, preferredPool, userData, netConfig))
 	if err != nil {
 		return catalog.VM{}, "", mapConflict(err)
 	}
