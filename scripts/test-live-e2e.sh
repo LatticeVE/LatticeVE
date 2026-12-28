@@ -709,6 +709,14 @@ if [[ "$E2E_VM_STORAGE" == "1" ]]; then
   wait_volume_state "$E2E_VOL_ID" "attached"
   api_get "/api/v1/projects/${PROJECT_ID}/volumes" | jq -e --arg id "$E2E_VOL_ID" '[.volumes[] | select(.id == $id and .size_bytes == 2147483648)] | length == 1' >/dev/null
 
+  # Volume artifacts are materialized when the VM starts (or on online attach);
+  # start/stop once so the attached and resized volume exists on the host before
+  # snapshotting it.
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"start"}' "e2e-vm-start-materialize-${SUFFIX}" >/dev/null
+  wait_vm_state "$E2E_VM_ID" "running"
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"stop"}' "e2e-vm-stop-materialize-${SUFFIX}" >/dev/null
+  wait_vm_state "$E2E_VM_ID" "stopped"
+
   E2E_VOL_SNAP_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/volume-snapshots" "$(jq -nc --arg v "$E2E_VOL_ID" --arg n "e2e-vsnap-${SUFFIX}" '{volume_id:$v, name:$n}')" | jq -er '.snapshot.id')
   wait_vol_snap_state "$E2E_VOL_SNAP_ID" "ready"
 
