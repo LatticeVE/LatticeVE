@@ -19,7 +19,7 @@ func TestSubmitRejectsInvalidOperationsBeforeDatabaseAccess(t *testing.T) {
 	}{
 		{"invalid project", func(op *Operation) { op.ProjectID = "not-a-uuid" }},
 		{"invalid resource", func(op *Operation) { op.ResourceID = "not-a-uuid" }},
-		{"unsupported action", func(op *Operation) { op.Action = "migrate" }},
+		{"unsupported action", func(op *Operation) { op.Action = "reboot" }},
 		{"empty key", func(op *Operation) { op.IdempotencyKey = " " }},
 		{"oversized key", func(op *Operation) { op.IdempotencyKey = strings.Repeat("a", 201) }},
 		{"nul key", func(op *Operation) { op.IdempotencyKey = "bad\x00key" }},

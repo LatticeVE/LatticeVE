@@ -159,4 +159,12 @@ func TestLibvirtManagerLifecycle(t *testing.T) {
 	if len(runner.calls) != 1 || runner.calls[0][0] != "domstate" {
 		t.Fatalf("expected only domstate for missing domain, got %v", runner.calls)
 	}
+
+	runner.calls = nil
+	if err := mgr.MigrateDomain(context.Background(), "00000000-0000-4000-8000-000000000001", "10.88.0.12", true); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.calls) != 1 || strings.Join(runner.calls[0], " ") != "migrate --live --persistent --undefinesource --unsafe 00000000-0000-4000-8000-000000000001 qemu+tcp://10.88.0.12/system" {
+		t.Fatalf("unexpected migrate calls: %v", runner.calls)
+	}
 }

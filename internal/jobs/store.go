@@ -149,7 +149,7 @@ func validateOperation(op Operation) (Operation, error) {
 	if !catalog.ValidUUID(op.ProjectID) || !catalog.ValidUUID(op.ResourceID) {
 		return Operation{}, errors.New("project and resource IDs must be UUIDs")
 	}
-	if op.Action != "create" && op.Action != "start" && op.Action != "stop" && op.Action != "delete" {
+	if op.Action != "create" && op.Action != "start" && op.Action != "stop" && op.Action != "delete" && op.Action != "migrate" {
 		return Operation{}, errors.New("unsupported VM action")
 	}
 	if !utf8.ValidString(op.IdempotencyKey) || strings.TrimSpace(op.IdempotencyKey) == "" || strings.ContainsRune(op.IdempotencyKey, '\x00') || len([]rune(op.IdempotencyKey)) > 200 {
@@ -276,6 +276,8 @@ func (s *Store) Complete(ctx context.Context, id, worker string, token int64) er
 			target = "running"
 		case "delete":
 			expected, target = "deleting", "deleted"
+		case "migrate":
+			expected, target = "migrating", "running"
 		}
 		tag, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines
 			SET state=$4, observed_generation=$3, updated_at=now()

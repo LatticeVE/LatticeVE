@@ -149,6 +149,8 @@ func (e *VMExecutor) Execute(ctx context.Context, task catalog.HostVMTask) error
 			return err
 		}
 		return e.deleteRootDisk(ctx, execRoot, identity, diskPath)
+	case "migrate":
+		return e.Libvirt.MigrateDomain(ctx, task.VMID, task.MigrationTargetAddress, task.MigrationLive)
 	default:
 		return fmt.Errorf("unsupported VM action %q", task.Action)
 	}

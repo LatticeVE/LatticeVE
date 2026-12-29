@@ -131,6 +131,7 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 	var jobID, projectID, action, vmID, vmName, templateID string
 	var vmGen, fence, memoryBytes, rootDiskBytes int64
 	var cpus int
+	var vmJobRequest []byte
 	err = tx.QueryRow(ctx, `WITH candidate AS (
 		SELECT j.id AS candidate_id
 		FROM latticeve.jobs j
@@ -173,7 +174,7 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 						WHERE agm.vm_id = vm.id AND ag.type = 'host_affinity' AND pvm.host_id IS NOT NULL AND pvm.host_id <> $1::uuid
 					))
 				))
-				OR (j.action IN ('start', 'stop', 'delete') AND COALESCE(vm.host_id, i.host_id) = $1::uuid)
+				OR (j.action IN ('start', 'stop', 'delete', 'migrate') AND COALESCE(vm.host_id, i.host_id) = $1::uuid)
 			)
 		ORDER BY j.available_at, j.created_at, j.id
 		FOR UPDATE OF j SKIP LOCKED LIMIT 1
@@ -182,8 +183,8 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		lease_until = clock_timestamp() + make_interval(secs => $4::double precision),
 		attempts = j.attempts + 1, fencing_token = j.fencing_token + 1, updated_at = now()
 	FROM candidate WHERE j.id = candidate.candidate_id
-	RETURNING j.id::text, j.project_id::text, j.action, j.resource_id::text, j.vm_generation, j.fencing_token`,
-		hostID, zoneID, hostLeaseOwner(hostID), lease.Seconds()).Scan(&jobID, &projectID, &action, &vmID, &vmGen, &fence)
+	RETURNING j.id::text, j.project_id::text, j.action, j.resource_id::text, j.vm_generation, j.fencing_token, j.request`,
+		hostID, zoneID, hostLeaseOwner(hostID), lease.Seconds()).Scan(&jobID, &projectID, &action, &vmID, &vmGen, &fence, &vmJobRequest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var storageJobID, storageProjectID, storageAction, storageResourceID string
 		var storageRequest []byte
@@ -263,6 +264,18 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		FencingToken:   fence,
 		VMGeneration:   vmGen,
 		LeaseSeconds:   int(lease.Seconds()),
+	}
+	if action == "migrate" && len(vmJobRequest) > 0 {
+		var migReq struct {
+			TargetHostID      string `json:"target_host_id"`
+			TargetHostAddress string `json:"target_host_address"`
+			Live              bool   `json:"live"`
+		}
+		if err := json.Unmarshal(vmJobRequest, &migReq); err == nil {
+			task.MigrationTargetHostID = migReq.TargetHostID
+			task.MigrationTargetAddress = migReq.TargetHostAddress
+			task.MigrationLive = migReq.Live
+		}
 	}
 	if cloudInitUserData != "" || cloudInitNetCfg != "" {
 		task.CloudInit = &catalog.HostVMCloudInit{
@@ -537,6 +550,35 @@ func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerp
 		target = "running"
 	case "delete":
 		expected, target = "deleting", "deleted"
+	case "migrate":
+		var migReq struct {
+			MigrationID  string `json:"migration_id"`
+			TargetHostID string `json:"target_host_id"`
+		}
+		if err := json.Unmarshal(requestRaw, &migReq); err != nil || !catalog.ValidUUID(migReq.TargetHostID) {
+			return catalog.ErrInvalidSpecification
+		}
+		tag, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines
+			SET host_id = $4, state = 'running', observed_generation = $3, updated_at = now()
+			WHERE project_id = $1 AND id = $2 AND desired_generation = $3 AND state = 'migrating' AND observed_generation < $3`,
+			projectID, vmID, generation.Int64, migReq.TargetHostID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return jobs.ErrStaleLease
+		}
+		if err := relocateVMOwnedResourcesTx(ctx, tx, projectID, vmID, migReq.TargetHostID); err != nil {
+			return err
+		}
+		if catalog.ValidUUID(migReq.MigrationID) {
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.vm_migrations
+				SET state = 'completed', completed_at = clock_timestamp()
+				WHERE id = $1 AND project_id = $2`, migReq.MigrationID, projectID); err != nil {
+				return err
+			}
+		}
+		return tx.Commit(ctx)
 	}
 	tag, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines
 		SET state = $4, observed_generation = $3, updated_at = now()
@@ -625,7 +667,23 @@ func (c *Catalog) FailHostVMTask(ctx context.Context, hostID string, fingerprint
 				return err
 			}
 		} else if resourceType == "vm" {
-			if _, err := tx.Exec(ctx, `WITH finished AS (
+			if action == "migrate" {
+				if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines
+					SET state = 'running', observed_generation = desired_generation, updated_at = now()
+					WHERE id = $1 AND project_id = $2 AND state = 'migrating'`, resourceID, projectID); err != nil {
+					return err
+				}
+				var migReq struct {
+					MigrationID string `json:"migration_id"`
+				}
+				if err := json.Unmarshal(requestRaw, &migReq); err == nil && catalog.ValidUUID(migReq.MigrationID) {
+					if _, err := tx.Exec(ctx, `UPDATE latticeve.vm_migrations
+						SET state = 'failed', error = $3, completed_at = clock_timestamp()
+						WHERE id = $1 AND project_id = $2`, migReq.MigrationID, projectID, message); err != nil {
+						return err
+					}
+				}
+			} else if _, err := tx.Exec(ctx, `WITH finished AS (
 				SELECT $1::uuid AS id, $2::uuid AS resource_id, $3::uuid AS project_id,
 					$4::bigint AS vm_generation, $5::text AS action, 'failed'::text AS status
 			)`+markFailedHostVM, jobID, resourceID, projectID, generation.Int64, action); err != nil {
