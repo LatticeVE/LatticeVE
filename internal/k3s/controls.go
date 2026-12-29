@@ -155,6 +155,11 @@ func (i *Inspector) invalidateCluster(clusterID string) {
 			delete(i.events, k)
 		}
 	}
+	for k := range i.services {
+		if matches(k) {
+			delete(i.services, k)
+		}
+	}
 }
 
 func cloneWorkloadsSnapshot(s WorkloadsSnapshot) WorkloadsSnapshot {

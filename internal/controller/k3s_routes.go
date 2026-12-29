@@ -728,3 +728,172 @@ func actionK3sClusterLiveNode(clusters catalog.K3sClusters, inspector k3s.Cluste
 		writeJSON(w, http.StatusOK, res)
 	}
 }
+
+type k3sAutoscalerStatus struct {
+	Enabled                  bool       `json:"enabled"`
+	Status                   string     `json:"status"`
+	DesiredWorkers           int        `json:"desired_workers"`
+	ObservedWorkers          int        `json:"observed_workers"`
+	ProvisioningWorkers      int        `json:"provisioning_workers"`
+	MinWorkers               int        `json:"min_workers"`
+	MaxWorkers               int        `json:"max_workers"`
+	ScaleUpCPUPercent        int        `json:"scale_up_cpu_percent"`
+	ScaleDownCPUPercent      int        `json:"scale_down_cpu_percent"`
+	CooldownSeconds          int        `json:"cooldown_seconds"`
+	CooldownRemainingSeconds int        `json:"cooldown_remaining_seconds"`
+	LastScaledAt             *time.Time `json:"last_scaled_at,omitempty"`
+	LastScaleReason          string     `json:"last_scale_reason,omitempty"`
+	UnschedulablePendingPods int        `json:"unschedulable_pending_pods"`
+}
+
+type k3sClusterHealthResponse struct {
+	ClusterState       string                `json:"cluster_state"`
+	KubeconfigReady    bool                  `json:"kubeconfig_ready"`
+	LastError          string                `json:"last_error,omitempty"`
+	DesiredGeneration  int64                 `json:"desired_generation"`
+	ObservedGeneration int64                 `json:"observed_generation"`
+	Live               k3s.ClusterLiveHealth `json:"live"`
+	Autoscaler         k3sAutoscalerStatus  `json:"autoscaler"`
+}
+
+func listK3sClusterServices(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clusterID, kubeconfig, ok := loadK3sInspectContext(w, r, clusters, inspector)
+		if !ok {
+			return
+		}
+		namespace := strings.TrimSpace(r.URL.Query().Get("namespace"))
+		if !k3s.ValidNamespace(namespace) {
+			writeProblem(w, "namespace must be a valid DNS label", http.StatusBadRequest)
+			return
+		}
+		forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true")
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		snap, err := inspector.ListServices(ctx, clusterID, kubeconfig, namespace, forceRefresh)
+		if err != nil {
+			writeK3sInspectError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, snap)
+	}
+}
+
+func getK3sClusterHealth(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if clusters == nil {
+			writeProblem(w, "k3s clusters are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		projectID := r.PathValue("projectID")
+		clusterID := r.PathValue("clusterID")
+		if !catalog.ValidUUID(clusterID) {
+			writeProblem(w, "clusterID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		cluster, err := clusters.GetK3sCluster(r.Context(), projectID, clusterID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "k3s cluster not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "failed to load k3s cluster", http.StatusInternalServerError)
+			return
+		}
+		nodes, err := clusters.ListK3sNodes(r.Context(), projectID, clusterID)
+		if err != nil {
+			writeProblem(w, "failed to load k3s cluster nodes", http.StatusInternalServerError)
+			return
+		}
+
+		observedWorkers := 0
+		provisioningWorkers := 0
+		for _, n := range nodes {
+			if n.Role != "agent" {
+				continue
+			}
+			if n.State == "ready" {
+				observedWorkers++
+			} else if n.State != "deleted" {
+				provisioningWorkers++
+			}
+		}
+
+		now := time.Now().UTC()
+		cooldownRemaining := 0
+		if cluster.LastScaledAt != nil && cluster.CooldownSeconds > 0 {
+			until := cluster.LastScaledAt.UTC().Add(time.Duration(cluster.CooldownSeconds) * time.Second)
+			if until.After(now) {
+				cooldownRemaining = int(until.Sub(now).Seconds())
+				if cooldownRemaining == 0 {
+					cooldownRemaining = 1
+				}
+			}
+		}
+
+		live := k3s.ClusterLiveHealth{
+			APIReachable: false,
+			ObservedAt:   now,
+		}
+		if !cluster.KubeconfigReady {
+			live.APIError = "kubeconfig is not ready yet"
+		} else if inspector == nil {
+			live.APIError = "k3s inspection is not configured"
+		} else {
+			kubeconfig, err := clusters.GetK3sKubeconfig(r.Context(), projectID, clusterID)
+			if err != nil {
+				live.APIError = "k3s kubeconfig unavailable"
+			} else {
+				forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true")
+				ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+				defer cancel()
+				if got, err := inspector.GetClusterHealth(ctx, clusterID, kubeconfig, forceRefresh); err == nil {
+					live = got
+				} else {
+					live.APIError = "cluster kubernetes API is unreachable"
+				}
+			}
+		}
+
+		autoStatus := "idle"
+		switch {
+		case !cluster.AutoscaleEnabled:
+			autoStatus = "disabled"
+		case cluster.DesiredGeneration != cluster.ObservedGeneration || cluster.State == "reconciling" || provisioningWorkers > 0:
+			autoStatus = "scaling"
+		case cooldownRemaining > 0:
+			autoStatus = "cooldown"
+		case cluster.WorkerCount >= cluster.MaxWorkers:
+			autoStatus = "at_max"
+		case live.UnschedulablePendingPods > 0:
+			autoStatus = "pressure"
+		}
+
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, k3sClusterHealthResponse{
+			ClusterState:       cluster.State,
+			KubeconfigReady:    cluster.KubeconfigReady,
+			LastError:          cluster.LastError,
+			DesiredGeneration:  cluster.DesiredGeneration,
+			ObservedGeneration: cluster.ObservedGeneration,
+			Live:               live,
+			Autoscaler: k3sAutoscalerStatus{
+				Enabled:                  cluster.AutoscaleEnabled,
+				Status:                   autoStatus,
+				DesiredWorkers:           cluster.WorkerCount,
+				ObservedWorkers:          observedWorkers,
+				ProvisioningWorkers:      provisioningWorkers,
+				MinWorkers:               cluster.MinWorkers,
+				MaxWorkers:               cluster.MaxWorkers,
+				ScaleUpCPUPercent:        cluster.ScaleUpCPUPercent,
+				ScaleDownCPUPercent:      cluster.ScaleDownCPUPercent,
+				CooldownSeconds:          cluster.CooldownSeconds,
+				CooldownRemainingSeconds: cooldownRemaining,
+				LastScaledAt:             cluster.LastScaledAt,
+				LastScaleReason:          cluster.LastScaleReason,
+				UnschedulablePendingPods: live.UnschedulablePendingPods,
+			},
+		})
+	}
+}

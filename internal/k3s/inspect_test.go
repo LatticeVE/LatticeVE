@@ -765,3 +765,187 @@ func TestInspectorWorkloadsEventsLogsAndControls(t *testing.T) {
 		t.Fatalf("missing node cordon err = %v, want ErrResourceNotFound", err)
 	}
 }
+
+func TestInspectorServicesEndpointsAndHealth(t *testing.T) {
+	endpointsFail := false
+	metricsFail := false
+	serviceFetches := 0
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/services":
+			serviceFetches++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"metadata": map[string]any{"name": "web", "namespace": "app", "creationTimestamp": "2026-12-29T00:00:00Z"},
+						"spec": map[string]any{
+							"type":        "LoadBalancer",
+							"clusterIP":   "10.43.0.10",
+							"externalIPs": []string{"192.168.1.220"},
+							"ports": []map[string]any{
+								{"name": "http", "protocol": "TCP", "port": 80, "targetPort": 8080, "nodePort": 30080},
+								{"name": "metrics", "protocol": "TCP", "port": 9090, "targetPort": "metrics"},
+							},
+						},
+						"status": map[string]any{
+							"loadBalancer": map[string]any{
+								"ingress": []map[string]any{{"ip": "192.168.1.221"}, {"ip": "192.168.1.220"}},
+							},
+						},
+					},
+					{
+						"metadata": map[string]any{"name": "ext-db", "namespace": "default"},
+						"spec": map[string]any{
+							"type":         "ExternalName",
+							"externalName": "db.example.internal",
+							"ports":        []map[string]any{{"port": 5432, "targetPort": 5432}},
+						},
+					},
+				},
+			})
+		case "/api/v1/namespaces/app/services":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "web", "namespace": "app"},
+					"spec":     map[string]any{"type": "ClusterIP", "clusterIP": "10.43.0.10"},
+				}},
+			})
+		case "/api/v1/endpoints", "/api/v1/namespaces/app/endpoints":
+			if endpointsFail {
+				http.Error(w, "endpoints error", http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "web", "namespace": "app"},
+					"subsets": []map[string]any{
+						{
+							"addresses":         []map[string]any{{"ip": "10.42.0.5"}, {"ip": "10.42.0.6"}},
+							"notReadyAddresses": []map[string]any{{"ip": "10.42.0.7"}, {"ip": "10.42.0.5"}},
+						},
+					},
+				}},
+			})
+		case "/api/v1/nodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"metadata": map[string]any{"name": "n1", "labels": map[string]string{"node-role.kubernetes.io/control-plane": ""}},
+						"spec":     map[string]any{"unschedulable": false},
+						"status": map[string]any{
+							"conditions": []map[string]any{{"type": "Ready", "status": "True"}},
+							"capacity":   map[string]any{"cpu": "2", "memory": "4Gi"},
+						},
+					},
+					{
+						"metadata": map[string]any{"name": "n2"},
+						"spec":     map[string]any{"unschedulable": true},
+						"status": map[string]any{
+							"conditions": []map[string]any{{"type": "Ready", "status": "False"}},
+							"capacity":   map[string]any{"cpu": "2000m", "memory": "4Gi"},
+						},
+					},
+				},
+			})
+		case "/api/v1/pods":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"metadata": map[string]any{"name": "p1", "namespace": "app"}, "spec": map[string]any{"nodeName": "n1", "containers": []map[string]any{{"name": "c"}}}, "status": map[string]any{"phase": "Running"}},
+					{
+						"metadata": map[string]any{"name": "p2", "namespace": "app"},
+						"spec":     map[string]any{"containers": []map[string]any{{"name": "c"}}},
+						"status": map[string]any{
+							"phase":      "Pending",
+							"conditions": []map[string]any{{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}},
+						},
+					},
+					{"metadata": map[string]any{"name": "p3", "namespace": "app"}, "spec": map[string]any{"containers": []map[string]any{{"name": "c"}}}, "status": map[string]any{"phase": "Failed"}},
+				},
+			})
+		case "/api/v1/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"metadata": map[string]any{"namespace": "app"}, "type": "Warning", "reason": "FailedScheduling", "message": "0/2 nodes available", "count": 2},
+					{"metadata": map[string]any{"namespace": "app"}, "type": "Normal", "reason": "Pulled", "message": "pulled", "count": 1},
+				},
+			})
+		case "/apis/metrics.k8s.io/v1beta1/nodes":
+			if metricsFail {
+				http.Error(w, "metrics absent", http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"metadata": map[string]any{"name": "n1"}, "usage": map[string]any{"cpu": "500m", "memory": "1Gi"}},
+				},
+			})
+		case "/apis/metrics.k8s.io/v1beta1/pods":
+			if metricsFail {
+				http.Error(w, "metrics absent", http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	kc := testKubeconfigFromServer(srv)
+	inspector := NewInspector(30 * time.Second)
+
+	svcs, err := inspector.ListServices(context.Background(), "c1", kc, "", false)
+	if err != nil || !svcs.EndpointsAvailable || len(svcs.Services) != 2 || len(svcs.Namespaces) != 2 {
+		t.Fatalf("ListServices = %#v err=%v", svcs, err)
+	}
+	web := svcs.Services[0]
+	if web.Name != "web" || len(web.ExternalIPs) != 2 || len(web.Ports) != 2 || web.Ports[0].TargetPort != "8080" || web.Ports[1].TargetPort != "metrics" ||
+		web.ReadyEndpoints == nil || *web.ReadyEndpoints != 2 || web.TotalEndpoints == nil || *web.TotalEndpoints != 3 {
+		t.Fatalf("unexpected web service: %#v", web)
+	}
+	if svcs.Services[1].Name != "ext-db" || len(svcs.Services[1].ExternalIPs) != 1 || svcs.Services[1].ExternalIPs[0] != "db.example.internal" ||
+		svcs.Services[1].ReadyEndpoints == nil || *svcs.Services[1].ReadyEndpoints != 0 {
+		t.Fatalf("unexpected ext-db service: %#v", svcs.Services[1])
+	}
+
+	// Cache hit avoids second fetch; filtered request seeds namespaces from unfiltered cache.
+	if _, err := inspector.ListServices(context.Background(), "c1", kc, "", false); err != nil || serviceFetches != 1 {
+		t.Fatalf("expected service cache hit: fetches=%d err=%v", serviceFetches, err)
+	}
+	filtered, err := inspector.ListServices(context.Background(), "c1", kc, "app", false)
+	if err != nil || len(filtered.Services) != 1 || len(filtered.Namespaces) != 2 {
+		t.Fatalf("filtered ListServices = %#v err=%v", filtered, err)
+	}
+
+	// Endpoints failure degrades gracefully.
+	endpointsFail = true
+	degradedSvcs, err := inspector.ListServices(context.Background(), "c1", kc, "", true)
+	if err != nil || degradedSvcs.EndpointsAvailable || degradedSvcs.Services[0].ReadyEndpoints != nil {
+		t.Fatalf("expected endpoints graceful degradation: %#v err=%v", degradedSvcs, err)
+	}
+
+	// ClusterHealth aggregates nodes, unschedulable pending pods, warning events, and metrics.
+	health, err := inspector.GetClusterHealth(context.Background(), "c1", kc, true)
+	if err != nil || !health.APIReachable || health.NodesReady != 1 || health.NodesTotal != 2 || health.NodesCordoned != 1 ||
+		health.PodsTotal != 3 || health.PodsRunning != 1 || health.PodsPending != 1 || health.PodsFailed != 1 ||
+		health.UnschedulablePendingPods != 1 || !health.WarningEventsAvailable || health.WarningEvents != 1 ||
+		!health.MetricsAvailable || health.CPUUsageMillicores == nil || *health.CPUUsageMillicores != 500 {
+		t.Fatalf("GetClusterHealth = %#v err=%v", health, err)
+	}
+
+	// Metrics absence degrades without failing health.
+	metricsFail = true
+	noMetricsHealth, err := inspector.GetClusterHealth(context.Background(), "c1", kc, true)
+	if err != nil || !noMetricsHealth.APIReachable || noMetricsHealth.MetricsAvailable || noMetricsHealth.CPUUsageMillicores != nil {
+		t.Fatalf("expected metrics degradation in GetClusterHealth: %#v err=%v", noMetricsHealth, err)
+	}
+
+	// Unreachable API degrades cleanly in GetClusterHealth.
+	srv.Close()
+	downHealth, err := inspector.GetClusterHealth(context.Background(), "c1", kc, true)
+	if err != nil || downHealth.APIReachable || downHealth.APIError == "" {
+		t.Fatalf("expected API-down graceful degradation: %#v err=%v", downHealth, err)
+	}
+}

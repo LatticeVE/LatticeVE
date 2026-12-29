@@ -32,6 +32,9 @@
   type WorkloadsResponse = components['schemas']['K3sWorkloadsResponse'];
   type LiveEvent = components['schemas']['K3sLiveEvent'];
   type EventsResponse = components['schemas']['K3sEventsResponse'];
+  type LiveService = components['schemas']['K3sLiveService'];
+  type ServicesResponse = components['schemas']['K3sServicesResponse'];
+  type ClusterHealthResponse = components['schemas']['K3sClusterHealthResponse'];
 
   let {
     kind, row, catalog, client, consoleClient, initialTab, refreshTick = 0, canViewSystem = true,
@@ -52,16 +55,22 @@
   let podsForceSeq = $state(0);
   let workloadsForceSeq = $state(0);
   let eventsForceSeq = $state(0);
+  let servicesForceSeq = $state(0);
+  let healthForceSeq = $state(0);
   let lastLiveNodesSeq = 0;
   let lastNodePodsSeq = 0;
   let lastPodsSeq = 0;
   let lastWorkloadsSeq = 0;
   let lastEventsSeq = 0;
+  let lastServicesSeq = 0;
+  let lastHealthSeq = 0;
   let liveNodes = $state<Promise<LiveNodesResponse | { error: string }> | undefined>(undefined);
   let nodeTabPods = $state<Promise<Record<string, PodsResponse | { error: string }>> | undefined>(undefined);
   let clusterPods = $state<Promise<PodsResponse | { error: string }> | undefined>(undefined);
   let clusterWorkloads = $state<Promise<WorkloadsResponse | { error: string }> | undefined>(undefined);
   let clusterEvents = $state<Promise<EventsResponse | { error: string }> | undefined>(undefined);
+  let clusterServices = $state<Promise<ServicesResponse | { error: string }> | undefined>(undefined);
+  let clusterHealth = $state<Promise<ClusterHealthResponse | { error: string }> | undefined>(undefined);
   const emptyNodePods: Promise<Record<string, PodsResponse | { error: string }>> = Promise.resolve({});
   let podNamespace = $state('');
   let podNode = $state('');
@@ -72,6 +81,9 @@
   let eventNamespace = $state('');
   let eventType = $state('');
   let eventFilter = $state('');
+  let serviceNamespace = $state('');
+  let serviceType = $state('');
+  let serviceFilter = $state('');
   let expandedNodes = $state<Record<string, boolean>>({});
   let k8sActionBusy = $state(false);
   let logPod = $state<LivePod | null>(null);
@@ -79,7 +91,7 @@
   const tabs = $derived([
     ...(kind === 'vpcs' ? ['Topology', 'Details'] : ['Details']),
     ...(kind === 'vms' ? ['Networking', 'Storage', 'Snapshots', 'Events / Jobs', 'Console']
-      : kind === 'clusters' ? ['Nodes', 'Pods', 'Workloads', 'Events']
+      : kind === 'clusters' ? ['Nodes', 'Pods', 'Workloads', 'Services', 'Events']
       : kind === 'instance-groups' || kind === 'affinity-groups' ? ['Instances']
       : kind === 'security-groups' ? ['Rules', 'Ports']
       : kind === 'vpcs' ? ['Subnets', 'Routes', 'Peerings', 'Load balancers']
@@ -106,6 +118,9 @@
       eventNamespace = '';
       eventType = '';
       eventFilter = '';
+      serviceNamespace = '';
+      serviceType = '';
+      serviceFilter = '';
       expandedNodes = {};
       logPod = null;
       lastLiveNodesSeq = nodesForceSeq;
@@ -113,6 +128,8 @@
       lastPodsSeq = podsForceSeq;
       lastWorkloadsSeq = workloadsForceSeq;
       lastEventsSeq = eventsForceSeq;
+      lastServicesSeq = servicesForceSeq;
+      lastHealthSeq = healthForceSeq;
     }
   });
 
@@ -290,6 +307,43 @@
     })).catch((err): { error: string } => ({ error: message(err) }));
   });
 
+  $effect(() => {
+    const seq = servicesForceSeq;
+    const force = seq !== lastServicesSeq;
+    lastServicesSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Services' || !row.kubeconfig_ready) {
+      clusterServices = undefined;
+      return;
+    }
+    clusterServices = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/services', {
+      params: {
+        path: { projectID: row.project_id, clusterID: row.id },
+        query: {
+          ...(serviceNamespace ? { namespace: serviceNamespace } : {}),
+          ...(force ? { refresh: true } : {})
+        }
+      }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    const seq = healthForceSeq;
+    const force = seq !== lastHealthSeq;
+    lastHealthSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Details') {
+      clusterHealth = undefined;
+      return;
+    }
+    clusterHealth = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/health', {
+      params: {
+        path: { projectID: row.project_id, clusterID: row.id },
+        query: force ? { refresh: true } : undefined
+      }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
   function workloadResourceKind(k: LiveWorkload['kind']): 'deployments' | 'statefulsets' | 'daemonsets' {
     if (k === 'Deployment') return 'deployments';
     if (k === 'StatefulSet') return 'statefulsets';
@@ -317,6 +371,47 @@
       (ev.involved_name ?? '').toLowerCase().includes(q) ||
       (ev.involved_kind ?? '').toLowerCase().includes(q)
     );
+  }
+
+  function filterServices(items: LiveService[] | undefined, typeFilter: string, query: string): LiveService[] {
+    if (!items?.length) return [];
+    const q = query.trim().toLowerCase();
+    return items.filter(s => {
+      if (typeFilter && s.type !== typeFilter) return false;
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.namespace.toLowerCase().includes(q) ||
+        (s.cluster_ip ?? '').toLowerCase().includes(q) ||
+        (s.external_ips ?? []).some(ip => ip.toLowerCase().includes(q))
+      );
+    });
+  }
+
+  function formatServicePorts(ports: LiveService['ports']): string {
+    if (!ports?.length) return '—';
+    return ports.map(p => {
+      let s = `${p.port}/${p.protocol}`;
+      if (p.target_port && p.target_port !== String(p.port)) s += `→${p.target_port}`;
+      if (p.node_port) s += ` (:${p.node_port})`;
+      return s;
+    }).join(', ');
+  }
+
+  function autoscalerStatusLabel(status: string): string {
+    switch (status) {
+      case 'disabled': return 'Disabled';
+      case 'scaling': return 'Scaling';
+      case 'cooldown': return 'Cooldown';
+      case 'at_max': return 'At max';
+      case 'pressure': return 'Pending pressure';
+      default: return 'Idle';
+    }
+  }
+
+  function pct(used: number | undefined, cap: number | undefined): number {
+    if (used == null || !cap || cap <= 0) return 0;
+    return Math.min(100, Math.max(0, Math.round((used / cap) * 100)));
   }
 
   async function runNodeAction(nodeName: string, action: 'cordon' | 'uncordon' | 'drain') {
@@ -802,6 +897,127 @@
               {#if kind === 'invites'}
                 <p class="muted mb-4">The email is for tracking only. No email is sent or verified. Share the token only through a trusted channel: any authenticated holder can redeem it.</p>
               {/if}
+              {#if kind === 'clusters'}
+                {#await clusterHealth}
+                  <div class="panel p-4 mb-6 text-xs muted">Loading cluster health &amp; autoscaler status…</div>
+                {:then h}
+                  {#if h && 'error' in h}
+                    <div class="panel p-3 mb-6 row text-xs">
+                      <span class="error">Unable to load cluster health: {h.error}</span>
+                      <span class="spacer"></span>
+                      <button class="btn small" type="button" onclick={() => { healthForceSeq++; localTick++; }}><RefreshCw size={12}/>Retry</button>
+                    </div>
+                  {:else if h}
+                    <div class="mb-6 grid gap-3">
+                      <div class="row flex-wrap gap-2">
+                        <h3 class="text-sm font-semibold">Cluster Health &amp; Autoscaler</h3>
+                        <span class="spacer"></span>
+                        <span class="text-xs muted">Observed {time(h.live.observed_at)}</span>
+                        <button class="btn small" type="button" onclick={() => { healthForceSeq++; localTick++; }}><RefreshCw size={12}/>Refresh</button>
+                      </div>
+                      {#if h.last_error}
+                        <div class="panel p-3 text-xs border-danger/40 bg-danger/10 text-danger">Last error: {h.last_error}</div>
+                      {/if}
+                      {#if !h.live.api_reachable}
+                        <div class="panel p-3 text-xs muted">{h.live.api_error || 'Kubernetes API is currently unreachable.'}</div>
+                      {/if}
+                      <div class="grid sm:grid-cols-2 gap-4">
+                        <div class="panel p-4 grid gap-3 bg-(--raised)">
+                          <div class="row flex-wrap gap-2">
+                            <span class="font-medium text-sm">Kubernetes Health</span>
+                            <span class="spacer"></span>
+                            <Badge value={h.live.api_reachable ? 'ready' : 'warning'}/>
+                            <span class="pill text-xs">{h.live.metrics_available ? 'Metrics active' : 'Metrics unavailable'}</span>
+                          </div>
+                          <div class="grid grid-cols-2 gap-3 text-xs">
+                            <div>
+                              <div class="muted">Nodes ready</div>
+                              <div class="font-medium mono mt-0.5">{h.live.api_reachable ? `${h.live.nodes_ready}/${h.live.nodes_total}` : '—'}{#if h.live.nodes_cordoned > 0} <span class="muted">({h.live.nodes_cordoned} cordoned)</span>{/if}</div>
+                            </div>
+                            <div>
+                              <div class="muted">Warning events</div>
+                              <div class="mt-0.5">
+                                {#if h.live.warning_events_available}
+                                  <button type="button" class="link font-medium mono" onclick={() => { eventType = 'Warning'; tab = 'Events'; }}>{h.live.warning_events}</button>
+                                {:else}
+                                  <span class="muted">—</span>
+                                {/if}
+                              </div>
+                            </div>
+                            <div>
+                              <div class="muted">Pods (Run / Pend / Fail)</div>
+                              <div class="font-medium mono mt-0.5">
+                                {#if h.live.api_reachable}
+                                  {h.live.pods_running} / {h.live.pods_pending} / {h.live.pods_failed}
+                                {:else}—{/if}
+                              </div>
+                            </div>
+                            <div>
+                              <div class="muted">Unschedulable pending</div>
+                              <div class={['font-medium mono mt-0.5', { 'text-warning': h.live.unschedulable_pending_pods > 0 }]}>
+                                {h.live.api_reachable ? h.live.unschedulable_pending_pods : '—'}
+                              </div>
+                            </div>
+                          </div>
+                          {#if h.live.api_reachable && h.live.metrics_available}
+                            {const cpuPct = $derived(pct(h.live.cpu_usage_millicores, h.live.cpu_capacity_millicores))}
+                            {const memPct = $derived(pct(h.live.memory_usage_bytes, h.live.memory_capacity_bytes))}
+                            <div class="grid gap-2 text-xs pt-1 border-t border-border">
+                              <div>
+                                <div class="row mb-1"><span class="muted">CPU</span><span class="spacer"></span><span class="mono">{formatMillicores(h.live.cpu_usage_millicores)} / {formatMillicores(h.live.cpu_capacity_millicores)} ({cpuPct}%)</span></div>
+                                <div class="h-1.5 rounded bg-border overflow-hidden"><div class="h-full bg-primary" style:width={cpuPct + '%'}></div></div>
+                              </div>
+                              <div>
+                                <div class="row mb-1"><span class="muted">Memory</span><span class="spacer"></span><span class="mono">{h.live.memory_usage_bytes != null ? bytes(h.live.memory_usage_bytes) : '—'} / {h.live.memory_capacity_bytes ? bytes(h.live.memory_capacity_bytes) : '—'} ({memPct}%)</span></div>
+                                <div class="h-1.5 rounded bg-border overflow-hidden"><div class="h-full bg-primary" style:width={memPct + '%'}></div></div>
+                              </div>
+                            </div>
+                          {/if}
+                        </div>
+
+                        <div class="panel p-4 grid gap-3 bg-(--raised)">
+                          <div class="row flex-wrap gap-2">
+                            <span class="font-medium text-sm">Worker Autoscaler</span>
+                            <span class="spacer"></span>
+                            <Badge value={h.autoscaler.status === 'pressure' || h.autoscaler.status === 'scaling' ? 'warning' : h.autoscaler.status === 'disabled' ? 'disabled' : 'ready'}/>
+                            <span class="pill text-xs">{autoscalerStatusLabel(h.autoscaler.status)}</span>
+                          </div>
+                          <div class="grid grid-cols-2 gap-3 text-xs">
+                            <div>
+                              <div class="muted">Workers (Obs / Des)</div>
+                              <div class="font-medium mono mt-0.5">{h.autoscaler.observed_workers} / {h.autoscaler.desired_workers}{#if h.autoscaler.provisioning_workers > 0} <span class="muted">(+{h.autoscaler.provisioning_workers} prov.)</span>{/if}</div>
+                            </div>
+                            <div>
+                              <div class="muted">Bounds (Min–Max)</div>
+                              <div class="font-medium mono mt-0.5">{h.autoscaler.min_workers}–{h.autoscaler.max_workers}</div>
+                            </div>
+                            <div>
+                              <div class="muted">CPU thresholds (Up / Down)</div>
+                              <div class="font-medium mono mt-0.5">{h.autoscaler.scale_up_cpu_percent}% / {h.autoscaler.scale_down_cpu_percent}%</div>
+                            </div>
+                            <div>
+                              <div class="muted">Cooldown</div>
+                              <div class="font-medium mono mt-0.5">
+                                {#if h.autoscaler.cooldown_remaining_seconds > 0}
+                                  {h.autoscaler.cooldown_remaining_seconds}s left ({h.autoscaler.cooldown_seconds}s)
+                                {:else}
+                                  Ready ({h.autoscaler.cooldown_seconds}s)
+                                {/if}
+                              </div>
+                            </div>
+                          </div>
+                          <div class="text-xs pt-1 border-t border-border grid gap-1">
+                            <div class="row"><span class="muted">Last scaled</span><span class="spacer"></span><span class="mono">{h.autoscaler.last_scaled_at ? time(h.autoscaler.last_scaled_at) : 'Never'}</span></div>
+                            {#if h.autoscaler.last_scale_reason}
+                              <div class="muted truncate" title={h.autoscaler.last_scale_reason}>Reason: {h.autoscaler.last_scale_reason}</div>
+                            {/if}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  {/if}
+                {/await}
+              {/if}
               {@render properties(fields)}
             {:else if label === 'Console' && tab === 'Console'}
               <VmConsole vmID={row.id} projectID={row.project_id} name={row.name} {unavailable} {consoleClient}/>
@@ -1082,7 +1298,12 @@
                                             <tr>
                                               <td class="mono text-xs muted">{pod.namespace}</td>
                                               <td class="font-medium mono text-xs">{pod.name}</td>
-                                              <td><Badge value={pod.phase.toLowerCase()}/></td>
+                                              <td>
+                                <div class="row gap-1 flex-wrap">
+                                  <Badge value={pod.phase.toLowerCase()}/>
+                                  {#if pod.unschedulable}<span class="pill text-xs">Unschedulable</span>{/if}
+                                </div>
+                              </td>
                                               <td class="mono">{pod.ready}</td>
                                               <td class="mono">{pod.restarts}</td>
                                               <td class="mono text-xs">{pod.pod_ip || '—'}</td>
@@ -1156,7 +1377,12 @@
                             <tr>
                               <td class="mono text-xs muted">{pod.namespace}</td>
                               <td class="font-medium mono text-xs">{pod.name}</td>
-                              <td><Badge value={pod.phase.toLowerCase()}/></td>
+                              <td>
+                                <div class="row gap-1 flex-wrap">
+                                  <Badge value={pod.phase.toLowerCase()}/>
+                                  {#if pod.unschedulable}<span class="pill text-xs">Unschedulable</span>{/if}
+                                </div>
+                              </td>
                               <td class="mono">{pod.ready}</td>
                               <td class="mono">{pod.restarts}</td>
                               <td class="mono text-xs">{pod.node_name || '—'}</td>
@@ -1238,6 +1464,65 @@
                         </tbody>
                       </table>
                     {:else}<p class="muted">No matching workloads found.</p>{/if}
+                  {/if}
+                {/await}
+              {/if}
+            {:else if label === 'Services'}
+              {#if !row.kubeconfig_ready}
+                <p class="muted">Kubeconfig is not ready yet; live services will appear once the control plane initializes.</p>
+              {:else}
+                {#await clusterServices}<p class="muted">Loading services…</p>{:then res}
+                  {#if res && 'error' in res}
+                    <div class="row mb-3">
+                      <p class="error">Unable to query cluster services: {res.error}</p>
+                      <span class="spacer"></span>
+                      <button class="btn small" type="button" onclick={() => { servicesForceSeq++; localTick++; }}><RefreshCw size={13}/>Retry</button>
+                    </div>
+                  {:else if res}
+                    <div class="row flex-wrap mb-3">
+                      <select class="input small" aria-label="Service namespace filter" bind:value={serviceNamespace}>
+                        <option value="">All namespaces</option>
+                        {#each res.namespaces as ns (ns)}
+                          <option value={ns}>{ns}</option>
+                        {/each}
+                      </select>
+                      <select class="input small" aria-label="Service type filter" bind:value={serviceType}>
+                        <option value="">All types</option>
+                        <option value="ClusterIP">ClusterIP</option>
+                        <option value="NodePort">NodePort</option>
+                        <option value="LoadBalancer">LoadBalancer</option>
+                        <option value="ExternalName">ExternalName</option>
+                      </select>
+                      <input class="input small" type="search" placeholder="Filter name or IP…" bind:value={serviceFilter}/>
+                      <span class="spacer"></span>
+                      <span class="text-xs muted">{filterServices(res.services, serviceType, serviceFilter).length} service{filterServices(res.services, serviceType, serviceFilter).length === 1 ? '' : 's'}</span>
+                      <button class="btn small" type="button" onclick={() => { servicesForceSeq++; localTick++; }}><RefreshCw size={13}/>Refresh</button>
+                    </div>
+                    {#if !res.endpoints_available}
+                      <div class="panel p-2 mb-3 text-xs muted">Kubernetes Endpoints unavailable — endpoint counts are omitted.</div>
+                    {/if}
+                    {#if res.truncated}
+                      <div class="panel p-2 mb-3 text-xs muted">Service list is truncated; filter by namespace to narrow results.</div>
+                    {/if}
+                    {#if filterServices(res.services, serviceType, serviceFilter).length}
+                      <table class="sub-table">
+                        <thead><tr><th>Namespace</th><th>Name</th><th>Type</th><th>Cluster IP</th><th>External IPs</th><th>Ports</th><th>Endpoints</th><th>Created</th></tr></thead>
+                        <tbody>
+                          {#each filterServices(res.services, serviceType, serviceFilter) as svc (`${svc.namespace}/${svc.name}`)}
+                            <tr>
+                              <td class="mono text-xs muted">{svc.namespace}</td>
+                              <td class="font-medium mono text-xs">{svc.name}</td>
+                              <td><span class="pill">{svc.type}</span></td>
+                              <td class="mono text-xs">{svc.cluster_ip || '—'}</td>
+                              <td class="mono text-xs muted">{svc.external_ips?.join(', ') || '—'}</td>
+                              <td class="mono text-xs">{formatServicePorts(svc.ports)}</td>
+                              <td class="mono text-xs">{svc.ready_endpoints != null && svc.total_endpoints != null ? `${svc.ready_endpoints}/${svc.total_endpoints}` : '—'}</td>
+                              <td class="mono text-xs muted">{svc.created_at ? time(svc.created_at) : '—'}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}<p class="muted">No matching services found.</p>{/if}
                   {/if}
                 {/await}
               {/if}

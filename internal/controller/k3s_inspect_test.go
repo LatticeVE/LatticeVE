@@ -21,6 +21,8 @@ type fakeK3sInspector struct {
 	nodes     k3s.LiveNodesSnapshot
 	workloads k3s.WorkloadsSnapshot
 	events    k3s.EventsSnapshot
+	services  k3s.ServicesSnapshot
+	health    k3s.ClusterLiveHealth
 	logs      k3s.PodLogsResponse
 	nodeRes   k3s.NodeActionResult
 	err       error
@@ -63,6 +65,23 @@ func (f *fakeK3sInspector) ListEvents(_ context.Context, _, _, namespace, _ stri
 		return k3s.EventsSnapshot{}, f.err
 	}
 	return f.events, nil
+}
+
+func (f *fakeK3sInspector) ListServices(_ context.Context, _, _, namespace string, forceRefresh bool) (k3s.ServicesSnapshot, error) {
+	f.lastNS = namespace
+	f.lastForce = forceRefresh
+	if f.err != nil {
+		return k3s.ServicesSnapshot{}, f.err
+	}
+	return f.services, nil
+}
+
+func (f *fakeK3sInspector) GetClusterHealth(_ context.Context, _, _ string, forceRefresh bool) (k3s.ClusterLiveHealth, error) {
+	f.lastForce = forceRefresh
+	if f.err != nil {
+		return k3s.ClusterLiveHealth{}, f.err
+	}
+	return f.health, nil
 }
 
 func (f *fakeK3sInspector) GetPodLogs(_ context.Context, _, _, namespace, podName string, _ k3s.PodLogsOptions) (k3s.PodLogsResponse, error) {
@@ -360,5 +379,111 @@ func TestK3sClusterPhase2RoutesAndRBAC(t *testing.T) {
 	operateHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("missing pod delete = %d, want 404", rec.Code)
+	}
+}
+
+func TestK3sClusterServicesAndHealthRoutes(t *testing.T) {
+	projectID := "00000000-0000-4000-8000-000000000003"
+	clusterID := "00000000-0000-4000-8000-000000000050"
+	now := time.Now().UTC()
+	recentScale := now.Add(-30 * time.Second)
+	readyEp := 2
+	totalEp := 2
+
+	clusters := &fakeK3sClusters{
+		cluster: catalog.K3sCluster{
+			ID: clusterID, ProjectID: projectID, Name: "c1", State: "ready",
+			KubeconfigReady: true, WorkerCount: 1, AutoscaleEnabled: true,
+			MinWorkers: 1, MaxWorkers: 3, ScaleUpCPUPercent: 80, ScaleDownCPUPercent: 25,
+			CooldownSeconds: 300, LastScaledAt: &recentScale, LastScaleReason: "pending_pods=2",
+			DesiredGeneration: 2, ObservedGeneration: 2,
+		},
+		nodes: []catalog.K3sNode{
+			{ID: "server: https://10.0.0.1:6443\n", ClusterID: clusterID, ProjectID: projectID, Role: "server", State: "ready"},
+			{ID: "n2", ClusterID: clusterID, ProjectID: projectID, Role: "agent", State: "ready"},
+		},
+	}
+	inspector := &fakeK3sInspector{
+		services: k3s.ServicesSnapshot{
+			Services: []k3s.LiveService{{
+				Name: "web", Namespace: "default", Type: "ClusterIP", ClusterIP: "10.43.0.10",
+				Ports:          []k3s.ServicePort{{Protocol: "TCP", Port: 80, TargetPort: "8080"}},
+				ReadyEndpoints: &readyEp, TotalEndpoints: &totalEp,
+			}},
+			Namespaces:         []string{"default"},
+			EndpointsAvailable: true,
+			ObservedAt:         now,
+		},
+		health: k3s.ClusterLiveHealth{
+			APIReachable: true, NodesReady: 2, NodesTotal: 2,
+			PodsTotal: 4, PodsRunning: 3, PodsPending: 1, UnschedulablePendingPods: 2,
+			WarningEventsAvailable: true, WarningEvents: 1, MetricsAvailable: true,
+			ObservedAt: now,
+		},
+	}
+
+	viewHandler := HandlerWithOptions(HandlerOptions{
+		Projects:          &projectStore{},
+		Authenticator:     fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "viewer", Type: "user"}},
+		AccountAuthorizer: permissionOnlyAuthorizer{allowed: authz.View},
+		K3sClusters:       clusters,
+		K3sInspector:      inspector,
+	})
+
+	base := "/api/v1/projects/" + projectID + "/k3s-clusters/" + clusterID
+
+	// View permission can read /services and /health.
+	req := httptest.NewRequest(http.MethodGet, base+"/services?namespace=default&refresh=true", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec := httptest.NewRecorder()
+	viewHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || inspector.lastNS != "default" || !inspector.lastForce || !strings.Contains(rec.Body.String(), `"ready_endpoints":2`) {
+		t.Fatalf("GET /services = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, base+"/health", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	viewHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var hResp k3sClusterHealthResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &hResp); err != nil {
+		t.Fatal(err)
+	}
+	if !hResp.Live.APIReachable || hResp.Autoscaler.Status != "cooldown" || hResp.Autoscaler.CooldownRemainingSeconds <= 0 || hResp.Autoscaler.ObservedWorkers != 1 {
+		t.Fatalf("unexpected health response: %+v", hResp)
+	}
+
+	// Pressure status when cooldown expired and unschedulable pending pods > 0.
+	clusters.cluster.LastScaledAt = nil
+	req = httptest.NewRequest(http.MethodGet, base+"/health", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	viewHandler.ServeHTTP(rec, req)
+	_ = json.Unmarshal(rec.Body.Bytes(), &hResp)
+	if hResp.Autoscaler.Status != "pressure" {
+		t.Fatalf("expected pressure status, got %q", hResp.Autoscaler.Status)
+	}
+
+	// Kubeconfig not ready: /services returns 409, /health still returns 200 with api_reachable=false.
+	clusters.cluster.KubeconfigReady = false
+	clusters.cluster.AutoscaleEnabled = false
+	req = httptest.NewRequest(http.MethodGet, base+"/services", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	viewHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("GET /services when kubeconfig not ready = %d, want 409", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodGet, base+"/health", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	viewHandler.ServeHTTP(rec, req)
+	_ = json.Unmarshal(rec.Body.Bytes(), &hResp)
+	if rec.Code != http.StatusOK || hResp.Live.APIReachable || hResp.Autoscaler.Status != "disabled" {
+		t.Fatalf("GET /health when kubeconfig not ready = %d %+v", rec.Code, hResp)
 	}
 }

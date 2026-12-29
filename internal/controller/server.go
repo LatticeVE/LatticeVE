@@ -187,6 +187,12 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/events", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listK3sClusterEvents(opts.K3sClusters, k3sInspector)(w, r)
 		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/services", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listK3sClusterServices(opts.K3sClusters, k3sInspector)(w, r)
+		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/health", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			getK3sClusterHealth(opts.K3sClusters, k3sInspector)(w, r)
+		}))
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods/{namespace}/{podName}/logs", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			getK3sClusterPodLogs(opts.K3sClusters, k3sInspector)(w, r)
 		}))

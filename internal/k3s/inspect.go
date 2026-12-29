@@ -47,6 +47,7 @@ type LivePod struct {
 	NodeName        string   `json:"node_name,omitempty"`
 	PodIP           string   `json:"pod_ip,omitempty"`
 	Containers      []string `json:"containers,omitempty"`
+	Unschedulable   bool     `json:"unschedulable,omitempty"`
 	CreatedAt       string   `json:"created_at,omitempty"`
 	CPUMillicores   *int64 `json:"cpu_millicores,omitempty"`
 	MemoryBytes     *int64 `json:"memory_bytes,omitempty"`
@@ -94,6 +95,8 @@ type ClusterInspector interface {
 	ListLiveNodes(ctx context.Context, clusterID, kubeconfigYAML string, forceRefresh bool) (LiveNodesSnapshot, error)
 	ListWorkloads(ctx context.Context, clusterID, kubeconfigYAML, namespace string, forceRefresh bool) (WorkloadsSnapshot, error)
 	ListEvents(ctx context.Context, clusterID, kubeconfigYAML, namespace, eventType string, forceRefresh bool) (EventsSnapshot, error)
+	ListServices(ctx context.Context, clusterID, kubeconfigYAML, namespace string, forceRefresh bool) (ServicesSnapshot, error)
+	GetClusterHealth(ctx context.Context, clusterID, kubeconfigYAML string, forceRefresh bool) (ClusterLiveHealth, error)
 	GetPodLogs(ctx context.Context, clusterID, kubeconfigYAML, namespace, podName string, opts PodLogsOptions) (PodLogsResponse, error)
 	DeletePod(ctx context.Context, clusterID, kubeconfigYAML, namespace, podName string) error
 	RestartWorkload(ctx context.Context, clusterID, kubeconfigYAML, kind, namespace, name string) (WorkloadRestartResult, error)
@@ -131,6 +134,7 @@ type Inspector struct {
 	nodes     map[string]cachedNodesEntry
 	workloads map[string]cachedWorkloadsEntry
 	events    map[string]cachedEventsEntry
+	services  map[string]cachedServicesEntry
 }
 
 // NewInspector creates a ClusterInspector with the given cache TTL.
@@ -145,6 +149,7 @@ func NewInspector(ttl time.Duration) *Inspector {
 		nodes:     make(map[string]cachedNodesEntry),
 		workloads: make(map[string]cachedWorkloadsEntry),
 		events:    make(map[string]cachedEventsEntry),
+		services:  make(map[string]cachedServicesEntry),
 	}
 }
 
@@ -723,8 +728,13 @@ func fetchPodsSnapshot(ctx context.Context, server string, client *http.Client, 
 			} `json:"containers"`
 		} `json:"spec"`
 		Status struct {
-			Phase                 string `json:"phase"`
-			PodIP                 string `json:"podIP"`
+			Phase      string `json:"phase"`
+			PodIP      string `json:"podIP"`
+			Conditions []struct {
+				Type   string `json:"type"`
+				Status string `json:"status"`
+				Reason string `json:"reason"`
+			} `json:"conditions"`
 			InitContainerStatuses []struct {
 				RestartCount int32 `json:"restartCount"`
 			} `json:"initContainerStatuses"`
@@ -821,6 +831,15 @@ func fetchPodsSnapshot(ctx context.Context, server string, client *http.Client, 
 				containers = append(containers, c.Name)
 			}
 		}
+		unschedulable := false
+		if item.Status.Phase == "Pending" {
+			for _, cond := range item.Status.Conditions {
+				if cond.Type == "PodScheduled" && cond.Status == "False" && cond.Reason == "Unschedulable" {
+					unschedulable = true
+					break
+				}
+			}
+		}
 		pod := LivePod{
 			Name:            item.Metadata.Name,
 			Namespace:       item.Metadata.Namespace,
@@ -832,6 +851,7 @@ func fetchPodsSnapshot(ctx context.Context, server string, client *http.Client, 
 			NodeName:        item.Spec.NodeName,
 			PodIP:           item.Status.PodIP,
 			Containers:      containers,
+			Unschedulable:   unschedulable,
 			CreatedAt:       item.Metadata.CreationTimestamp,
 		}
 		if m, ok := podMetrics[item.Metadata.Namespace+"/"+item.Metadata.Name]; ok {
