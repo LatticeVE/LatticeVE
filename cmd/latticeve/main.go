@@ -35,6 +35,7 @@ import (
 	"github.com/latticeve/latticeve/internal/mailer"
 	"github.com/latticeve/latticeve/internal/ovn"
 	"github.com/latticeve/latticeve/internal/templates"
+	"github.com/latticeve/latticeve/internal/version"
 	"github.com/latticeve/latticeve/ui"
 )
 
@@ -46,6 +47,10 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) == 2 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "-v") {
+		fmt.Println(version.Format("latticeve"))
+		return nil
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "init" {
 		return runInit(os.Args[2:])
 	}
@@ -61,7 +66,7 @@ func run() error {
 		}
 	}
 	if len(os.Args) != 2 || (os.Args[1] != "serve" && os.Args[1] != "migrate" && os.Args[1] != "setup-token" && os.Args[1] != "login-token") {
-		return errors.New("usage: latticeve init [flags] | doctor [flags] | serve | migrate | setup-token | login-token | agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
+		return errors.New("usage: latticeve version | init [flags] | doctor [flags] | serve | migrate | setup-token | login-token | agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
 	}
 	dsn := os.Getenv("LATTICEVE_DATABASE_URL")
 	if dsn == "" {
