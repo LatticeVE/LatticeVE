@@ -196,12 +196,12 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, portID, projectID, spec.NetworkID, vmID, portMAC); err != nil {
 			return catalog.VM{}, "", mapConflict(err)
 		}
-		ip, prefixBits, gw, err := allocateAutoPortIPInTx(ctx, tx, projectID, spec.NetworkID, portID)
+		alloc, err := allocateAutoPortIPsInTx(ctx, tx, projectID, spec.NetworkID, portID, portMAC)
 		if err != nil {
 			return catalog.VM{}, "", err
 		}
-		if ip != "" {
-			netConfig = renderCloudInitNetworkConfig(portMAC, ip, prefixBits, gw)
+		if alloc.IPv4 != "" || alloc.IPv6 != "" {
+			netConfig = renderCloudInitNetworkConfig(portMAC, alloc)
 			if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET cloud_init_network_config = $2 WHERE id = $1`, vmID, netConfig); err != nil {
 				return catalog.VM{}, "", err
 			}

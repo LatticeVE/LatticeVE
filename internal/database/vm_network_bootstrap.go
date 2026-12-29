@@ -11,15 +11,25 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/ovn"
 )
 
-func allocateAutoPortIPInTx(ctx context.Context, tx pgx.Tx, projectID, networkID, portID string) (string, int, string, error) {
+type portAutoAllocation struct {
+	IPv4     string
+	IPv4Bits int
+	IPv4GW   string
+	IPv6     string
+	IPv6Bits int
+	IPv6GW   string
+}
+
+func allocateAutoPortIPsInTx(ctx context.Context, tx pgx.Tx, projectID, networkID, portID, portMAC string) (portAutoAllocation, error) {
 	var providerNetworkID string
 	if err := tx.QueryRow(ctx, `SELECT coalesce(b.provider_network_id::text, '')
 		FROM latticeve.networks n
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		WHERE n.id = $1`, networkID).Scan(&providerNetworkID); err != nil {
-		return "", 0, "", err
+		return portAutoAllocation{}, err
 	}
 	if providerNetworkID != "" {
 		var lockedState string
@@ -27,118 +37,194 @@ func allocateAutoPortIPInTx(ctx context.Context, tx pgx.Tx, projectID, networkID
 		if err := tx.QueryRow(ctx, `SELECT state, host(ipv4_allocation_start), host(ipv4_allocation_end)
 			FROM latticeve.provider_networks WHERE id = $1 FOR UPDATE`, providerNetworkID).
 			Scan(&lockedState, &lockedStart, &lockedEnd); errors.Is(err, pgx.ErrNoRows) {
-			return "", 0, "", catalog.ErrOfferingUnavailable
+			return portAutoAllocation{}, catalog.ErrOfferingUnavailable
 		} else if err != nil {
-			return "", 0, "", err
+			return portAutoAllocation{}, err
 		}
 	}
-	var ipv4Text, gw4Text, pnState, pnStartText, pnEndText pgtype.Text
-	var providerBound bool
+	var ipv4Text, gw4Text, ipv6Text, gw6Text, pnState, pnStartText, pnEndText pgtype.Text
+	var providerBound, dhcp6Enabled, raEnabled bool
 	if err := tx.QueryRow(ctx, `SELECT n.ipv4_cidr::text, host(n.ipv4_gateway),
+			n.ipv6_prefix::text, host(n.ipv6_gateway),
+			o.dhcp6_enabled, o.ra_enabled,
 			b.provider_network_id IS NOT NULL, coalesce(b.provider_network_id::text, ''), pn.state,
 			host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end)
 		FROM latticeve.networks n
+		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
 		WHERE n.id = $1 FOR UPDATE OF n`, networkID).
-		Scan(&ipv4Text, &gw4Text, &providerBound, &providerNetworkID, &pnState, &pnStartText, &pnEndText); err != nil {
-		return "", 0, "", err
+		Scan(&ipv4Text, &gw4Text, &ipv6Text, &gw6Text, &dhcp6Enabled, &raEnabled,
+			&providerBound, &providerNetworkID, &pnState, &pnStartText, &pnEndText); err != nil {
+		return portAutoAllocation{}, err
 	}
-	if !ipv4Text.Valid {
-		return "", 0, "", nil
-	}
-	prefix, err := netip.ParsePrefix(ipv4Text.String)
-	if err != nil {
-		return "", 0, "", err
-	}
-	used := make(map[netip.Addr]struct{})
-	var gateway string
-	if gw4Text.Valid {
-		if gw, err := netip.ParseAddr(gw4Text.String); err == nil {
-			used[gw] = struct{}{}
-			gateway = gw.String()
-		}
-	}
-	rows, err := tx.Query(ctx, `SELECT host(address) FROM latticeve.ip_allocations WHERE network_id = $1 AND family(address) = 4`, networkID)
-	if err != nil {
-		return "", 0, "", err
-	}
-	for rows.Next() {
-		var addrText string
-		if err := rows.Scan(&addrText); err != nil {
-			rows.Close()
-			return "", 0, "", err
-		}
-		if addr, err := netip.ParseAddr(addrText); err == nil {
-			used[addr] = struct{}{}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return "", 0, "", err
-	}
-	rows.Close()
 
+	var alloc portAutoAllocation
 	allocType := "private"
-	var start, end netip.Addr
 	if providerBound {
-		if providerNetworkID == "" {
-			return "", 0, "", catalog.ErrOfferingUnavailable
+		allocType = "public"
+	}
+
+	if ipv4Text.Valid {
+		prefix, err := netip.ParsePrefix(ipv4Text.String)
+		if err != nil {
+			return portAutoAllocation{}, err
 		}
-		if !pnState.Valid || pnState.String != "enabled" || !pnStartText.Valid || !pnEndText.Valid {
-			return "", 0, "", catalog.ErrOfferingUnavailable
-		}
-		var err1, err2 error
-		start, err1 = netip.ParseAddr(pnStartText.String)
-		end, err2 = netip.ParseAddr(pnEndText.String)
-		if err1 != nil || err2 != nil || !start.Is4() || !end.Is4() || start.Compare(end) > 0 {
-			return "", 0, "", catalog.ErrOfferingUnavailable
-		}
-		used = make(map[netip.Addr]struct{})
+		used := make(map[netip.Addr]struct{})
 		if gw4Text.Valid {
 			if gw, err := netip.ParseAddr(gw4Text.String); err == nil {
 				used[gw] = struct{}{}
+				alloc.IPv4GW = gw.String()
 			}
 		}
-		if err := collectProviderNetworkUsedIPv4(ctx, tx, providerNetworkID, used); err != nil {
-			return "", 0, "", err
+		rows, err := tx.Query(ctx, `SELECT host(address) FROM latticeve.ip_allocations WHERE network_id = $1 AND family(address) = 4`, networkID)
+		if err != nil {
+			return portAutoAllocation{}, err
 		}
-		if err := checkProjectPublicIPv4QuotaInTx(ctx, tx, projectID); err != nil {
-			return "", 0, "", err
+		for rows.Next() {
+			var addrText string
+			if err := rows.Scan(&addrText); err != nil {
+				rows.Close()
+				return portAutoAllocation{}, err
+			}
+			if addr, err := netip.ParseAddr(addrText); err == nil {
+				used[addr] = struct{}{}
+			}
 		}
-		allocType = "public"
-	} else {
-		start = prefix.Addr()
-		if prefix.Bits() < 31 {
-			start = start.Next()
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return portAutoAllocation{}, err
 		}
+		rows.Close()
+
+		var start, end netip.Addr
+		if providerBound {
+			if providerNetworkID == "" {
+				return portAutoAllocation{}, catalog.ErrOfferingUnavailable
+			}
+			if !pnState.Valid || pnState.String != "enabled" || !pnStartText.Valid || !pnEndText.Valid {
+				return portAutoAllocation{}, catalog.ErrOfferingUnavailable
+			}
+			var err1, err2 error
+			start, err1 = netip.ParseAddr(pnStartText.String)
+			end, err2 = netip.ParseAddr(pnEndText.String)
+			if err1 != nil || err2 != nil || !start.Is4() || !end.Is4() || start.Compare(end) > 0 {
+				return portAutoAllocation{}, catalog.ErrOfferingUnavailable
+			}
+			used = make(map[netip.Addr]struct{})
+			if gw4Text.Valid {
+				if gw, err := netip.ParseAddr(gw4Text.String); err == nil {
+					used[gw] = struct{}{}
+				}
+			}
+			if err := collectProviderNetworkUsedIPv4(ctx, tx, providerNetworkID, used); err != nil {
+				return portAutoAllocation{}, err
+			}
+			if err := checkProjectPublicIPv4QuotaInTx(ctx, tx, projectID); err != nil {
+				return portAutoAllocation{}, err
+			}
+		} else {
+			start = prefix.Addr()
+			if prefix.Bits() < 31 {
+				start = start.Next()
+			}
+		}
+
+		var chosen netip.Addr
+		for cur := start; cur.IsValid() && prefix.Contains(cur); cur = cur.Next() {
+			if providerBound && cur.Compare(end) > 0 {
+				break
+			}
+			if prefix.Bits() < 31 && (cur == prefix.Addr() || !prefix.Contains(cur.Next())) {
+				continue
+			}
+			if _, taken := used[cur]; !taken {
+				chosen = cur
+				break
+			}
+		}
+		if !chosen.IsValid() {
+			return portAutoAllocation{}, catalog.ErrConflict
+		}
+
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.ip_allocations (network_id, project_id, port_id, address, allocation_type)
+			VALUES ($1, $2, $3, $4::inet, $5)`, networkID, projectID, portID, chosen.String(), allocType); err != nil {
+			return portAutoAllocation{}, err
+		}
+		alloc.IPv4 = chosen.String()
+		alloc.IPv4Bits = prefix.Bits()
 	}
 
-	var chosen netip.Addr
-	for cur := start; cur.IsValid() && prefix.Contains(cur); cur = cur.Next() {
-		if providerBound && cur.Compare(end) > 0 {
-			break
+	if ipv6Text.Valid {
+		v6Prefix, err := netip.ParsePrefix(ipv6Text.String)
+		if err != nil {
+			return portAutoAllocation{}, err
 		}
-		if prefix.Bits() < 31 && (cur == prefix.Addr() || !prefix.Contains(cur.Next())) {
-			continue
+		used6 := make(map[netip.Addr]struct{})
+		// Reserve subnet-router anycast address (::0).
+		used6[v6Prefix.Masked().Addr()] = struct{}{}
+		if gw6Text.Valid {
+			if gw6, err := netip.ParseAddr(gw6Text.String); err == nil {
+				used6[gw6] = struct{}{}
+				alloc.IPv6GW = gw6.String()
+			}
 		}
-		if _, taken := used[cur]; !taken {
-			chosen = cur
-			break
+		rows6, err := tx.Query(ctx, `SELECT host(address) FROM latticeve.ip_allocations WHERE network_id = $1 AND family(address) = 6`, networkID)
+		if err != nil {
+			return portAutoAllocation{}, err
 		}
-	}
-	if !chosen.IsValid() {
-		return "", 0, "", catalog.ErrConflict
+		for rows6.Next() {
+			var addrText string
+			if err := rows6.Scan(&addrText); err != nil {
+				rows6.Close()
+				return portAutoAllocation{}, err
+			}
+			if addr, err := netip.ParseAddr(addrText); err == nil {
+				used6[addr] = struct{}{}
+			}
+		}
+		if err := rows6.Err(); err != nil {
+			rows6.Close()
+			return portAutoAllocation{}, err
+		}
+		rows6.Close()
+
+		var chosen6 netip.Addr
+		if raEnabled && !dhcp6Enabled && portMAC != "" {
+			if eui, err := ovn.EUI64IPv6(ipv6Text.String, portMAC); err == nil {
+				if addr, err := netip.ParseAddr(eui); err == nil {
+					if _, taken := used6[addr]; !taken {
+						chosen6 = addr
+					}
+				}
+			}
+		}
+		if !chosen6.IsValid() {
+			cur := v6Prefix.Masked().Addr().Next()
+			for steps := 0; steps < 65536 && cur.IsValid() && v6Prefix.Contains(cur); steps, cur = steps+1, cur.Next() {
+				if _, taken := used6[cur]; !taken {
+					chosen6 = cur
+					break
+				}
+			}
+		}
+		if !chosen6.IsValid() {
+			return portAutoAllocation{}, catalog.ErrConflict
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.ip_allocations (network_id, project_id, port_id, address, allocation_type)
+			VALUES ($1, $2, $3, $4::inet, $5)`, networkID, projectID, portID, chosen6.String(), allocType); err != nil {
+			return portAutoAllocation{}, err
+		}
+		alloc.IPv6 = chosen6.String()
+		alloc.IPv6Bits = v6Prefix.Bits()
 	}
 
-	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.ip_allocations (network_id, project_id, port_id, address, allocation_type)
-		VALUES ($1, $2, $3, $4::inet, $5)`, networkID, projectID, portID, chosen.String(), allocType); err != nil {
-		return "", 0, "", err
+	if alloc.IPv4 != "" || alloc.IPv6 != "" {
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET desired_generation = desired_generation + 1, updated_at = now() WHERE id = $1`, portID); err != nil {
+			return portAutoAllocation{}, err
+		}
 	}
-	if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET desired_generation = desired_generation + 1, updated_at = now() WHERE id = $1`, portID); err != nil {
-		return "", 0, "", err
-	}
-	return chosen.String(), prefix.Bits(), gateway, nil
+	return alloc, nil
 }
 
 func checkProjectPublicIPv4QuotaInTx(ctx context.Context, tx pgx.Tx, projectID string) error {
@@ -200,18 +286,37 @@ func collectProviderNetworkUsedIPv4(ctx context.Context, tx pgx.Tx, providerNetw
 	return nil
 }
 
-func renderCloudInitNetworkConfig(mac, ip string, prefixBits int, gateway string) string {
+func renderCloudInitNetworkConfig(mac string, alloc portAutoAllocation) string {
 	var b strings.Builder
 	b.WriteString("version: 2\nethernets:\n  eth0:\n    match:\n      macaddress: \"")
 	b.WriteString(strings.ToLower(mac))
-	b.WriteString("\"\n    set-name: eth0\n    addresses:\n      - ")
-	fmt.Fprintf(&b, "%s/%d\n", ip, prefixBits)
-	if gateway != "" {
-		b.WriteString("    routes:\n      - to: 0.0.0.0/0\n        via: ")
-		b.WriteString(gateway)
-		b.WriteByte('\n')
+	b.WriteString("\"\n    set-name: eth0\n    addresses:\n")
+	if alloc.IPv4 != "" {
+		fmt.Fprintf(&b, "      - %s/%d\n", alloc.IPv4, alloc.IPv4Bits)
 	}
-	b.WriteString("    nameservers:\n      addresses:\n        - 1.1.1.1\n        - 8.8.8.8\n")
+	if alloc.IPv6 != "" {
+		fmt.Fprintf(&b, "      - %s/%d\n", alloc.IPv6, alloc.IPv6Bits)
+	}
+	if alloc.IPv4GW != "" || alloc.IPv6GW != "" {
+		b.WriteString("    routes:\n")
+		if alloc.IPv4GW != "" {
+			b.WriteString("      - to: 0.0.0.0/0\n        via: ")
+			b.WriteString(alloc.IPv4GW)
+			b.WriteByte('\n')
+		}
+		if alloc.IPv6GW != "" {
+			b.WriteString("      - to: ::/0\n        via: ")
+			b.WriteString(alloc.IPv6GW)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("    nameservers:\n      addresses:\n")
+	if alloc.IPv4 != "" {
+		b.WriteString("        - 1.1.1.1\n        - 8.8.8.8\n")
+	}
+	if alloc.IPv6 != "" {
+		b.WriteString("        - 2606:4700:4700::1111\n        - 2001:4860:4860::8888\n")
+	}
 	return b.String()
 }
 

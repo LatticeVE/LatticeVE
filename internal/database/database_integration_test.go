@@ -19,6 +19,7 @@ import (
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/jobs"
 	"github.com/latticeve/latticeve/internal/networking"
+	"github.com/latticeve/latticeve/internal/ovn"
 )
 
 // The caller must supply a newly created disposable database.
@@ -1511,6 +1512,129 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		if err := catalogStore.MarkSecurityGroupReconciled(ctx, sg.ID, sg.Generation, false); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	// Verify OVN DHCP/RA reconciliation state and IPv6/dual-stack VM port auto-allocation.
+	dualOffer, err := catalogStore.CreateNetworkOffering(ctx, catalog.NetworkOfferingSpec{
+		Name: "dual-dhcp-ra", Topology: "routed",
+		IPv4Enabled: true, IPv6Enabled: true,
+		DHCP4Enabled: true, DHCP6Enabled: true, RAEnabled: true,
+	})
+	if err != nil {
+		t.Fatal("CreateNetworkOffering dual-dhcp-ra:", err)
+	}
+	dualNetID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dualNet, err := networkStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: dualNetID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: dualOffer.ID,
+		Name: "dual-dhcp-net", IPv4CIDR: "10.91.0.0/24", IPv4Gateway: "10.91.0.1",
+		IPv6Prefix: "2001:db8:91::/64", IPv6Gateway: "2001:db8:91::1",
+	})
+	if err != nil {
+		t.Fatal("CreateNetwork dual-dhcp-net:", err)
+	}
+	dualVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, projectID, catalog.VMCreateSpec{
+		Name: "dual-vm", TemplateID: vmTemplateID, OfferingID: vmOfferingID,
+		NetworkID: dualNet.ID, IdempotencyKey: "dual-vm-key-1",
+	})
+	if err != nil {
+		t.Fatal("CreateVM dual-vm:", err)
+	}
+	var dualNetCfg string
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_network_config FROM latticeve.virtual_machines WHERE id = $1`, dualVM.ID).Scan(&dualNetCfg); err != nil {
+		t.Fatal("query dual-vm cloud_init_network_config:", err)
+	}
+	if !strings.Contains(dualNetCfg, "10.91.0.2/24") ||
+		!strings.Contains(dualNetCfg, "2001:db8:91::2/64") ||
+		!strings.Contains(dualNetCfg, "via: 2001:db8:91::1") {
+		t.Fatalf("unexpected dual-stack CloudInitNetworkConfig: %s", dualNetCfg)
+	}
+
+	slaacOffer, err := catalogStore.CreateNetworkOffering(ctx, catalog.NetworkOfferingSpec{
+		Name: "v6-slaac-only", Topology: "routed",
+		IPv4Enabled: false, IPv6Enabled: true,
+		DHCP4Enabled: false, DHCP6Enabled: false, RAEnabled: true,
+	})
+	if err != nil {
+		t.Fatal("CreateNetworkOffering v6-slaac-only:", err)
+	}
+	slaacNetID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slaacNet, err := networkStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: slaacNetID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: slaacOffer.ID,
+		Name: "slaac-net", IPv6Prefix: "2001:db8:92::/64", IPv6Gateway: "2001:db8:92::1",
+	})
+	if err != nil {
+		t.Fatal("CreateNetwork slaac-net:", err)
+	}
+	slaacVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, projectID, catalog.VMCreateSpec{
+		Name: "slaac-vm", TemplateID: vmTemplateID, OfferingID: vmOfferingID,
+		NetworkID: slaacNet.ID, IdempotencyKey: "slaac-vm-key-1",
+	})
+	if err != nil {
+		t.Fatal("CreateVM slaac-vm:", err)
+	}
+	var slaacNetCfg string
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_network_config FROM latticeve.virtual_machines WHERE id = $1`, slaacVM.ID).Scan(&slaacNetCfg); err != nil {
+		t.Fatal("query slaac-vm cloud_init_network_config:", err)
+	}
+	var slaacPortID, slaacMAC string
+	if err := pool.QueryRow(ctx, `SELECT id::text, mac_address::text FROM latticeve.network_ports WHERE owner_type = 'vm' AND owner_id = $1`, slaacVM.ID).
+		Scan(&slaacPortID, &slaacMAC); err != nil {
+		t.Fatal("query slaac port:", err)
+	}
+	wantEUI, err := ovn.EUI64IPv6("2001:db8:92::/64", slaacMAC)
+	if err != nil {
+		t.Fatal("EUI64IPv6:", err)
+	}
+	if !strings.Contains(slaacNetCfg, wantEUI+"/64") {
+		t.Fatalf("SLAAC VM CloudInitNetworkConfig missing EUI-64 %s: %s", wantEUI, slaacNetCfg)
+	}
+
+	ovnNets2, err := catalogStore.ListNetworksToReconcile(ctx)
+	if err != nil {
+		t.Fatal("ListNetworksToReconcile(2):", err)
+	}
+	var sawDualNet, sawSLAACNet bool
+	for _, n := range ovnNets2 {
+		if n.ID == dualNet.ID {
+			sawDualNet = true
+			if !n.DHCP4Enabled || !n.DHCP6Enabled || !n.RAEnabled {
+				t.Fatalf("dualNet OVN flags = (%v,%v,%v), want all true", n.DHCP4Enabled, n.DHCP6Enabled, n.RAEnabled)
+			}
+		}
+		if n.ID == slaacNet.ID {
+			sawSLAACNet = true
+			if n.DHCP4Enabled || n.DHCP6Enabled || !n.RAEnabled {
+				t.Fatalf("slaacNet OVN flags = (%v,%v,%v), want (false,false,true)", n.DHCP4Enabled, n.DHCP6Enabled, n.RAEnabled)
+			}
+		}
+	}
+	if !sawDualNet || !sawSLAACNet {
+		t.Fatalf("missing new networks in ListNetworksToReconcile: dual=%v slaac=%v", sawDualNet, sawSLAACNet)
+	}
+	ovnPorts2, err := catalogStore.ListPortsToReconcile(ctx)
+	if err != nil {
+		t.Fatal("ListPortsToReconcile(2):", err)
+	}
+	var sawSLAACPort bool
+	for _, p := range ovnPorts2 {
+		if p.ID == slaacPortID {
+			sawSLAACPort = true
+			if p.DHCP4Enabled || p.DHCP6Enabled || !p.RAEnabled || p.IPv6Prefix != "2001:db8:92::/64" {
+				t.Fatalf("slaacPort OVN fields = %#v", p)
+			}
+		}
+	}
+	if !sawSLAACPort {
+		t.Fatalf("missing slaac port %s in ListPortsToReconcile", slaacPortID)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded', updated_at = clock_timestamp() WHERE resource_id IN ($1, $2)`, dualVM.ID, slaacVM.ID); err != nil {
+		t.Fatal("complete dual/slaac VM jobs:", err)
 	}
 
 	// Verify controller leader election leases.

@@ -671,12 +671,12 @@ func (c *Catalog) ProvisionAutoScaleMember(ctx context.Context, group autoscale.
 			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, portID, group.ProjectID, group.NetworkID, vmID, portMAC); err != nil {
 			return "", err
 		}
-		ip, prefixBits, gw, err := allocateAutoPortIPInTx(ctx, tx, group.ProjectID, group.NetworkID, portID)
+		alloc, err := allocateAutoPortIPsInTx(ctx, tx, group.ProjectID, group.NetworkID, portID, portMAC)
 		if err != nil {
 			return "", err
 		}
-		if ip != "" {
-			netConfig = renderCloudInitNetworkConfig(portMAC, ip, prefixBits, gw)
+		if alloc.IPv4 != "" || alloc.IPv6 != "" {
+			netConfig = renderCloudInitNetworkConfig(portMAC, alloc)
 			if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET cloud_init_network_config = $2 WHERE id = $1`, vmID, netConfig); err != nil {
 				return "", err
 			}

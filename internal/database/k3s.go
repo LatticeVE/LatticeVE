@@ -636,10 +636,11 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 		VALUES ($1, $2, $3, 'k3s_node', $4, $5::macaddr)`, portID, projectID, networkID, nodeID, mac); err != nil {
 		return k3s.NodeState{}, err
 	}
-	nodeIP, prefixBits, gateway, err := allocateAutoPortIPInTx(ctx, tx, projectID, networkID, portID)
+	alloc, err := allocateAutoPortIPsInTx(ctx, tx, projectID, networkID, portID, mac)
 	if err != nil {
 		return k3s.NodeState{}, err
 	}
+	nodeIP, prefixBits, gateway := alloc.IPv4, alloc.IPv4Bits, alloc.IPv4GW
 	var hasActiveServer bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.k3s_nodes WHERE cluster_id = $1 AND role = 'server' AND state NOT IN ('deleted', 'deleting'))`, clusterID).Scan(&hasActiveServer); err != nil {
 		return k3s.NodeState{}, err
@@ -700,8 +701,8 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 				nodeIP, gateway, netmask, nodeHost)
 		}
 	} else {
-		if nodeIP != "" {
-			netCfg = renderCloudInitNetworkConfig(mac, nodeIP, prefixBits, gateway)
+		if alloc.IPv4 != "" || alloc.IPv6 != "" {
+			netCfg = renderCloudInitNetworkConfig(mac, alloc)
 		}
 		if joinToken != "" {
 			var sans []string

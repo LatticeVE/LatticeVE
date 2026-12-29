@@ -3,6 +3,8 @@ package ovn
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -356,5 +358,307 @@ func TestEnsureVPCRemovesStaleRoutesAndPreservesPeeringRoutes(t *testing.T) {
 	if !deletedStale || deletedPeering || !keptStatic {
 		t.Fatalf("unexpected route diffing calls: deletedStale=%v deletedPeering=%v keptStatic=%v calls=%v",
 			deletedStale, deletedPeering, keptStatic, runner.calls)
+	}
+}
+
+type dhcpFakeRunner struct {
+	calls   [][]string
+	nextID  int
+	rows    map[string]map[string]string
+	seedDup []string
+}
+
+func newDHCPFakeRunner() *dhcpFakeRunner {
+	return &dhcpFakeRunner{rows: make(map[string]map[string]string)}
+}
+
+func (f *dhcpFakeRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, append([]string(nil), args...))
+	if len(args) == 0 {
+		return nil, nil
+	}
+	if len(args) >= 4 && args[0] == "--bare" && args[1] == "--columns=_uuid" && args[2] == "find" && args[3] == "DHCP_Options" {
+		var netFilter, famFilter string
+		for _, a := range args[4:] {
+			if strings.HasPrefix(a, "external_ids:latticeve_network_id=") {
+				netFilter = strings.TrimPrefix(a, "external_ids:latticeve_network_id=")
+			}
+			if strings.HasPrefix(a, "external_ids:latticeve_ip_family=") {
+				famFilter = strings.TrimPrefix(a, "external_ids:latticeve_ip_family=")
+			}
+		}
+		var out []string
+		for uuid, meta := range f.rows {
+			if meta["net"] == netFilter && meta["fam"] == famFilter {
+				out = append(out, uuid)
+			}
+		}
+		if len(f.seedDup) > 0 && famFilter == "v4" {
+			out = append(out, f.seedDup...)
+			f.seedDup = nil
+		}
+		return []byte(strings.Join(out, "\n")), nil
+	}
+	if args[0] == "dhcp-options-create" && len(args) >= 2 {
+		f.nextID++
+		uuid := fmt.Sprintf("dhcp-uuid-%d", f.nextID)
+		meta := map[string]string{"cidr": args[1]}
+		for _, a := range args[2:] {
+			if strings.HasPrefix(a, "latticeve_network_id=") {
+				meta["net"] = strings.TrimPrefix(a, "latticeve_network_id=")
+			}
+			if strings.HasPrefix(a, "latticeve_ip_family=") {
+				meta["fam"] = strings.TrimPrefix(a, "latticeve_ip_family=")
+			}
+		}
+		f.rows[uuid] = meta
+		return []byte(uuid + "\n"), nil
+	}
+	if args[0] == "dhcp-options-del" && len(args) >= 2 {
+		delete(f.rows, args[1])
+		return nil, nil
+	}
+	return nil, nil
+}
+
+func (f *dhcpFakeRunner) hasCallContaining(substr string) bool {
+	for _, call := range f.calls {
+		if strings.Contains(strings.Join(call, " "), substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *dhcpFakeRunner) countPrefix(prefix string) int {
+	n := 0
+	for _, call := range f.calls {
+		if strings.HasPrefix(strings.Join(call, " "), prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestEUI64IPv6AndLastUsableIPv4(t *testing.T) {
+	got, err := EUI64IPv6("2001:db8:10::/64", "02:11:22:33:44:55")
+	if err != nil {
+		t.Fatalf("EUI64IPv6 err = %v", err)
+	}
+	if got != "2001:db8:10:0:11:22ff:fe33:4455" {
+		t.Fatalf("EUI64IPv6 = %q, want 2001:db8:10:0:11:22ff:fe33:4455", got)
+	}
+	for _, bad := range [][2]string{
+		{"2001:db8::/48", "02:11:22:33:44:55"},
+		{"10.0.0.0/24", "02:11:22:33:44:55"},
+		{"2001:db8:10::/64", "not-a-mac"},
+	} {
+		if _, err := EUI64IPv6(bad[0], bad[1]); err == nil {
+			t.Fatalf("expected EUI64IPv6(%q, %q) to fail", bad[0], bad[1])
+		}
+	}
+	cases := []struct {
+		cidr string
+		want string
+	}{
+		{"10.30.0.0/24", "10.30.0.254"},
+		{"10.30.0.0/30", "10.30.0.2"},
+		{"10.30.0.0/31", "10.30.0.1"},
+		{"10.30.0.5/32", "10.30.0.5"},
+	}
+	for _, tc := range cases {
+		p := netip.MustParsePrefix(tc.cidr)
+		if got := lastUsableIPv4(p); got != tc.want {
+			t.Fatalf("lastUsableIPv4(%s) = %q, want %q", tc.cidr, got, tc.want)
+		}
+	}
+}
+
+func TestReconcileDualStackDHCPAndRA(t *testing.T) {
+	runner := newDHCPFakeRunner()
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID := "00000000-0000-4000-8000-000000000101"
+	zoneID := "00000000-0000-4000-8000-000000000102"
+	portID := "00000000-0000-4000-8000-000000000103"
+
+	netState := NetworkDesiredState{
+		ID: netID, ZoneID: zoneID, Topology: "routed",
+		IPv4CIDR: "10.20.0.0/24", IPv4Gateway: "10.20.0.1",
+		IPv6Prefix: "2001:db8:20::/64", IPv6Gateway: "2001:db8:20::1",
+		DHCP4Enabled: true, DHCP6Enabled: true, RAEnabled: true,
+		MTU: 1450, State: "pending", Generation: 1,
+	}
+	portState := PortDesiredState{
+		ID: portID, NetworkID: netID, MAC: "02:00:00:00:00:10",
+		Addresses:    []string{"10.20.0.10", "2001:db8:20::10"},
+		DHCP4Enabled: true, DHCP6Enabled: true, RAEnabled: true,
+		IPv6Prefix: "2001:db8:20::/64", State: "pending", Generation: 1,
+	}
+	store := &fakeOVNStore{
+		networks: []NetworkDesiredState{netState},
+		ports:    []PortDesiredState{portState},
+	}
+	rec, err := NewReconciler(store, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mac := deterministicRouterMAC(netID)
+	lrp := RouterPortName(netID)
+	for _, want := range []string{
+		"clear Logical_Router_Port " + lrp + " ipv6_ra_configs",
+		"set Logical_Router_Port " + lrp + " ipv6_ra_configs:address_mode=dhcpv6_stateful ipv6_ra_configs:send_periodic=true ipv6_ra_configs:min_interval=30 ipv6_ra_configs:max_interval=60 ipv6_ra_configs:rdnss=" + defaultIPv6RDNSS + " ipv6_ra_configs:mtu=1450",
+		"dhcp-options-create 10.20.0.0/24 latticeve_network_id=" + netID + " latticeve_ip_family=v4",
+		"dhcp-options-set-options dhcp-uuid-1 dns_server={1.1.1.1,8.8.8.8} lease_time=3600 mtu=1450 router=10.20.0.1 server_id=10.20.0.1 server_mac=" + mac,
+		"dhcp-options-create 2001:db8:20::/64 latticeve_network_id=" + netID + " latticeve_ip_family=v6",
+		"dhcp-options-set-options dhcp-uuid-2 dns_server={2606:4700:4700::1111,2001:4860:4860::8888} server_id=" + mac,
+		"lsp-set-dhcpv4-options " + portID + " dhcp-uuid-1",
+		"lsp-set-dhcpv6-options " + portID + " dhcp-uuid-2",
+	} {
+		if !runner.hasCallContaining(want) {
+			t.Fatalf("missing call containing %q", want)
+		}
+	}
+
+	// Re-run idempotently: reuse existing DHCP_Options UUIDs and delete any stray duplicate.
+	runner.seedDup = []string{"dhcp-dup-99"}
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := runner.countPrefix("dhcp-options-create"); got != 2 {
+		t.Fatalf("dhcp-options-create count = %d, want 2 (reused existing)", got)
+	}
+	if !runner.hasCallContaining("dhcp-options-del dhcp-dup-99") {
+		t.Fatalf("expected duplicate DHCP_Options row to be deleted")
+	}
+
+	// DeleteNetwork removes both v4 and v6 DHCP_Options.
+	if err := client.DeleteNetwork(context.Background(), netState); err != nil {
+		t.Fatal(err)
+	}
+	if !runner.hasCallContaining("dhcp-options-del dhcp-uuid-1") || !runner.hasCallContaining("dhcp-options-del dhcp-uuid-2") {
+		t.Fatalf("expected DeleteNetwork to remove both v4 and v6 DHCP_Options")
+	}
+}
+
+func TestEnsureNetworkAndPortSLAACOnly(t *testing.T) {
+	runner := newDHCPFakeRunner()
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID := "00000000-0000-4000-8000-000000000201"
+	zoneID := "00000000-0000-4000-8000-000000000202"
+	portID := "00000000-0000-4000-8000-000000000203"
+	mac := "02:11:22:33:44:55"
+	eui, err := EUI64IPv6("2001:db8:30::/64", mac)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = client.EnsureNetwork(context.Background(), NetworkDesiredState{
+		ID: netID, ZoneID: zoneID, Topology: "routed",
+		IPv6Prefix: "2001:db8:30::/64", IPv6Gateway: "2001:db8:30::1",
+		RAEnabled: true, DHCP6Enabled: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runner.countPrefix("dhcp-options-create") != 0 {
+		t.Fatalf("expected no DHCP_Options for SLAAC-only network")
+	}
+	if !runner.hasCallContaining("ipv6_ra_configs:address_mode=slaac") {
+		t.Fatalf("expected slaac address_mode on router port")
+	}
+
+	err = client.EnsurePort(context.Background(), PortDesiredState{
+		ID: portID, NetworkID: netID, MAC: mac,
+		RAEnabled: true, DHCP6Enabled: false, IPv6Prefix: "2001:db8:30::/64",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !runner.hasCallContaining("lsp-set-port-security "+portID+" "+mac+" "+eui) ||
+		!runner.hasCallContaining("clear Logical_Switch_Port "+portID+" dhcpv6_options") {
+		t.Fatalf("expected EUI-64 port security and cleared dhcpv6_options, calls=%v", runner.calls)
+	}
+}
+
+func TestEnsureNetworkL2DHCPv4WithoutGateway(t *testing.T) {
+	runner := newDHCPFakeRunner()
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID := "00000000-0000-4000-8000-000000000301"
+	zoneID := "00000000-0000-4000-8000-000000000302"
+
+	err = client.EnsureNetwork(context.Background(), NetworkDesiredState{
+		ID: netID, ZoneID: zoneID, Topology: "l2",
+		IPv4CIDR: "10.30.0.0/24", DHCP4Enabled: true, PhysicalNetwork: "physnet1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runner.hasCallContaining("lr-add") || runner.hasCallContaining("ipv6_ra_configs") {
+		t.Fatalf("L2 network should not create router or RA configs")
+	}
+	if !runner.hasCallContaining("server_id=10.30.0.254") {
+		t.Fatalf("expected last usable IPv4 10.30.0.254 as server_id")
+	}
+	for _, call := range runner.calls {
+		if call[0] == "dhcp-options-set-options" && strings.Contains(strings.Join(call, " "), "router=") {
+			t.Fatalf("L2 network without gateway should not set router= option: %v", call)
+		}
+	}
+}
+
+func TestEnsurePortMissingDHCPv4OptionsAndIPv4OnlyPortOnDualStack(t *testing.T) {
+	runner := newDHCPFakeRunner()
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID := "00000000-0000-4000-8000-000000000401"
+	portID := "00000000-0000-4000-8000-000000000402"
+	store := &fakeOVNStore{
+		ports: []PortDesiredState{{
+			ID: portID, NetworkID: netID, MAC: "02:00:00:00:00:40",
+			Addresses: []string{"10.40.0.10"}, DHCP4Enabled: true, State: "pending", Generation: 1,
+		}},
+	}
+	rec, err := NewReconciler(store, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.reconciledPrt) != 0 {
+		t.Fatalf("expected port with missing DHCPv4 options not to reconcile, got %v", store.reconciledPrt)
+	}
+
+	// Provision v4 options only, and ensure an IPv4-only port on a dual-stack network binds v4 and clears v6.
+	if err := client.EnsureNetwork(context.Background(), NetworkDesiredState{
+		ID: netID, ZoneID: "00000000-0000-4000-8000-000000000403", Topology: "routed",
+		IPv4CIDR: "10.40.0.0/24", IPv4Gateway: "10.40.0.1", DHCP4Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = client.EnsurePort(context.Background(), PortDesiredState{
+		ID: portID, NetworkID: netID, MAC: "02:00:00:00:00:40",
+		Addresses: []string{"10.40.0.10"}, DHCP4Enabled: true, DHCP6Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("EnsurePort IPv4-only on dual-stack err = %v", err)
+	}
+	if !runner.hasCallContaining("lsp-set-dhcpv4-options "+portID+" dhcp-uuid-1") ||
+		!runner.hasCallContaining("clear Logical_Switch_Port "+portID+" dhcpv6_options") {
+		t.Fatalf("expected v4 bound and v6 cleared, calls=%v", runner.calls)
 	}
 }

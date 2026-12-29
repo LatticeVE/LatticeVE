@@ -139,6 +139,7 @@ func (c *Catalog) ListNetworksToReconcile(ctx context.Context) ([]ovn.NetworkDes
 	rows, err := c.pool.Query(ctx, `SELECT n.id::text, n.zone_id::text, coalesce(n.vpc_id::text, ''), o.topology,
 			coalesce(n.ipv4_cidr::text, ''), coalesce(host(n.ipv4_gateway), ''),
 			coalesce(n.ipv6_prefix::text, ''), coalesce(host(n.ipv6_gateway), ''),
+			o.dhcp4_enabled, o.dhcp6_enabled, o.ra_enabled,
 			coalesce(pn.physical_network, ''), coalesce(pn.vlan_id, 0), coalesce(pn.mtu, 0),
 			coalesce(n.external_provider_network_id::text, ''), coalesce(epn.physical_network, ''),
 			coalesce(epn.vlan_id, 0), coalesce(epn.ipv4_cidr::text, ''), coalesce(host(epn.ipv4_gateway), ''),
@@ -159,7 +160,8 @@ func (c *Catalog) ListNetworksToReconcile(ctx context.Context) ([]ovn.NetworkDes
 	for rows.Next() {
 		var item ovn.NetworkDesiredState
 		if err := rows.Scan(&item.ID, &item.ZoneID, &item.VPCID, &item.Topology, &item.IPv4CIDR, &item.IPv4Gateway,
-			&item.IPv6Prefix, &item.IPv6Gateway, &item.PhysicalNetwork, &item.VLANID, &item.MTU,
+			&item.IPv6Prefix, &item.IPv6Gateway, &item.DHCP4Enabled, &item.DHCP6Enabled, &item.RAEnabled,
+			&item.PhysicalNetwork, &item.VLANID, &item.MTU,
 			&item.ExternalProviderNetworkID, &item.ExternalPhysicalNetwork, &item.ExternalVLANID,
 			&item.ExternalIPv4CIDR, &item.ExternalIPv4Gateway, &item.SNATIP,
 			&item.State, &item.Generation); err != nil {
@@ -250,12 +252,18 @@ func (c *Catalog) MarkNetworkError(ctx context.Context, id string, generation in
 func (c *Catalog) ListPortsToReconcile(ctx context.Context) ([]ovn.PortDesiredState, error) {
 	rows, err := c.pool.Query(ctx, `SELECT p.id::text, p.network_id::text, p.mac_address::text, p.state, p.desired_generation,
 			coalesce(array_agg(DISTINCT host(a.address)) FILTER (WHERE a.address IS NOT NULL), '{}'),
-			coalesce(array_agg(DISTINCT psg.security_group_id::text) FILTER (WHERE psg.security_group_id IS NOT NULL), '{}')
+			coalesce(array_agg(DISTINCT psg.security_group_id::text) FILTER (WHERE psg.security_group_id IS NOT NULL), '{}'),
+			(o.dhcp4_enabled AND n.ipv4_cidr IS NOT NULL),
+			(o.dhcp6_enabled AND n.ipv6_prefix IS NOT NULL),
+			(o.ra_enabled AND n.ipv6_prefix IS NOT NULL),
+			coalesce(n.ipv6_prefix::text, '')
 		FROM latticeve.network_ports p
+		JOIN latticeve.networks n ON n.id = p.network_id
+		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		LEFT JOIN latticeve.ip_allocations a ON a.port_id = p.id
 		LEFT JOIN latticeve.port_security_groups psg ON psg.port_id = p.id
 		WHERE p.observed_generation < p.desired_generation OR p.state = 'deleting'
-		GROUP BY p.id
+		GROUP BY p.id, n.id, o.id
 		ORDER BY p.created_at, p.id`)
 	if err != nil {
 		return nil, err
@@ -264,7 +272,9 @@ func (c *Catalog) ListPortsToReconcile(ctx context.Context) ([]ovn.PortDesiredSt
 	items := make([]ovn.PortDesiredState, 0)
 	for rows.Next() {
 		var item ovn.PortDesiredState
-		if err := rows.Scan(&item.ID, &item.NetworkID, &item.MAC, &item.State, &item.Generation, &item.Addresses, &item.SecurityGroupIDs); err != nil {
+		if err := rows.Scan(&item.ID, &item.NetworkID, &item.MAC, &item.State, &item.Generation,
+			&item.Addresses, &item.SecurityGroupIDs,
+			&item.DHCP4Enabled, &item.DHCP6Enabled, &item.RAEnabled, &item.IPv6Prefix); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
