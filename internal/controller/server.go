@@ -107,6 +107,12 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			vmMaturity = store
 		}
 	}
+	obsStore := opts.Observability
+	if obsStore == nil {
+		if store, ok := opts.Ops.(catalog.ObservabilityStore); ok {
+			obsStore = store
+		}
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
@@ -381,6 +387,14 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/cluster/smtp", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, getSMTPSettings(opts.SMTP)))
 		mux.Handle("PUT /api/v1/cluster/smtp", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateSMTPSettings(opts.SMTP)))
 		mux.Handle("POST /api/v1/cluster/smtp/test", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, testSMTPSettings(opts.SMTP, opts.Mailer)))
+	}
+	if obsStore != nil {
+		mux.Handle("GET /api/v1/cluster/alert-webhooks", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, listAlertWebhooks(obsStore)))
+		mux.Handle("POST /api/v1/cluster/alert-webhooks", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createAlertWebhook(obsStore)))
+		mux.Handle("PATCH /api/v1/cluster/alert-webhooks/{webhookID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateAlertWebhook(obsStore)))
+		mux.Handle("DELETE /api/v1/cluster/alert-webhooks/{webhookID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteAlertWebhook(obsStore)))
+		mux.Handle("POST /api/v1/cluster/alert-webhooks/{webhookID}/test", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, testAlertWebhook(obsStore)))
+		mux.Handle("GET /metrics", metricsHandler(obsStore, opts.MetricsToken, authenticator, sessions, authorizer))
 	}
 	if opts.Storage != nil && accountAuthorizer != nil {
 		mux.Handle("GET /api/v1/projects/{projectID}/volumes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {

@@ -74,6 +74,8 @@ type HandlerOptions struct {
 	OnOIDCChange       func(context.Context) error
 	SMTP               catalog.SMTPStore
 	Mailer             MailSender
+	Observability      catalog.ObservabilityStore
+	MetricsToken       string
 	PublicURL          string
 	Console            *ConsoleHub
 	UI                 fs.FS

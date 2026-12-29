@@ -986,6 +986,96 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/cluster/alert-webhooks:
+    get:
+      tags: [Cluster]
+      operationId: listAlertWebhooks
+      summary: List configured alert webhooks
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Alert webhooks.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertWebhookListResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Cluster]
+      operationId: createAlertWebhook
+      summary: Create an alert webhook
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AlertWebhookCreateRequest' }
+      responses:
+        '201':
+          description: Alert webhook created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [webhook]
+                properties:
+                  webhook: { $ref: '#/components/schemas/AlertWebhook' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/cluster/alert-webhooks/{webhookID}:
+    parameters:
+      - name: webhookID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Cluster]
+      operationId: updateAlertWebhook
+      summary: Update an alert webhook
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AlertWebhookUpdateRequest' }
+      responses:
+        '200':
+          description: Alert webhook updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [webhook]
+                properties:
+                  webhook: { $ref: '#/components/schemas/AlertWebhook' }
+    delete:
+      tags: [Cluster]
+      operationId: deleteAlertWebhook
+      summary: Delete an alert webhook
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Alert webhook deleted. }
+  /api/v1/cluster/alert-webhooks/{webhookID}/test:
+    parameters:
+      - name: webhookID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Cluster]
+      operationId: testAlertWebhook
+      summary: Send a test alert payload to an alert webhook
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Test webhook delivered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string }
   /api/v1/cluster/smtp/test:
     post:
       tags: [Cluster]
@@ -6730,6 +6820,56 @@ components:
         policies:
           type: array
           items: { $ref: '#/components/schemas/SnapshotPolicy' }
+    AlertWebhook:
+      type: object
+      required: [id, name, url, has_secret, min_severity, categories, enabled, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        url: { type: string }
+        has_secret: { type: boolean }
+        min_severity: { type: string, enum: [info, warning, critical] }
+        categories:
+          type: array
+          items: { type: string }
+        enabled: { type: boolean }
+        last_status_code: { type: integer }
+        last_error: { type: string }
+        last_delivered_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    AlertWebhookCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, url]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        url: { type: string, minLength: 8, maxLength: 2048 }
+        secret: { type: string }
+        min_severity: { type: string, enum: [info, warning, critical] }
+        categories:
+          type: array
+          items: { type: string }
+        enabled: { type: boolean }
+    AlertWebhookUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        url: { type: string, minLength: 8, maxLength: 2048 }
+        secret: { type: string }
+        min_severity: { type: string, enum: [info, warning, critical] }
+        categories:
+          type: array
+          items: { type: string }
+        enabled: { type: boolean }
+    AlertWebhookListResponse:
+      type: object
+      required: [webhooks]
+      properties:
+        webhooks:
+          type: array
+          items: { $ref: '#/components/schemas/AlertWebhook' }
     CreateNetworkOfferingInput:
       type: object
       additionalProperties: false
