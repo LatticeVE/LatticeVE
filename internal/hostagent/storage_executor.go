@@ -495,11 +495,18 @@ func (e *VMExecutor) storageVMSnapshotClone(ctx context.Context, task catalog.Ho
 			}
 			fileName := "root.qcow2"
 			if task.Runtime == "firecracker" {
-				fileName = "root.ext4"
+				fileName = "rootfs.ext4"
 			}
 			dstPath := filepath.Join(diskDir, fileName)
 			if err := copyFileAtomic(ctx, srcPath, dstPath); err != nil {
 				return err
+			}
+			if task.Runtime == "firecracker" && dstDisk.SizeBytes > 0 {
+				if fi, statErr := os.Stat(dstPath); statErr == nil && fi.Size() < dstDisk.SizeBytes {
+					if err := os.Truncate(dstPath, dstDisk.SizeBytes); err != nil {
+						return err
+					}
+				}
 			}
 			manifest := diskManifest{
 				DiskIdentity: DiskIdentity{

@@ -455,9 +455,26 @@ func TestStorageExecutorVMSnapshotClone(t *testing.T) {
 		t.Fatalf("vm_snapshot_clone error = %v", err)
 	}
 
-	clonedRoot := filepath.Join(poolPath, "projects", testProjectID, newDiskID, "root.ext4")
-	if got := readTestFile(t, clonedRoot); got != "cloned-root-image" {
-		t.Fatalf("cloned root = %q, want cloned-root-image", got)
+	clonedRoot := filepath.Join(poolPath, "projects", testProjectID, newDiskID, "rootfs.ext4")
+	if got := readTestFile(t, clonedRoot); !strings.HasPrefix(got, "cloned-root-image") {
+		t.Fatalf("cloned root = %q, want prefix cloned-root-image", got)
+	}
+	projRoot, err := os.OpenRoot(filepath.Join(poolPath, "projects", testProjectID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer projRoot.Close()
+	diskState, err := InspectExt4RootDisk(projRoot, DiskIdentity{
+		DiskID:       newDiskID,
+		VMID:         newVMID,
+		HostID:       executor.HostID,
+		PoolID:       testPoolID,
+		ProjectID:    testProjectID,
+		VMGeneration: 1,
+		SizeBytes:    4096,
+	})
+	if err != nil || diskState != DiskPresent {
+		t.Fatalf("InspectExt4RootDisk = (%q, %v), want (%q, nil)", diskState, err, DiskPresent)
 	}
 	ownerPath := filepath.Join(poolPath, "projects", testProjectID, newDiskID, "owner.json")
 	if got := readTestFile(t, ownerPath); !strings.Contains(got, newVMID) || !strings.Contains(got, newDiskID) {
