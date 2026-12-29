@@ -5,10 +5,11 @@
   import type { ConsoleClient } from './consoleClient';
   import { consoleUnavailable } from './consoleAvailability';
   import {
-    ArrowLeft, ArrowRight, ArrowUpRight, Boxes, ChevronDown, ChevronRight, Download, FileText, KeyRound, Link2, Pencil,
+    ArrowLeft, ArrowRight, ArrowUpCircle, ArrowUpRight, Boxes, ChevronDown, ChevronRight, Download, FileText, KeyRound, Link2, Pencil,
     Play, Plus, RefreshCw, RotateCw, Shield, Square, SquareTerminal, Trash2, Unlink
   } from '@lucide/svelte';
   import K3sPodLogsModal from './K3sPodLogsModal.svelte';
+  import K3sUpgradeModal from './K3sUpgradeModal.svelte';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
   import { columns, display, shortKey } from './columns';
@@ -35,6 +36,10 @@
   type LiveService = components['schemas']['K3sLiveService'];
   type ServicesResponse = components['schemas']['K3sServicesResponse'];
   type ClusterHealthResponse = components['schemas']['K3sClusterHealthResponse'];
+  type K3sUpgradePlan = components['schemas']['K3sUpgradePlan'];
+  type K3sEtcdSnapshot = components['schemas']['K3sEtcdSnapshot'];
+  type K3sEtcdSnapshotListResponse = components['schemas']['K3sEtcdSnapshotListResponse'];
+  type K3sLoadBalancerListResponse = components['schemas']['K3sLoadBalancerListResponse'];
 
   let {
     kind, row, catalog, client, consoleClient, initialTab, refreshTick = 0, canViewSystem = true,
@@ -71,6 +76,14 @@
   let clusterEvents = $state<Promise<EventsResponse | { error: string }> | undefined>(undefined);
   let clusterServices = $state<Promise<ServicesResponse | { error: string }> | undefined>(undefined);
   let clusterHealth = $state<Promise<ClusterHealthResponse | { error: string }> | undefined>(undefined);
+  let clusterUpgradePlan = $state<Promise<K3sUpgradePlan | { error: string }> | undefined>(undefined);
+  let clusterEtcdSnapshots = $state<Promise<K3sEtcdSnapshotListResponse | { error: string }> | undefined>(undefined);
+  let clusterLoadBalancers = $state<Promise<K3sLoadBalancerListResponse | { error: string }> | undefined>(undefined);
+  let upgradeModalOpen = $state(false);
+  let etcdSnapName = $state('');
+  let etcdSnapDesc = $state('');
+  let etcdSnapBusy = $state(false);
+  let lbSyncBusy = $state(false);
   const emptyNodePods: Promise<Record<string, PodsResponse | { error: string }>> = Promise.resolve({});
   let podNamespace = $state('');
   let podNode = $state('');
@@ -91,7 +104,7 @@
   const tabs = $derived([
     ...(kind === 'vpcs' ? ['Topology', 'Details'] : ['Details']),
     ...(kind === 'vms' ? ['Networking', 'Storage', 'Snapshots', 'Events / Jobs', 'Console']
-      : kind === 'clusters' ? ['Nodes', 'Pods', 'Workloads', 'Services', 'Events']
+      : kind === 'clusters' ? ['Nodes', 'Pods', 'Workloads', 'Services', 'Backups', 'Events']
       : kind === 'instance-groups' || kind === 'affinity-groups' ? ['Instances']
       : kind === 'security-groups' ? ['Rules', 'Ports']
       : kind === 'vpcs' ? ['Subnets', 'Routes', 'Peerings', 'Load balancers']
@@ -324,6 +337,31 @@
           ...(force ? { refresh: true } : {})
         }
       }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+    clusterLoadBalancers = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/load-balancers', {
+      params: { path: { projectID: row.project_id, clusterID: row.id } }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    tick;
+    if (kind !== 'clusters' || tab !== 'Backups') {
+      clusterEtcdSnapshots = undefined;
+      return;
+    }
+    clusterEtcdSnapshots = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots', {
+      params: { path: { projectID: row.project_id, clusterID: row.id } }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    tick;
+    if (kind !== 'clusters' || row.state !== 'upgrading' || (tab !== 'Details' && tab !== 'Nodes')) {
+      clusterUpgradePlan = undefined;
+      return;
+    }
+    clusterUpgradePlan = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/upgrade-plan', {
+      params: { path: { projectID: row.project_id, clusterID: row.id } }
     })).catch((err): { error: string } => ({ error: message(err) }));
   });
 
@@ -742,6 +780,7 @@
           {#if unavailable}<p class="console-reason text-xs muted" id={consoleReasonID}>{unavailable}</p>{/if}
         {/if}
       {:else if kind === 'clusters' && !['deleted', 'deleting'].includes(row.state)}
+        <button class="btn primary" type="button" disabled={row.state === 'upgrading'} onclick={() => upgradeModalOpen = true}><ArrowUpCircle size={14}/>Upgrade</button>
         <button class="btn" type="button" onclick={() => request('scale', [row])}>Scale or upgrade</button>
         {#if row.kubeconfig_ready}<button class="btn" type="button" onclick={() => request('kubeconfig', [row])}><Download size={14}/>Kubeconfig</button>{/if}
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
@@ -898,6 +937,24 @@
                 <p class="muted mb-4">The email is for tracking only. No email is sent or verified. Share the token only through a trusted channel: any authenticated holder can redeem it.</p>
               {/if}
               {#if kind === 'clusters'}
+                {#if row.state === 'upgrading'}
+                  {#await clusterUpgradePlan then up}
+                    {#if up && !('error' in up)}
+                      <div class="panel p-4 mb-6 grid gap-2 bg-(--raised)">
+                        <div class="row flex-wrap gap-2">
+                          <span class="font-semibold text-sm">Rolling Upgrade Progress</span>
+                          <span class="pill text-xs">{title(up.progress.phase.replace('_', ' '))}</span>
+                          <span class="spacer"></span>
+                          <span class="mono text-xs muted">Target {up.progress.target_version}</span>
+                        </div>
+                        <div class="grid sm:grid-cols-2 gap-3 text-xs">
+                          <div>Control plane: <span class="mono font-medium">{up.progress.control_plane_ready}/{up.progress.control_plane_target}</span> ready</div>
+                          <div>Workers: <span class="mono font-medium">{up.progress.workers_ready}/{up.progress.workers_target}</span> ready</div>
+                        </div>
+                      </div>
+                    {/if}
+                  {/await}
+                {/if}
                 {#await clusterHealth}
                   <div class="panel p-4 mb-6 text-xs muted">Loading cluster health &amp; autoscaler status…</div>
                 {:then h}
@@ -1190,7 +1247,22 @@
               {:else}<p class="muted">No instances in this group yet.</p>{/if}
             {:else if label === 'Nodes'}
               {#if row.state === 'upgrading'}
-                <div class="panel p-3 mb-4 text-xs muted">Rolling upgrade in progress toward <span class="mono">{row.k3s_version}</span> — surging replacement nodes before draining old nodes.</div>
+                {#await clusterUpgradePlan}
+                  <div class="panel p-3 mb-4 text-xs muted">Rolling upgrade in progress toward <span class="mono">{row.k3s_version}</span> — surging replacement nodes before draining old nodes.</div>
+                {:then up}
+                  {#if up && !('error' in up)}
+                    <div class="panel p-3 mb-4 grid gap-1.5 text-xs">
+                      <div class="row flex-wrap gap-2">
+                        <span class="font-semibold">Rolling upgrade in progress toward <span class="mono">{up.progress.target_version}</span></span>
+                        <span class="pill">{title(up.progress.phase.replace('_', ' '))}</span>
+                        <span class="spacer"></span>
+                        <span class="mono muted">CP {up.progress.control_plane_ready}/{up.progress.control_plane_target} · Workers {up.progress.workers_ready}/{up.progress.workers_target}</span>
+                      </div>
+                    </div>
+                  {:else}
+                    <div class="panel p-3 mb-4 text-xs muted">Rolling upgrade in progress toward <span class="mono">{row.k3s_version}</span> — surging replacement nodes before draining old nodes.</div>
+                  {/if}
+                {/await}
               {/if}
               {#await Promise.all([cluster, liveNodes ?? Promise.resolve(undefined)])}<p class="muted">Loading nodes…</p>{:then [result, live]}
                 <div class="row mb-3">
@@ -1525,7 +1597,171 @@
                     {:else}<p class="muted">No matching services found.</p>{/if}
                   {/if}
                 {/await}
+                <div class="mt-6 pt-5 border-t border-[var(--line)] grid gap-3">
+                  <div class="row flex-wrap gap-2">
+                    <h3 class="text-sm font-semibold">OVN L4 Load Balancers</h3>
+                    <span class="spacer"></span>
+                    <button
+                      class="btn small"
+                      type="button"
+                      disabled={lbSyncBusy || !row.kubeconfig_ready}
+                      onclick={async () => {
+                        lbSyncBusy = true;
+                        try {
+                          await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/load-balancers/sync', {
+                            params: { path: { projectID: row.project_id, clusterID: row.id } }
+                          }));
+                          notify('Synced Kubernetes LoadBalancer services to OVN.');
+                          servicesForceSeq++;
+                          localTick++;
+                        } catch (err) {
+                          notify(message(err));
+                        } finally {
+                          lbSyncBusy = false;
+                        }
+                      }}
+                    >
+                      <RefreshCw size={13} class={lbSyncBusy ? 'animate-spin' : ''}/>
+                      {lbSyncBusy ? 'Syncing…' : 'Sync LoadBalancers'}
+                    </button>
+                  </div>
+                  {#await clusterLoadBalancers}
+                    <p class="text-xs muted">Loading OVN load balancers…</p>
+                  {:then lbRes}
+                    {#if lbRes && 'error' in lbRes}
+                      <p class="text-xs error">{lbRes.error}</p>
+                    {:else if lbRes?.load_balancers?.length}
+                      <table class="sub-table">
+                        <thead><tr><th>Service</th><th>VIP</th><th>Port</th><th>Backends</th><th>OVN State</th><th>Error</th></tr></thead>
+                        <tbody>
+                          {#each lbRes.load_balancers as lb (lb.id)}
+                            <tr>
+                              <td class="mono text-xs">{lb.k3s_service_namespace}/{lb.k3s_service_name}</td>
+                              <td class="mono text-xs font-medium">{lb.vip}</td>
+                              <td class="mono text-xs">{lb.protocol.toUpperCase()} {lb.vip_port}</td>
+                              <td class="mono text-xs">{lb.backends.length}</td>
+                              <td><Badge value={lb.state}/></td>
+                              <td class="text-xs muted">{lb.ovn_error || '—'}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}
+                      <p class="text-xs muted">No OVN load balancers synced yet. Create a Kubernetes Service with <span class="mono">type: LoadBalancer</span> and click Sync.</p>
+                    {/if}
+                  {/await}
+                </div>
               {/if}
+            {:else if label === 'Backups'}
+              <div class="grid gap-4">
+                <form
+                  class="panel p-4 grid sm:grid-cols-[1fr_1.5fr_auto] gap-3 items-end"
+                  onsubmit={async (e) => {
+                    e.preventDefault();
+                    if (!etcdSnapName.trim() || etcdSnapBusy) return;
+                    etcdSnapBusy = true;
+                    try {
+                      await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots', {
+                        params: { path: { projectID: row.project_id, clusterID: row.id } },
+                        body: { name: etcdSnapName.trim(), ...(etcdSnapDesc.trim() ? { description: etcdSnapDesc.trim() } : {}) }
+                      }));
+                      notify(`Snapshot ${etcdSnapName.trim()} queued.`);
+                      etcdSnapName = '';
+                      etcdSnapDesc = '';
+                      localTick++;
+                    } catch (err) {
+                      notify(message(err));
+                    } finally {
+                      etcdSnapBusy = false;
+                    }
+                  }}
+                >
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Snapshot name</span>
+                    <input class="input" type="text" required placeholder="e.g. pre-upgrade-20261229" bind:value={etcdSnapName} disabled={etcdSnapBusy}/>
+                  </label>
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Description (optional)</span>
+                    <input class="input" type="text" placeholder="Control-plane backup before upgrade" bind:value={etcdSnapDesc} disabled={etcdSnapBusy}/>
+                  </label>
+                  <button class="btn primary" type="submit" disabled={etcdSnapBusy || !etcdSnapName.trim()}>
+                    <Plus size={14}/>{etcdSnapBusy ? 'Creating…' : 'Create Snapshot'}
+                  </button>
+                </form>
+
+                {#await clusterEtcdSnapshots}
+                  <p class="muted">Loading etcd / control-plane snapshots…</p>
+                {:then snapRes}
+                  {#if snapRes && 'error' in snapRes}
+                    <p class="error">{snapRes.error}</p>
+                  {:else if snapRes?.snapshots?.length}
+                    <table class="sub-table">
+                      <thead><tr><th>Name</th><th>K3s Version</th><th>CP Nodes</th><th>Size</th><th>State</th><th>Created</th><th>Actions</th></tr></thead>
+                      <tbody>
+                        {#each snapRes.snapshots as snap (snap.id)}
+                          <tr>
+                            <td>
+                              <div class="font-medium text-xs">{snap.name}</div>
+                              {#if snap.description}<div class="text-xs muted">{snap.description}</div>{/if}
+                              {#if snap.last_error}<div class="text-xs error">{snap.last_error}</div>{/if}
+                            </td>
+                            <td class="mono text-xs">{snap.k3s_version}</td>
+                            <td class="mono text-xs">{snap.control_plane_count}</td>
+                            <td class="mono text-xs">{bytes(snap.size_bytes)}</td>
+                            <td><Badge value={snap.state}/></td>
+                            <td class="mono text-xs muted">{time(snap.created_at)}</td>
+                            <td>
+                              <div class="row gap-1.5">
+                                <button
+                                  class="btn small"
+                                  type="button"
+                                  disabled={etcdSnapBusy || (snap.state !== 'ready' && snap.state !== 'error')}
+                                  onclick={async () => {
+                                    if (!confirm(`Restore control-plane state from snapshot "${snap.name}"? Stop Firecracker control-plane VMs first.`)) return;
+                                    etcdSnapBusy = true;
+                                    try {
+                                      await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots/{snapshotID}/restore', {
+                                        params: { path: { projectID: row.project_id, clusterID: row.id, snapshotID: snap.id } }
+                                      }));
+                                      notify(`Restore from ${snap.name} queued.`);
+                                      localTick++;
+                                    } catch (err) {
+                                      notify(message(err));
+                                    } finally {
+                                      etcdSnapBusy = false;
+                                    }
+                                  }}
+                                >Restore</button>
+                                <button
+                                  class="btn small danger-outline"
+                                  type="button"
+                                  disabled={etcdSnapBusy}
+                                  onclick={async () => {
+                                    etcdSnapBusy = true;
+                                    try {
+                                      await unwrap(client.DELETE('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots/{snapshotID}', {
+                                        params: { path: { projectID: row.project_id, clusterID: row.id, snapshotID: snap.id } }
+                                      }));
+                                      notify(`Deleted snapshot ${snap.name}.`);
+                                      localTick++;
+                                    } catch (err) {
+                                      notify(message(err));
+                                    } finally {
+                                      etcdSnapBusy = false;
+                                    }
+                                  }}
+                                ><Trash2 size={12}/></button>
+                              </div>
+                            </td>
+                          </tr>
+                        {/each}
+                      </tbody>
+                    </table>
+                  {:else}
+                    <p class="muted">No etcd / control-plane snapshots yet.</p>
+                  {/if}
+                {/await}
+              </div>
             {:else if label === 'Events'}
               {#if !row.kubeconfig_ready}
                 <p class="muted">Kubeconfig is not ready yet; live events will appear once the control plane initializes.</p>
@@ -1848,6 +2084,16 @@
     pod={logPod}
     {client}
     onClose={() => logPod = null}
+  />
+  <K3sUpgradeModal
+    open={upgradeModalOpen}
+    projectID={row.project_id}
+    clusterID={row.id}
+    clusterName={row.name}
+    currentVersion={row.k3s_version}
+    {client}
+    onClose={() => upgradeModalOpen = false}
+    onUpgraded={() => { notify(`Rolling upgrade started for ${row.name}.`); localTick++; refreshAll(); }}
   />
 {/if}
 
