@@ -10,6 +10,7 @@
   } from '@lucide/svelte';
   import K3sPodLogsModal from './K3sPodLogsModal.svelte';
   import K3sUpgradeModal from './K3sUpgradeModal.svelte';
+  import VmMigrateModal from './VmMigrateModal.svelte';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
   import { columns, display, shortKey } from './columns';
@@ -40,6 +41,7 @@
   type K3sEtcdSnapshot = components['schemas']['K3sEtcdSnapshot'];
   type K3sEtcdSnapshotListResponse = components['schemas']['K3sEtcdSnapshotListResponse'];
   type K3sLoadBalancerListResponse = components['schemas']['K3sLoadBalancerListResponse'];
+  type SnapshotPolicyListResponse = components['schemas']['SnapshotPolicyListResponse'];
 
   let {
     kind, row, catalog, client, consoleClient, initialTab, refreshTick = 0, canViewSystem = true,
@@ -84,6 +86,16 @@
   let etcdSnapDesc = $state('');
   let etcdSnapBusy = $state(false);
   let lbSyncBusy = $state(false);
+  let migrateModalOpen = $state(false);
+  let snapshotPolicies = $state<Promise<SnapshotPolicyListResponse | { error: string }> | undefined>(undefined);
+  let policyName = $state('');
+  let policyInterval = $state(1440);
+  let policyKeepCount = $state(7);
+  let policyKeepDays = $state(0);
+  let policyBusy = $state(false);
+  let cloneSnapID = $state('');
+  let cloneName = $state('');
+  let cloneBusy = $state(false);
   const emptyNodePods: Promise<Record<string, PodsResponse | { error: string }>> = Promise.resolve({});
   let podNamespace = $state('');
   let podNode = $state('');
@@ -351,6 +363,17 @@
     }
     clusterEtcdSnapshots = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots', {
       params: { path: { projectID: row.project_id, clusterID: row.id } }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    tick;
+    if (kind !== 'vms' || tab !== 'Snapshots') {
+      snapshotPolicies = undefined;
+      return;
+    }
+    snapshotPolicies = unwrap(client.GET('/api/v1/projects/{projectID}/snapshot-policies', {
+      params: { path: { projectID: row.project_id } }
     })).catch((err): { error: string } => ({ error: message(err) }));
   });
 
@@ -773,6 +796,7 @@
         {:else}
           {#if row.state === 'stopped'}<button class="btn primary" type="button" onclick={() => request('start', [row])}><Play size={14}/>Start</button>{/if}
           {#if row.state === 'running'}<button class="btn" type="button" onclick={() => request('stop', [row])}><Square size={14}/>Stop</button>{/if}
+          {#if row.state === 'stopped' || row.state === 'running'}<button class="btn" type="button" onclick={() => migrateModalOpen = true}><ArrowRight size={14}/>Migrate</button>{/if}
           {#if row.state === 'stopped' || row.state === 'error'}<button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>{/if}
         {/if}
         {#if tab !== 'Console'}
@@ -936,7 +960,22 @@
               {#if kind === 'invites'}
                 <p class="muted mb-4">The email is for tracking only. No email is sent or verified. Share the token only through a trusted channel: any authenticated holder can redeem it.</p>
               {/if}
-              {#if kind === 'clusters'}
+              {#if kind === 'vms'}
+  <VmMigrateModal
+    open={migrateModalOpen}
+    projectID={row.project_id}
+    vmID={row.id}
+    vmName={row.name}
+    vmRuntime={row.runtime}
+    vmState={row.state}
+    currentHostID={row.host_id ?? ''}
+    {catalog}
+    {client}
+    onClose={() => migrateModalOpen = false}
+    onMigrated={() => { notify(`Migration started for ${row.name}.`); refreshAll(); }}
+  />
+{/if}
+{#if kind === 'clusters'}
                 {#if row.state === 'upgrading'}
                   {#await clusterUpgradePlan then up}
                     {#if up && !('error' in up)}
@@ -1127,14 +1166,194 @@
                         <td><Badge value={snap.state}/></td>
                         <td class="mono text-xs muted">{time(snap.created_at)}</td>
                         <td class="text-right row justify-end">
+                          {#if snap.state === 'ready'}
+                            <button class="btn small" type="button" onclick={() => { cloneSnapID = snap.id; cloneName = `${row.name}-clone`; }}>Clone VM</button>
+                          {/if}
                           <button class="btn small" type="button" onclick={() => request('revert', [snap])}>Revert</button>
                           <button class="icon" type="button" aria-label={`Delete ${snap.name}`} onclick={() => request('delete', [snap])}><Trash2 size={14}/></button>
                         </td>
                       </tr>
+                      {#if cloneSnapID === snap.id}
+                        <tr>
+                          <td colspan="6">
+                            <form
+                              class="row flex-wrap gap-2 py-1"
+                              onsubmit={async (e) => {
+                                e.preventDefault();
+                                if (!cloneName.trim() || cloneBusy) return;
+                                cloneBusy = true;
+                                try {
+                                  await unwrap(client.POST('/api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/clone', {
+                                    params: { path: { projectID: row.project_id, snapshotID: snap.id } },
+                                    body: { name: cloneName.trim() }
+                                  }));
+                                  notify(`Cloning VM ${cloneName.trim()} from snapshot ${snap.name}.`);
+                                  cloneSnapID = '';
+                                  cloneName = '';
+                                  refreshAll();
+                                } catch (err) {
+                                  notify(message(err));
+                                } finally {
+                                  cloneBusy = false;
+                                }
+                              }}
+                            >
+                              <input class="input small" type="text" required placeholder="Cloned VM name" bind:value={cloneName} disabled={cloneBusy}/>
+                              <button class="btn small primary" type="submit" disabled={cloneBusy || !cloneName.trim()}>{cloneBusy ? 'Cloning…' : 'Create Cloned VM'}</button>
+                              <button class="btn small" type="button" disabled={cloneBusy} onclick={() => { cloneSnapID = ''; }}>Cancel</button>
+                            </form>
+                          </td>
+                        </tr>
+                      {/if}
                     {/each}
                   </tbody>
                 </table>
               {:else}<p class="muted">No snapshots for this instance yet.</p>{/if}
+
+              <div class="mt-6 pt-5 border-t border-[var(--line)] grid gap-3">
+                <h3 class="text-sm font-semibold">Scheduled Snapshot Retention Policies</h3>
+                <form
+                  class="panel p-4 grid sm:grid-cols-[1.4fr_1fr_1fr_1fr_auto] gap-3 items-end"
+                  onsubmit={async (e) => {
+                    e.preventDefault();
+                    if (!policyName.trim() || policyBusy) return;
+                    policyBusy = true;
+                    try {
+                      await unwrap(client.POST('/api/v1/projects/{projectID}/snapshot-policies', {
+                        params: { path: { projectID: row.project_id } },
+                        body: {
+                          name: policyName.trim(),
+                          target_type: 'vm',
+                          target_id: row.id,
+                          interval_minutes: Number(policyInterval),
+                          retention_count: Number(policyKeepCount),
+                          retention_days: Number(policyKeepDays)
+                        }
+                      }));
+                      notify(`Created snapshot policy ${policyName.trim()}.`);
+                      policyName = '';
+                      localTick++;
+                    } catch (err) {
+                      notify(message(err));
+                    } finally {
+                      policyBusy = false;
+                    }
+                  }}
+                >
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Policy name</span>
+                    <input class="input" type="text" required placeholder="e.g. daily-vm" bind:value={policyName} disabled={policyBusy}/>
+                  </label>
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Interval (min)</span>
+                    <input class="input mono" type="number" min="15" max="43200" bind:value={policyInterval} disabled={policyBusy}/>
+                  </label>
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Keep count</span>
+                    <input class="input mono" type="number" min="1" max="100" bind:value={policyKeepCount} disabled={policyBusy}/>
+                  </label>
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Keep days (0=off)</span>
+                    <input class="input mono" type="number" min="0" max="3650" bind:value={policyKeepDays} disabled={policyBusy}/>
+                  </label>
+                  <button class="btn primary" type="submit" disabled={policyBusy || !policyName.trim()}>
+                    <Plus size={14}/>{policyBusy ? 'Saving…' : 'Add Policy'}
+                  </button>
+                </form>
+
+                {#await snapshotPolicies}
+                  <p class="text-xs muted">Loading snapshot policies…</p>
+                {:then polRes}
+                  {#if polRes && 'error' in polRes}
+                    <p class="text-xs error">{polRes.error}</p>
+                  {:else if polRes}
+                    {const vmPolicies = polRes.policies.filter(p => p.target_type === 'vm' && p.target_id === row.id)}
+                    {#if vmPolicies.length}
+                      <table class="sub-table">
+                        <thead><tr><th>Name</th><th>Schedule</th><th>Retention</th><th>Next Run</th><th>State</th><th>Actions</th></tr></thead>
+                        <tbody>
+                          {#each vmPolicies as pol (pol.id)}
+                            <tr>
+                              <td>
+                                <div class="font-medium text-xs">{pol.name}</div>
+                                {#if pol.last_error}<div class="text-xs error">{pol.last_error}</div>{/if}
+                              </td>
+                              <td class="mono text-xs">Every {pol.interval_minutes}m</td>
+                              <td class="mono text-xs">Keep {pol.retention_count}{pol.retention_days > 0 ? ` / ${pol.retention_days}d` : ''}</td>
+                              <td class="mono text-xs muted">{time(pol.next_run_at)}</td>
+                              <td><Badge value={pol.enabled ? 'enabled' : 'disabled'}/></td>
+                              <td>
+                                <div class="row gap-1.5">
+                                  <button
+                                    class="btn small"
+                                    type="button"
+                                    disabled={policyBusy}
+                                    onclick={async () => {
+                                      policyBusy = true;
+                                      try {
+                                        await unwrap(client.POST('/api/v1/projects/{projectID}/snapshot-policies/{policyID}/run', {
+                                          params: { path: { projectID: row.project_id, policyID: pol.id } }
+                                        }));
+                                        notify(`Triggered snapshot policy ${pol.name}.`);
+                                        localTick++;
+                                        refreshAll();
+                                      } catch (err) {
+                                        notify(message(err));
+                                      } finally {
+                                        policyBusy = false;
+                                      }
+                                    }}
+                                  >Run Now</button>
+                                  <button
+                                    class="btn small"
+                                    type="button"
+                                    disabled={policyBusy}
+                                    onclick={async () => {
+                                      policyBusy = true;
+                                      try {
+                                        await unwrap(client.PATCH('/api/v1/projects/{projectID}/snapshot-policies/{policyID}', {
+                                          params: { path: { projectID: row.project_id, policyID: pol.id } },
+                                          body: { enabled: !pol.enabled }
+                                        }));
+                                        localTick++;
+                                      } catch (err) {
+                                        notify(message(err));
+                                      } finally {
+                                        policyBusy = false;
+                                      }
+                                    }}
+                                  >{pol.enabled ? 'Pause' : 'Enable'}</button>
+                                  <button
+                                    class="btn small danger-outline"
+                                    type="button"
+                                    disabled={policyBusy}
+                                    onclick={async () => {
+                                      policyBusy = true;
+                                      try {
+                                        await unwrap(client.DELETE('/api/v1/projects/{projectID}/snapshot-policies/{policyID}', {
+                                          params: { path: { projectID: row.project_id, policyID: pol.id } }
+                                        }));
+                                        notify(`Deleted policy ${pol.name}.`);
+                                        localTick++;
+                                      } catch (err) {
+                                        notify(message(err));
+                                      } finally {
+                                        policyBusy = false;
+                                      }
+                                    }}
+                                  ><Trash2 size={12}/></button>
+                                </div>
+                              </td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}
+                      <p class="text-xs muted">No scheduled snapshot policies configured for this instance.</p>
+                    {/if}
+                  {/if}
+                {/await}
+              </div>
             {:else if label === 'Events / Jobs'}
               <div class="stack">
                 <section aria-labelledby="vm-jobs-heading">
@@ -2076,6 +2295,21 @@
   </div>
 </div>
 
+{#if kind === 'vms'}
+  <VmMigrateModal
+    open={migrateModalOpen}
+    projectID={row.project_id}
+    vmID={row.id}
+    vmName={row.name}
+    vmRuntime={row.runtime}
+    vmState={row.state}
+    currentHostID={row.host_id ?? ''}
+    {catalog}
+    {client}
+    onClose={() => migrateModalOpen = false}
+    onMigrated={() => { notify(`Migration started for ${row.name}.`); refreshAll(); }}
+  />
+{/if}
 {#if kind === 'clusters'}
   <K3sPodLogsModal
     open={logPod !== null}
