@@ -69,3 +69,40 @@ func TestDiscoverOIDCRejectsInternalIssuer(t *testing.T) {
 		}
 	}
 }
+
+func TestJWTConfigAllowLoopbackStillBlocksMetadata(t *testing.T) {
+	if _, err := NewJWTAuthenticator(JWTConfig{
+		Issuer:   "https://127.0.0.1:9443",
+		Audience: "latticeve-api",
+		JWKSURL:  "https://127.0.0.1:9443/jwks.json",
+	}); err == nil {
+		t.Fatal("default JWTConfig unexpectedly accepted loopback issuer")
+	}
+	jwtAuth, err := NewJWTAuthenticator(JWTConfig{
+		Issuer:        "https://127.0.0.1:9443",
+		Audience:      "latticeve-api",
+		JWKSURL:       "https://127.0.0.1:9443/jwks.json",
+		AllowLoopback: true,
+	})
+	if err != nil {
+		t.Fatalf("AllowLoopback JWTConfig rejected local dev-idp: %v", err)
+	}
+	multi := NewMultiAuthenticator()
+	if err := multi.Register("https://127.0.0.1:9443", jwtAuth, false); err != nil {
+		t.Fatalf("MultiAuthenticator.Register rejected AllowLoopback JWTAuthenticator: %v", err)
+	}
+	for _, bad := range []string{
+		"http://127.0.0.1:9443",
+		"https://169.254.169.254/latest",
+		"https://metadata.google.internal",
+	} {
+		if _, err := NewJWTAuthenticator(JWTConfig{
+			Issuer:        bad,
+			Audience:      "latticeve-api",
+			JWKSURL:       bad + "/jwks.json",
+			AllowLoopback: true,
+		}); err == nil {
+			t.Fatalf("AllowLoopback JWTConfig accepted unsafe URL %q", bad)
+		}
+	}
+}

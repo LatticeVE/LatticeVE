@@ -909,9 +909,10 @@ func authFromEnv(stateStore authn.OIDCStateStore) (controller.TokenAuthenticator
 				configuredAuth++
 			case "jwt":
 				jwtAuth, err := authn.NewJWTAuthenticator(authn.JWTConfig{
-					Issuer:   entry.Issuer,
-					Audience: entry.Audience,
-					JWKSURL:  entry.JWKSURL,
+					Issuer:        entry.Issuer,
+					Audience:      entry.Audience,
+					JWKSURL:       entry.JWKSURL,
+					AllowLoopback: true,
 				})
 				if err != nil {
 					return nil, nil, fmt.Errorf("provider %q: %w", entry.Name, err)

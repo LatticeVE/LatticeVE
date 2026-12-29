@@ -25,7 +25,11 @@ func (m *MultiAuthenticator) Register(issuer string, auth TokenAuthenticator, su
 	if m == nil || auth == nil {
 		return errors.New("authenticator is required")
 	}
-	if err := validateHTTPSURL(issuer); err != nil {
+	allowLoopback := false
+	if j, ok := auth.(*JWTAuthenticator); ok && j.allowLoopback {
+		allowLoopback = true
+	}
+	if err := validateHTTPSURLWithLoopback(issuer, allowLoopback); err != nil {
 		return errors.New("issuer must be an explicit HTTPS URL")
 	}
 	if _, exists := m.byIssuer[issuer]; exists {
