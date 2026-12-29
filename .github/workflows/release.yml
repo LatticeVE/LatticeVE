@@ -1,0 +1,255 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.8 or v0.1.8)"
+        required: true
+        type: string
+      publish:
+        description: "Publish GitHub Release and push GHCR container image"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+      owner_lc: ${{ steps.meta.outputs.owner_lc }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+    steps:
+      - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            raw="$INPUT_VERSION"
+          else
+            raw="$REF_NAME"
+          fi
+          version="${raw#v}"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "invalid release version: $raw" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          prerelease=false
+          case "$version" in
+            *-*) prerelease=true ;;
+          esac
+          publish=true
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_PUBLISH:-true}" != "true" ]; then
+            publish=false
+          fi
+          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "publish=$publish"
+            echo "owner_lc=$owner_lc"
+            echo "build_date=$build_date"
+          } >> "$GITHUB_OUTPUT"
+
+  build-ui:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build embedded UI assets
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-build
+          path: ui/build
+          if-no-files-found: error
+          retention-days: 1
+
+  packages:
+    needs: [prepare, build-ui]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-build
+          path: ui/build
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install nFPM
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.45.0
+
+      - name: Build RPM, DEB, Firecracker packages, and tarballs
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          make SKIP_UI=1 VERSION="$VERSION" COMMIT="${GITHUB_SHA::12}" BUILD_DATE="$BUILD_DATE" ARCH="$ARCH" packages-all tarballs
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist/packages/*
+          if-no-files-found: error
+          retention-days: 1
+
+  container:
+    needs: [prepare, build-ui]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui-build
+          path: ui/build
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: needs.prepare.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ needs.prepare.outputs.owner_lc }}/latticeve
+          tags: |
+            type=raw,value=${{ needs.prepare.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.prerelease == 'false' }}
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.publish == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            UI_SOURCE=ui-prebuilt
+            VERSION=${{ needs.prepare.outputs.version }}
+            COMMIT=${GITHUB_SHA::12}
+            BUILD_DATE=${{ needs.prepare.outputs.build_date }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - uses: sigstore/cosign-installer@v3
+        if: needs.prepare.outputs.publish == 'true'
+
+      - name: Sign GHCR container image with Cosign
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          IMAGE_REF: ghcr.io/${{ needs.prepare.outputs.owner_lc }}/latticeve@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE_REF"
+
+      - uses: actions/attest-build-provenance@v2
+        if: needs.prepare.outputs.publish == 'true'
+        with:
+          subject-name: ghcr.io/${{ needs.prepare.outputs.owner_lc }}/latticeve
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  release:
+    needs: [prepare, packages, container]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-amd64
+          path: dist/packages
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-arm64
+          path: dist/packages
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist/packages
+          sha256sum *.rpm *.deb *.tar.gz > SHA256SUMS
+
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Sign SHA256SUMS with Cosign
+        run: |
+          cosign sign-blob --yes \
+            --bundle dist/packages/SHA256SUMS.sigstore.json \
+            --output-signature dist/packages/SHA256SUMS.sig \
+            --output-certificate dist/packages/SHA256SUMS.pem \
+            dist/packages/SHA256SUMS
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/packages/*.rpm
+            dist/packages/*.deb
+            dist/packages/*.tar.gz
+            dist/packages/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            flags=(--title "LatticeVE ${VERSION}" --generate-notes --target "$GITHUB_SHA")
+            if [ "$PRERELEASE" = "true" ]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" "${flags[@]}"
+          fi
+          gh release upload "$TAG" dist/packages/* --clobber
