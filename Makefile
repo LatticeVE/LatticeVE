@@ -1,25 +1,33 @@
 VERSION ?= 0.1.0
+COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo none)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 ARCH ?= amd64
 IMAGE ?= latticeve:$(VERSION)
 DOCKER_BUILD_ARGS ?=
+SKIP_UI ?= 0
 FIRECRACKER_VERSION ?= 1.19.0
 FIRECRACKER_ARCH = $(if $(filter amd64,$(ARCH)),x86_64,$(if $(filter arm64,$(ARCH)),aarch64,$(ARCH)))
 FIRECRACKER_BASE_URL ?= https://github.com/firecracker-microvm/firecracker/releases/download/v$(FIRECRACKER_VERSION)
 NFPM_VERSION ?= v2.45.0
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo "go run github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION)")
+LDFLAGS = -s -w -X github.com/latticeve/latticeve/internal/version.Version=$(VERSION) -X github.com/latticeve/latticeve/internal/version.Commit=$(COMMIT) -X github.com/latticeve/latticeve/internal/version.BuildDate=$(BUILD_DATE)
 
-.PHONY: ui build-controller build-agent build pkg-deb pkg-rpm packages fetch-firecracker pkg-firecracker-deb pkg-firecracker-rpm pkg-firecracker packages-all docker clean
+.PHONY: ui build-controller build-agent build pkg-deb pkg-rpm packages tarballs checksums fetch-firecracker pkg-firecracker-deb pkg-firecracker-rpm pkg-firecracker packages-all docker clean
 
 ui:
-	npm --prefix ui run build
+	@if [ "$(SKIP_UI)" = "1" ]; then \
+		test -f ui/build/index.html || { echo "SKIP_UI=1 set but ui/build/index.html is missing" >&2; exit 1; }; \
+	else \
+		npm --prefix ui run build; \
+	fi
 
 build-controller: ui
 	mkdir -p dist/bin/linux-$(ARCH)
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="-s -w" -o dist/bin/linux-$(ARCH)/latticeve ./cmd/latticeve
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="$(LDFLAGS)" -o dist/bin/linux-$(ARCH)/latticeve ./cmd/latticeve
 
 build-agent:
 	mkdir -p dist/bin/linux-$(ARCH)
-	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="-s -w" -o dist/bin/linux-$(ARCH)/latticeve-agent ./cmd/latticeve-agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="$(LDFLAGS)" -o dist/bin/linux-$(ARCH)/latticeve-agent ./cmd/latticeve-agent
 
 build: build-controller build-agent
 
@@ -38,6 +46,32 @@ pkg-rpm: build
 	$(NFPM) package -p rpm -f dist/nfpm-agent-$(ARCH).yaml -t dist/packages/
 
 packages: pkg-deb pkg-rpm
+
+tarballs: build
+	mkdir -p dist/packages
+	@set -e; \
+	ctrl_dir="latticeve_$(VERSION)_linux_$(ARCH)"; \
+	agent_dir="latticeve-agent_$(VERSION)_linux_$(ARCH)"; \
+	tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	mkdir -p "$$tmpdir/$$ctrl_dir" "$$tmpdir/$$agent_dir"; \
+	install -m 0755 "dist/bin/linux-$(ARCH)/latticeve" "$$tmpdir/$$ctrl_dir/latticeve"; \
+	cp LICENSE packaging/latticeve.service packaging/latticeve.tmpfiles packaging/controller.env.example "$$tmpdir/$$ctrl_dir/"; \
+	tar -czf "dist/packages/$${ctrl_dir}.tar.gz" -C "$$tmpdir" "$$ctrl_dir"; \
+	install -m 0755 "dist/bin/linux-$(ARCH)/latticeve-agent" "$$tmpdir/$$agent_dir/latticeve-agent"; \
+	cp LICENSE packaging/latticeve-agent.service packaging/latticeve-agent.tmpfiles packaging/agent.env.example "$$tmpdir/$$agent_dir/"; \
+	tar -czf "dist/packages/$${agent_dir}.tar.gz" -C "$$tmpdir" "$$agent_dir"
+
+checksums:
+	@cd dist/packages && { \
+		files=$$(ls -1 *.rpm *.deb *.tar.gz 2>/dev/null || true); \
+		test -n "$$files" || { echo "no release artifacts in dist/packages" >&2; exit 1; }; \
+		if command -v sha256sum >/dev/null 2>&1; then \
+			sha256sum $$files > SHA256SUMS; \
+		else \
+			shasum -a 256 $$files > SHA256SUMS; \
+		fi; \
+	}
 
 fetch-firecracker:
 	mkdir -p dist/cache dist/bin/firecracker-$(FIRECRACKER_VERSION)-linux-$(ARCH)
