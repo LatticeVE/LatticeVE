@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +19,10 @@ import (
 type fakeK3sInspector struct {
 	pods      k3s.PodsSnapshot
 	nodes     k3s.LiveNodesSnapshot
+	workloads k3s.WorkloadsSnapshot
+	events    k3s.EventsSnapshot
+	logs      k3s.PodLogsResponse
+	nodeRes   k3s.NodeActionResult
 	err       error
 	lastNS    string
 	lastNode  string
@@ -40,6 +45,72 @@ func (f *fakeK3sInspector) ListLiveNodes(_ context.Context, _, _ string, forceRe
 		return k3s.LiveNodesSnapshot{}, f.err
 	}
 	return f.nodes, nil
+}
+
+func (f *fakeK3sInspector) ListWorkloads(_ context.Context, _, _, namespace string, forceRefresh bool) (k3s.WorkloadsSnapshot, error) {
+	f.lastNS = namespace
+	f.lastForce = forceRefresh
+	if f.err != nil {
+		return k3s.WorkloadsSnapshot{}, f.err
+	}
+	return f.workloads, nil
+}
+
+func (f *fakeK3sInspector) ListEvents(_ context.Context, _, _, namespace, _ string, forceRefresh bool) (k3s.EventsSnapshot, error) {
+	f.lastNS = namespace
+	f.lastForce = forceRefresh
+	if f.err != nil {
+		return k3s.EventsSnapshot{}, f.err
+	}
+	return f.events, nil
+}
+
+func (f *fakeK3sInspector) GetPodLogs(_ context.Context, _, _, namespace, podName string, _ k3s.PodLogsOptions) (k3s.PodLogsResponse, error) {
+	f.lastNS = namespace
+	if f.err != nil {
+		return k3s.PodLogsResponse{}, f.err
+	}
+	res := f.logs
+	if res.Namespace == "" {
+		res.Namespace = namespace
+	}
+	if res.Pod == "" {
+		res.Pod = podName
+	}
+	return res, nil
+}
+
+func (f *fakeK3sInspector) DeletePod(_ context.Context, _, _, namespace, _ string) error {
+	f.lastNS = namespace
+	return f.err
+}
+
+func (f *fakeK3sInspector) RestartWorkload(_ context.Context, _, _, kind, namespace, name string) (k3s.WorkloadRestartResult, error) {
+	f.lastNS = namespace
+	if f.err != nil {
+		return k3s.WorkloadRestartResult{}, f.err
+	}
+	return k3s.WorkloadRestartResult{Kind: kind, Namespace: namespace, Name: name, RestartedAt: time.Now().UTC()}, nil
+}
+
+func (f *fakeK3sInspector) ScaleWorkload(_ context.Context, _, _, kind, namespace, name string, replicas int32) (k3s.WorkloadScaleResult, error) {
+	f.lastNS = namespace
+	if f.err != nil {
+		return k3s.WorkloadScaleResult{}, f.err
+	}
+	return k3s.WorkloadScaleResult{Kind: kind, Namespace: namespace, Name: name, Replicas: replicas}, nil
+}
+
+func (f *fakeK3sInspector) NodeAction(_ context.Context, _, _, nodeName, action string) (k3s.NodeActionResult, error) {
+	f.lastNode = nodeName
+	if f.err != nil {
+		return k3s.NodeActionResult{}, f.err
+	}
+	res := f.nodeRes
+	res.Node = nodeName
+	res.Action = action
+	res.Unschedulable = action != "uncordon"
+	return res, nil
 }
 
 func TestK3sClusterInspectRoutes(t *testing.T) {
@@ -179,5 +250,115 @@ func TestK3sClusterInspectRoutes(t *testing.T) {
 		if rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("unconfigured %s = %d, want 503", ep, rec.Code)
 		}
+	}
+}
+
+func TestK3sClusterPhase2RoutesAndRBAC(t *testing.T) {
+	const projectID = "00000000-0000-4000-8000-000000000003"
+	const clusterID = "00000000-0000-4000-8000-000000000050"
+	base := "/api/v1/projects/" + projectID + "/k3s-clusters/" + clusterID
+
+	inspector := &fakeK3sInspector{
+		workloads: k3s.WorkloadsSnapshot{
+			Workloads:  []k3s.LiveWorkload{{Kind: "Deployment", Name: "web", Namespace: "default", Desired: 2, Ready: 2, Available: 2, Updated: 2, Images: []string{"nginx:alpine"}}},
+			Namespaces: []string{"default"},
+			ObservedAt: time.Now().UTC(),
+		},
+		events: k3s.EventsSnapshot{
+			Events:     []k3s.LiveEvent{{Type: "Warning", Reason: "BackOff", Message: "restarting", Namespace: "default", Count: 2}},
+			Namespaces: []string{"default"},
+			ObservedAt: time.Now().UTC(),
+		},
+		logs: k3s.PodLogsResponse{Logs: "hello\n", ObservedAt: time.Now().UTC()},
+	}
+	clusters := &fakeK3sClusters{cluster: catalog.K3sCluster{KubeconfigReady: true}, nodes: []catalog.K3sNode{{ID: "server: https://10.20.0.1:6443\n"}}}
+
+	viewHandler := HandlerWithOptions(HandlerOptions{
+		Projects:          &projectStore{},
+		Authenticator:     fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "reader", Type: "user"}},
+		AccountAuthorizer: permissionOnlyAuthorizer{allowed: authz.View},
+		K3sClusters:       clusters,
+		K3sInspector:      inspector,
+	})
+	operateHandler := HandlerWithOptions(HandlerOptions{
+		Projects:          &projectStore{},
+		Authenticator:     fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "operator", Type: "user"}},
+		AccountAuthorizer: permissionOnlyAuthorizer{allowed: authz.Operate},
+		K3sClusters:       clusters,
+		K3sInspector:      inspector,
+	})
+
+	// View allows workloads and events, but denies logs and all mutating controls with 403.
+	for _, path := range []string{"/workloads?namespace=default", "/events?type=Warning"} {
+		req := httptest.NewRequest(http.MethodGet, base+path, nil)
+		req.Header.Set("Authorization", "Bearer good")
+		rec := httptest.NewRecorder()
+		viewHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("view GET %s = %d body=%s", path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/pods/default/web-0/logs", ""},
+		{http.MethodDelete, "/pods/default/web-0", ""},
+		{http.MethodPost, "/workloads/deployments/default/web/restart", ""},
+		{http.MethodPost, "/workloads/deployments/default/web/scale", `{"replicas":3}`},
+		{http.MethodPost, "/live-nodes/worker-0/action", `{"action":"cordon"}`},
+	} {
+		req := httptest.NewRequest(tc.method, base+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer good")
+		rec := httptest.NewRecorder()
+		viewHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("view %s %s = %d, want 403", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Operate succeeds on logs, delete pod, restart, scale, and node action.
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+		want   int
+	}{
+		{http.MethodGet, "/pods/default/web-0/logs?tail_lines=100&previous=true", "", http.StatusOK},
+		{http.MethodDelete, "/pods/default/web-0", "", http.StatusNoContent},
+		{http.MethodPost, "/workloads/deployments/default/web/restart", "", http.StatusOK},
+		{http.MethodPost, "/workloads/deployments/default/web/scale", `{"replicas":3}`, http.StatusOK},
+		{http.MethodPost, "/live-nodes/worker-0/action", `{"action":"drain"}`, http.StatusOK},
+	} {
+		req := httptest.NewRequest(tc.method, base+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer good")
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		operateHandler.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("operate %s %s = %d, want %d body=%s", tc.method, tc.path, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+
+	// Validation and 404 mapping.
+	req := httptest.NewRequest(http.MethodPost, base+"/workloads/deployments/default/web/scale", strings.NewReader(`{"replicas":101}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	operateHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("scale >100 = %d, want 400", rec.Code)
+	}
+
+	inspector.err = k3s.ErrResourceNotFound
+	req = httptest.NewRequest(http.MethodDelete, base+"/pods/default/missing", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	operateHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing pod delete = %d, want 404", rec.Code)
 	}
 }

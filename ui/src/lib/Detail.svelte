@@ -5,9 +5,10 @@
   import type { ConsoleClient } from './consoleClient';
   import { consoleUnavailable } from './consoleAvailability';
   import {
-    ArrowLeft, ArrowRight, ArrowUpRight, Boxes, ChevronDown, ChevronRight, Download, KeyRound, Link2, Pencil,
-    Play, Plus, RefreshCw, Shield, Square, SquareTerminal, Trash2, Unlink
+    ArrowLeft, ArrowRight, ArrowUpRight, Boxes, ChevronDown, ChevronRight, Download, FileText, KeyRound, Link2, Pencil,
+    Play, Plus, RefreshCw, RotateCw, Shield, Square, SquareTerminal, Trash2, Unlink
   } from '@lucide/svelte';
+  import K3sPodLogsModal from './K3sPodLogsModal.svelte';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
   import { columns, display, shortKey } from './columns';
@@ -27,6 +28,10 @@
   type PodsResponse = components['schemas']['K3sPodsResponse'];
   type LiveNode = components['schemas']['K3sLiveNode'];
   type LiveNodesResponse = components['schemas']['K3sLiveNodesResponse'];
+  type LiveWorkload = components['schemas']['K3sLiveWorkload'];
+  type WorkloadsResponse = components['schemas']['K3sWorkloadsResponse'];
+  type LiveEvent = components['schemas']['K3sLiveEvent'];
+  type EventsResponse = components['schemas']['K3sEventsResponse'];
 
   let {
     kind, row, catalog, client, consoleClient, initialTab, refreshTick = 0, canViewSystem = true,
@@ -45,22 +50,36 @@
   let vpcBusy = $state(false);
   let nodesForceSeq = $state(0);
   let podsForceSeq = $state(0);
+  let workloadsForceSeq = $state(0);
+  let eventsForceSeq = $state(0);
   let lastLiveNodesSeq = 0;
   let lastNodePodsSeq = 0;
   let lastPodsSeq = 0;
+  let lastWorkloadsSeq = 0;
+  let lastEventsSeq = 0;
   let liveNodes = $state<Promise<LiveNodesResponse | { error: string }> | undefined>(undefined);
   let nodeTabPods = $state<Promise<Record<string, PodsResponse | { error: string }>> | undefined>(undefined);
   let clusterPods = $state<Promise<PodsResponse | { error: string }> | undefined>(undefined);
+  let clusterWorkloads = $state<Promise<WorkloadsResponse | { error: string }> | undefined>(undefined);
+  let clusterEvents = $state<Promise<EventsResponse | { error: string }> | undefined>(undefined);
   const emptyNodePods: Promise<Record<string, PodsResponse | { error: string }>> = Promise.resolve({});
   let podNamespace = $state('');
   let podNode = $state('');
   let podFilter = $state('');
+  let workloadNamespace = $state('');
+  let workloadKind = $state('');
+  let workloadFilter = $state('');
+  let eventNamespace = $state('');
+  let eventType = $state('');
+  let eventFilter = $state('');
   let expandedNodes = $state<Record<string, boolean>>({});
+  let k8sActionBusy = $state(false);
+  let logPod = $state<LivePod | null>(null);
 
   const tabs = $derived([
     ...(kind === 'vpcs' ? ['Topology', 'Details'] : ['Details']),
     ...(kind === 'vms' ? ['Networking', 'Storage', 'Snapshots', 'Events / Jobs', 'Console']
-      : kind === 'clusters' ? ['Nodes', 'Pods']
+      : kind === 'clusters' ? ['Nodes', 'Pods', 'Workloads', 'Events']
       : kind === 'instance-groups' || kind === 'affinity-groups' ? ['Instances']
       : kind === 'security-groups' ? ['Rules', 'Ports']
       : kind === 'vpcs' ? ['Subnets', 'Routes', 'Peerings', 'Load balancers']
@@ -81,10 +100,19 @@
       podNamespace = '';
       podNode = '';
       podFilter = '';
+      workloadNamespace = '';
+      workloadKind = '';
+      workloadFilter = '';
+      eventNamespace = '';
+      eventType = '';
+      eventFilter = '';
       expandedNodes = {};
+      logPod = null;
       lastLiveNodesSeq = nodesForceSeq;
       lastNodePodsSeq = nodesForceSeq;
       lastPodsSeq = podsForceSeq;
+      lastWorkloadsSeq = workloadsForceSeq;
+      lastEventsSeq = eventsForceSeq;
     }
   });
 
@@ -220,6 +248,152 @@
       }
     })).catch((err): { error: string } => ({ error: message(err) }));
   });
+
+  $effect(() => {
+    const seq = workloadsForceSeq;
+    const force = seq !== lastWorkloadsSeq;
+    lastWorkloadsSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Workloads' || !row.kubeconfig_ready) {
+      clusterWorkloads = undefined;
+      return;
+    }
+    clusterWorkloads = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads', {
+      params: {
+        path: { projectID: row.project_id, clusterID: row.id },
+        query: {
+          ...(workloadNamespace ? { namespace: workloadNamespace } : {}),
+          ...(force ? { refresh: true } : {})
+        }
+      }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    const seq = eventsForceSeq;
+    const force = seq !== lastEventsSeq;
+    lastEventsSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Events' || !row.kubeconfig_ready) {
+      clusterEvents = undefined;
+      return;
+    }
+    clusterEvents = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/events', {
+      params: {
+        path: { projectID: row.project_id, clusterID: row.id },
+        query: {
+          ...(eventNamespace ? { namespace: eventNamespace } : {}),
+          ...(eventType ? { type: eventType as 'Normal' | 'Warning' } : {}),
+          ...(force ? { refresh: true } : {})
+        }
+      }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  function workloadResourceKind(k: LiveWorkload['kind']): 'deployments' | 'statefulsets' | 'daemonsets' {
+    if (k === 'Deployment') return 'deployments';
+    if (k === 'StatefulSet') return 'statefulsets';
+    return 'daemonsets';
+  }
+
+  function filterWorkloads(items: LiveWorkload[] | undefined, kindFilter: string, query: string): LiveWorkload[] {
+    if (!items?.length) return [];
+    const q = query.trim().toLowerCase();
+    return items.filter(w => {
+      if (kindFilter && w.kind !== kindFilter) return false;
+      if (!q) return true;
+      return w.name.toLowerCase().includes(q) || w.namespace.toLowerCase().includes(q) || w.images.some(img => img.toLowerCase().includes(q));
+    });
+  }
+
+  function filterEvents(items: LiveEvent[] | undefined, query: string): LiveEvent[] {
+    if (!items?.length) return [];
+    const q = query.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(ev =>
+      ev.reason.toLowerCase().includes(q) ||
+      ev.message.toLowerCase().includes(q) ||
+      (ev.namespace ?? '').toLowerCase().includes(q) ||
+      (ev.involved_name ?? '').toLowerCase().includes(q) ||
+      (ev.involved_kind ?? '').toLowerCase().includes(q)
+    );
+  }
+
+  async function runNodeAction(nodeName: string, action: 'cordon' | 'uncordon' | 'drain') {
+    if (mutationBlocked || k8sActionBusy) return;
+    if (action !== 'uncordon' && !window.confirm(`${title(action)} Kubernetes node ${nodeName}?`)) return;
+    k8sActionBusy = true;
+    try {
+      const res = await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes/{nodeName}/action', {
+        params: { path: { projectID: row.project_id, clusterID: row.id, nodeName } },
+        body: { action }
+      }));
+      nodesForceSeq++;
+      podsForceSeq++;
+      localTick++;
+      if (action === 'drain') {
+        notify(`Drained ${res.node}: ${res.evicted} evicted${res.pdb_blocked ? `, ${res.pdb_blocked} blocked by PDB` : ''}`);
+      } else {
+        notify(`${title(action)}ed node ${res.node}`);
+      }
+    } catch (e) { notify(message(e)); }
+    finally { k8sActionBusy = false; }
+  }
+
+  async function deleteK8sPod(pod: LivePod) {
+    if (mutationBlocked || k8sActionBusy) return;
+    if (!window.confirm(`Delete pod ${pod.namespace}/${pod.name}?`)) return;
+    k8sActionBusy = true;
+    try {
+      await unwrap(client.DELETE('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods/{namespace}/{podName}', {
+        params: { path: { projectID: row.project_id, clusterID: row.id, namespace: pod.namespace, podName: pod.name } }
+      }));
+      podsForceSeq++;
+      nodesForceSeq++;
+      localTick++;
+      notify(`Deleted pod ${pod.namespace}/${pod.name}`);
+    } catch (e) { notify(message(e)); }
+    finally { k8sActionBusy = false; }
+  }
+
+  async function restartK8sWorkload(w: LiveWorkload) {
+    if (mutationBlocked || k8sActionBusy) return;
+    if (!window.confirm(`Trigger rolling restart of ${w.kind} ${w.namespace}/${w.name}?`)) return;
+    k8sActionBusy = true;
+    try {
+      await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads/{kind}/{namespace}/{name}/restart', {
+        params: { path: { projectID: row.project_id, clusterID: row.id, kind: workloadResourceKind(w.kind), namespace: w.namespace, name: w.name } }
+      }));
+      workloadsForceSeq++;
+      podsForceSeq++;
+      localTick++;
+      notify(`Restart triggered for ${w.namespace}/${w.name}`);
+    } catch (e) { notify(message(e)); }
+    finally { k8sActionBusy = false; }
+  }
+
+  async function scaleK8sWorkload(w: LiveWorkload) {
+    if (mutationBlocked || k8sActionBusy || w.kind === 'DaemonSet') return;
+    const raw = window.prompt(`Scale ${w.kind} ${w.namespace}/${w.name} replicas (0-100):`, String(w.desired));
+    if (raw == null) return;
+    const replicas = Number(raw.trim());
+    if (!Number.isInteger(replicas) || replicas < 0 || replicas > 100) {
+      notify('Replicas must be an integer between 0 and 100');
+      return;
+    }
+    k8sActionBusy = true;
+    try {
+      await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads/{kind}/{namespace}/{name}/scale', {
+        params: { path: { projectID: row.project_id, clusterID: row.id, kind: w.kind === 'Deployment' ? 'deployments' : 'statefulsets', namespace: w.namespace, name: w.name } },
+        body: { replicas }
+      }));
+      workloadsForceSeq++;
+      podsForceSeq++;
+      localTick++;
+      notify(`Scaled ${w.namespace}/${w.name} to ${replicas}`);
+    } catch (e) { notify(message(e)); }
+    finally { k8sActionBusy = false; }
+  }
 
   function toggleNodePods(nodeName: string) {
     expandedNodes = { ...expandedNodes, [nodeName]: !expandedNodes[nodeName] };
@@ -822,7 +996,7 @@
                 </div>
                 {#if result?.nodes?.length}
                   <table class="sub-table">
-                    <thead><tr><th>Role</th><th>Ordinal</th><th>Version</th><th>Catalog</th><th>K8s</th><th>Pods</th><th>CPU</th><th>Memory</th><th>Node IP</th><th>VM</th></tr></thead>
+                    <thead><tr><th>Role</th><th>Ordinal</th><th>Version</th><th>Catalog</th><th>K8s</th><th>Pods</th><th>CPU</th><th>Memory</th><th>Node IP</th><th>VM</th><th>Actions</th></tr></thead>
                     <tbody>
                       {#each result.nodes as node (node.id)}
                         {const liveNode = $derived(matchLiveNode(liveResponse(live)?.nodes, node.node_ip))}
@@ -858,10 +1032,30 @@
                           <td class="mono text-xs">{liveNode ? `${liveNode.memory_usage_bytes != null ? bytes(liveNode.memory_usage_bytes) : '—'} / ${liveNode.memory_capacity_bytes ? bytes(liveNode.memory_capacity_bytes) : '—'}` : '—'}</td>
                           <td class="mono">{node.node_ip || '—'}</td>
                           <td class="mono text-xs">{#if node.vm_id}<a class="link" href={resourceHref('vms', node.vm_id)}>{node.vm_id}</a>{:else}<span class="muted">—</span>{/if}</td>
+                          <td>
+                            {#if liveNode}
+                              <div class="row gap-1">
+                                <button
+                                  class="btn small"
+                                  type="button"
+                                  disabled={k8sActionBusy || !!mutationBlocked}
+                                  title={mutationBlocked || (liveNode.unschedulable ? 'Uncordon node' : 'Cordon node')}
+                                  onclick={() => void runNodeAction(liveNode.name, liveNode.unschedulable ? 'uncordon' : 'cordon')}
+                                >{liveNode.unschedulable ? 'Uncordon' : 'Cordon'}</button>
+                                <button
+                                  class="btn small"
+                                  type="button"
+                                  disabled={k8sActionBusy || !!mutationBlocked}
+                                  title={mutationBlocked || 'Drain node'}
+                                  onclick={() => void runNodeAction(liveNode.name, 'drain')}
+                                >Drain</button>
+                              </div>
+                            {:else}<span class="muted">—</span>{/if}
+                          </td>
                         </tr>
                         {#if liveNode && expandedNodes[liveNode.name]}
                           <tr class="node-pods-row">
-                            <td colspan="10">
+                            <td colspan="11">
                               <div class="node-pods-panel">
                                 <div class="row mb-2">
                                   <span class="text-xs font-medium">Pods on <span class="mono">{liveNode.name}</span></span>
@@ -882,7 +1076,7 @@
                                   {#if nodePodRes && !('error' in nodePodRes)}
                                     {#if podsForNode(nodePodRes, liveNode.name).length}
                                       <table class="sub-table">
-                                        <thead><tr><th>Namespace</th><th>Name</th><th>Phase</th><th>Ready</th><th>Restarts</th><th>Pod IP</th><th>CPU</th><th>Memory</th></tr></thead>
+                                        <thead><tr><th>Namespace</th><th>Name</th><th>Phase</th><th>Ready</th><th>Restarts</th><th>Pod IP</th><th>CPU</th><th>Memory</th><th></th></tr></thead>
                                         <tbody>
                                           {#each podsForNode(nodePodRes, liveNode.name) as pod (`${pod.namespace}/${pod.name}`)}
                                             <tr>
@@ -894,6 +1088,12 @@
                                               <td class="mono text-xs">{pod.pod_ip || '—'}</td>
                                               <td class="mono text-xs">{formatMillicores(pod.cpu_millicores)}</td>
                                               <td class="mono text-xs">{pod.memory_bytes != null ? bytes(pod.memory_bytes) : '—'}</td>
+                                              <td class="text-right">
+                                                <div class="row justify-end gap-1">
+                                                  <button class="icon" type="button" disabled={!!mutationBlocked} aria-label="View logs" title={mutationBlocked || 'View logs'} onclick={() => logPod = pod}><FileText size={14}/></button>
+                                                  <button class="icon" type="button" disabled={k8sActionBusy || !!mutationBlocked} aria-label="Delete pod" title={mutationBlocked || 'Delete pod'} onclick={() => void deleteK8sPod(pod)}><Trash2 size={14}/></button>
+                                                </div>
+                                              </td>
                                             </tr>
                                           {/each}
                                         </tbody>
@@ -950,7 +1150,7 @@
                     {/if}
                     {#if filterPods(res.pods, podFilter).length}
                       <table class="sub-table">
-                        <thead><tr><th>Namespace</th><th>Name</th><th>Phase</th><th>Ready</th><th>Restarts</th><th>Node</th><th>Pod IP</th><th>CPU</th><th>Memory</th><th>Created</th></tr></thead>
+                        <thead><tr><th>Namespace</th><th>Name</th><th>Phase</th><th>Ready</th><th>Restarts</th><th>Node</th><th>Pod IP</th><th>CPU</th><th>Memory</th><th>Created</th><th></th></tr></thead>
                         <tbody>
                           {#each filterPods(res.pods, podFilter) as pod (`${pod.namespace}/${pod.name}`)}
                             <tr>
@@ -964,11 +1164,133 @@
                               <td class="mono text-xs">{formatMillicores(pod.cpu_millicores)}</td>
                               <td class="mono text-xs">{pod.memory_bytes != null ? bytes(pod.memory_bytes) : '—'}</td>
                               <td class="mono text-xs muted">{pod.created_at ? time(pod.created_at) : '—'}</td>
+                              <td class="text-right">
+                                <div class="row justify-end gap-1">
+                                  <button class="icon" type="button" disabled={!!mutationBlocked} aria-label="View logs" title={mutationBlocked || 'View logs'} onclick={() => logPod = pod}><FileText size={14}/></button>
+                                  <button class="icon" type="button" disabled={k8sActionBusy || !!mutationBlocked} aria-label="Delete pod" title={mutationBlocked || 'Delete pod'} onclick={() => void deleteK8sPod(pod)}><Trash2 size={14}/></button>
+                                </div>
+                              </td>
                             </tr>
                           {/each}
                         </tbody>
                       </table>
                     {:else}<p class="muted">No matching pods found.</p>{/if}
+                  {/if}
+                {/await}
+              {/if}
+            {:else if label === 'Workloads'}
+              {#if !row.kubeconfig_ready}
+                <p class="muted">Kubeconfig is not ready yet; live workloads will appear once the control plane initializes.</p>
+              {:else}
+                {#await clusterWorkloads}<p class="muted">Loading workloads…</p>{:then res}
+                  {#if res && 'error' in res}
+                    <div class="row mb-3">
+                      <p class="error">Unable to query cluster workloads: {res.error}</p>
+                      <span class="spacer"></span>
+                      <button class="btn small" type="button" onclick={() => { workloadsForceSeq++; localTick++; }}><RefreshCw size={13}/>Retry</button>
+                    </div>
+                  {:else if res}
+                    <div class="row flex-wrap mb-3">
+                      <select class="input small" aria-label="Workload namespace filter" bind:value={workloadNamespace}>
+                        <option value="">All namespaces</option>
+                        {#each res.namespaces as ns (ns)}
+                          <option value={ns}>{ns}</option>
+                        {/each}
+                      </select>
+                      <select class="input small" aria-label="Workload kind filter" bind:value={workloadKind}>
+                        <option value="">All kinds</option>
+                        <option value="Deployment">Deployment</option>
+                        <option value="StatefulSet">StatefulSet</option>
+                        <option value="DaemonSet">DaemonSet</option>
+                      </select>
+                      <input class="input small" type="search" placeholder="Filter name or image…" bind:value={workloadFilter}/>
+                      <span class="spacer"></span>
+                      <span class="text-xs muted">{filterWorkloads(res.workloads, workloadKind, workloadFilter).length} workload{filterWorkloads(res.workloads, workloadKind, workloadFilter).length === 1 ? '' : 's'}</span>
+                      <button class="btn small" type="button" onclick={() => { workloadsForceSeq++; localTick++; }}><RefreshCw size={13}/>Refresh</button>
+                    </div>
+                    {#if res.truncated}
+                      <div class="panel p-2 mb-3 text-xs muted">Workload list is truncated; filter by namespace to narrow results.</div>
+                    {/if}
+                    {#if filterWorkloads(res.workloads, workloadKind, workloadFilter).length}
+                      <table class="sub-table">
+                        <thead><tr><th>Kind</th><th>Namespace</th><th>Name</th><th>Ready</th><th>Updated</th><th>Available</th><th>Images</th><th>Created</th><th>Actions</th></tr></thead>
+                        <tbody>
+                          {#each filterWorkloads(res.workloads, workloadKind, workloadFilter) as w (`${w.kind}/${w.namespace}/${w.name}`)}
+                            <tr>
+                              <td><span class="pill">{w.kind}</span></td>
+                              <td class="mono text-xs muted">{w.namespace}</td>
+                              <td class="font-medium mono text-xs">{w.name}</td>
+                              <td class="mono">{w.ready}/{w.desired}</td>
+                              <td class="mono">{w.updated}</td>
+                              <td class="mono">{w.available}</td>
+                              <td class="mono text-xs muted">{w.images.join(', ') || '—'}</td>
+                              <td class="mono text-xs muted">{w.created_at ? time(w.created_at) : '—'}</td>
+                              <td>
+                                <div class="row gap-1">
+                                  <button class="btn small" type="button" disabled={k8sActionBusy || !!mutationBlocked} title={mutationBlocked || 'Rolling restart'} onclick={() => void restartK8sWorkload(w)}><RotateCw size={12}/>Restart</button>
+                                  {#if w.kind !== 'DaemonSet'}
+                                    <button class="btn small" type="button" disabled={k8sActionBusy || !!mutationBlocked} title={mutationBlocked || 'Scale replicas'} onclick={() => void scaleK8sWorkload(w)}>Scale</button>
+                                  {/if}
+                                </div>
+                              </td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}<p class="muted">No matching workloads found.</p>{/if}
+                  {/if}
+                {/await}
+              {/if}
+            {:else if label === 'Events'}
+              {#if !row.kubeconfig_ready}
+                <p class="muted">Kubeconfig is not ready yet; live events will appear once the control plane initializes.</p>
+              {:else}
+                {#await clusterEvents}<p class="muted">Loading events…</p>{:then res}
+                  {#if res && 'error' in res}
+                    <div class="row mb-3">
+                      <p class="error">Unable to query cluster events: {res.error}</p>
+                      <span class="spacer"></span>
+                      <button class="btn small" type="button" onclick={() => { eventsForceSeq++; localTick++; }}><RefreshCw size={13}/>Retry</button>
+                    </div>
+                  {:else if res}
+                    <div class="row flex-wrap mb-3">
+                      <select class="input small" aria-label="Event namespace filter" bind:value={eventNamespace}>
+                        <option value="">All namespaces</option>
+                        {#each res.namespaces as ns (ns)}
+                          <option value={ns}>{ns}</option>
+                        {/each}
+                      </select>
+                      <select class="input small" aria-label="Event type filter" bind:value={eventType}>
+                        <option value="">All types</option>
+                        <option value="Warning">Warning</option>
+                        <option value="Normal">Normal</option>
+                      </select>
+                      <input class="input small" type="search" placeholder="Filter reason, object, message…" bind:value={eventFilter}/>
+                      <span class="spacer"></span>
+                      <span class="text-xs muted">{filterEvents(res.events, eventFilter).length} event{filterEvents(res.events, eventFilter).length === 1 ? '' : 's'}</span>
+                      <button class="btn small" type="button" onclick={() => { eventsForceSeq++; localTick++; }}><RefreshCw size={13}/>Refresh</button>
+                    </div>
+                    {#if res.truncated}
+                      <div class="panel p-2 mb-3 text-xs muted">Event list is truncated; filter by namespace or type to narrow results.</div>
+                    {/if}
+                    {#if filterEvents(res.events, eventFilter).length}
+                      <table class="sub-table">
+                        <thead><tr><th>Type</th><th>Reason</th><th>Object</th><th>Namespace</th><th>Count</th><th>Last seen</th><th>Message</th></tr></thead>
+                        <tbody>
+                          {#each filterEvents(res.events, eventFilter) as ev, idx (`${ev.namespace ?? ''}/${ev.involved_name ?? ''}/${ev.reason}/${idx}`)}
+                            <tr>
+                              <td><Badge value={ev.type === 'Warning' ? 'warning' : 'info'}/></td>
+                              <td class="font-medium text-xs">{ev.reason}</td>
+                              <td class="mono text-xs">{ev.involved_kind ? `${ev.involved_kind}/${ev.involved_name}` : (ev.involved_name || '—')}</td>
+                              <td class="mono text-xs muted">{ev.namespace || '—'}</td>
+                              <td class="mono">{ev.count}</td>
+                              <td class="mono text-xs muted">{ev.last_seen ? time(ev.last_seen) : '—'}</td>
+                              <td class="text-xs">{ev.message}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}<p class="muted">No matching events found.</p>{/if}
                   {/if}
                 {/await}
               {/if}
@@ -1232,6 +1554,17 @@
     </section>
   </div>
 </div>
+
+{#if kind === 'clusters'}
+  <K3sPodLogsModal
+    open={logPod !== null}
+    projectID={row.project_id}
+    clusterID={row.id}
+    pod={logPod}
+    {client}
+    onClose={() => logPod = null}
+  />
+{/if}
 
 <style>
   .detail-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; container: detail / inline-size; }

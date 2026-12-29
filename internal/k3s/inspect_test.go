@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -579,5 +580,188 @@ func TestInspectorCacheEviction(t *testing.T) {
 	}
 	if len(inspector.pods) > maxInspectCacheEntries {
 		t.Fatalf("cache size %d exceeded max %d", len(inspector.pods), maxInspectCacheEntries)
+	}
+}
+
+func TestInspectorWorkloadsEventsLogsAndControls(t *testing.T) {
+	var (
+		restartPatchBody string
+		scalePatchBody   string
+		nodePatchBody    string
+		deletedNode      bool
+		deletedPod       bool
+		evictedPods      []string
+		workloadFetches  int
+		eventsFetches    int
+	)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/deployments":
+			workloadFetches++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{"continue": ""},
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "web", "namespace": "app", "creationTimestamp": "2026-12-29T00:00:00Z"},
+					"spec": map[string]any{
+						"replicas": 2,
+						"template": map[string]any{"spec": map[string]any{"containers": []map[string]any{{"image": "nginx:1.27", "env": []map[string]any{{"name": "SECRET", "value": "x"}}}}}},
+					},
+					"status": map[string]any{"readyReplicas": 2, "availableReplicas": 2, "updatedReplicas": 2},
+				}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/statefulsets":
+			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"continue": ""}, "items": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/daemonsets":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{"continue": ""},
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "cilium", "namespace": "kube-system"},
+					"spec":     map[string]any{"template": map[string]any{"spec": map[string]any{"containers": []map[string]any{{"image": "cilium:v1.20"}}}}},
+					"status":   map[string]any{"desiredNumberScheduled": 2, "numberReady": 2, "numberAvailable": 2, "updatedNumberScheduled": 2},
+				}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/events":
+			eventsFetches++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{"continue": ""},
+				"items": []map[string]any{
+					{
+						"metadata":       map[string]any{"namespace": "app"},
+						"type":           "Normal",
+						"reason":         "Scheduled",
+						"message":        "Assigned pod",
+						"count":          1,
+						"lastTimestamp":  "2026-12-29T00:01:00Z",
+						"involvedObject": map[string]any{"kind": "Pod", "name": "web-0", "namespace": "app"},
+					},
+					{
+						"metadata":       map[string]any{"namespace": "app"},
+						"type":           "Warning",
+						"reason":         "BackOff\x00",
+						"message":        "Back-off restarting\x07 failed container",
+						"count":          3,
+						"lastTimestamp":  "2026-12-29T00:02:00Z",
+						"involvedObject": map[string]any{"kind": "Pod", "name": "web-0", "namespace": "app"},
+					},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/app/pods/web-0/log":
+			if r.URL.Query().Get("tailLines") == "999" {
+				_, _ = w.Write([]byte(strings.Repeat("a", maxPodLogBytes+20)))
+				return
+			}
+			_, _ = w.Write([]byte("line1\x00\nline2\n"))
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/namespaces/app/pods/web-0":
+			deletedPod = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "Success"})
+		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/app/deployments/web":
+			b, _ := io.ReadAll(r.Body)
+			restartPatchBody = string(b)
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/app/deployments/web/scale":
+			b, _ := io.ReadAll(r.Body)
+			scalePatchBody = string(b)
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/worker-0":
+			b, _ := io.ReadAll(r.Body)
+			nodePatchBody = string(b)
+			_ = json.NewEncoder(w).Encode(map[string]any{})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/nodes/worker-0":
+			deletedNode = true
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/pods":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{"continue": ""},
+				"items": []map[string]any{
+					{
+						"metadata": map[string]any{"name": "web-0", "namespace": "app"},
+						"status":   map[string]any{"phase": "Running"},
+					},
+					{
+						"metadata": map[string]any{"name": "web-pdb", "namespace": "app"},
+						"status":   map[string]any{"phase": "Running"},
+					},
+					{
+						"metadata": map[string]any{"name": "cilium-abc", "namespace": "kube-system", "ownerReferences": []map[string]any{{"kind": "DaemonSet"}}},
+						"status":   map[string]any{"phase": "Running"},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces/app/pods/web-0/eviction":
+			evictedPods = append(evictedPods, "web-0")
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/namespaces/app/pods/web-pdb/eviction":
+			w.WriteHeader(http.StatusTooManyRequests)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	kc := testKubeconfigFromServer(srv)
+	inspector := NewInspector(15 * time.Second)
+
+	// Workloads: list, cache, deep-clone isolation.
+	wSnap, err := inspector.ListWorkloads(context.Background(), "c1", kc, "", false)
+	if err != nil || len(wSnap.Workloads) != 2 || len(wSnap.Namespaces) != 2 {
+		t.Fatalf("ListWorkloads = %#v err=%v", wSnap, err)
+	}
+	wSnap.Workloads[0].Images[0] = "mutated"
+	wSnapCached, err := inspector.ListWorkloads(context.Background(), "c1", kc, "app", false)
+	if err != nil || len(wSnapCached.Workloads) != 1 || wSnapCached.Workloads[0].Images[0] != "nginx:1.27" || workloadFetches != 1 {
+		t.Fatalf("cached filtered ListWorkloads = %#v fetches=%d err=%v", wSnapCached, workloadFetches, err)
+	}
+
+	// Events: newest-first sort + sanitization + type filter.
+	evSnap, err := inspector.ListEvents(context.Background(), "c1", kc, "", "", false)
+	if err != nil || len(evSnap.Events) != 2 || evSnap.Events[0].Reason != "BackOff" || strings.Contains(evSnap.Events[0].Message, "\x07") {
+		t.Fatalf("ListEvents = %#v err=%v", evSnap, err)
+	}
+	evWarn, err := inspector.ListEvents(context.Background(), "c1", kc, "", "Warning", false)
+	if err != nil || len(evWarn.Events) != 1 || eventsFetches != 1 {
+		t.Fatalf("cached Warning ListEvents = %#v fetches=%d err=%v", evWarn, eventsFetches, err)
+	}
+
+	// Pod logs: sanitization + truncation + validation.
+	logs, err := inspector.GetPodLogs(context.Background(), "c1", kc, "app", "web-0", PodLogsOptions{Container: "nginx", TailLines: 100})
+	if err != nil || logs.Truncated || logs.Logs != "line1\nline2\n" {
+		t.Fatalf("GetPodLogs = %#v err=%v", logs, err)
+	}
+	truncLogs, err := inspector.GetPodLogs(context.Background(), "c1", kc, "app", "web-0", PodLogsOptions{TailLines: 999})
+	if err != nil || !truncLogs.Truncated || len(truncLogs.Logs) != maxPodLogBytes {
+		t.Fatalf("truncated GetPodLogs = len=%d trunc=%t err=%v", len(truncLogs.Logs), truncLogs.Truncated, err)
+	}
+	if _, err := inspector.GetPodLogs(context.Background(), "c1", kc, "app", "missing", PodLogsOptions{}); !errors.Is(err, ErrResourceNotFound) {
+		t.Fatalf("missing pod logs err = %v, want ErrResourceNotFound", err)
+	}
+	if _, err := inspector.GetPodLogs(context.Background(), "c1", kc, "app", "web-0", PodLogsOptions{TailLines: 2000}); !errors.Is(err, ErrInvalidLogOptions) {
+		t.Fatalf("invalid tail lines err = %v, want ErrInvalidLogOptions", err)
+	}
+
+	// Controls + cache invalidation.
+	if err := inspector.DeletePod(context.Background(), "c1", kc, "app", "web-0"); err != nil || !deletedPod {
+		t.Fatalf("DeletePod = %v deletedPod=%t", err, deletedPod)
+	}
+	if _, err := inspector.ListWorkloads(context.Background(), "c1", kc, "", false); err != nil || workloadFetches != 2 {
+		t.Fatalf("expected cache invalidation after DeletePod: fetches=%d err=%v", workloadFetches, err)
+	}
+	if res, err := inspector.RestartWorkload(context.Background(), "c1", kc, "deployments", "app", "web"); err != nil || res.Kind != "deployments" || !strings.Contains(restartPatchBody, "restartedAt") {
+		t.Fatalf("RestartWorkload = %#v body=%q err=%v", res, restartPatchBody, err)
+	}
+	if res, err := inspector.ScaleWorkload(context.Background(), "c1", kc, "deployments", "app", "web", 3); err != nil || res.Replicas != 3 || !strings.Contains(scalePatchBody, `"replicas":3`) {
+		t.Fatalf("ScaleWorkload = %#v body=%q err=%v", res, scalePatchBody, err)
+	}
+	if _, err := inspector.ScaleWorkload(context.Background(), "c1", kc, "daemonsets", "kube-system", "cilium", 2); !errors.Is(err, ErrInvalidWorkloadKind) {
+		t.Fatalf("DaemonSet scale err = %v, want ErrInvalidWorkloadKind", err)
+	}
+
+	// NodeAction: drain cordons, evicts non-DaemonSet pods, counts PDB 429, and never deletes Node.
+	drainRes, err := inspector.NodeAction(context.Background(), "c1", kc, "worker-0", "drain")
+	if err != nil || !drainRes.Unschedulable || drainRes.Evicted != 1 || drainRes.PDBBlocked != 1 || deletedNode || !strings.Contains(nodePatchBody, `"unschedulable":true`) || len(evictedPods) != 1 {
+		t.Fatalf("NodeAction drain = %#v deletedNode=%t evicted=%v patch=%q err=%v", drainRes, deletedNode, evictedPods, nodePatchBody, err)
+	}
+	if _, err := inspector.NodeAction(context.Background(), "c1", kc, "missing-node", "cordon"); !errors.Is(err, ErrResourceNotFound) {
+		t.Fatalf("missing node cordon err = %v, want ErrResourceNotFound", err)
 	}
 }

@@ -181,6 +181,27 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listK3sClusterLiveNodes(opts.K3sClusters, k3sInspector)(w, r)
 		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listK3sClusterWorkloads(opts.K3sClusters, k3sInspector)(w, r)
+		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/events", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listK3sClusterEvents(opts.K3sClusters, k3sInspector)(w, r)
+		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods/{namespace}/{podName}/logs", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			getK3sClusterPodLogs(opts.K3sClusters, k3sInspector)(w, r)
+		}))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods/{namespace}/{podName}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			deleteK3sClusterPod(opts.K3sClusters, k3sInspector)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads/{kind}/{namespace}/{name}/restart", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			restartK3sClusterWorkload(opts.K3sClusters, k3sInspector)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads/{kind}/{namespace}/{name}/scale", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			scaleK3sClusterWorkload(opts.K3sClusters, k3sInspector)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes/{nodeName}/action", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			actionK3sClusterLiveNode(opts.K3sClusters, k3sInspector)(w, r)
+		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, scaleK3sCluster(opts.K3sClusters)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/k3s-clusters/{clusterID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteK3sCluster(opts.K3sClusters)))
 		mux.Handle("GET /api/v1/projects/{projectID}/security-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
