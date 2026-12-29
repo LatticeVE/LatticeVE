@@ -83,6 +83,22 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if k3sInspector == nil {
 		k3sInspector = k3s.NewInspector(15 * time.Second)
 	}
+	k3sEtcdSnapshots := opts.K3sEtcdSnapshots
+	if k3sEtcdSnapshots == nil {
+		if store, ok := opts.K3sClusters.(catalog.K3sEtcdSnapshots); ok {
+			k3sEtcdSnapshots = store
+		}
+	}
+	k3sLoadBalancers := opts.K3sLoadBalancers
+	if k3sLoadBalancers == nil {
+		if store, ok := opts.K3sClusters.(catalog.K3sLoadBalancers); ok {
+			k3sLoadBalancers = store
+		}
+	}
+	k3sLBClient := opts.K3sLBClient
+	if k3sLBClient == nil {
+		k3sLBClient = k3s.HTTPLoadBalancerClient{}
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
@@ -209,6 +225,21 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			actionK3sClusterLiveNode(opts.K3sClusters, k3sInspector)(w, r)
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, scaleK3sCluster(opts.K3sClusters)))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/upgrade-plan", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			getK3sUpgradePlan(opts.K3sClusters, opts.ProjectCatalog, k3sInspector)(w, r)
+		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listK3sEtcdSnapshots(k3sEtcdSnapshots)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createK3sEtcdSnapshot(k3sEtcdSnapshots)))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots/{snapshotID}/restore", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, restoreK3sEtcdSnapshot(k3sEtcdSnapshots)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots/{snapshotID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteK3sEtcdSnapshot(k3sEtcdSnapshots)))
+		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/load-balancers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listK3sLoadBalancers(k3sLoadBalancers)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/load-balancers/sync", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			syncK3sLoadBalancers(opts.K3sClusters, k3sLoadBalancers, k3sLBClient)(w, r)
+		}))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/k3s-clusters/{clusterID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteK3sCluster(opts.K3sClusters)))
 		mux.Handle("GET /api/v1/projects/{projectID}/security-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listSecurityGroups(opts.SecurityGroups)(w, r)

@@ -3638,6 +3638,186 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/upgrade-plan:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: getK3sUpgradePlan
+      summary: Evaluate guided rolling upgrade preflight checks, available target versions, and upgrade progress
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: target_version
+          in: query
+          required: false
+          schema: { type: string }
+        - name: template_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+        - name: refresh
+          in: query
+          required: false
+          schema: { type: boolean }
+      responses:
+        '200':
+          description: Upgrade plan and preflight checks.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sUpgradePlan' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: listK3sEtcdSnapshots
+      summary: List K3s etcd / control-plane snapshots
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Snapshot list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sEtcdSnapshotListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Tenancy]
+      operationId: createK3sEtcdSnapshot
+      summary: Create a K3s etcd / control-plane snapshot
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/K3sEtcdSnapshotCreateRequest' }
+      responses:
+        '201':
+          description: Snapshot creation queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot]
+                properties:
+                  snapshot: { $ref: '#/components/schemas/K3sEtcdSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots/{snapshotID}/restore:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: snapshotID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: restoreK3sEtcdSnapshot
+      summary: Restore K3s control-plane state from an etcd snapshot
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: Snapshot restore queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot]
+                properties:
+                  snapshot: { $ref: '#/components/schemas/K3sEtcdSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots/{snapshotID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: snapshotID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteK3sEtcdSnapshot
+      summary: Delete a K3s etcd / control-plane snapshot
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Snapshot deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/load-balancers:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: listK3sLoadBalancers
+      summary: List OVN L4 load balancers synced for a K3s cluster
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: K3s OVN load balancers.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sLoadBalancerListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/load-balancers/sync:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: syncK3sLoadBalancers
+      summary: Sync Kubernetes LoadBalancer services to OVN L4 load balancers
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Synced K3s OVN load balancers.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sLoadBalancerListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -6165,6 +6345,115 @@ components:
         observed_generation: { type: integer, format: int64 }
         live: { $ref: '#/components/schemas/K3sClusterLiveHealth' }
         autoscaler: { $ref: '#/components/schemas/K3sAutoscalerStatus' }
+    K3sUpgradePreflightCheck:
+      type: object
+      required: [key, label, status, message]
+      properties:
+        key: { type: string }
+        label: { type: string }
+        status: { type: string, enum: [pass, warn, fail] }
+        message: { type: string }
+    K3sUpgradeTargetOption:
+      type: object
+      required: [k3s_version, template_id, template_name, official_k3s, upgrade_valid]
+      properties:
+        k3s_version: { type: string }
+        template_id: { type: string, format: uuid }
+        template_name: { type: string }
+        official_k3s: { type: boolean }
+        cilium_version: { type: string }
+        upgrade_valid: { type: boolean }
+        reason: { type: string }
+    K3sUpgradeNodeProgress:
+      type: object
+      required: [node_id, role, ordinal, k3s_version, state, at_target]
+      properties:
+        node_id: { type: string, format: uuid }
+        role: { type: string }
+        ordinal: { type: integer }
+        k3s_version: { type: string }
+        state: { type: string }
+        at_target: { type: boolean }
+    K3sUpgradeProgress:
+      type: object
+      required: [phase, target_version, control_plane_ready, control_plane_target, workers_ready, workers_target, nodes]
+      properties:
+        phase: { type: string, enum: [idle, control_plane, workers, complete] }
+        target_version: { type: string }
+        control_plane_ready: { type: integer }
+        control_plane_target: { type: integer }
+        workers_ready: { type: integer }
+        workers_target: { type: integer }
+        nodes:
+          type: array
+          items: { $ref: '#/components/schemas/K3sUpgradeNodeProgress' }
+    K3sUpgradePlan:
+      type: object
+      required: [cluster_id, current_version, runtime, can_upgrade, checks, available_versions, progress, evaluated_at]
+      properties:
+        cluster_id: { type: string, format: uuid }
+        current_version: { type: string }
+        target_version: { type: string }
+        target_template_id: { type: string, format: uuid }
+        runtime: { type: string }
+        can_upgrade: { type: boolean }
+        checks:
+          type: array
+          items: { $ref: '#/components/schemas/K3sUpgradePreflightCheck' }
+        available_versions:
+          type: array
+          items: { $ref: '#/components/schemas/K3sUpgradeTargetOption' }
+        progress: { $ref: '#/components/schemas/K3sUpgradeProgress' }
+        evaluated_at: { type: string, format: date-time }
+    K3sEtcdSnapshotMember:
+      type: object
+      required: [node_id, vm_id, vm_snapshot_id, ordinal]
+      properties:
+        node_id: { type: string, format: uuid }
+        vm_id: { type: string, format: uuid }
+        vm_snapshot_id: { type: string, format: uuid }
+        ordinal: { type: integer }
+    K3sEtcdSnapshot:
+      type: object
+      required: [id, cluster_id, project_id, name, k3s_version, control_plane_count, vm_snapshots, size_bytes, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        cluster_id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        k3s_version: { type: string }
+        control_plane_count: { type: integer }
+        vm_snapshots:
+          type: array
+          items: { $ref: '#/components/schemas/K3sEtcdSnapshotMember' }
+        size_bytes: { type: integer, format: int64 }
+        state: { type: string, enum: [creating, ready, restoring, deleting, deleted, error] }
+        last_error: { type: string }
+        created_by_subject: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    K3sEtcdSnapshotListResponse:
+      type: object
+      required: [snapshots]
+      properties:
+        snapshots:
+          type: array
+          items: { $ref: '#/components/schemas/K3sEtcdSnapshot' }
+    K3sEtcdSnapshotCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        description: { type: string, maxLength: 1024 }
+    K3sLoadBalancerListResponse:
+      type: object
+      required: [load_balancers]
+      properties:
+        load_balancers:
+          type: array
+          items: { $ref: '#/components/schemas/LoadBalancer' }
     CreateNetworkOfferingInput:
       type: object
       additionalProperties: false
@@ -6328,12 +6617,17 @@ components:
         port: { type: integer, minimum: 1, maximum: 65535 }
     LoadBalancer:
       type: object
-      required: [id, project_id, zone_id, vpc_id, name, vip, protocol, vip_port, backends, state, desired_generation, observed_generation, created_at, updated_at]
+      required: [id, project_id, zone_id, name, vip, protocol, vip_port, backends, state, desired_generation, observed_generation, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         project_id: { type: string, format: uuid }
         zone_id: { type: string, format: uuid }
         vpc_id: { type: string, format: uuid }
+        network_id: { type: string, format: uuid }
+        k3s_cluster_id: { type: string, format: uuid }
+        k3s_service_namespace: { type: string }
+        k3s_service_name: { type: string }
+        k3s_port_name: { type: string }
         name: { type: string }
         vip: { type: string, format: ipv4 }
         protocol: { type: string, enum: [tcp, udp] }
@@ -6342,6 +6636,7 @@ components:
           type: array
           items: { $ref: '#/components/schemas/LoadBalancerBackend' }
         state: { type: string, enum: [pending, ready, error, deleting] }
+        ovn_error: { type: string }
         desired_generation: { type: integer, format: int64 }
         observed_generation: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }

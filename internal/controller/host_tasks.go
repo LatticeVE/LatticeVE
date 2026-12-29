@@ -57,6 +57,9 @@ type HandlerOptions struct {
 	AgentCARotation    catalog.AgentCARotation
 	K3sClusters        catalog.K3sClusters
 	K3sInspector       k3s.ClusterInspector
+	K3sEtcdSnapshots   catalog.K3sEtcdSnapshots
+	K3sLoadBalancers   catalog.K3sLoadBalancers
+	K3sLBClient        k3s.LoadBalancerClient
 	SecurityGroups     catalog.SecurityGroups
 	FloatingIPs        catalog.FloatingIPs
 	ProjectCatalog     catalog.ProjectCatalog
