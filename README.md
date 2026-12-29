@@ -257,6 +257,12 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 
 ---
 
-## Status
+ ## Status
+ 
+ LatticeVE is under active pre-1.0 development and targets **fresh installations** (`migrate` creates and owns the `latticeve` schema). Do not point it at an existing unrelated database.
 
-LatticeVE is under active pre-1.0 development and targets **fresh installations** (`migrate` creates and owns the `latticeve` schema). Do not point it at an existing unrelated database.
+---
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
