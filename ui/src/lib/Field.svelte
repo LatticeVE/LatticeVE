@@ -15,6 +15,8 @@
   const uid = $props.id();
   let touched = $state(false);
   let manual = $state(false);
+  let fileError = $state('');
+  let pubFileInput: HTMLInputElement | undefined = $state();
   const key = $derived(field.key);
   const rule = $derived(field.rule);
   const value = $derived(ctx.values[key]);
@@ -73,6 +75,21 @@
     if (!manual && !listed) change(key, '');
     touched = false;
   }
+
+  async function loadPublicKeyFile(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    const f = input.files?.[0];
+    input.value = '';
+    if (!f) return;
+    if (f.size > 8192) {
+      fileError = 'Public key file must be 8 KiB or smaller.';
+      return;
+    }
+    fileError = '';
+    const text = (await f.text()).trim();
+    touched = true;
+    change('public_key', text);
+  }
 </script>
 
 <div class={['field', {full}]}>
@@ -86,7 +103,10 @@
     <div class="caption">
       <label for={uid}>{field.label}</label>
       {#if !required && !field.locked && ctx.action !== 'scale'}<span class="muted">Optional</span>{/if}
-      {#if reference}
+      {#if key === 'public_key'}
+        <input bind:this={pubFileInput} type="file" accept=".pub,.txt,text/plain" class="hidden" onchange={loadPublicKeyFile}/>
+        <button type="button" onclick={() => pubFileInput?.click()}>Load .pub file</button>
+      {:else if reference}
         <button type="button" onclick={toggleReference}>{select ? 'Enter ID' : 'Choose from list'}</button>
       {/if}
     </div>
@@ -124,7 +144,7 @@
         {/if}
       </div>
     {/if}
-    <div class={['feedback muted', {invalid:!!error}]} id={uid + '-feedback'} aria-live="polite">{error || hint}</div>
+    <div class={['feedback muted', {invalid:!!(fileError || error)}]} id={uid + '-feedback'} aria-live="polite">{fileError || error || hint}</div>
   {/if}
 </div>
 

@@ -960,6 +960,40 @@
               {#if kind === 'invites'}
                 <p class="muted mb-4">The email is for tracking only. No email is sent or verified. Share the token only through a trusted channel: any authenticated holder can redeem it.</p>
               {/if}
+              {#if kind === 'ssh-keys'}
+                {const pubKey = $derived(String(row.public_key ?? '').trim())}
+                {const algo = $derived(pubKey.split(/\s+/)[0] || 'ssh-key')}
+                {const safeName = $derived(String(row.name ?? 'key').replace(/[^a-z0-9._-]/gi, '-'))}
+                <div class="panel p-4 mb-6 grid gap-3 bg-(--raised)">
+                  <div class="row flex-wrap gap-2">
+                    <span class="row gap-2 font-medium text-sm"><KeyRound size={15} class="muted"/>SSH Public Key</span>
+                    <span class="pill mono text-xs">{algo}</span>
+                    <span class="spacer"></span>
+                    <button type="button" class="btn small" onclick={() => {
+                      const link = document.createElement('a');
+                      link.href = URL.createObjectURL(new Blob([pubKey + '\n'], { type: 'text/plain' }));
+                      link.download = `${safeName}.pub`;
+                      link.click();
+                      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                    }}><Download size={13}/>Download .pub</button>
+                  </div>
+                  <div class="grid gap-1">
+                    <span class="text-xs muted">Fingerprint (SHA-256)</span>
+                    <div class="row gap-2"><code class="mono text-xs flex-1 break-all">{row.fingerprint}</code><Copy value={row.fingerprint}/></div>
+                  </div>
+                  <div class="grid gap-1">
+                    <span class="text-xs muted">OpenSSH public key</span>
+                    <div class="panel p-2.5 bg-(--bg) row items-start gap-2">
+                      <pre class="mono text-xs flex-1 whitespace-pre-wrap break-all m-0">{pubKey}</pre>
+                      <Copy value={pubKey}/>
+                    </div>
+                  </div>
+                  <div class="grid gap-1">
+                    <span class="text-xs muted">Quick connect</span>
+                    <div class="row gap-2"><code class="mono text-xs flex-1 break-all">ssh -i ~/.ssh/{safeName}.pem &lt;user&gt;@&lt;instance-ip&gt;</code><Copy value={`ssh -i ~/.ssh/${safeName}.pem <user>@<instance-ip>`}/></div>
+                  </div>
+                </div>
+              {/if}
               {#if kind === 'vms'}
   <VmMigrateModal
     open={migrateModalOpen}

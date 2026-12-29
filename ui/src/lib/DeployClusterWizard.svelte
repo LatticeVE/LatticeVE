@@ -10,6 +10,7 @@
   import { scopedHref } from './scopeLinks';
   import type { components } from './schema';
   import Copy from './Copy.svelte';
+  import SSHKeyQuickCreate from './SSHKeyQuickCreate.svelte';
 
   type Template = components['schemas']['Template'];
   type VMOffer = components['schemas']['VMOffering'];
@@ -542,6 +543,12 @@
                   </button>
                 {/each}
               </div>
+            {/if}
+            {#if scope.projectID}
+              <SSHKeyQuickCreate {client} projectID={scope.projectID} {notify} onCreated={key => {
+                if (!selectedKeys.includes(key.id)) selectedKeys = [...selectedKeys, key.id];
+                void catalog.refresh();
+              }}/>
             {/if}
             <label class="grid gap-1.5">
               <span class="label">Additional SSH public keys (one per line, optional)</span>
