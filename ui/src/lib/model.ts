@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, Bell, Boxes, Building2, Cable, Camera, CircuitBoard, Cloud, Disc, Disc3, FolderKanban, Gauge, GitBranch, Globe, HardDrive, History, KeyRound, KeySquare, Layers3, Lock, Mail, MapPin, Monitor, Network, Router, Scale, Scaling, ScrollText, Server, Share2, Shield, ShieldCheck, SlidersHorizontal, Split, Tags, Users } from '@lucide/svelte';
+import { Activity, ArrowLeftRight, Bell, Boxes, Building2, Cable, Camera, CircuitBoard, Cloud, Disc, Disc3, FolderKanban, Gauge, GitBranch, Globe, HardDrive, History, KeyRound, KeySquare, Layers3, Lock, Mail, MapPin, Monitor, Network, Router, Scale, Scaling, ScrollText, Server, Share2, Shield, ShieldCheck, SlidersHorizontal, Split, Tags, Users, Waypoints } from '@lucide/svelte';
 
 export const sections = {
   Compute: {
@@ -11,11 +11,12 @@ export const sections = {
   },
   Storage: {
     volumes: ['Volumes', HardDrive, 'Create volume'],
-    'volume-snapshots': ['Snapshots', Camera, 'Create snapshot'],
-    'vm-snapshots': ['Instance snapshots', History, 'Create snapshot']
+    'volume-snapshots': ['Volume snapshots', Camera, 'Create volume snapshot'],
+    'vm-snapshots': ['Instance snapshots', History, 'Create instance snapshot']
   },
   Network: {
     vpcs: ['VPCs', Cloud, 'Create VPC'],
+    'vpc-topology': ['VPC topology', Waypoints, 'Create network'],
     networks: ['Networks', Network, 'Create network'],
     ports: ['Ports', Cable, 'Create port'],
     'security-groups': ['Security groups', Shield, 'Create security group'],
@@ -102,7 +103,7 @@ export type Data = Record<Kind, Row[]>;
 export type Scope = { projectID: string; zoneID: string; accountID: string; networkID: string; memberScope: 'project' | 'account' };
 export type Action = 'create' | 'create-global' | 'account' | 'start' | 'stop' | 'delete' | 'join' | 'enrollment' | 'import' | 'scale' | 'kubeconfig' | 'allocate' | 'add-rule' | 'attach-sg' | 'associate' | 'disassociate' | 'add-route' | 'update-backends' | 'accept-invite' | 'acknowledge' | 'resolve' | 'attach' | 'detach' | 'resize' | 'revert' | 'enable' | 'disable' | 'promote' | 'retire' | 'revoke' | 'edit' | 'track';
 export type RequestAction = (action: Action, rows?: Row[], prefill?: Record<string, string>) => void;
-export const projectKinds: Kind[] = ['vpcs', 'vms', 'clusters', 'instance-groups', 'affinity-groups', 'autoscale-groups', 'ssh-keys', 'volumes', 'volume-snapshots', 'vm-snapshots', 'isos', 'networks', 'ports', 'security-groups', 'floating-ips', 'load-balancers', 'port-forwarding', 'vpn-tunnels', 'bgp-peers', 'vpc-peerings', 'members', 'invites', 'jobs', 'events', 'usage'];
+export const projectKinds: Kind[] = ['vpcs', 'vpc-topology', 'vms', 'clusters', 'instance-groups', 'affinity-groups', 'autoscale-groups', 'ssh-keys', 'volumes', 'volume-snapshots', 'vm-snapshots', 'isos', 'networks', 'ports', 'security-groups', 'floating-ips', 'load-balancers', 'port-forwarding', 'vpn-tunnels', 'bgp-peers', 'vpc-peerings', 'members', 'invites', 'jobs', 'events', 'usage'];
 export const zoneKinds: Kind[] = ['hosts', 'provider-networks', 'storage-pools'];
 export const keyOf = (row: Row): string => row.id ?? row.fingerprint;
 export const nameOf = (row: Row): string => row.name ?? row.title ?? row.address ?? row.email ?? row.subject ?? row.mac_address ?? row.action ?? keyOf(row);

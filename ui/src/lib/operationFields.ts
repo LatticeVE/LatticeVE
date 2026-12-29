@@ -234,6 +234,9 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope):
       Network: ['name', 'zone_id', 'offering_id', 'vpc_id', 'provider_network_id', 'external_provider_network_id'], Addressing: addressing
     });
     case 'vpcs': return form('Create VPC', 'Create a multi-subnet VPC with an isolated OVN logical router and optional SNAT gateway.', schemas.createVPC);
+    case 'vpc-topology': return form('Create network', 'The network remains pending until a networking agent realizes it.', schemas.createProjectNetwork, {
+      Network: ['name', 'zone_id', 'offering_id', 'vpc_id', 'provider_network_id', 'external_provider_network_id'], Addressing: addressing
+    });
     case 'vpc-peerings': return form('Create VPC peering', 'Connect two non-overlapping VPCs in the same zone with a private /30 transit link.', schemas.createVPCPeering);
     case 'load-balancers': return form('Create load balancer', 'Create an OVN L4 load balancer attached to a VPC router and its subnets.', {
       ...schemas.createLoadBalancer,

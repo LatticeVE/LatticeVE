@@ -73,6 +73,10 @@
     if (kind === 'storage-pools' && action === 'create') {
       return storagePoolFieldVisible(field.key, values.backend || 'directory');
     }
+    if (kind === 'vm-snapshots' && action === 'create' && (field.key === 'quiesce' || field.key === 'include_memory')) {
+      const vm = data.vms.find(v => v.id === values.vm_id);
+      if (vm?.runtime === 'firecracker') return false;
+    }
     return true;
   }
 
@@ -84,6 +88,13 @@
       values.shared = (value === 'nfs' || value === 'ceph') ? 'true' : 'false';
       for (const k of ['path', 'server', 'export_path', 'mount_options', 'volume_group', 'thin_pool', 'monitors', 'ceph_pool', 'ceph_user', 'secret_uuid', 'ceph_secret']) {
         if (!storagePoolFieldVisible(k, value)) values[k] = '';
+      }
+    }
+    if (kind === 'vm-snapshots' && action === 'create' && key === 'vm_id') {
+      const vm = data.vms.find(v => v.id === value);
+      if (vm?.runtime === 'firecracker') {
+        values.quiesce = 'false';
+        values.include_memory = 'false';
       }
     }
     if (key === 'zone_id') {

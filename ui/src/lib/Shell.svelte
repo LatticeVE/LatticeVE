@@ -2,18 +2,20 @@
   import { afterNavigate, goto } from '$app/navigation';
   import { untrack } from 'svelte';
   import { ArrowLeft, ChevronRight, Home, LoaderCircle, Plus, RefreshCw, X } from '@lucide/svelte';
-  import type { Client, Principal } from './api';
+  import { unwrap, type Client, type Principal } from './api';
   import type { ConsoleClient } from './consoleClient';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
   import { keyOf, projectKinds, sectionOf, teamAccessKinds, zoneKinds, views } from './model';
   import type { Action, Kind, Row, Scope } from './model';
   import { scopedHref } from './scopeLinks';
+  import type { components } from './schema';
   import Navigation from './Navigation.svelte';
   import Overview from './Overview.svelte';
   import Inventory, { type InventoryMemory } from './Inventory.svelte';
   import Palette from './Palette.svelte';
   import Detail from './Detail.svelte';
+  import VpcTopology from './VpcTopology.svelte';
   import DeployInstanceWizard from './DeployInstanceWizard.svelte';
   import DeployClusterWizard from './DeployClusterWizard.svelte';
   import SetupWizard from './SetupWizard.svelte';
@@ -37,6 +39,49 @@
   let timer: ReturnType<typeof setTimeout>;
   let detailTick = $state(0);
   let openOIDCCreate = $state(false);
+  let selectedVPCID = $state('');
+  let topoDetail = $state<components['schemas']['VPCDetail'] | undefined>(undefined);
+  let topoError = $state('');
+  let topoLoading = $state(false);
+  let topoSeq = 0;
+  const activeTopoVPC = $derived(
+    catalog.data.vpcs.find(v => v.id === selectedVPCID) ?? catalog.data.vpcs[0]
+  );
+
+  $effect(() => {
+    if (current !== 'vpc-topology' || !activeTopoVPC || !catalog.scope.projectID) {
+      topoDetail = undefined;
+      topoError = '';
+      topoLoading = false;
+      return;
+    }
+    detailTick;
+    const projectID = catalog.scope.projectID;
+    const vpcID = activeTopoVPC.id;
+    const seq = ++topoSeq;
+    topoLoading = true;
+    topoError = '';
+    unwrap(client.GET('/api/v1/projects/{projectID}/vpcs/{vpcID}', {
+      params: { path: { projectID, vpcID } }
+    })).then(res => {
+      if (seq !== topoSeq) return;
+      topoDetail = res;
+      topoLoading = false;
+    }).catch(err => {
+      if (seq !== topoSeq) return;
+      topoError = message(err);
+      topoLoading = false;
+    });
+  });
+
+  function topoResourceHref(target: Kind, id: string, resource?: Row): string {
+    const projectID = target === 'projects' ? id : resource?.project_id ?? catalog.scope.projectID;
+    const networkID = target === 'networks' ? id
+      : target === 'ports' ? resource?.network_id
+      : projectID === catalog.scope.projectID ? catalog.scope.networkID : '';
+    const zoneID = target === 'zones' ? id : resource?.zone_id ?? activeTopoVPC?.zone_id ?? catalog.scope.zoneID;
+    return scopedHref(`/${target}/${encodeURIComponent(id)}`, { projectID, zoneID, networkID });
+  }
   const inventories = new Map<string, InventoryMemory>();
   const scopedOfferings: Kind[] = ['templates', 'vm-offerings', 'network-offerings'];
 
@@ -300,6 +345,26 @@
             {#if !me.capabilities || me.capabilities.system_admin}
               <button class="btn primary" onclick={()=>request('create')}><Plus size={16}/>{views.alerts[2]}</button>
             {/if}
+          {:else if current === 'vpc-topology'}
+            {#if catalog.data.vpcs.length}
+              <select
+                class="input scope-select"
+                aria-label="Select VPC"
+                value={activeTopoVPC?.id ?? ''}
+                onchange={e => selectedVPCID = e.currentTarget.value}
+              >
+                {#each catalog.data.vpcs as v (v.id)}
+                  <option value={v.id}>{v.name}</option>
+                {/each}
+              </select>
+              <button
+                class="btn primary"
+                disabled={!activeTopoVPC}
+                onclick={() => activeTopoVPC && requestKind('networks', 'create', [], { zone_id: activeTopoVPC.zone_id, vpc_id: activeTopoVPC.id })}
+              ><Plus size={16}/>Create network</button>
+            {:else}
+              <button class="btn primary" disabled={!catalog.project} onclick={() => requestKind('vpcs', 'create')}><Plus size={16}/>Create VPC</button>
+            {/if}
           {:else if !current || current === 'vms'}
             <button class="btn primary" disabled={current ? !!unavailable : !catalog.project} onclick={() => goto(scopedHref('/vms/new', catalog.scope))}><Plus size={16}/>{views.vms[2]}</button>
           {:else if current === 'clusters'}
@@ -319,6 +384,33 @@
       {:else if current === 'smtp'}
         <SMTPSettings {client} {me} {notify}/>
         <WebhookSettings {client} {me} {notify}/>
+      {:else if current === 'vpc-topology'}
+        {#if !catalog.project}
+          <div class="panel p-8 text-center muted">Select a project to inspect VPC topology.</div>
+        {:else if topoError}
+          <div role="alert" class="error mb-4">{topoError}</div>
+        {:else if !catalog.data.vpcs.length && (catalog.busy.vpcs || !catalog.updated)}
+          <div class="panel row p-8 justify-center muted" role="status"><LoaderCircle size={16} class="animate-spin"/>Loading VPCs…</div>
+        {:else if !activeTopoVPC}
+          <div class="panel p-8 text-center stack justify-items-center">
+            <p class="font-medium">No VPCs in this project yet</p>
+            <p class="text-xs muted">Create a VPC and attach routed subnets to visualize routing, load balancers, security groups, and instances.</p>
+            <button class="btn primary" type="button" onclick={() => requestKind('vpcs', 'create')}><Plus size={15}/>Create VPC</button>
+          </div>
+        {:else if topoLoading && (!topoDetail || topoDetail.vpc.id !== activeTopoVPC.id)}
+          <div class="panel row p-8 justify-center muted" role="status"><LoaderCircle size={16} class="animate-spin"/>Loading topology for {activeTopoVPC.name}…</div>
+        {:else if topoDetail}
+          <VpcTopology
+            detail={topoDetail}
+            {catalog}
+            {client}
+            refreshTick={detailTick}
+            resourceHref={topoResourceHref}
+            onAddRoute={() => requestKind('vpcs', 'add-route', [activeTopoVPC])}
+            onCreate={(targetKind, prefill) => requestKind(targetKind, 'create', [], prefill)}
+            onSelectTab={(targetTab) => goto(scopedHref(`/vpcs/${encodeURIComponent(activeTopoVPC.id)}`, { ...catalog.scope, projectID: activeTopoVPC.project_id, zoneID: activeTopoVPC.zone_id }, targetTab))}
+          />
+        {/if}
       {:else}
         {#if teamAccessKinds.includes(current)}
           <nav class="access-tabs" aria-label="Team and access sections">

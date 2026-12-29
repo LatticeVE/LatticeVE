@@ -364,6 +364,7 @@ export class Catalog {
         case 'networks': return (await unwrap(c.GET('/api/v1/projects/{projectID}/networks', project))).networks;
         case 'ports': return (await unwrap(c.GET('/api/v1/projects/{projectID}/networks/{networkID}/ports', { params: { path: { projectID, networkID } } }))).ports;
         case 'vpcs': return (await unwrap(c.GET('/api/v1/projects/{projectID}/vpcs', project))).vpcs;
+        case 'vpc-topology': return [];
         case 'vpc-peerings': return (await unwrap(c.GET('/api/v1/projects/{projectID}/vpc-peerings', project))).vpc_peerings;
         case 'load-balancers': return (await unwrap(c.GET('/api/v1/projects/{projectID}/load-balancers', project))).load_balancers;
         case 'port-forwarding': return (await unwrap(c.GET('/api/v1/projects/{projectID}/port-forwarding', project))).rules;
