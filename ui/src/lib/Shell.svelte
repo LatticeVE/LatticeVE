@@ -19,6 +19,7 @@
   import SetupWizard from './SetupWizard.svelte';
   import OIDCSettings from './OIDCSettings.svelte';
   import SMTPSettings from './SMTPSettings.svelte';
+  import WebhookSettings from './WebhookSettings.svelte';
   import Roles from './Roles.svelte';
   import Operation from './Operation.svelte';
   import ConsoleFooter from './ConsoleFooter.svelte';
@@ -317,6 +318,7 @@
         <OIDCSettings {catalog} {client} {me} {notify} bind:openCreate={openOIDCCreate}/>
       {:else if current === 'smtp'}
         <SMTPSettings {client} {me} {notify}/>
+        <WebhookSettings {client} {me} {notify}/>
       {:else}
         {#if teamAccessKinds.includes(current)}
           <nav class="access-tabs" aria-label="Team and access sections">
