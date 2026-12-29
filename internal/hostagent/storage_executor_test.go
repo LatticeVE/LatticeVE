@@ -409,3 +409,65 @@ func TestStorageExecutorRejectsPoolPathMismatch(t *testing.T) {
 		t.Fatalf("pool path mismatch error = %v", err)
 	}
 }
+
+func TestStorageExecutorVMSnapshotClone(t *testing.T) {
+	executor, _, poolPath := newStorageTestExecutor(t, "shut off")
+	testDiskID := testRootDisk
+	rootKey, err := storageDiskKey(catalog.HostStorageDisk{Kind: "root", DiskID: testDiskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataKey, err := storageDiskKey(catalog.HostStorageDisk{Kind: "data", VolumeID: testVolumeID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcRootSnap, err := vmSnapshotArtifactPath(poolPath, testProjectID, testSnapshot, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcDataSnap, err := vmSnapshotArtifactPath(poolPath, testProjectID, testSnapshot, dataKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, srcRootSnap, "cloned-root-image")
+	writeTestFile(t, srcDataSnap, "cloned-data-volume")
+
+	newVMID := "99999999-9999-4999-8999-999999999999"
+	newDiskID := "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	newVolID := "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+	err = executor.Execute(context.Background(), catalog.HostVMTask{Storage: &catalog.HostStorageTask{
+		Kind:             "vm_snapshot_clone",
+		ProjectID:        testProjectID,
+		VMID:             newVMID,
+		Runtime:          "firecracker",
+		SourceSnapshotID: testSnapshot,
+		Disks: []catalog.HostStorageDisk{
+			{Kind: "root", DiskID: testDiskID, Format: "raw", SizeBytes: 4096, StoragePoolID: testPoolID, PoolPath: poolPath},
+			{Kind: "data", VolumeID: testVolumeID, DeviceName: "vdb", Format: "raw", SizeBytes: 2048, StoragePoolID: testPoolID, PoolPath: poolPath},
+		},
+		TargetDisks: []catalog.HostStorageDisk{
+			{Kind: "root", DiskID: newDiskID, Format: "raw", SizeBytes: 4096, StoragePoolID: testPoolID, PoolPath: poolPath},
+			{Kind: "data", VolumeID: newVolID, DeviceName: "vdb", Format: "raw", SizeBytes: 2048, StoragePoolID: testPoolID, PoolPath: poolPath},
+		},
+	}})
+	if err != nil {
+		t.Fatalf("vm_snapshot_clone error = %v", err)
+	}
+
+	clonedRoot := filepath.Join(poolPath, "projects", testProjectID, newDiskID, "root.ext4")
+	if got := readTestFile(t, clonedRoot); got != "cloned-root-image" {
+		t.Fatalf("cloned root = %q, want cloned-root-image", got)
+	}
+	ownerPath := filepath.Join(poolPath, "projects", testProjectID, newDiskID, "owner.json")
+	if got := readTestFile(t, ownerPath); !strings.Contains(got, newVMID) || !strings.Contains(got, newDiskID) {
+		t.Fatalf("owner.json = %q, missing new VM/disk IDs", got)
+	}
+	clonedVol, err := volumeArtifactPath(poolPath, testProjectID, newVolID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readTestFile(t, clonedVol); got != "cloned-data-volume" {
+		t.Fatalf("cloned data volume = %q, want cloned-data-volume", got)
+	}
+}

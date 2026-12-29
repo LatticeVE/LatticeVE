@@ -36,6 +36,7 @@ import (
 	"github.com/latticeve/latticeve/internal/ovn"
 	"github.com/latticeve/latticeve/internal/templates"
 	"github.com/latticeve/latticeve/internal/version"
+	"github.com/latticeve/latticeve/internal/worker"
 	"github.com/latticeve/latticeve/ui"
 )
 
@@ -238,6 +239,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	snapshotScheduler, err := worker.NewSnapshotScheduler(snapshotPolicyAdapter{catalog: catalogStore})
+	if err != nil {
+		return err
+	}
 	var templateStore controller.TemplateContentStore
 	var templateImporter *controller.TemplateImporter
 	var k3sImageSyncer *controller.K3sImageSyncer
@@ -337,6 +342,15 @@ func run() error {
 					}
 				}()
 			}
+			loops.Add(1)
+			go func() {
+				defer loops.Done()
+				if err := snapshotScheduler.Run(leadCtx, 30*time.Second, func(err error) {
+					log.Printf("snapshot scheduler failed: %v", err)
+				}); err != nil {
+					log.Printf("snapshot scheduler stopped: %v", err)
+				}
+			}()
 			loops.Wait()
 		}, func(err error) {
 			log.Printf("controller leader election error: %v", err)
@@ -782,4 +796,17 @@ func loopbackAddress(address string) (string, error) {
 		return "", errors.New("LATTICEVE_LISTEN must be an explicit loopback IP and nonzero port")
 	}
 	return address, nil
+}
+
+type snapshotPolicyAdapter struct {
+	catalog *database.Catalog
+}
+
+func (a snapshotPolicyAdapter) ListDueSnapshotPolicies(ctx context.Context) ([]string, error) {
+	return a.catalog.ListDueSnapshotPolicies(ctx)
+}
+
+func (a snapshotPolicyAdapter) ExecuteSnapshotPolicy(ctx context.Context, policyID string) error {
+	_, err := a.catalog.ExecuteSnapshotPolicy(ctx, policyID)
+	return err
 }

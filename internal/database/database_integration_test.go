@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 65 {
-		t.Fatalf("LatticeVE schema table count = %d, want 65: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 67 {
+		t.Fatalf("LatticeVE schema table count = %d, want 67: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -1412,6 +1412,126 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	var vmStateAfterRevert string
 	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id=$1`, attachVMID).Scan(&vmStateAfterRevert); err != nil || vmStateAfterRevert != "running" {
 		t.Fatalf("VM state after revert = %q err=%v, want running", vmStateAfterRevert, err)
+	}
+
+	// Clone VM from ready VM snapshot, then test scheduled snapshot policy & retention pruning.
+	clonedVM, err := storageCatalog.CloneVMFromSnapshot(ctx, adminIdentity, catalog.VMCloneFromSnapshotSpec{
+		ProjectID:  vmProjectID,
+		SnapshotID: vmSnap.ID,
+		Name:       "cloned-from-snap",
+	})
+	if err != nil || clonedVM.State != "provisioning" {
+		t.Fatalf("CloneVMFromSnapshot: %#v err=%v", clonedVM, err)
+	}
+	completeStorageTask("vm_snapshot_clone")
+	var clonedState string
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id=$1`, clonedVM.ID).Scan(&clonedState); err != nil || clonedState != "stopped" {
+		t.Fatalf("cloned VM state = %q err=%v, want stopped", clonedState, err)
+	}
+
+	pol, err := storageCatalog.CreateSnapshotPolicy(ctx, catalog.SnapshotPolicySpec{
+		ProjectID:       vmProjectID,
+		Name:            "it-vm-policy",
+		TargetType:      "vm",
+		TargetID:        clonedVM.ID,
+		IntervalMinutes: 60,
+		RetentionCount:  1,
+		RetentionDays:   0,
+	})
+	if err != nil || !pol.Enabled {
+		t.Fatalf("CreateSnapshotPolicy: %#v err=%v", pol, err)
+	}
+	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
+		t.Fatalf("ExecuteSnapshotPolicy 1: %v", err)
+	}
+	completeStorageTask("vm_snapshot_create")
+	time.Sleep(1100 * time.Millisecond)
+	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
+		t.Fatalf("ExecuteSnapshotPolicy 2: %v", err)
+	}
+	completeStorageTask("vm_snapshot_create")
+	// Second run prunes the first policy snapshot (retention_count=1).
+	completeStorageTask("vm_snapshot_delete")
+	if err := storageCatalog.DeleteSnapshotPolicy(ctx, vmProjectID, pol.ID); err != nil {
+		t.Fatalf("DeleteSnapshotPolicy: %v", err)
+	}
+	retainedSnaps, err := storageCatalog.ListVMSnapshots(ctx, vmProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rs := range retainedSnaps {
+		if rs.VMID == clonedVM.ID {
+			if err := storageCatalog.DeleteVMSnapshot(ctx, vmProjectID, rs.ID); err != nil {
+				t.Fatal(err)
+			}
+			completeStorageTask("vm_snapshot_delete")
+		}
+	}
+
+	// Cold & live migration of clonedVM across hosts sharing execPool.
+	migHost, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "mig-target-host", ManagementAddress: "10.0.0.99"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	migTok, err := catalogStore.IssueHostEnrollment(ctx, zone.ID, migHost.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migHostFP := sha256.Sum256([]byte("mig-target-host-cert"))
+	if err := catalogStore.ConsumeHostEnrollment(ctx, migTok, migHost.ID, migHostFP[:], "mig123", time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, migHost.ID, migHostFP[:], catalog.HostHeartbeat{
+		AgentVersion:   "0.1.0",
+		Architecture:   "amd64",
+		CPUs:           4,
+		MemoryBytes:    8 << 30,
+		KVMAvailable:   true,
+		LibvirtVersion: "libvirt 10.0",
+		StoragePools:   []catalog.HostStoragePoolReport{{PoolID: execPool.ID, LocalPath: "/var/lib/latticeve/pools/exec", CapacityBytes: 100 << 30, AvailableBytes: 50 << 30, Reachable: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var origIntentHostID string
+	if err := pool.QueryRow(ctx, `SELECT host_id::text FROM latticeve.vm_root_disk_intents WHERE vm_id=$1`, clonedVM.ID).Scan(&origIntentHostID); err != nil {
+		t.Fatal(err)
+	}
+	coldMigVM, coldMig, err := storageCatalog.MigrateVM(ctx, adminIdentity, catalog.VMMigrateSpec{
+		ProjectID:    vmProjectID,
+		VMID:         clonedVM.ID,
+		TargetHostID: migHost.ID,
+		Mode:         "cold",
+	})
+	if err != nil || coldMigVM.HostID != migHost.ID || coldMig.Mode != "cold" || coldMig.State != "completed" {
+		t.Fatalf("cold MigrateVM: vm=%#v mig=%#v err=%v", coldMigVM, coldMig, err)
+	}
+	var postMigIntentHostID string
+	if err := pool.QueryRow(ctx, `SELECT host_id::text FROM latticeve.vm_root_disk_intents WHERE vm_id=$1`, clonedVM.ID).Scan(&postMigIntentHostID); err != nil || postMigIntentHostID != origIntentHostID {
+		t.Fatalf("vm_root_disk_intents.host_id mutated during migration: got %q want %q", postMigIntentHostID, origIntentHostID)
+	}
+	// Live migrate clonedVM back from migHost.ID to host.ID.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'running' WHERE id = $1`, clonedVM.ID); err != nil {
+		t.Fatal(err)
+	}
+	liveMigVM, liveMig, err := storageCatalog.MigrateVM(ctx, adminIdentity, catalog.VMMigrateSpec{
+		ProjectID:    vmProjectID,
+		VMID:         clonedVM.ID,
+		TargetHostID: host.ID,
+		Mode:         "live",
+	})
+	if err != nil || liveMigVM.State != "migrating" || liveMig.Mode != "live" || liveMig.State != "migrating" {
+		t.Fatalf("live MigrateVM: vm=%#v mig=%#v err=%v", liveMigVM, liveMig, err)
+	}
+	migTask, ok, err := storageCatalog.ClaimHostVMTask(ctx, migHost.ID, migHostFP[:], time.Minute)
+	if err != nil || !ok || migTask.Action != "migrate" || !migTask.MigrationLive || migTask.MigrationTargetHostID != host.ID {
+		t.Fatalf("ClaimHostVMTask migrate: task=%#v ok=%t err=%v", migTask, ok, err)
+	}
+	if err := storageCatalog.CompleteHostVMTask(ctx, migHost.ID, migHostFP[:], migTask.JobID, migTask.FencingToken); err != nil {
+		t.Fatalf("CompleteHostVMTask migrate: %v", err)
+	}
+	migs, err := storageCatalog.ListVMMigrations(ctx, vmProjectID, clonedVM.ID)
+	if err != nil || len(migs) != 2 || migs[0].State != "completed" {
+		t.Fatalf("ListVMMigrations = %#v, err=%v", migs, err)
 	}
 	detachedVol, err := storageCatalog.DetachVolume(ctx, vmProjectID, vol2.ID)
 	if err != nil || detachedVol.State != "detaching" {

@@ -180,6 +180,10 @@ func completeStorageTaskTx(ctx context.Context, tx pgx.Tx, projectID, action str
 		query = `UPDATE latticeve.vm_snapshots SET state = 'deleted', error = ''
 			WHERE id = $1 AND project_id = $2 AND state = 'deleting'`
 		args = []any{task.SnapshotID, projectID}
+	case "vm_snapshot_clone":
+		query = `UPDATE latticeve.virtual_machines SET state = 'stopped', observed_generation = desired_generation, updated_at = now()
+			WHERE id = $1 AND project_id = $2 AND state = 'provisioning'`
+		args = []any{task.VMID, projectID}
 	default:
 		return catalog.ErrInvalidSpecification
 	}
@@ -231,6 +235,10 @@ func markStorageResourceFailedTx(ctx context.Context, tx pgx.Tx, projectID, acti
 			WHERE id = $1 AND project_id = $2 AND state = 'reverting'`, task.SnapshotID, projectID, message); err != nil {
 			return err
 		}
+		query = `UPDATE latticeve.virtual_machines SET state = 'error', updated_at = now()
+			WHERE id = $1 AND project_id = $2 AND state = 'provisioning'`
+		args = []any{task.VMID, projectID}
+	case "vm_snapshot_clone":
 		query = `UPDATE latticeve.virtual_machines SET state = 'error', updated_at = now()
 			WHERE id = $1 AND project_id = $2 AND state = 'provisioning'`
 		args = []any{task.VMID, projectID}

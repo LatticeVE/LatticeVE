@@ -39,6 +39,8 @@ func (e *VMExecutor) executeStorage(ctx context.Context, task catalog.HostStorag
 		return e.storageVMSnapshotRevert(ctx, task)
 	case "vm_snapshot_delete":
 		return e.storageVMSnapshotDelete(ctx, task)
+	case "vm_snapshot_clone":
+		return e.storageVMSnapshotClone(ctx, task)
 	default:
 		return fmt.Errorf("unsupported storage action %q", task.Kind)
 	}
@@ -458,6 +460,76 @@ func (e *VMExecutor) storageVMSnapshotDelete(ctx context.Context, task catalog.H
 		}
 		if err := syncDirPath(filepath.Dir(dir)); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (e *VMExecutor) storageVMSnapshotClone(ctx context.Context, task catalog.HostStorageTask) error {
+	if !catalog.ValidUUID(task.ProjectID) || !catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.SourceSnapshotID) ||
+		len(task.Disks) == 0 || len(task.Disks) != len(task.TargetDisks) {
+		return errors.New("invalid VM snapshot clone request")
+	}
+	for i, srcDisk := range task.Disks {
+		dstDisk := task.TargetDisks[i]
+		_, poolPath, err := e.storagePool(dstDisk.StoragePoolID, dstDisk.PoolPath)
+		if err != nil {
+			return err
+		}
+		key, err := storageDiskKey(srcDisk)
+		if err != nil {
+			return err
+		}
+		srcPath, err := vmSnapshotArtifactPath(poolPath, task.ProjectID, task.SourceSnapshotID, key)
+		if err != nil {
+			return err
+		}
+		switch dstDisk.Kind {
+		case "root":
+			if !catalog.ValidUUID(dstDisk.DiskID) {
+				return errors.New("invalid target root disk ID")
+			}
+			diskDir := filepath.Join(poolPath, "projects", strings.ToLower(task.ProjectID), strings.ToLower(dstDisk.DiskID))
+			if err := os.MkdirAll(diskDir, 0o711); err != nil {
+				return err
+			}
+			fileName := "root.qcow2"
+			if task.Runtime == "firecracker" {
+				fileName = "root.ext4"
+			}
+			dstPath := filepath.Join(diskDir, fileName)
+			if err := copyFileAtomic(ctx, srcPath, dstPath); err != nil {
+				return err
+			}
+			manifest := diskManifest{
+				DiskIdentity: DiskIdentity{
+					DiskID:       dstDisk.DiskID,
+					VMID:         task.VMID,
+					HostID:       e.HostID,
+					PoolID:       dstDisk.StoragePoolID,
+					ProjectID:    strings.ToLower(task.ProjectID),
+					VMGeneration: 1,
+					SizeBytes:    dstDisk.SizeBytes,
+				},
+				Version: 1,
+			}
+			manifestBytes, err := json.Marshal(manifest)
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(diskDir, "owner.json"), manifestBytes, 0o600); err != nil {
+				return err
+			}
+		case "data":
+			dstPath, err := volumeArtifactPath(poolPath, task.ProjectID, dstDisk.VolumeID, dstDisk.Format)
+			if err != nil {
+				return err
+			}
+			if err := copyFileAtomic(ctx, srcPath, dstPath); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unsupported clone disk kind %q", dstDisk.Kind)
 		}
 	}
 	return nil

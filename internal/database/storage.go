@@ -777,16 +777,21 @@ func (c *Catalog) CreateVolumeSnapshot(ctx context.Context, spec catalog.VolumeS
 	if err != nil {
 		return catalog.VolumeSnapshot{}, err
 	}
+	var policyPtr *string
+	if catalog.ValidUUID(spec.PolicyID) {
+		policyPtr = &spec.PolicyID
+	}
 	var item catalog.VolumeSnapshot
 	item, err = scanVolumeSnapshot(tx.QueryRow(ctx, `INSERT INTO latticeve.volume_snapshots
-		(id, project_id, volume_id, name, description, size_bytes, format, host_id, storage_pool_id, state)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'creating')
+		(id, project_id, volume_id, policy_id, name, description, size_bytes, format, host_id, storage_pool_id, state)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'creating')
 		RETURNING id::text, project_id::text, volume_id::text, name, description, size_bytes, format,
 			coalesce(host_id::text, ''), coalesce(storage_pool_id::text, ''), error, state, created_at`,
-		id, spec.ProjectID, spec.VolumeID, name, description, volSize, volFormat, hostID, volPoolID))
+		id, spec.ProjectID, spec.VolumeID, policyPtr, name, description, volSize, volFormat, hostID, volPoolID))
 	if err != nil {
 		return catalog.VolumeSnapshot{}, mapConflict(err)
 	}
+	item.PolicyID = spec.PolicyID
 	if err := submitStorageJobTx(ctx, tx, spec.ProjectID, hostID, spec.VolumeID, "volume_snapshot_create", catalog.HostStorageTask{
 		ProjectID:     spec.ProjectID,
 		VMID:          vmID,
@@ -1016,16 +1021,21 @@ func (c *Catalog) CreateVMSnapshot(ctx context.Context, spec catalog.VMSnapshotS
 	if err != nil {
 		return catalog.VMSnapshot{}, err
 	}
+	var policyPtr *string
+	if catalog.ValidUUID(spec.PolicyID) {
+		policyPtr = &spec.PolicyID
+	}
 	var item catalog.VMSnapshot
 	item, err = scanVMSnapshot(tx.QueryRow(ctx, `INSERT INTO latticeve.vm_snapshots
-		(id, project_id, vm_id, name, description, include_memory, quiesce, size_bytes, host_id, disks, state)
-		VALUES ($1, $2, $3, $4, $5, false, $6, $7, $8, $9::jsonb, 'creating')
+		(id, project_id, vm_id, policy_id, name, description, include_memory, quiesce, size_bytes, host_id, disks, state)
+		VALUES ($1, $2, $3, $4, $5, $6, false, $7, $8, $9, $10::jsonb, 'creating')
 		RETURNING id::text, project_id::text, vm_id::text, name, description, include_memory, quiesce, size_bytes,
 			coalesce(host_id::text, ''), disks, error, state, created_at`,
-		id, spec.ProjectID, spec.VMID, name, description, spec.Quiesce, totalBytes, hostID, disksJSON))
+		id, spec.ProjectID, spec.VMID, policyPtr, name, description, spec.Quiesce, totalBytes, hostID, disksJSON))
 	if err != nil {
 		return catalog.VMSnapshot{}, mapConflict(err)
 	}
+	item.PolicyID = spec.PolicyID
 	if err := submitStorageJobTx(ctx, tx, spec.ProjectID, hostID, spec.VMID, "vm_snapshot_create", catalog.HostStorageTask{
 		ProjectID:  spec.ProjectID,
 		VMID:       spec.VMID,
