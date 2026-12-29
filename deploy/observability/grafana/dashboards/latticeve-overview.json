@@ -1,0 +1,103 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Controller Up",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "targets": [{ "expr": "latticeve_up", "refId": "A" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Enabled Hosts",
+      "gridPos": { "h": 4, "w": 5, "x": 4, "y": 0 },
+      "targets": [{ "expr": "sum(latticeve_hosts_total{state=\"enabled\"})", "refId": "A" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Running VMs",
+      "gridPos": { "h": 4, "w": 5, "x": 9, "y": 0 },
+      "targets": [{ "expr": "sum(latticeve_vms_total{state=\"running\"})", "refId": "A" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Ready K3s Clusters",
+      "gridPos": { "h": 4, "w": 5, "x": 14, "y": 0 },
+      "targets": [{ "expr": "sum(latticeve_k3s_clusters_total{state=\"ready\"})", "refId": "A" }]
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Open Alerts",
+      "gridPos": { "h": 4, "w": 5, "x": 19, "y": 0 },
+      "targets": [{ "expr": "sum(latticeve_alerts_open)", "refId": "A" }]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Controller Jobs by Status",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "targets": [{ "expr": "latticeve_jobs_total", "legendFormat": "{{status}}", "refId": "A" }]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Host Heartbeat Age (seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "targets": [{ "expr": "latticeve_host_heartbeat_age_seconds >= 0", "legendFormat": "{{host}}", "refId": "A" }]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Storage Pool Reserved vs Capacity (Bytes)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "targets": [
+        { "expr": "latticeve_storage_pool_reserved_bytes", "legendFormat": "{{pool}} reserved", "refId": "A" },
+        { "expr": "latticeve_storage_pool_capacity_bytes", "legendFormat": "{{pool}} capacity", "refId": "B" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "OVN SDN Resources by State",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "targets": [
+        { "expr": "latticeve_ovn_networks_total", "legendFormat": "networks ({{state}})", "refId": "A" },
+        { "expr": "latticeve_ovn_load_balancers_total", "legendFormat": "lbs ({{state}})", "refId": "B" },
+        { "expr": "latticeve_ovn_security_groups_total", "legendFormat": "sgs ({{state}})", "refId": "C" },
+        { "expr": "latticeve_ovn_ports_total", "legendFormat": "ports ({{state}})", "refId": "D" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "VM CPU Utilization (%)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "targets": [{ "expr": "latticeve_vm_cpu_percent", "legendFormat": "{{vm_name}}", "refId": "A" }]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "VM Memory Usage (Bytes)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "targets": [{ "expr": "latticeve_vm_memory_used_bytes", "legendFormat": "{{vm_name}}", "refId": "A" }]
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["latticeve", "virtualization", "ovn", "k3s"],
+  "templating": { "list": [] },
+  "time": { "from": "now-1h", "to": "now" },
+  "title": "LatticeVE Overview",
+  "uid": "latticeve-overview",
+  "version": 1
+}

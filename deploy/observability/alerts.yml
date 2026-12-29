@@ -1,0 +1,47 @@
+groups:
+  - name: latticeve.rules
+    rules:
+      - alert: LatticeVEControllerDown
+        expr: up{job="latticeve-controller"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LatticeVE controller scrape target is down"
+          description: "Prometheus cannot scrape /metrics from {{ $labels.instance }}."
+
+      - alert: LatticeVEHostUnreachable
+        expr: latticeve_hosts_total{state="unreachable"} > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Compute host(s) marked unreachable"
+          description: "{{ $value }} LatticeVE compute host(s) are currently unreachable."
+
+      - alert: LatticeVEHostHeartbeatStale
+        expr: latticeve_host_heartbeat_age_seconds{state="enabled"} > 120
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Compute host {{ $labels.host }} heartbeat stale"
+          description: "Host {{ $labels.host }} last heartbeated {{ $value }}s ago."
+
+      - alert: LatticeVEK3sClusterDegraded
+        expr: latticeve_k3s_clusters_total{state=~"degraded|error"} > 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "K3s cluster(s) degraded"
+          description: "{{ $value }} K3s cluster(s) are in degraded or error state."
+
+      - alert: LatticeVEOVNReconciliationErrors
+        expr: (latticeve_ovn_networks_total{state="error"} + latticeve_ovn_load_balancers_total{state="error"} + latticeve_ovn_security_groups_total{state="error"}) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "OVN SDN reconciliation errors detected"
+          description: "One or more OVN networks, load balancers, or security groups are in error state."
