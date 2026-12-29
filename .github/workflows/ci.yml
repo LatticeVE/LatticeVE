@@ -26,6 +26,11 @@ jobs:
       - name: Verify Go modules
         run: go mod verify
 
+      - name: Create placeholder UI build directory for Go embed
+        run: |
+          mkdir -p ui/build
+          : > ui/build/.gitkeep
+
       - name: Run go vet
         run: go vet ./...
 

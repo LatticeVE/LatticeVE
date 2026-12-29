@@ -97,6 +97,8 @@ jobs:
 
       - name: Verify Go modules and run tests
         run: |
+          mkdir -p ui/build
+          : > ui/build/.gitkeep
           go mod verify
           go vet ./...
           go test -race ./...
