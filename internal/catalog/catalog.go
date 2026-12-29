@@ -524,10 +524,13 @@ type HostVMTask struct {
 	BootArgs       string            `json:"boot_args,omitempty"`
 	FencingToken   int64             `json:"fencing_token"`
 	VMGeneration   int64             `json:"vm_generation"`
-	DiskGeneration int64             `json:"disk_generation,omitempty"`
-	DiskHostID     string            `json:"disk_host_id,omitempty"`
-	LeaseSeconds   int               `json:"lease_seconds"`
-	Storage        *HostStorageTask  `json:"storage,omitempty"`
+	DiskGeneration         int64             `json:"disk_generation,omitempty"`
+	DiskHostID             string            `json:"disk_host_id,omitempty"`
+	LeaseSeconds           int               `json:"lease_seconds"`
+	MigrationTargetHostID  string            `json:"migration_target_host_id,omitempty"`
+	MigrationTargetAddress string            `json:"migration_target_address,omitempty"`
+	MigrationLive          bool              `json:"migration_live,omitempty"`
+	Storage                *HostStorageTask  `json:"storage,omitempty"`
 }
 
 type HostStorageDisk struct {
@@ -560,6 +563,7 @@ type HostStorageTask struct {
 	PauseVM          bool              `json:"pause_vm,omitempty"`
 	WasRunning       bool              `json:"was_running,omitempty"`
 	Disks            []HostStorageDisk `json:"disks,omitempty"`
+	TargetDisks      []HostStorageDisk `json:"target_disks,omitempty"`
 	Interfaces       []HostVMInterface `json:"interfaces,omitempty"`
 }
 
@@ -1129,6 +1133,7 @@ type VolumeSnapshot struct {
 	ID            string    `json:"id"`
 	ProjectID     string    `json:"project_id"`
 	VolumeID      string    `json:"volume_id"`
+	PolicyID      string    `json:"policy_id,omitempty"`
 	Name          string    `json:"name"`
 	Description   string    `json:"description,omitempty"`
 	SizeBytes     int64     `json:"size_bytes"`
@@ -1143,6 +1148,7 @@ type VolumeSnapshot struct {
 type VolumeSnapshotSpec struct {
 	ProjectID   string
 	VolumeID    string
+	PolicyID    string
 	Name        string
 	Description string
 }
@@ -1161,6 +1167,7 @@ type VMSnapshot struct {
 	ID            string           `json:"id"`
 	ProjectID     string           `json:"project_id"`
 	VMID          string           `json:"vm_id"`
+	PolicyID      string           `json:"policy_id,omitempty"`
 	Name          string           `json:"name"`
 	Description   string           `json:"description,omitempty"`
 	IncludeMemory bool             `json:"include_memory"`
@@ -1176,6 +1183,7 @@ type VMSnapshot struct {
 type VMSnapshotSpec struct {
 	ProjectID     string
 	VMID          string
+	PolicyID      string
 	Name          string
 	Description   string
 	IncludeMemory bool
@@ -1535,6 +1543,86 @@ type SMTPStore interface {
 	GetSMTPSettings(ctx context.Context) (SMTPSettings, error)
 	UpsertSMTPSettings(ctx context.Context, spec SMTPSettingsUpdateSpec) (SMTPSettings, error)
 	LoadSMTPConfig(ctx context.Context) (SMTPConfig, error)
+}
+
+type VMMigration struct {
+	ID           string     `json:"id"`
+	ProjectID    string     `json:"project_id"`
+	VMID         string     `json:"vm_id"`
+	SourceHostID string     `json:"source_host_id"`
+	TargetHostID string     `json:"target_host_id"`
+	Mode         string     `json:"mode"`
+	State        string     `json:"state"`
+	Error        string     `json:"error,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	CompletedAt  *time.Time `json:"completed_at,omitempty"`
+}
+
+type VMMigrateSpec struct {
+	ProjectID    string
+	VMID         string
+	TargetHostID string
+	Mode         string // "auto", "live", "cold"
+}
+
+type VMCloneFromSnapshotSpec struct {
+	ProjectID         string
+	SnapshotID        string
+	Name              string
+	OfferingID        string
+	NetworkID         string
+	SSHAuthorizedKeys []string
+	SSHKeyIDs         []string
+}
+
+type SnapshotPolicy struct {
+	ID              string     `json:"id"`
+	ProjectID       string     `json:"project_id"`
+	Name            string     `json:"name"`
+	TargetType      string     `json:"target_type"`
+	TargetID        string     `json:"target_id"`
+	IntervalMinutes int        `json:"interval_minutes"`
+	RetentionCount  int        `json:"retention_count"`
+	RetentionDays   int        `json:"retention_days"`
+	Quiesce         bool       `json:"quiesce"`
+	Enabled         bool       `json:"enabled"`
+	LastRunAt       *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt       time.Time  `json:"next_run_at"`
+	LastError       string     `json:"last_error,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+type SnapshotPolicySpec struct {
+	ProjectID       string
+	Name            string
+	TargetType      string
+	TargetID        string
+	IntervalMinutes int
+	RetentionCount  int
+	RetentionDays   int
+	Quiesce         bool
+	Enabled         *bool
+}
+
+type SnapshotPolicyUpdateSpec struct {
+	Name            *string
+	IntervalMinutes *int
+	RetentionCount  *int
+	RetentionDays   *int
+	Quiesce         *bool
+	Enabled         *bool
+}
+
+type VMStorageMaturityStore interface {
+	MigrateVM(ctx context.Context, actor Principal, spec VMMigrateSpec) (VM, VMMigration, error)
+	ListVMMigrations(ctx context.Context, projectID, vmID string) ([]VMMigration, error)
+	CloneVMFromSnapshot(ctx context.Context, actor Principal, spec VMCloneFromSnapshotSpec) (VM, error)
+	ListSnapshotPolicies(ctx context.Context, projectID string) ([]SnapshotPolicy, error)
+	CreateSnapshotPolicy(ctx context.Context, spec SnapshotPolicySpec) (SnapshotPolicy, error)
+	UpdateSnapshotPolicy(ctx context.Context, projectID, policyID string, spec SnapshotPolicyUpdateSpec) (SnapshotPolicy, error)
+	DeleteSnapshotPolicy(ctx context.Context, projectID, policyID string) error
+	RunSnapshotPolicyNow(ctx context.Context, projectID, policyID string) (SnapshotPolicy, error)
 }
 
 // ValidUUID reports whether value is a canonical 36-character hexadecimal UUID string.
