@@ -86,6 +86,10 @@
     const f = input.files?.[0];
     input.value = '';
     if (!f) return;
+    if (f.size > maxBytes) {
+      fileError = `File is ${f.size.toLocaleString()} bytes; max allowed is ${maxBytes.toLocaleString()} bytes.`;
+      return;
+    }
     const text = await f.text();
     const byteLen = new TextEncoder().encode(text).length;
     if (byteLen > maxBytes) {

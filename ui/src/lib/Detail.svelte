@@ -957,6 +957,27 @@
           <Tabs.Content value={label} class={label === 'Console' ? 'console-wrap' : 'detail-content overflow-x-auto'}>
             {#if label === 'Details'}
               {#if kind === 'jobs'}<JobProgress job={row}/>{/if}
+              {#if kind === 'hosts'}
+                {const hostCPUPct = $derived(Math.min(100, Math.max(0, Number(row.cpu_percent ?? 0))))}
+                {const hostMemTotal = $derived(Number(row.memory_bytes ?? 0))}
+                {const hostMemUsed = $derived(Number(row.memory_used_bytes ?? 0))}
+                {const hostMemPct = $derived(hostMemTotal > 0 ? Math.min(100, Math.round((hostMemUsed / hostMemTotal) * 100)) : 0)}
+                {const hostLoad = $derived(Number(row.load_1m ?? 0))}
+                <div class="panel p-4 mb-6 grid sm:grid-cols-3 gap-4 bg-(--raised)">
+                  <div class="grid gap-1.5 text-xs">
+                    <div class="row justify-between"><span class="muted">CPU utilization</span><span class="mono font-medium">{hostCPUPct.toFixed(1)}% · {row.cpus} cores</span></div>
+                    <div class="h-1.5 rounded bg-border overflow-hidden"><div class="h-full bg-primary" style:width={hostCPUPct + '%'}></div></div>
+                  </div>
+                  <div class="grid gap-1.5 text-xs">
+                    <div class="row justify-between"><span class="muted">Memory used</span><span class="mono font-medium">{hostMemTotal > 0 ? `${bytes(hostMemUsed)} / ${bytes(hostMemTotal)} (${hostMemPct}%)` : '—'}</span></div>
+                    <div class="h-1.5 rounded bg-border overflow-hidden"><div class="h-full bg-primary" style:width={hostMemPct + '%'}></div></div>
+                  </div>
+                  <div class="grid gap-1 text-xs">
+                    <span class="muted">Load average (1m)</span>
+                    <span class="mono font-semibold text-sm">{Number.isFinite(hostLoad) ? hostLoad.toFixed(2) : '—'}</span>
+                  </div>
+                </div>
+              {/if}
               {#if kind === 'invites'}
                 <p class="muted mb-4">The email is for tracking only. No email is sent or verified. Share the token only through a trusted channel: any authenticated holder can redeem it.</p>
               {/if}

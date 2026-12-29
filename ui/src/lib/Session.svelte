@@ -31,6 +31,7 @@
   let retrySession = $state(false);
   let stop: (() => void) | undefined;
   let mounted = false;
+  let cookieAuth: ReturnType<typeof connect> | undefined;
 
   function reset() {
     stop?.();
@@ -41,6 +42,7 @@
     triedBearer = false;
     triedLocalCode = false;
     retrySession = false;
+    cookieAuth = undefined;
   }
 
   function makeAuth(bearer = '') {
@@ -55,6 +57,7 @@
   async function openSession(auth: ReturnType<typeof connect>, bearer: boolean) {
     const me = await auth.identify();
     if (!mounted) return;
+    if (!bearer) cookieAuth = auth;
     const catalog = new Catalog(auth.client, !!(me.capabilities?.system_view || me.capabilities?.system_admin));
     setup = undefined;
     session = {
@@ -109,6 +112,7 @@
     notice = '';
     token = '';
     code = '';
+    cookieAuth = undefined;
     retrySession = false;
     if (bearer) triedBearer = true;
     busy = bearer ? 'Signing in…' : 'Connecting to LatticeVE…';
@@ -122,11 +126,26 @@
           headers: { Authorization: `Bearer ${bearer}` }
         });
         if (resp.ok) {
+          try {
+            const data = await resp.json() as { csrf_token?: string } | null;
+            if (data?.csrf_token) browser.setCSRF(data.csrf_token);
+          } catch { /* The identify call below sets the token when the session works. */ }
+          cookieAuth = browser;
           // Verify cookie persistence before dropping the in-memory bearer.
           try {
             await openSession(browser, false);
             return;
-          } catch { /* Some browsers block the cookie. */ }
+          } catch {
+            // A cookie session was created even though it could not be verified;
+            // revoke it before falling back to the in-memory bearer.
+            try {
+              await unwrap(browser.client.POST('/auth/logout'));
+              cookieAuth = undefined;
+            } catch (e) {
+              // 401 means no browser session cookie reached the controller.
+              if (e instanceof APIError && e.status === 401) cookieAuth = undefined;
+            }
+          }
         } else if (resp.status !== 404 && resp.status !== 503) {
           let parsed: { title?: string; detail?: string } = {};
           try { parsed = await resp.json(); } catch {}
@@ -136,6 +155,7 @@
       }
       await openSession(bearer ? makeAuth(bearer) : browser, !!bearer);
     } catch (e) {
+      cookieAuth = undefined;
       retrySession = e instanceof TypeError || (e instanceof APIError && e.status >= 500);
       if (bearer || !(e instanceof APIError && e.status === 401)) {
         error = e instanceof TypeError ? 'Could not reach the controller. Check your connection and try again.' : message(e);
@@ -205,9 +225,18 @@
   }
 
   async function signOut() {
-    if (session && !session.bearer) await unwrap(session.client.POST('/auth/logout'));
-    reset();
-    await showSignIn();
+    let logoutError = '';
+    try {
+      const client = cookieAuth?.client ?? (session && !session.bearer ? session.client : undefined);
+      if (client) await unwrap(client.POST('/auth/logout'));
+    } catch (e) {
+      if (!(e instanceof APIError && e.status === 401)) {
+        logoutError = `Signed out locally, but the controller could not end the session: ${message(e)}`;
+      }
+    } finally {
+      reset();
+      await showSignIn(logoutError);
+    }
   }
 
   onMount(() => {
