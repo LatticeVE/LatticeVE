@@ -10,10 +10,17 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/netguard"
 )
+
+// kubeconfigAllowLoopbackForTest may be enabled only by in-package unit tests
+// that dial httptest.NewTLSServer on loopback. Production always leaves this false.
+var kubeconfigAllowLoopbackForTest bool
 
 type AutoscaleClusterState struct {
 	ID                  string
@@ -113,9 +120,43 @@ func ParseKubeconfigClient(kubeconfigYAML string) (string, *http.Client, string,
 		}
 		tlsCfg.Certificates = []tls.Certificate{pair}
 	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		TLSClientConfig:       tlsCfg,
+		DisableKeepAlives:     true,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil || host == "" || port == "" {
+				return nil, netguard.ErrUnsafeURL
+			}
+			var candidates []netip.Addr
+			if parsed, parseErr := netip.ParseAddr(strings.TrimSuffix(strings.ToLower(host), ".")); parseErr == nil {
+				candidates = []netip.Addr{parsed}
+			} else {
+				resolved, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+				if lookupErr != nil || len(resolved) == 0 {
+					return nil, netguard.ErrUnsafeURL
+				}
+				candidates = resolved
+			}
+			opts := netguard.Options{AllowPrivate: true, AllowHTTP: false, AllowRedirects: false}
+			for _, c := range candidates {
+				if netguard.IsAllowedAddr(c, opts) || (kubeconfigAllowLoopbackForTest && c.Unmap().IsLoopback()) {
+					return dialer.DialContext(ctx, network, net.JoinHostPort(c.Unmap().String(), port))
+				}
+			}
+			return nil, netguard.ErrUnsafeURL
+		},
+	}
 	client := &http.Client{
 		Timeout:   5 * time.Second,
-		Transport: &http.Transport{TLSClientConfig: tlsCfg},
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 	return server, client, token, nil
 }

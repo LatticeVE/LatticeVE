@@ -2,6 +2,13 @@ package k3s
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -109,6 +116,23 @@ func TestEvaluateAutoscale(t *testing.T) {
 	if store.appliedWorkers != 3 {
 		t.Fatalf("appliedWorkers = %d, want 3", store.appliedWorkers)
 	}
+
+	// A pending-pod probe error must not be treated as zero pending pods and
+	// trigger a scale-down from stale low CPU metrics.
+	loState := base
+	loState.HasWorkerMetrics = true
+	loState.AvgWorkerCPUPercent = 10
+	loState.WorkerCount = 2
+	loState.KubeconfigYAML = "server: https://10.0.0.1:6443"
+	store = &fakeK3sAutoscaleStore{baseStore: &noopK3sStore{}, clusters: []AutoscaleClusterState{loState}}
+	rec.SetAutoscaleStore(store)
+	rec.pendingPodsFn = func(context.Context, string) (int, error) { return 0, errors.New("probe failed") }
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if store.appliedWorkers != 0 {
+		t.Fatalf("appliedWorkers = %d on probe failure, want no scale decision", store.appliedWorkers)
+	}
 }
 
 type noopK3sStore struct{}
@@ -135,4 +159,37 @@ func (f *fakeK3sAutoscaleStore) ListK3sClustersForAutoscaling(context.Context) (
 func (f *fakeK3sAutoscaleStore) ApplyK3sAutoscaleDecision(_ context.Context, _ string, newWorkerCount int, _ string) error {
 	f.appliedWorkers = newWorkerCount
 	return nil
+}
+
+func TestParseKubeconfigClientBlocksRedirectsAndLoopback(t *testing.T) {
+	secretTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("SECRET_METADATA"))
+	}))
+	defer secretTarget.Close()
+
+	maliciousAPI := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, secretTarget.URL, http.StatusFound)
+	}))
+	defer maliciousAPI.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: maliciousAPI.Certificate().Raw})
+	kc := fmt.Sprintf("apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: %s\n    server: %s\n  name: default\nusers:\n- name: default\n  user:\n    token: test-tok\n",
+		base64.StdEncoding.EncodeToString(caPEM), maliciousAPI.URL)
+
+	insp := NewInspector(5 * time.Second)
+	if resp, err := insp.GetPodLogs(context.Background(), "c-redir", kc, "default", "web", PodLogsOptions{TailLines: 100}); err == nil || strings.Contains(resp.Logs, "SECRET_METADATA") {
+		t.Fatalf("GetPodLogs followed redirect: resp=%+v err=%v", resp, err)
+	}
+
+	// Verify loopback is blocked when production dial guard is active.
+	prev := kubeconfigAllowLoopbackForTest
+	kubeconfigAllowLoopbackForTest = false
+	defer func() { kubeconfigAllowLoopbackForTest = prev }()
+	_, client, _, err := ParseKubeconfigClient(kc)
+	if err != nil {
+		t.Fatalf("ParseKubeconfigClient: %v", err)
+	}
+	if _, err := client.Get(maliciousAPI.URL + "/version"); err == nil {
+		t.Fatal("expected ParseKubeconfigClient to block loopback when test override is disabled")
+	}
 }

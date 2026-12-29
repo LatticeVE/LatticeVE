@@ -139,3 +139,70 @@ func TestReconcileOnceLifecycle(t *testing.T) {
 		t.Fatalf("synced = %v", store.synced)
 	}
 }
+
+func TestReadyClusterReconcilesStoppedNodeVM(t *testing.T) {
+	store := &fakeK3sStore{
+		clusters: []ClusterState{{
+			ID: "c-ready", ControlPlaneCount: 1, WorkerCount: 1, State: "ready",
+			Nodes: []NodeState{
+				{ID: "s0", Role: "server", Ordinal: 0, VMState: "running", State: "ready"},
+				{ID: "a0", Role: "agent", Ordinal: 0, VMState: "stopped", State: "provisioning"},
+			},
+		}},
+	}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.started) != 1 || store.started[0] != "a0" {
+		t.Fatalf("started = %v, want [a0]", store.started)
+	}
+	if len(store.synced) != 1 || store.synced[0] != "c-ready" {
+		t.Fatalf("synced = %v, want [c-ready]", store.synced)
+	}
+	if len(store.provisioned) != 0 || len(store.deleted) != 0 {
+		t.Fatalf("unexpected provisioned=%v deleted=%v", store.provisioned, store.deleted)
+	}
+}
+
+func TestScaleDownWaitsForDrainAndDeletesOneNodePerTick(t *testing.T) {
+	store := &fakeK3sStore{
+		clusters: []ClusterState{{
+			ID: "c1", ControlPlaneCount: 1, WorkerCount: 1, State: "ready",
+			KubeconfigYAML: "server: https://10.10.0.10:6443",
+			Nodes: []NodeState{
+				{ID: "s0", Role: "server", Ordinal: 0, NodeName: "server-0", NodeIP: "10.10.0.10", VMState: "running", State: "ready"},
+				{ID: "a0", Role: "agent", Ordinal: 0, NodeName: "agent-0", NodeIP: "10.10.0.20", VMState: "running", State: "ready"},
+				{ID: "a1", Role: "agent", Ordinal: 1, NodeName: "agent-1", NodeIP: "10.10.0.21", VMState: "running", State: "ready"},
+			},
+		}},
+	}
+	up := &fakeUpgradeClient{drainWait: map[string]int{"agent-1": 1}}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetUpgradeClient(up)
+
+	// First tick: agent-1 is not yet drained; no scale-down deletion may start.
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.deleted) != 0 {
+		t.Fatalf("deleted while node still draining: %v", store.deleted)
+	}
+	if len(store.synced) != 1 {
+		t.Fatalf("synced = %v, want 1", store.synced)
+	}
+
+	// Second tick: agent-1 drains and is deleted; agent-0 must remain.
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.deleted) != 1 || store.deleted[0] != "a1" {
+		t.Fatalf("deleted = %v, want [a1]", store.deleted)
+	}
+}

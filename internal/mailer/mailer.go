@@ -7,16 +7,20 @@ import (
 	"fmt"
 	"mime"
 	"net"
+	"net/netip"
 	"net/smtp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/netguard"
 )
 
 type Mailer struct {
-	Timeout time.Duration
+	Timeout       time.Duration
+	TLSConfig     *tls.Config
+	allowLoopback bool
 }
 
 func New() *Mailer {
@@ -50,6 +54,9 @@ type plainAuth struct {
 func (a *plainAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
 	if server.Name != a.host {
 		return "", nil, errors.New("wrong host name")
+	}
+	if !server.TLS {
+		return "", nil, errors.New("SMTP authentication requires TLS")
 	}
 	resp := []byte(a.identity + "\x00" + a.username + "\x00" + a.password)
 	return "PLAIN", resp, nil
@@ -101,29 +108,47 @@ func (m *Mailer) Send(ctx context.Context, cfg catalog.SMTPConfig, to []string, 
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
+	host := strings.TrimSpace(cfg.Host)
+	portStr := strconv.Itoa(cfg.Port)
+	addr := net.JoinHostPort(host, portStr)
 	dialer := net.Dialer{Timeout: timeout}
 	tlsMode := strings.ToLower(strings.TrimSpace(cfg.TLSMode))
 	if tlsMode == "" {
 		tlsMode = "starttls"
 	}
+	switch tlsMode {
+	case "tls", "starttls", "none":
+	default:
+		return errors.New("SMTP tls_mode must be starttls, tls, or none")
+	}
+	if tlsMode == "none" && strings.TrimSpace(cfg.Username) != "" {
+		return errors.New("SMTP authentication requires TLS")
+	}
+
+	resolvedAddrs, err := m.resolveAllowedSMTPAddrs(ctx, host)
+	if err != nil {
+		return err
+	}
 
 	var conn net.Conn
-	var err error
-	if tlsMode == "tls" {
-		tlsDialer := tls.Dialer{
-			NetDialer: &dialer,
-			Config: &tls.Config{
-				ServerName: cfg.Host,
-				MinVersion: tls.VersionTLS12,
-			},
+	var dialErr error
+	for _, ip := range resolvedAddrs {
+		target := net.JoinHostPort(ip.String(), portStr)
+		if tlsMode == "tls" {
+			tlsDialer := tls.Dialer{
+				NetDialer: &dialer,
+				Config:    m.tlsConfig(host),
+			}
+			conn, dialErr = tlsDialer.DialContext(ctx, "tcp", target)
+		} else {
+			conn, dialErr = dialer.DialContext(ctx, "tcp", target)
 		}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
+		if dialErr == nil {
+			break
+		}
 	}
-	if err != nil {
-		return fmt.Errorf("connect SMTP %s: %w", addr, err)
+	if dialErr != nil {
+		return fmt.Errorf("connect SMTP %s: %w", addr, dialErr)
 	}
 
 	if deadline, ok := ctx.Deadline(); ok {
@@ -143,10 +168,7 @@ func (m *Mailer) Send(ctx context.Context, cfg catalog.SMTPConfig, to []string, 
 		if ok, _ := client.Extension("STARTTLS"); !ok {
 			return errors.New("SMTP server does not support STARTTLS")
 		}
-		if err := client.StartTLS(&tls.Config{
-			ServerName: cfg.Host,
-			MinVersion: tls.VersionTLS12,
-		}); err != nil {
+		if err := client.StartTLS(m.tlsConfig(cfg.Host)); err != nil {
 			return fmt.Errorf("SMTP STARTTLS: %w", err)
 		}
 	}
@@ -198,6 +220,63 @@ func (m *Mailer) Send(ctx context.Context, cfg catalog.SMTPConfig, to []string, 
 	}
 	_ = client.Quit()
 	return nil
+}
+
+func (m *Mailer) resolveAllowedSMTPAddrs(ctx context.Context, host string) ([]netip.Addr, error) {
+	lower := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if lower == "" {
+		return nil, errors.New("SMTP host is required")
+	}
+	if !m.allowLoopback {
+		switch lower {
+		case "localhost", "metadata", "metadata.google.internal", "metadata.goog", "instance-data", "instance-data.ec2.internal":
+			return nil, errors.New("SMTP host is not allowed")
+		}
+		if strings.HasSuffix(lower, ".localhost") {
+			return nil, errors.New("SMTP host is not allowed")
+		}
+	}
+	var candidates []netip.Addr
+	if parsed, err := netip.ParseAddr(lower); err == nil {
+		candidates = []netip.Addr{parsed}
+	} else {
+		resolved, err := net.DefaultResolver.LookupNetIP(ctx, "ip", lower)
+		if err != nil || len(resolved) == 0 {
+			return nil, fmt.Errorf("resolve SMTP host %s: %w", host, err)
+		}
+		candidates = resolved
+	}
+	allowed := make([]netip.Addr, 0, len(candidates))
+	for _, c := range candidates {
+		unmapped := c.Unmap()
+		if m.allowLoopback && unmapped.IsLoopback() {
+			allowed = append(allowed, unmapped)
+			continue
+		}
+		if netguard.IsAllowedAddr(unmapped, netguard.Options{AllowPrivate: true}) {
+			allowed = append(allowed, unmapped)
+		}
+	}
+	if len(allowed) == 0 {
+		return nil, errors.New("SMTP target address is not allowed")
+	}
+	return allowed, nil
+}
+
+func (m *Mailer) tlsConfig(host string) *tls.Config {
+	var config *tls.Config
+	if m.TLSConfig != nil {
+		config = m.TLSConfig.Clone()
+	} else {
+		config = &tls.Config{}
+	}
+	if config.ServerName == "" {
+		config.ServerName = host
+	}
+	if config.MinVersion == 0 {
+		config.MinVersion = tls.VersionTLS12
+	}
+	return config
 }
 
 func (m *Mailer) SendTest(ctx context.Context, cfg catalog.SMTPConfig, to string) error {

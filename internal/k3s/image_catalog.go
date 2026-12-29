@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/latticeve/latticeve/internal/netguard"
 	"github.com/latticeve/latticeve/internal/templates"
 )
 
@@ -154,19 +154,43 @@ func ParseImageManifest(body []byte) (ImageManifest, error) {
 }
 
 // FetchImageManifest downloads an image manifest over HTTPS and parses it.
-// The manifest URL is operator-configured; image artifact URLs are validated as
-// public HTTPS URLs by the template importer.
+// The manifest URL is operator-configured and defaults to public HTTPS targets,
+// with private/LAN mirrors permitted when LATTICEVE_ALLOW_PRIVATE_K3S_MANIFEST
+// or LATTICEVE_ALLOW_PRIVATE_URLS is enabled.
 func FetchImageManifest(ctx context.Context, manifestURL string, client *http.Client) (ImageManifest, error) {
 	manifestURL = strings.TrimSpace(manifestURL)
 	if manifestURL == "" || len(manifestURL) > 2048 {
 		return ImageManifest{}, errors.New("image manifest URL is required")
 	}
-	parsed, err := url.Parse(manifestURL)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
-		return ImageManifest{}, errors.New("image manifest URL must be an HTTPS URL")
+	opts := netguard.Options{
+		AllowPrivate:   netguard.AllowPrivateK3sManifest(),
+		AllowHTTP:      false,
+		AllowRedirects: true,
+		MaxRedirects:   5,
 	}
+	if _, err := netguard.ValidateURL(manifestURL, opts); err != nil {
+		if opts.AllowPrivate {
+			return ImageManifest{}, errors.New("image manifest URL must be a valid HTTPS URL (loopback and metadata addresses are blocked)")
+		}
+		return ImageManifest{}, errors.New("image manifest URL must be a public HTTPS URL")
+	}
+	ownedClient := false
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = netguard.NewSafeHTTPClient(20*time.Second, opts)
+		ownedClient = true
+	} else {
+		cloned := *client
+		cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= opts.MaxRedirects {
+				return netguard.ErrTooManyRedirects
+			}
+			_, err := netguard.ValidateURL(req.URL.String(), opts)
+			return err
+		}
+		client = &cloned
+	}
+	if ownedClient {
+		defer client.CloseIdleConnections()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
 	if err != nil {

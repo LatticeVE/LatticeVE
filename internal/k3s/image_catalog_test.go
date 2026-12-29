@@ -112,6 +112,36 @@ func TestFetchImageManifestErrors(t *testing.T) {
 	if _, err := FetchImageManifest(context.Background(), "http://images.example.test/index.json", &http.Client{}); err == nil {
 		t.Fatal("accepted non-HTTPS manifest URL")
 	}
+	for _, unsafeURL := range []string{
+		"https://127.0.0.1/index.json",
+		"https://10.0.0.5/index.json",
+		"https://169.254.169.254/latest/meta-data/",
+		"https://metadata.google.internal/computeMetadata/v1/",
+	} {
+		if _, err := FetchImageManifest(context.Background(), unsafeURL, &http.Client{}); err == nil {
+			t.Fatalf("accepted unsafe manifest URL %q", unsafeURL)
+		}
+	}
+	downgradeClient := &http.Client{Transport: imageRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"http://images.example.test/index.json"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})}
+	if _, err := FetchImageManifest(context.Background(), "https://images.example.test/index.json", downgradeClient); err == nil {
+		t.Fatal("followed HTTPS downgrade redirect")
+	}
+	privateRedirectClient := &http.Client{Transport: imageRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusFound,
+			Header:     http.Header{"Location": []string{"https://127.0.0.1/index.json"}},
+			Body:       io.NopCloser(strings.NewReader("")),
+		}, nil
+	})}
+	if _, err := FetchImageManifest(context.Background(), "https://images.example.test/index.json", privateRedirectClient); err == nil {
+		t.Fatal("followed redirect to private address")
+	}
 	notFound := &http.Client{Transport: imageRoundTripFunc(func(*http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("missing"))}, nil
 	})}

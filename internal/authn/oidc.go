@@ -117,7 +117,7 @@ func buildOIDCProvider(cfg OIDCProviderConfig) (*oidcProvider, error) {
 	}
 	cfg.Issuer = NormalizeOIDCIssuer(cfg.Issuer)
 	if err := validateHTTPSURL(cfg.Issuer); err != nil {
-		return nil, errors.New("OIDC issuer must be an explicit HTTPS URL")
+		return nil, fmt.Errorf("OIDC issuer invalid: %w", err)
 	}
 	if strings.TrimSpace(cfg.ClientID) == "" || strings.TrimSpace(cfg.ClientSecret) == "" {
 		return nil, errors.New("OIDC client credentials are required")
@@ -126,14 +126,17 @@ func buildOIDCProvider(cfg OIDCProviderConfig) (*oidcProvider, error) {
 	if err != nil || (redir.Scheme != "https" && redir.Scheme != "http") || redir.Host == "" || redir.Fragment != "" {
 		return nil, errors.New("OIDC redirect URL must be a valid HTTP(S) URL")
 	}
-	client := &http.Client{}
+	var client *http.Client
 	if cfg.HTTPClient != nil {
-		*client = *cfg.HTTPClient
+		copied := *cfg.HTTPClient
+		if copied.Timeout == 0 {
+			copied.Timeout = 5 * time.Second
+		}
+		copied.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &copied
+	} else {
+		client = newSafeAuthnHTTPClient(5 * time.Second)
 	}
-	if client.Timeout == 0 {
-		client.Timeout = 5 * time.Second
-	}
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	p := &oidcProvider{config: cfg, client: client}
 	p.config.Name = name
@@ -206,8 +209,14 @@ func (m *OIDCManager) Reload(dynamicConfigs []OIDCProviderConfig) error {
 		}
 	}
 	m.mu.Lock()
+	old := m.providers
 	m.providers = merged
 	m.mu.Unlock()
+	for name, p := range old {
+		if _, kept := m.staticProviders[name]; !kept && p != nil && p.client != nil && p.config.HTTPClient == nil {
+			p.client.CloseIdleConnections()
+		}
+	}
 	return nil
 }
 
@@ -228,16 +237,20 @@ func (m *OIDCManager) Providers() []string {
 func DiscoverOIDC(ctx context.Context, issuer string, httpClient *http.Client) (OIDCDiscovery, error) {
 	issuer = NormalizeOIDCIssuer(issuer)
 	if err := validateHTTPSURL(issuer); err != nil {
-		return OIDCDiscovery{}, errors.New("OIDC issuer must be an explicit HTTPS URL")
+		return OIDCDiscovery{}, fmt.Errorf("OIDC issuer invalid: %w", err)
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	var client *http.Client
 	if httpClient != nil {
-		*client = *httpClient
-		if client.Timeout == 0 {
-			client.Timeout = 5 * time.Second
+		copied := *httpClient
+		if copied.Timeout == 0 {
+			copied.Timeout = 5 * time.Second
 		}
+		copied.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &copied
+	} else {
+		client = newSafeAuthnHTTPClient(5 * time.Second)
+		defer client.CloseIdleConnections()
 	}
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 	discoveryURL := strings.TrimSuffix(issuer, "/") + wellKnownOIDCSuffix
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discoveryURL, nil)

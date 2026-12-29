@@ -177,12 +177,13 @@ func SyncClusterLoadBalancers(ctx context.Context, store LoadBalancerStore, clie
 	workerIPs := make([]string, 0, len(cluster.Nodes))
 	allIPs := make([]string, 0, len(cluster.Nodes))
 	for _, n := range cluster.Nodes {
-		if n.State == "deleted" || strings.TrimSpace(n.NodeIP) == "" {
+		ip := strings.TrimSpace(n.NodeIP)
+		if n.State != "ready" || n.VMState != "running" || ip == "" {
 			continue
 		}
-		allIPs = append(allIPs, strings.TrimSpace(n.NodeIP))
+		allIPs = append(allIPs, ip)
 		if n.Role == "agent" {
-			workerIPs = append(workerIPs, strings.TrimSpace(n.NodeIP))
+			workerIPs = append(workerIPs, ip)
 		}
 	}
 	targetIPs := workerIPs

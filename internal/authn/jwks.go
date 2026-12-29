@@ -13,10 +13,11 @@ import (
 	"io"
 	"math/big"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/netguard"
 )
 
 var ErrUnknownKey = errors.New("signing key is unknown")
@@ -49,16 +50,19 @@ type JWKSKeySet struct {
 
 func NewJWKSKeySet(jwksURL string, httpClient *http.Client) (*JWKSKeySet, error) {
 	if err := validateHTTPSURL(jwksURL); err != nil {
-		return nil, errors.New("JWKS URL must be an explicit HTTPS URL without credentials or query")
+		return nil, err
 	}
-	client := &http.Client{}
+	var client *http.Client
 	if httpClient != nil {
-		*client = *httpClient
+		copied := *httpClient
+		if copied.Timeout == 0 {
+			copied.Timeout = 5 * time.Second
+		}
+		copied.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &copied
+	} else {
+		client = newSafeAuthnHTTPClient(5 * time.Second)
 	}
-	if client.Timeout == 0 {
-		client.Timeout = 5 * time.Second
-	}
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &JWKSKeySet{
 		jwksURL:      jwksURL,
 		client:       client,
@@ -69,12 +73,38 @@ func NewJWKSKeySet(jwksURL string, httpClient *http.Client) (*JWKSKeySet, error)
 	}, nil
 }
 
+func authnNetguardOpts() netguard.Options {
+	return netguard.Options{
+		AllowPrivate:   netguard.AllowPrivateOIDC(),
+		AllowHTTP:      false,
+		AllowRedirects: false,
+	}
+}
+
 func validateHTTPSURL(raw string) error {
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return errors.New("URL must be an explicit HTTPS URL")
+	opts := authnNetguardOpts()
+	parsed, err := netguard.ValidateURL(raw, opts)
+	if err != nil {
+		if opts.AllowPrivate {
+			return errors.New("URL must be an explicit HTTPS URL (loopback and metadata addresses are blocked)")
+		}
+		return errors.New("URL must be an explicit public HTTPS URL")
+	}
+	if parsed.RawQuery != "" {
+		return errors.New("URL must not contain query parameters")
 	}
 	return nil
+}
+
+func newSafeAuthnHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	client := netguard.NewSafeHTTPClient(timeout, authnNetguardOpts())
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return client
 }
 
 func (s *JWKSKeySet) Key(ctx context.Context, kid string) (JWKKey, error) {

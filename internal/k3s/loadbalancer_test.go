@@ -111,8 +111,11 @@ func TestSyncClusterLoadBalancersMultiPortAndPrune(t *testing.T) {
 		ID:             "c1",
 		KubeconfigYAML: "fake",
 		Nodes: []NodeState{
-			{Role: "server", NodeIP: "10.10.0.10", State: "ready"},
-			{Role: "agent", NodeIP: "10.10.0.20", State: "ready"},
+			{Role: "server", NodeIP: "10.10.0.10", State: "ready", VMState: "running"},
+			{Role: "agent", NodeIP: "10.10.0.20", State: "ready", VMState: "running"},
+			{Role: "agent", NodeIP: "10.10.0.21", State: "ready", VMState: "stopped"},
+			{Role: "agent", NodeIP: "10.10.0.22", State: "provisioning", VMState: "running"},
+			{Role: "agent", NodeIP: "", State: "ready", VMState: "running"},
 		},
 	}
 	if err := SyncClusterLoadBalancers(context.Background(), store, client, cluster); err != nil {
@@ -125,7 +128,7 @@ func TestSyncClusterLoadBalancersMultiPortAndPrune(t *testing.T) {
 		t.Fatalf("multi-port service did not share VIP: http=%q https=%q", httpLB.VIP, httpsLB.VIP)
 	}
 	if len(httpLB.Backends) != 1 || httpLB.Backends[0].IP != "10.10.0.20" || httpLB.Backends[0].Port != 30080 {
-		t.Fatalf("unexpected backends (expected worker IP): %#v", httpLB.Backends)
+		t.Fatalf("unexpected backends (expected only ready running worker IP): %#v", httpLB.Backends)
 	}
 	if client.patched["app/web"] != httpLB.VIP {
 		t.Fatalf("patched[app/web] = %q, want %q", client.patched["app/web"], httpLB.VIP)
@@ -135,5 +138,29 @@ func TestSyncClusterLoadBalancersMultiPortAndPrune(t *testing.T) {
 	}
 	if len(store.pruned) != 1 || store.pruned[0] != "default/old:80" {
 		t.Fatalf("pruned = %v, want [default/old:80]", store.pruned)
+	}
+}
+
+func TestSyncClusterLoadBalancersFallsBackToReadyServersWhenNoWorkersReady(t *testing.T) {
+	store := &fakeLBStore{}
+	client := &fakeLBClient{services: []LoadBalancerService{{
+		Namespace: "app", Name: "web",
+		Ports: []LoadBalancerServicePort{{Name: "http", Protocol: "TCP", Port: 80, NodePort: 30080}},
+	}}}
+	cluster := LoadBalancerCluster{
+		ID:             "c1",
+		KubeconfigYAML: "fake",
+		Nodes: []NodeState{
+			{Role: "server", NodeIP: "10.10.0.10", State: "ready", VMState: "running"},
+			{Role: "server", NodeIP: "10.10.0.11", State: "ready", VMState: "stopped"},
+			{Role: "agent", NodeIP: "10.10.0.20", State: "ready", VMState: "provisioning"},
+		},
+	}
+	if err := SyncClusterLoadBalancers(context.Background(), store, client, cluster); err != nil {
+		t.Fatalf("SyncClusterLoadBalancers error = %v", err)
+	}
+	lb := store.lbs["app/web/tcp:80"]
+	if len(lb.Backends) != 1 || lb.Backends[0].IP != "10.10.0.10" {
+		t.Fatalf("backends = %#v, want ready running server only", lb.Backends)
 	}
 }
