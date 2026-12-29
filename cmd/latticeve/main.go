@@ -33,6 +33,7 @@ import (
 	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/k3s"
 	"github.com/latticeve/latticeve/internal/mailer"
+	"github.com/latticeve/latticeve/internal/observability"
 	"github.com/latticeve/latticeve/internal/ovn"
 	"github.com/latticeve/latticeve/internal/templates"
 	"github.com/latticeve/latticeve/internal/version"
@@ -215,6 +216,7 @@ func run() error {
 		}
 	}
 	alertMailer := mailer.New()
+	webhookDispatcher := observability.NewWebhookDispatcher(catalogStore)
 	catalogStore.SetOnAlert(func(alert catalog.Alert) {
 		go func(a catalog.Alert) {
 			mailCtx, mailCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -230,7 +232,18 @@ func run() error {
 				log.Printf("alert email delivery failed: %v", sendErr)
 			}
 		}(alert)
+		go func(a catalog.Alert) {
+			whCtx, whCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer whCancel()
+			if whErr := webhookDispatcher.DispatchAlert(whCtx, a); whErr != nil {
+				log.Printf("alert webhook delivery failed: %v", whErr)
+			}
+		}(alert)
 	})
+	alertEvaluator, err := observability.NewAlertEvaluator(catalogStore)
+	if err != nil {
+		return err
+	}
 	k3sReconciler, err := k3s.NewReconciler(catalogStore)
 	if err != nil {
 		return err
@@ -351,6 +364,15 @@ func run() error {
 					log.Printf("snapshot scheduler stopped: %v", err)
 				}
 			}()
+			loops.Add(1)
+			go func() {
+				defer loops.Done()
+				if err := alertEvaluator.Run(leadCtx, time.Minute, func(err error) {
+					log.Printf("alert evaluator failed: %v", err)
+				}); err != nil {
+					log.Printf("alert evaluator stopped: %v", err)
+				}
+			}()
 			loops.Wait()
 		}, func(err error) {
 			log.Printf("controller leader election error: %v", err)
@@ -407,6 +429,8 @@ func run() error {
 	opts.OnOIDCChange = reloadOIDC
 	opts.SMTP = catalogStore
 	opts.Mailer = mailer.New()
+	opts.Observability = catalogStore
+	opts.MetricsToken = strings.TrimSpace(os.Getenv("LATTICEVE_METRICS_TOKEN"))
 	opts.PublicURL = os.Getenv("LATTICEVE_PUBLIC_URL")
 	opts.SetupReadiness = &controller.SetupReadinessDependencies{
 		Database:          check,
