@@ -67,6 +67,7 @@ type HandlerOptions struct {
 	Extras             catalog.PlatformExtras
 	Ops                catalog.OpsStore
 	Storage            catalog.StorageStore
+	VMStorageMaturity  catalog.VMStorageMaturityStore
 	ComputeGroups      catalog.ComputeGroupsStore
 	AdvancedNet        catalog.AdvancedNetworkStore
 	OIDCProviders      catalog.OIDCProviders

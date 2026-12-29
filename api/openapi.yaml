@@ -4760,6 +4760,185 @@ paths:
                 properties:
                   snapshot: { $ref: '#/components/schemas/VMSnapshot' }
         '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/vms/{vmID}/migrate:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Compute]
+      operationId: migrateVM
+      summary: Migrate a VM across compute hosts (live or cold)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VMMigrateRequest' }
+      responses:
+        '200':
+          description: Cold migration completed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMMigrateResponse' }
+        '202':
+          description: Live migration queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMMigrateResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/vms/{vmID}/migrations:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Compute]
+      operationId: listVMMigrations
+      summary: List migration history for a VM
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: VM migrations.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMMigrationListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/clone:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: snapshotID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: cloneVMFromSnapshot
+      summary: Clone a new VM (root and attached data disks) from a ready VM snapshot
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VMCloneFromSnapshotRequest' }
+      responses:
+        '201':
+          description: Cloned VM provisioning queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vm]
+                properties:
+                  vm: { $ref: '#/components/schemas/VM' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/snapshot-policies:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Storage]
+      operationId: listSnapshotPolicies
+      summary: List scheduled snapshot retention policies
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Snapshot policies.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SnapshotPolicyListResponse' }
+    post:
+      tags: [Storage]
+      operationId: createSnapshotPolicy
+      summary: Create a scheduled snapshot retention policy
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SnapshotPolicyCreateRequest' }
+      responses:
+        '201':
+          description: Snapshot policy created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [policy]
+                properties:
+                  policy: { $ref: '#/components/schemas/SnapshotPolicy' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/snapshot-policies/{policyID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: policyID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Storage]
+      operationId: updateSnapshotPolicy
+      summary: Update a scheduled snapshot retention policy
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SnapshotPolicyUpdateRequest' }
+      responses:
+        '200':
+          description: Snapshot policy updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [policy]
+                properties:
+                  policy: { $ref: '#/components/schemas/SnapshotPolicy' }
+    delete:
+      tags: [Storage]
+      operationId: deleteSnapshotPolicy
+      summary: Delete a scheduled snapshot retention policy
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Snapshot policy deleted. }
+  /api/v1/projects/{projectID}/snapshot-policies/{policyID}/run:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: policyID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: runSnapshotPolicyNow
+      summary: Trigger a scheduled snapshot policy immediately
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: Snapshot policy execution triggered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [policy]
+                properties:
+                  policy: { $ref: '#/components/schemas/SnapshotPolicy' }
   /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -6454,6 +6633,103 @@ components:
         load_balancers:
           type: array
           items: { $ref: '#/components/schemas/LoadBalancer' }
+    VMMigration:
+      type: object
+      required: [id, project_id, vm_id, source_host_id, target_host_id, mode, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        vm_id: { type: string, format: uuid }
+        source_host_id: { type: string, format: uuid }
+        target_host_id: { type: string, format: uuid }
+        mode: { type: string, enum: [cold, live] }
+        state: { type: string, enum: [migrating, completed, failed] }
+        error: { type: string }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+    VMMigrateRequest:
+      type: object
+      additionalProperties: false
+      required: [target_host_id]
+      properties:
+        target_host_id: { type: string, format: uuid }
+        mode: { type: string, enum: [auto, cold, live] }
+    VMMigrateResponse:
+      type: object
+      required: [vm, migration]
+      properties:
+        vm: { $ref: '#/components/schemas/VM' }
+        migration: { $ref: '#/components/schemas/VMMigration' }
+    VMMigrationListResponse:
+      type: object
+      required: [migrations]
+      properties:
+        migrations:
+          type: array
+          items: { $ref: '#/components/schemas/VMMigration' }
+    VMCloneFromSnapshotRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        offering_id: { type: string, format: uuid }
+        network_id: { type: string, format: uuid }
+        ssh_authorized_keys:
+          type: array
+          items: { type: string }
+        ssh_key_ids:
+          type: array
+          items: { type: string, format: uuid }
+    SnapshotPolicy:
+      type: object
+      required: [id, project_id, name, target_type, target_id, interval_minutes, retention_count, retention_days, quiesce, enabled, next_run_at, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        target_type: { type: string, enum: [vm, volume] }
+        target_id: { type: string, format: uuid }
+        interval_minutes: { type: integer }
+        retention_count: { type: integer }
+        retention_days: { type: integer }
+        quiesce: { type: boolean }
+        enabled: { type: boolean }
+        last_run_at: { type: string, format: date-time }
+        next_run_at: { type: string, format: date-time }
+        last_error: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    SnapshotPolicyCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, target_type, target_id, interval_minutes, retention_count]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        target_type: { type: string, enum: [vm, volume] }
+        target_id: { type: string, format: uuid }
+        interval_minutes: { type: integer, minimum: 15, maximum: 43200 }
+        retention_count: { type: integer, minimum: 1, maximum: 100 }
+        retention_days: { type: integer, minimum: 0, maximum: 3650 }
+        quiesce: { type: boolean }
+        enabled: { type: boolean }
+    SnapshotPolicyUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        interval_minutes: { type: integer, minimum: 15, maximum: 43200 }
+        retention_count: { type: integer, minimum: 1, maximum: 100 }
+        retention_days: { type: integer, minimum: 0, maximum: 3650 }
+        quiesce: { type: boolean }
+        enabled: { type: boolean }
+    SnapshotPolicyListResponse:
+      type: object
+      required: [policies]
+      properties:
+        policies:
+          type: array
+          items: { $ref: '#/components/schemas/SnapshotPolicy' }
     CreateNetworkOfferingInput:
       type: object
       additionalProperties: false

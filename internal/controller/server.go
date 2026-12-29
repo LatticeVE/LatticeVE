@@ -99,6 +99,14 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if k3sLBClient == nil {
 		k3sLBClient = k3s.HTTPLoadBalancerClient{}
 	}
+	vmMaturity := opts.VMStorageMaturity
+	if vmMaturity == nil {
+		if store, ok := opts.Storage.(catalog.VMStorageMaturityStore); ok {
+			vmMaturity = store
+		} else if store, ok := opts.Projects.(catalog.VMStorageMaturityStore); ok {
+			vmMaturity = store
+		}
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
@@ -150,6 +158,10 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVM(projects)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/actions", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, queueVMAction(projects)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/migrate", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, migrateVM(vmMaturity)))
+		mux.Handle("GET /api/v1/projects/{projectID}/vms/{vmID}/migrations", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listVMMigrations(vmMaturity)(w, r)
+		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/console", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, issueConsoleTicket(projects, consoleHub)))
 		mux.HandleFunc("GET /api/v1/projects/{projectID}/vms/{vmID}/console/ws", consoleWebSocket(projects, accountAuthorizer, consoleHub))
 		mux.Handle("GET /api/v1/projects/{projectID}/networks", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listNetworks(projects)(w, r) }))
@@ -391,7 +403,16 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVMSnapshot(opts.Storage)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/revert", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, revertVMSnapshot(opts.Storage)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/clone", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, cloneVMFromSnapshot(vmMaturity)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVMSnapshot(opts.Storage)))
+
+		mux.Handle("GET /api/v1/projects/{projectID}/snapshot-policies", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listSnapshotPolicies(vmMaturity)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/snapshot-policies", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createSnapshotPolicy(vmMaturity)))
+		mux.Handle("PATCH /api/v1/projects/{projectID}/snapshot-policies/{policyID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, updateSnapshotPolicy(vmMaturity)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/snapshot-policies/{policyID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteSnapshotPolicy(vmMaturity)))
+		mux.Handle("POST /api/v1/projects/{projectID}/snapshot-policies/{policyID}/run", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, runSnapshotPolicyNow(vmMaturity)))
 	}
 	if opts.ComputeGroups != nil && accountAuthorizer != nil {
 		mux.Handle("GET /api/v1/projects/{projectID}/instance-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
