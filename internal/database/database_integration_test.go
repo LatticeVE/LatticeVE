@@ -19,6 +19,7 @@ import (
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/jobs"
 	"github.com/latticeve/latticeve/internal/networking"
+	"github.com/latticeve/latticeve/internal/ovn"
 )
 
 // The caller must supply a newly created disposable database.
@@ -59,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 64 {
-		t.Fatalf("LatticeVE schema table count = %d, want 64: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 68 {
+		t.Fatalf("LatticeVE schema table count = %d, want 68: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -1403,6 +1404,35 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || len(vmSnapshots) != 1 || vmSnapshots[0].ID != vmSnap.ID || vmSnapshots[0].State != "ready" {
 		t.Fatalf("list VM snapshots after create: %#v err=%v", vmSnapshots, err)
 	}
+	// Grow the attached volume past the snapshot size so the revert must shrink it.
+	resizedAfterSnap, err := storageCatalog.ResizeVolume(ctx, vmProjectID, vol2.ID, 4<<30)
+	if err != nil || resizedAfterSnap.State != "resizing" {
+		t.Fatalf("resize after snapshot: %#v err=%v", resizedAfterSnap, err)
+	}
+	completeStorageTask("volume_resize")
+	// A failed revert must leave disk sizes untouched.
+	if _, err := storageCatalog.RevertVMSnapshot(ctx, vmProjectID, vmSnap.ID); err != nil {
+		t.Fatalf("schedule failing revert VM snapshot: %v", err)
+	}
+	var pendingRevertSize int64
+	if err := pool.QueryRow(ctx, `SELECT size_bytes FROM latticeve.volumes WHERE id=$1`, vol2.ID).Scan(&pendingRevertSize); err != nil || pendingRevertSize != 4<<30 {
+		t.Fatalf("volume size while revert pending = %d err=%v, want %d", pendingRevertSize, err, int64(4<<30))
+	}
+	for attempt := 0; attempt < 5; attempt++ {
+		revertTask := claimStorageTask("vm_snapshot_revert")
+		if err := storageCatalog.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], revertTask.JobID, revertTask.FencingToken, errors.New("simulated revert failure"), 0); err != nil {
+			t.Fatalf("fail revert attempt %d: %v", attempt, err)
+		}
+	}
+	if err := pool.QueryRow(ctx, `SELECT size_bytes FROM latticeve.volumes WHERE id=$1`, vol2.ID).Scan(&pendingRevertSize); err != nil || pendingRevertSize != 4<<30 {
+		t.Fatalf("volume size after failed revert = %d err=%v, want %d", pendingRevertSize, err, int64(4<<30))
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.vm_snapshots SET state='ready', error='' WHERE id=$1`, vmSnap.ID); err != nil {
+		t.Fatal("reset failed revert snapshot fixture:", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state='running' WHERE id=$1`, attachVMID); err != nil {
+		t.Fatal("reset failed revert VM fixture:", err)
+	}
 	reverting, err := storageCatalog.RevertVMSnapshot(ctx, vmProjectID, vmSnap.ID)
 	if err != nil || reverting.State != "reverting" {
 		t.Fatalf("revert VM snapshot: %#v err=%v", reverting, err)
@@ -1411,6 +1441,173 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	var vmStateAfterRevert string
 	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id=$1`, attachVMID).Scan(&vmStateAfterRevert); err != nil || vmStateAfterRevert != "running" {
 		t.Fatalf("VM state after revert = %q err=%v, want running", vmStateAfterRevert, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT size_bytes FROM latticeve.volumes WHERE id=$1`, vol2.ID).Scan(&pendingRevertSize); err != nil || pendingRevertSize != 3<<30 {
+		t.Fatalf("volume size after revert = %d err=%v, want %d", pendingRevertSize, err, int64(3<<30))
+	}
+	// A queued volume snapshot job blocks VM lifecycle actions on the attached VM.
+	snapGuard, err := storageCatalog.CreateVolumeSnapshot(ctx, catalog.VolumeSnapshotSpec{ProjectID: vmProjectID, VolumeID: vol2.ID, Name: "serialize-volume-snap"})
+	if err != nil || snapGuard.State != "creating" {
+		t.Fatalf("create serialization snapshot: %#v err=%v", snapGuard, err)
+	}
+	if _, _, err := storageCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, attachVMID, "stop", "snap-vm-stop"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("queue VM action while volume snapshot active error=%v, want conflict", err)
+	}
+	completeStorageTask("volume_snapshot_create")
+	if err := storageCatalog.DeleteVolumeSnapshot(ctx, vmProjectID, snapGuard.ID); err != nil {
+		t.Fatalf("delete serialization snapshot: %v", err)
+	}
+	completeStorageTask("volume_snapshot_delete")
+	// An active VM job blocks volume snapshot creation on the attached volume.
+	dummyJobID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.jobs
+		(id, project_id, resource_type, resource_id, action, idempotency_key, request, status)
+		VALUES ($1, $2, 'vm', $3, 'stop', $4, '{"action":"stop"}'::jsonb, 'queued')`,
+		dummyJobID, vmProjectID, attachVMID, "active-vm-guard-"+dummyJobID); err != nil {
+		t.Fatal("insert active VM job fixture:", err)
+	}
+	if _, err := storageCatalog.CreateVolumeSnapshot(ctx, catalog.VolumeSnapshotSpec{ProjectID: vmProjectID, VolumeID: vol2.ID, Name: "vm-job-blocked-snap"}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("create volume snapshot with active VM job error=%v, want conflict", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.jobs WHERE id=$1`, dummyJobID); err != nil {
+		t.Fatal("delete active VM job fixture:", err)
+	}
+	blockedSnap, err := storageCatalog.CreateVolumeSnapshot(ctx, catalog.VolumeSnapshotSpec{ProjectID: vmProjectID, VolumeID: vol2.ID, Name: "vm-job-cleared-snap"})
+	if err != nil || blockedSnap.State != "creating" {
+		t.Fatalf("create volume snapshot after clearing VM job: %#v err=%v", blockedSnap, err)
+	}
+	completeStorageTask("volume_snapshot_create")
+	if err := storageCatalog.DeleteVolumeSnapshot(ctx, vmProjectID, blockedSnap.ID); err != nil {
+		t.Fatalf("delete cleared-guard snapshot: %v", err)
+	}
+	completeStorageTask("volume_snapshot_delete")
+
+	// Clone VM from ready VM snapshot, then test scheduled snapshot policy & retention pruning.
+	clonedVM, err := storageCatalog.CloneVMFromSnapshot(ctx, adminIdentity, catalog.VMCloneFromSnapshotSpec{
+		ProjectID:  vmProjectID,
+		SnapshotID: vmSnap.ID,
+		Name:       "cloned-from-snap",
+	})
+	if err != nil || clonedVM.State != "provisioning" {
+		t.Fatalf("CloneVMFromSnapshot: %#v err=%v", clonedVM, err)
+	}
+	completeStorageTask("vm_snapshot_clone")
+	var clonedState string
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id=$1`, clonedVM.ID).Scan(&clonedState); err != nil || clonedState != "stopped" {
+		t.Fatalf("cloned VM state = %q err=%v, want stopped", clonedState, err)
+	}
+
+	pol, err := storageCatalog.CreateSnapshotPolicy(ctx, catalog.SnapshotPolicySpec{
+		ProjectID:       vmProjectID,
+		Name:            "it-vm-policy",
+		TargetType:      "vm",
+		TargetID:        clonedVM.ID,
+		IntervalMinutes: 60,
+		RetentionCount:  1,
+		RetentionDays:   0,
+	})
+	if err != nil || !pol.Enabled {
+		t.Fatalf("CreateSnapshotPolicy: %#v err=%v", pol, err)
+	}
+	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
+		t.Fatalf("ExecuteSnapshotPolicy 1: %v", err)
+	}
+	completeStorageTask("vm_snapshot_create")
+	time.Sleep(1100 * time.Millisecond)
+	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
+		t.Fatalf("ExecuteSnapshotPolicy 2: %v", err)
+	}
+	completeStorageTask("vm_snapshot_create")
+	// Snapshot #1 is kept until snapshot #2 is ready; the next run prunes #1 (retention_count=1).
+	time.Sleep(1100 * time.Millisecond)
+	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
+		t.Fatalf("ExecuteSnapshotPolicy 3: %v", err)
+	}
+	completeStorageTask("vm_snapshot_create")
+	completeStorageTask("vm_snapshot_delete")
+	if err := storageCatalog.DeleteSnapshotPolicy(ctx, vmProjectID, pol.ID); err != nil {
+		t.Fatalf("DeleteSnapshotPolicy: %v", err)
+	}
+	retainedSnaps, err := storageCatalog.ListVMSnapshots(ctx, vmProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rs := range retainedSnaps {
+		if rs.VMID == clonedVM.ID {
+			if err := storageCatalog.DeleteVMSnapshot(ctx, vmProjectID, rs.ID); err != nil {
+				t.Fatal(err)
+			}
+			completeStorageTask("vm_snapshot_delete")
+		}
+	}
+
+	// Cold & live migration of clonedVM across hosts sharing execPool.
+	migHost, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: zone.ID, Name: "mig-target-host", ManagementAddress: "10.0.0.99"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	migTok, err := catalogStore.IssueHostEnrollment(ctx, zone.ID, migHost.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migHostFP := sha256.Sum256([]byte("mig-target-host-cert"))
+	if err := catalogStore.ConsumeHostEnrollment(ctx, migTok, migHost.ID, migHostFP[:], "mig123", time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, migHost.ID, migHostFP[:], catalog.HostHeartbeat{
+		AgentVersion:   "0.1.0",
+		Architecture:   "amd64",
+		CPUs:           4,
+		MemoryBytes:    8 << 30,
+		KVMAvailable:   true,
+		LibvirtVersion: "libvirt 10.0",
+		StoragePools:   []catalog.HostStoragePoolReport{{PoolID: execPool.ID, LocalPath: "/var/lib/latticeve/pools/exec", CapacityBytes: 100 << 30, AvailableBytes: 50 << 30, Reachable: true}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var origIntentHostID string
+	if err := pool.QueryRow(ctx, `SELECT host_id::text FROM latticeve.vm_root_disk_intents WHERE vm_id=$1`, clonedVM.ID).Scan(&origIntentHostID); err != nil {
+		t.Fatal(err)
+	}
+	coldMigVM, coldMig, err := storageCatalog.MigrateVM(ctx, adminIdentity, catalog.VMMigrateSpec{
+		ProjectID:    vmProjectID,
+		VMID:         clonedVM.ID,
+		TargetHostID: migHost.ID,
+		Mode:         "cold",
+	})
+	if err != nil || coldMigVM.HostID != migHost.ID || coldMig.Mode != "cold" || coldMig.State != "completed" {
+		t.Fatalf("cold MigrateVM: vm=%#v mig=%#v err=%v", coldMigVM, coldMig, err)
+	}
+	var postMigIntentHostID string
+	if err := pool.QueryRow(ctx, `SELECT host_id::text FROM latticeve.vm_root_disk_intents WHERE vm_id=$1`, clonedVM.ID).Scan(&postMigIntentHostID); err != nil || postMigIntentHostID != origIntentHostID {
+		t.Fatalf("vm_root_disk_intents.host_id mutated during migration: got %q want %q", postMigIntentHostID, origIntentHostID)
+	}
+	// Live migrate clonedVM back from migHost.ID to host.ID.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'running' WHERE id = $1`, clonedVM.ID); err != nil {
+		t.Fatal(err)
+	}
+	liveMigVM, liveMig, err := storageCatalog.MigrateVM(ctx, adminIdentity, catalog.VMMigrateSpec{
+		ProjectID:    vmProjectID,
+		VMID:         clonedVM.ID,
+		TargetHostID: host.ID,
+		Mode:         "live",
+	})
+	if err != nil || liveMigVM.State != "migrating" || liveMig.Mode != "live" || liveMig.State != "migrating" {
+		t.Fatalf("live MigrateVM: vm=%#v mig=%#v err=%v", liveMigVM, liveMig, err)
+	}
+	migTask, ok, err := storageCatalog.ClaimHostVMTask(ctx, migHost.ID, migHostFP[:], time.Minute)
+	if err != nil || !ok || migTask.Action != "migrate" || !migTask.MigrationLive || migTask.MigrationTargetHostID != host.ID {
+		t.Fatalf("ClaimHostVMTask migrate: task=%#v ok=%t err=%v", migTask, ok, err)
+	}
+	if err := storageCatalog.CompleteHostVMTask(ctx, migHost.ID, migHostFP[:], migTask.JobID, migTask.FencingToken); err != nil {
+		t.Fatalf("CompleteHostVMTask migrate: %v", err)
+	}
+	migs, err := storageCatalog.ListVMMigrations(ctx, vmProjectID, clonedVM.ID)
+	if err != nil || len(migs) != 2 || migs[0].State != "completed" {
+		t.Fatalf("ListVMMigrations = %#v, err=%v", migs, err)
 	}
 	detachedVol, err := storageCatalog.DetachVolume(ctx, vmProjectID, vol2.ID)
 	if err != nil || detachedVol.State != "detaching" {
@@ -1431,15 +1628,47 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	for attempt := 0; attempt < 5; attempt++ {
 		failedTask := claimStorageTask("volume_attach")
-		if err := storageCatalog.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], failedTask.JobID, failedTask.FencingToken, errors.New("simulated attach failure"), time.Millisecond); err != nil {
+		if err := storageCatalog.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], failedTask.JobID, failedTask.FencingToken, errors.New("simulated attach failure"), 0); err != nil {
 			t.Fatalf("fail attach attempt %d: %v", attempt, err)
 		}
 	}
 	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.volumes WHERE id=$1`, vol2.ID).Scan(&detachedVol.State); err != nil || detachedVol.State != "available" {
 		t.Fatalf("volume after failed attach retries = %q err=%v", detachedVol.State, err)
 	}
+	// A failed volume clone leaves an error volume that can be deleted, and its active job protects the source snapshot.
+	failedClone, err := storageCatalog.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: vmProjectID, Name: "storage-it-failed-clone", SourceSnapshotID: volSnap.ID, SizeBytes: 1 << 30, Format: "raw",
+	})
+	if err != nil || failedClone.State != "creating" {
+		t.Fatalf("create failing volume clone: %#v err=%v", failedClone, err)
+	}
+	if err := storageCatalog.DeleteVolumeSnapshot(ctx, vmProjectID, volSnap.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("delete source snapshot while queued clone references it error=%v, want conflict", err)
+	}
+	for attempt := 0; attempt < 4; attempt++ {
+		failedCloneTask := claimStorageTask("volume_clone")
+		if err := storageCatalog.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], failedCloneTask.JobID, failedCloneTask.FencingToken, errors.New("simulated clone failure"), 0); err != nil {
+			t.Fatalf("fail clone attempt %d: %v", attempt, err)
+		}
+		if attempt == 0 {
+			if err := storageCatalog.DeleteVolumeSnapshot(ctx, vmProjectID, volSnap.ID); !errors.Is(err, catalog.ErrConflict) {
+				t.Fatalf("delete source snapshot while clone retry queued error=%v, want conflict", err)
+			}
+		}
+	}
+	failedCloneTask := claimStorageTask("volume_clone")
+	if err := storageCatalog.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], failedCloneTask.JobID, failedCloneTask.FencingToken, errors.New("simulated clone failure"), 0); err != nil {
+		t.Fatalf("terminal clone failure: %v", err)
+	}
+	var failedCloneState string
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.volumes WHERE id=$1`, failedClone.ID).Scan(&failedCloneState); err != nil || failedCloneState != "error" {
+		t.Fatalf("failed clone volume state = %q err=%v, want error", failedCloneState, err)
+	}
+	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, failedClone.ID); err != nil {
+		t.Fatalf("delete failed clone error volume: %v", err)
+	}
 	if err := storageCatalog.DeleteVolumeSnapshot(ctx, vmProjectID, volSnap.ID); err != nil {
-		t.Fatalf("delete volume snapshot: %v", err)
+		t.Fatalf("delete volume snapshot after clone failure: %v", err)
 	}
 	completeStorageTask("volume_snapshot_delete")
 	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, vol1.ID); err != nil {
@@ -1447,6 +1676,313 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, vol2.ID); err != nil {
 		t.Fatalf("delete clone volume: %v", err)
+	}
+
+	// Storage quota counts data volumes in every non-deleted state and serializes concurrent allocations.
+	storageQuotaProjectID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.projects (id, account_id, name) VALUES ($1, $2, 'storage-quota-fix-project')`, storageQuotaProjectID, accountID); err != nil {
+		t.Fatal("create storage quota project:", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.project_quotas (project_id, resource, hard_limit) VALUES ($1, 'storage_bytes', $2)`, storageQuotaProjectID, 1<<30); err != nil {
+		t.Fatal("set storage quota:", err)
+	}
+	storageQuotaSpecs := []catalog.VolumeSpec{
+		{ProjectID: storageQuotaProjectID, ZoneID: zone.ID, StoragePoolID: execPool.ID, Name: "quota-race-a", SizeBytes: 1 << 30, Format: "raw"},
+		{ProjectID: storageQuotaProjectID, ZoneID: zone.ID, StoragePoolID: execPool.ID, Name: "quota-race-b", SizeBytes: 1 << 30, Format: "raw"},
+	}
+	type storageQuotaResult struct {
+		vol catalog.Volume
+		err error
+	}
+	storageQuotaResults := make(chan storageQuotaResult, len(storageQuotaSpecs))
+	for _, spec := range storageQuotaSpecs {
+		spec := spec
+		go func() {
+			vol, err := storageCatalog.CreateVolume(ctx, spec)
+			storageQuotaResults <- storageQuotaResult{vol: vol, err: err}
+		}()
+	}
+	var quotaVolumes []catalog.Volume
+	quotaExceededCount := 0
+	for range storageQuotaSpecs {
+		result := <-storageQuotaResults
+		if result.err == nil {
+			quotaVolumes = append(quotaVolumes, result.vol)
+		} else if errors.Is(result.err, catalog.ErrQuotaExceeded) {
+			quotaExceededCount++
+		} else {
+			t.Fatalf("concurrent volume create: %v", result.err)
+		}
+	}
+	if len(quotaVolumes) != 1 || quotaExceededCount != 1 {
+		t.Fatalf("volume quota race: successes=%d exceeded=%d", len(quotaVolumes), quotaExceededCount)
+	}
+	quotaVolume := quotaVolumes[0]
+	if err := storageCatalog.DeleteVolume(ctx, storageQuotaProjectID, quotaVolume.ID); err != nil {
+		t.Fatalf("delete quota race volume: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.project_quotas SET hard_limit=$2 WHERE project_id=$1 AND resource='storage_bytes'`, storageQuotaProjectID, 2<<30); err != nil {
+		t.Fatal("raise storage quota:", err)
+	}
+	quotaResizeVol, err := storageCatalog.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: storageQuotaProjectID, ZoneID: zone.ID, StoragePoolID: execPool.ID, Name: "quota-resize-volume", SizeBytes: 1 << 30, Format: "raw",
+	})
+	if err != nil {
+		t.Fatalf("create quota resize volume: %v", err)
+	}
+	if _, err := storageCatalog.ResizeVolume(ctx, storageQuotaProjectID, quotaResizeVol.ID, 3<<30); !errors.Is(err, catalog.ErrQuotaExceeded) {
+		t.Fatalf("resize beyond storage quota error=%v, want ErrQuotaExceeded", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.project_quotas SET hard_limit=$2 WHERE project_id=$1 AND resource='storage_bytes'`, storageQuotaProjectID, 12<<30); err != nil {
+		t.Fatal("set VM storage quota:", err)
+	}
+	if _, err := storageCatalog.ResizeVolume(ctx, storageQuotaProjectID, quotaResizeVol.ID, 3<<30); err != nil {
+		t.Fatalf("resize quota volume within limit: %v", err)
+	}
+	if _, _, err := catalogStore.CreateVM(ctx, adminIdentity, storageQuotaProjectID, catalog.VMCreateSpec{
+		Name: "quota-vm-counts-volume", TemplateID: vmTemplateID, OfferingID: vmOfferingID, IdempotencyKey: "quota-vm-counts-volume",
+	}); !errors.Is(err, catalog.ErrQuotaExceeded) {
+		t.Fatalf("VM create ignoring data volume quota error=%v, want ErrQuotaExceeded", err)
+	}
+	if err := storageCatalog.DeleteVolume(ctx, storageQuotaProjectID, quotaResizeVol.ID); err != nil {
+		t.Fatalf("delete quota resize volume: %v", err)
+	}
+
+	// A disabled intent pool must not block later jobs on the host; the blocked create eventually fails and releases its reservation.
+	var poisonBaselineReserved int64
+	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, execPool.ID).Scan(&poisonBaselineReserved); err != nil {
+		t.Fatal(err)
+	}
+	poisonVM, poisonJobID, err := catalogStore.CreateVM(ctx, adminIdentity, vmProjectID, catalog.VMCreateSpec{
+		Name: "poison-disabled-intent", TemplateID: vmTemplateID, OfferingID: vmOfferingID, StoragePoolID: execPool.ID, IdempotencyKey: "poison-disabled-intent",
+	})
+	if err != nil {
+		t.Fatalf("create poison VM fixture: %v", err)
+	}
+	poisonTask, poisonClaimed, err := catalogStore.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+	if err != nil || !poisonClaimed || poisonTask.Action != "create" || poisonTask.VMID != poisonVM.ID || poisonTask.JobID != poisonJobID {
+		t.Fatalf("claim poison create fixture = %#v ok=%t err=%v", poisonTask, poisonClaimed, err)
+	}
+	if err := catalogStore.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], poisonTask.JobID, poisonTask.FencingToken, errors.New("simulated transient failure"), 0); err != nil {
+		t.Fatalf("requeue poison create fixture: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.host_storage_pools SET state='disabled' WHERE host_id=$1 AND storage_pool_id=$2`, host.ID, execPool.ID); err != nil {
+		t.Fatal("disable intent pool fixture:", err)
+	}
+	laterVMID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	laterDiskID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes, root_disk_id, host_id, storage_pool_id, runtime, state)
+		VALUES ($1, $2, 'poison-later-vm', $3, $4, 1, 536870912, 1073741824, $5, $6, $7, 'libvirt', 'stopped')`,
+		laterVMID, vmProjectID, vmTemplateID, vmOfferingID, laterDiskID, host.ID, execPool.ID); err != nil {
+		t.Fatal("create later host VM fixture:", err)
+	}
+	if _, _, err := catalogStore.QueueVMAction(ctx, adminIdentity, vmProjectID, laterVMID, "start", "poison-later-start"); err != nil {
+		t.Fatalf("queue later host job: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET available_at=clock_timestamp()-interval '1 minute' WHERE id=$1`, poisonJobID); err != nil {
+		t.Fatal("age poison job fixture:", err)
+	}
+	nextHostTask, nextClaimed, err := catalogStore.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+	if err != nil || !nextClaimed || nextHostTask.Action != "start" || nextHostTask.VMID != laterVMID {
+		t.Fatalf("disabled intent blocked later job: task=%#v ok=%t err=%v", nextHostTask, nextClaimed, err)
+	}
+	var poisonStatus string
+	var poisonAttempts int
+	if err := pool.QueryRow(ctx, `SELECT status, attempts FROM latticeve.jobs WHERE id=$1`, poisonJobID).Scan(&poisonStatus, &poisonAttempts); err != nil || poisonStatus != "queued" || poisonAttempts != 2 {
+		t.Fatalf("poison job after skip status=%q attempts=%d err=%v, want queued/2", poisonStatus, poisonAttempts, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.host_storage_pools SET state='enabled' WHERE host_id=$1 AND storage_pool_id=$2`, host.ID, execPool.ID); err != nil {
+		t.Fatal("restore intent pool fixture:", err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, host.ID, renewedFingerprint[:], nextHostTask.JobID, nextHostTask.FencingToken); err != nil {
+		t.Fatalf("complete later host job: %v", err)
+	}
+	if _, _, err := catalogStore.QueueVMAction(ctx, adminIdentity, vmProjectID, laterVMID, "delete", "poison-later-delete"); err != nil {
+		t.Fatalf("queue later VM cleanup: %v", err)
+	}
+	laterDeleteTask, laterDeleteClaimed, err := catalogStore.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+	if err != nil || !laterDeleteClaimed || laterDeleteTask.Action != "delete" || laterDeleteTask.VMID != laterVMID {
+		t.Fatalf("claim later VM cleanup = %#v ok=%t err=%v", laterDeleteTask, laterDeleteClaimed, err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, host.ID, renewedFingerprint[:], laterDeleteTask.JobID, laterDeleteTask.FencingToken); err != nil {
+		t.Fatalf("complete later VM cleanup: %v", err)
+	}
+	for range 3 {
+		if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET available_at=clock_timestamp() WHERE id=$1`, poisonJobID); err != nil {
+			t.Fatal("retry poison job fixture:", err)
+		}
+		poisonRetryTask, poisonRetryClaimed, err := catalogStore.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+		if err != nil || !poisonRetryClaimed || poisonRetryTask.JobID != poisonJobID || poisonRetryTask.VMID != poisonVM.ID || poisonRetryTask.Action != "create" {
+			t.Fatalf("claim terminal poison attempt = %#v ok=%t err=%v", poisonRetryTask, poisonRetryClaimed, err)
+		}
+		if err := catalogStore.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], poisonRetryTask.JobID, poisonRetryTask.FencingToken, errors.New("simulated prepare failure"), 0); err != nil {
+			t.Fatalf("fail terminal poison attempt: %v", err)
+		}
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM latticeve.jobs WHERE id=$1`, poisonJobID).Scan(&poisonStatus); err != nil || poisonStatus != "failed" {
+		t.Fatalf("poison job final status=%q err=%v, want failed", poisonStatus, err)
+	}
+	var poisonReserved int64
+	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, execPool.ID).Scan(&poisonReserved); err != nil || poisonReserved != poisonBaselineReserved {
+		t.Fatalf("reserved_bytes after poison create failure = %d, want %d (err=%v)", poisonReserved, poisonBaselineReserved, err)
+	}
+	if _, _, err := catalogStore.QueueVMAction(ctx, adminIdentity, vmProjectID, poisonVM.ID, "delete", "poison-delete-error-vm"); err != nil {
+		t.Fatalf("queue poison error VM delete: %v", err)
+	}
+	poisonDeleteTask, poisonDeleteClaimed, err := catalogStore.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+	if err != nil || !poisonDeleteClaimed || poisonDeleteTask.Action != "delete" || poisonDeleteTask.VMID != poisonVM.ID {
+		t.Fatalf("claim poison error VM delete = %#v ok=%t err=%v", poisonDeleteTask, poisonDeleteClaimed, err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, host.ID, renewedFingerprint[:], poisonDeleteTask.JobID, poisonDeleteTask.FencingToken); err != nil {
+		t.Fatalf("complete poison error VM delete: %v", err)
+	}
+
+	// A create job pinned to an unreachable host is reclaimed by an eligible host without double reservation.
+	reclaimVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, vmProjectID, catalog.VMCreateSpec{
+		Name: "reclaim-dead-host-vm", TemplateID: vmTemplateID, OfferingID: vmOfferingID, IdempotencyKey: "reclaim-dead-host-vm",
+	})
+	if err != nil {
+		t.Fatalf("create reclaim VM fixture: %v", err)
+	}
+	reclaimInitialTask, reclaimInitialClaimed, err := catalogStore.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+	if err != nil || !reclaimInitialClaimed || reclaimInitialTask.Action != "create" || reclaimInitialTask.VMID != reclaimVM.ID {
+		t.Fatalf("claim reclaim initial create = %#v ok=%t err=%v", reclaimInitialTask, reclaimInitialClaimed, err)
+	}
+	reclaimDiskID := reclaimInitialTask.DiskID
+	if err := catalogStore.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], reclaimInitialTask.JobID, reclaimInitialTask.FencingToken, errors.New("simulated host loss"), 0); err != nil {
+		t.Fatalf("requeue reclaim create: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.hosts SET state='unreachable' WHERE id=$1`, host.ID); err != nil {
+		t.Fatal("mark reclaim source host unreachable:", err)
+	}
+	reclaimTask, reclaimClaimed, err := catalogStore.ClaimHostVMTask(ctx, migHost.ID, migHostFP[:], time.Minute)
+	if err != nil || !reclaimClaimed || reclaimTask.Action != "create" || reclaimTask.VMID != reclaimVM.ID ||
+		reclaimTask.DiskID != reclaimDiskID || reclaimTask.DiskHostID != migHost.ID || reclaimTask.StoragePoolID != execPool.ID {
+		t.Fatalf("reclaim create on healthy host = %#v ok=%t err=%v", reclaimTask, reclaimClaimed, err)
+	}
+	var reclaimReserved int64
+	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, execPool.ID).Scan(&reclaimReserved); err != nil {
+		t.Fatal(err)
+	}
+	if want := poisonBaselineReserved + reclaimVM.RootDiskBytes; reclaimReserved != want {
+		t.Fatalf("reserved_bytes after reclaim = %d, want %d", reclaimReserved, want)
+	}
+	var reclaimVMHost, reclaimIntentHost, reclaimIntentPool string
+	if err := pool.QueryRow(ctx, `SELECT host_id::text FROM latticeve.virtual_machines WHERE id=$1`, reclaimVM.ID).Scan(&reclaimVMHost); err != nil || reclaimVMHost != migHost.ID {
+		t.Fatalf("reclaimed VM host = %q err=%v, want %q", reclaimVMHost, err, migHost.ID)
+	}
+	if err := pool.QueryRow(ctx, `SELECT host_id::text, storage_pool_id::text FROM latticeve.vm_root_disk_intents WHERE vm_id=$1`, reclaimVM.ID).Scan(&reclaimIntentHost, &reclaimIntentPool); err != nil || reclaimIntentHost != migHost.ID || reclaimIntentPool != execPool.ID {
+		t.Fatalf("reclaimed intent host/pool = %q/%q err=%v", reclaimIntentHost, reclaimIntentPool, err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, migHost.ID, migHostFP[:], reclaimTask.JobID, reclaimTask.FencingToken); err != nil {
+		t.Fatalf("complete reclaimed create: %v", err)
+	}
+	if _, _, err := catalogStore.QueueVMAction(ctx, adminIdentity, vmProjectID, reclaimVM.ID, "delete", "reclaim-delete"); err != nil {
+		t.Fatalf("queue reclaimed VM cleanup: %v", err)
+	}
+	reclaimDeleteTask, reclaimDeleteClaimed, err := catalogStore.ClaimHostVMTask(ctx, migHost.ID, migHostFP[:], time.Minute)
+	if err != nil || !reclaimDeleteClaimed || reclaimDeleteTask.Action != "delete" || reclaimDeleteTask.VMID != reclaimVM.ID {
+		t.Fatalf("claim reclaimed VM cleanup = %#v ok=%t err=%v", reclaimDeleteTask, reclaimDeleteClaimed, err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, migHost.ID, migHostFP[:], reclaimDeleteTask.JobID, reclaimDeleteTask.FencingToken); err != nil {
+		t.Fatalf("complete reclaimed VM cleanup: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, execPool.ID).Scan(&reclaimReserved); err != nil || reclaimReserved != poisonBaselineReserved {
+		t.Fatalf("reserved_bytes after reclaimed VM delete = %d, want %d (err=%v)", reclaimReserved, poisonBaselineReserved, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.hosts SET state='enabled' WHERE id=$1`, host.ID); err != nil {
+		t.Fatal("restore reclaim source host after first scenario:", err)
+	}
+
+	// Reclaiming to a different pool releases the failed host reservation atomically.
+	altPool, err := catalogStore.CreateStoragePool(ctx, catalog.StoragePoolSpec{ZoneID: zone.ID, Name: "reclaim-alt-pool", Backend: "directory", CapacityBytes: 32 << 30})
+	if err != nil {
+		t.Fatalf("create reclaim alt pool: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.storage_pools SET state='enabled' WHERE id=$1`, altPool.ID); err != nil {
+		t.Fatal("enable reclaim alt pool:", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.host_storage_pools (host_id, storage_pool_id, local_path, capacity_bytes, available_bytes, state)
+		VALUES ($1, $2, '/var/lib/latticeve/pools/reclaim-alt', $3, $4, 'enabled')`, migHost.ID, altPool.ID, int64(32<<30), int64(24<<30)); err != nil {
+		t.Fatal("mount reclaim alt pool on target host:", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.host_storage_pools SET state='disabled' WHERE host_id=$1 AND storage_pool_id=$2`, migHost.ID, execPool.ID); err != nil {
+		t.Fatal("disable target host shared pool fixture:", err)
+	}
+	reclaimMoveVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, vmProjectID, catalog.VMCreateSpec{
+		Name: "reclaim-move-pool-vm", TemplateID: vmTemplateID, OfferingID: vmOfferingID, IdempotencyKey: "reclaim-move-pool-vm",
+	})
+	if err != nil {
+		t.Fatalf("create reclaim move VM fixture: %v", err)
+	}
+	reclaimMoveInitial, reclaimMoveInitialClaimed, err := catalogStore.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+	if err != nil || !reclaimMoveInitialClaimed || reclaimMoveInitial.Action != "create" || reclaimMoveInitial.VMID != reclaimMoveVM.ID {
+		t.Fatalf("claim reclaim move initial create = %#v ok=%t err=%v", reclaimMoveInitial, reclaimMoveInitialClaimed, err)
+	}
+	if err := catalogStore.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], reclaimMoveInitial.JobID, reclaimMoveInitial.FencingToken, errors.New("simulated host loss"), 0); err != nil {
+		t.Fatalf("requeue reclaim move create: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.hosts SET state='unreachable' WHERE id=$1`, host.ID); err != nil {
+		t.Fatal("mark reclaim move source host unreachable:", err)
+	}
+	reclaimMoveTask, reclaimMoveClaimed, err := catalogStore.ClaimHostVMTask(ctx, migHost.ID, migHostFP[:], time.Minute)
+	if err != nil || !reclaimMoveClaimed || reclaimMoveTask.Action != "create" || reclaimMoveTask.VMID != reclaimMoveVM.ID ||
+		reclaimMoveTask.StoragePoolID != altPool.ID || reclaimMoveTask.DiskID != reclaimMoveInitial.DiskID {
+		t.Fatalf("reclaim create moved to alt pool = %#v ok=%t err=%v", reclaimMoveTask, reclaimMoveClaimed, err)
+	}
+	var reclaimMoveOldReserved, reclaimMoveNewReserved int64
+	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, execPool.ID).Scan(&reclaimMoveOldReserved); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, altPool.ID).Scan(&reclaimMoveNewReserved); err != nil {
+		t.Fatal(err)
+	}
+	if reclaimMoveOldReserved != poisonBaselineReserved || reclaimMoveNewReserved != reclaimMoveVM.RootDiskBytes {
+		t.Fatalf("reserved_bytes after pool move old=%d want=%d new=%d want=%d", reclaimMoveOldReserved, poisonBaselineReserved, reclaimMoveNewReserved, reclaimMoveVM.RootDiskBytes)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, migHost.ID, migHostFP[:], reclaimMoveTask.JobID, reclaimMoveTask.FencingToken); err != nil {
+		t.Fatalf("complete moved reclaim create: %v", err)
+	}
+	if _, _, err := catalogStore.QueueVMAction(ctx, adminIdentity, vmProjectID, reclaimMoveVM.ID, "delete", "reclaim-move-delete"); err != nil {
+		t.Fatalf("queue moved reclaim cleanup: %v", err)
+	}
+	reclaimMoveDelete, reclaimMoveDeleteClaimed, err := catalogStore.ClaimHostVMTask(ctx, migHost.ID, migHostFP[:], time.Minute)
+	if err != nil || !reclaimMoveDeleteClaimed || reclaimMoveDelete.Action != "delete" || reclaimMoveDelete.VMID != reclaimMoveVM.ID {
+		t.Fatalf("claim moved reclaim cleanup = %#v ok=%t err=%v", reclaimMoveDelete, reclaimMoveDeleteClaimed, err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, migHost.ID, migHostFP[:], reclaimMoveDelete.JobID, reclaimMoveDelete.FencingToken); err != nil {
+		t.Fatalf("complete moved reclaim cleanup: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, altPool.ID).Scan(&reclaimMoveNewReserved); err != nil || reclaimMoveNewReserved != 0 {
+		t.Fatalf("alt pool reserved_bytes after cleanup = %d err=%v, want 0", reclaimMoveNewReserved, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.host_storage_pools SET state='enabled' WHERE host_id=$1 AND storage_pool_id=$2`, migHost.ID, execPool.ID); err != nil {
+		t.Fatal("restore target host shared pool fixture:", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.vm_root_disk_intents WHERE vm_id=$1`, reclaimMoveVM.ID); err != nil {
+		t.Fatal("remove reclaim move intent fixture:", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.virtual_machines WHERE id=$1`, reclaimMoveVM.ID); err != nil {
+		t.Fatal("remove reclaim move VM fixture:", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.host_storage_pools WHERE host_id=$1 AND storage_pool_id=$2`, migHost.ID, altPool.ID); err != nil {
+		t.Fatal("remove reclaim alt pool mount:", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.storage_pools WHERE id=$1`, altPool.ID); err != nil {
+		t.Fatal("remove reclaim alt pool:", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.hosts SET state='enabled' WHERE id=$1`, host.ID); err != nil {
+		t.Fatal("restore reclaim source host:", err)
 	}
 
 	// Verify OIDC single-use state and revocable browser sessions.
@@ -1466,6 +2002,34 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("replayed ConsumeOIDCState err = %v, want ErrNotFound", err)
 	}
 
+	// Filling a provider's pending-state cap must evict the oldest entries instead
+	// of globally blocking new login attempts.
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.oidc_auth_states
+		(state_hash, provider_name, issuer, nonce, code_verifier, redirect_path, expires_at, created_at)
+		SELECT decode(lpad(to_hex(g), 64, '0'), 'hex'), 'flood', $1, 'nonce-value-12345678',
+			'verifier-value-12345678901234567890123456789012345', '/',
+			clock_timestamp() + interval '10 minutes', clock_timestamp() - (g * interval '1 millisecond')
+		FROM generate_series(1, $2) g`, issuer, maxOIDCStatesPerProvider); err != nil {
+		t.Fatalf("seed OIDC state flood: %v", err)
+	}
+	floodStateHash := sha256.Sum256([]byte("oidc-flood-latest"))
+	if err := catalogStore.SaveOIDCState(ctx, floodStateHash[:], authn.OIDCState{
+		ProviderName: "flood", Issuer: issuer, Nonce: "nonce-value-87654321",
+		CodeVerifier: "verifier-value-98765432109876543210987654321098765",
+		RedirectPath: "/", ExpiresAt: time.Now().Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("SaveOIDCState at provider cap: %v", err)
+	}
+	var floodCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.oidc_auth_states
+		WHERE provider_name = 'flood' AND consumed_at IS NULL AND expires_at > clock_timestamp()`).Scan(&floodCount); err != nil || floodCount > maxOIDCStatesPerProvider {
+		t.Fatalf("OIDC pending state count = %d err=%v, want <= %d", floodCount, err, maxOIDCStatesPerProvider)
+	}
+	var floodPresent bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.oidc_auth_states WHERE state_hash = $1)`, floodStateHash[:]).Scan(&floodPresent); err != nil || !floodPresent {
+		t.Fatalf("new OIDC state missing after eviction: present=%t err=%v", floodPresent, err)
+	}
+
 	sessHash := sha256.Sum256([]byte("session-token-secret"))
 	if err := catalogStore.CreateBrowserSession(ctx, sessHash[:], authn.BrowserSession{
 		Issuer: issuer, Subject: "browser-user", PrincipalType: "user",
@@ -1482,6 +2046,38 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if _, err := catalogStore.GetBrowserSession(ctx, sessHash[:]); !errors.Is(err, catalog.ErrNotFound) {
 		t.Fatalf("revoked GetBrowserSession err = %v, want ErrNotFound", err)
+	}
+
+	disabledPrincipalID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.principals (id, issuer, subject, principal_type, state)
+		VALUES ($1, $2, 'disabled-session-user', 'user', 'disabled')`, disabledPrincipalID, issuer); err != nil {
+		t.Fatalf("create disabled principal: %v", err)
+	}
+	disabledSessHash := sha256.Sum256([]byte("disabled-session-token"))
+	if err := catalogStore.CreateBrowserSession(ctx, disabledSessHash[:], authn.BrowserSession{
+		Issuer: issuer, Subject: "disabled-session-user", PrincipalType: "user",
+		CSRFToken: "csrf-token-disabled-123456789012345", ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("CreateBrowserSession disabled: %v", err)
+	}
+	if _, err := catalogStore.GetBrowserSession(ctx, disabledSessHash[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("disabled principal session err = %v, want ErrNotFound", err)
+	}
+	if _, _, err := catalogStore.CreateAPIKey(ctx, catalog.Principal{Issuer: issuer, Subject: "disabled-session-user", Type: "user"}, catalog.APIKeySpec{Name: "blocked"}); !errors.Is(err, catalog.ErrForbidden) {
+		t.Fatalf("CreateAPIKey disabled err = %v, want ErrForbidden", err)
+	}
+	disabledKey := "lve_ak_disabled_session_key"
+	disabledKeyHash := sha256.Sum256([]byte(disabledKey))
+	disabledKeyID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.api_keys (id, name, key_prefix, secret_hash, issuer, subject, principal_type)
+		VALUES ($1, 'disabled-key', 'lve_ak_disabled', $2, $3, 'disabled-session-user', 'user')`, disabledKeyID, disabledKeyHash[:], issuer); err != nil {
+		t.Fatalf("insert disabled API key: %v", err)
+	}
+	if _, err := catalogStore.AuthenticateAPIKey(ctx, disabledKey); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("disabled API key auth err = %v, want ErrNotFound", err)
 	}
 
 	// Verify OVN reconciliation store queries and generation advancement.
@@ -1513,6 +2109,129 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		}
 	}
 
+	// Verify OVN DHCP/RA reconciliation state and IPv6/dual-stack VM port auto-allocation.
+	dualOffer, err := catalogStore.CreateNetworkOffering(ctx, catalog.NetworkOfferingSpec{
+		Name: "dual-dhcp-ra", Topology: "routed",
+		IPv4Enabled: true, IPv6Enabled: true,
+		DHCP4Enabled: true, DHCP6Enabled: true, RAEnabled: true,
+	})
+	if err != nil {
+		t.Fatal("CreateNetworkOffering dual-dhcp-ra:", err)
+	}
+	dualNetID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dualNet, err := networkStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: dualNetID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: dualOffer.ID,
+		Name: "dual-dhcp-net", IPv4CIDR: "10.91.0.0/24", IPv4Gateway: "10.91.0.1",
+		IPv6Prefix: "2001:db8:91::/64", IPv6Gateway: "2001:db8:91::1",
+	})
+	if err != nil {
+		t.Fatal("CreateNetwork dual-dhcp-net:", err)
+	}
+	dualVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, projectID, catalog.VMCreateSpec{
+		Name: "dual-vm", TemplateID: vmTemplateID, OfferingID: vmOfferingID,
+		NetworkID: dualNet.ID, IdempotencyKey: "dual-vm-key-1",
+	})
+	if err != nil {
+		t.Fatal("CreateVM dual-vm:", err)
+	}
+	var dualNetCfg string
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_network_config FROM latticeve.virtual_machines WHERE id = $1`, dualVM.ID).Scan(&dualNetCfg); err != nil {
+		t.Fatal("query dual-vm cloud_init_network_config:", err)
+	}
+	if !strings.Contains(dualNetCfg, "10.91.0.2/24") ||
+		!strings.Contains(dualNetCfg, "2001:db8:91::2/64") ||
+		!strings.Contains(dualNetCfg, "via: 2001:db8:91::1") {
+		t.Fatalf("unexpected dual-stack CloudInitNetworkConfig: %s", dualNetCfg)
+	}
+
+	slaacOffer, err := catalogStore.CreateNetworkOffering(ctx, catalog.NetworkOfferingSpec{
+		Name: "v6-slaac-only", Topology: "routed",
+		IPv4Enabled: false, IPv6Enabled: true,
+		DHCP4Enabled: false, DHCP6Enabled: false, RAEnabled: true,
+	})
+	if err != nil {
+		t.Fatal("CreateNetworkOffering v6-slaac-only:", err)
+	}
+	slaacNetID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	slaacNet, err := networkStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: slaacNetID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: slaacOffer.ID,
+		Name: "slaac-net", IPv6Prefix: "2001:db8:92::/64", IPv6Gateway: "2001:db8:92::1",
+	})
+	if err != nil {
+		t.Fatal("CreateNetwork slaac-net:", err)
+	}
+	slaacVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, projectID, catalog.VMCreateSpec{
+		Name: "slaac-vm", TemplateID: vmTemplateID, OfferingID: vmOfferingID,
+		NetworkID: slaacNet.ID, IdempotencyKey: "slaac-vm-key-1",
+	})
+	if err != nil {
+		t.Fatal("CreateVM slaac-vm:", err)
+	}
+	var slaacNetCfg string
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_network_config FROM latticeve.virtual_machines WHERE id = $1`, slaacVM.ID).Scan(&slaacNetCfg); err != nil {
+		t.Fatal("query slaac-vm cloud_init_network_config:", err)
+	}
+	var slaacPortID, slaacMAC string
+	if err := pool.QueryRow(ctx, `SELECT id::text, mac_address::text FROM latticeve.network_ports WHERE owner_type = 'vm' AND owner_id = $1`, slaacVM.ID).
+		Scan(&slaacPortID, &slaacMAC); err != nil {
+		t.Fatal("query slaac port:", err)
+	}
+	wantEUI, err := ovn.EUI64IPv6("2001:db8:92::/64", slaacMAC)
+	if err != nil {
+		t.Fatal("EUI64IPv6:", err)
+	}
+	if !strings.Contains(slaacNetCfg, wantEUI+"/64") {
+		t.Fatalf("SLAAC VM CloudInitNetworkConfig missing EUI-64 %s: %s", wantEUI, slaacNetCfg)
+	}
+
+	ovnNets2, err := catalogStore.ListNetworksToReconcile(ctx)
+	if err != nil {
+		t.Fatal("ListNetworksToReconcile(2):", err)
+	}
+	var sawDualNet, sawSLAACNet bool
+	for _, n := range ovnNets2 {
+		if n.ID == dualNet.ID {
+			sawDualNet = true
+			if !n.DHCP4Enabled || !n.DHCP6Enabled || !n.RAEnabled {
+				t.Fatalf("dualNet OVN flags = (%v,%v,%v), want all true", n.DHCP4Enabled, n.DHCP6Enabled, n.RAEnabled)
+			}
+		}
+		if n.ID == slaacNet.ID {
+			sawSLAACNet = true
+			if n.DHCP4Enabled || n.DHCP6Enabled || !n.RAEnabled {
+				t.Fatalf("slaacNet OVN flags = (%v,%v,%v), want (false,false,true)", n.DHCP4Enabled, n.DHCP6Enabled, n.RAEnabled)
+			}
+		}
+	}
+	if !sawDualNet || !sawSLAACNet {
+		t.Fatalf("missing new networks in ListNetworksToReconcile: dual=%v slaac=%v", sawDualNet, sawSLAACNet)
+	}
+	ovnPorts2, err := catalogStore.ListPortsToReconcile(ctx)
+	if err != nil {
+		t.Fatal("ListPortsToReconcile(2):", err)
+	}
+	var sawSLAACPort bool
+	for _, p := range ovnPorts2 {
+		if p.ID == slaacPortID {
+			sawSLAACPort = true
+			if p.DHCP4Enabled || p.DHCP6Enabled || !p.RAEnabled || p.IPv6Prefix != "2001:db8:92::/64" {
+				t.Fatalf("slaacPort OVN fields = %#v", p)
+			}
+		}
+	}
+	if !sawSLAACPort {
+		t.Fatalf("missing slaac port %s in ListPortsToReconcile", slaacPortID)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded', updated_at = clock_timestamp() WHERE resource_id IN ($1, $2)`, dualVM.ID, slaacVM.ID); err != nil {
+		t.Fatal("complete dual/slaac VM jobs:", err)
+	}
+
 	// Verify controller leader election leases.
 	tokA, okA, err := catalogStore.AcquireOrRenewLease(ctx, "controller-loops", "ctrl-a", 10*time.Second)
 	if err != nil || !okA || tokA != 1 {
@@ -1525,8 +2244,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	tokB, okB, err := catalogStore.AcquireOrRenewLease(ctx, "controller-loops", "ctrl-b", 10*time.Second)
-	if err != nil || !okB || tokB != 1 {
-		t.Fatalf("ctrl-b takeover after release = (%d, %t, %v)", tokB, okB, err)
+	if err != nil || !okB || tokB != tokA+1 {
+		t.Fatalf("ctrl-b takeover after release = (%d, %t, %v), want token %d", tokB, okB, err, tokA+1)
 	}
 
 	// Verify in-place host-agent CA rotation lifecycle.
@@ -1551,19 +2270,106 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("RetireAgentCA = %#v err=%v", retired, err)
 	}
 
+	// Verify official K3s image catalog upsert and automatic template resolution.
+	officialSpec := func(version, name, artifact string) catalog.OfficialK3sTemplateSpec {
+		return catalog.OfficialK3sTemplateSpec{
+			Name:               name,
+			ImageRef:           "https://github.com/LatticeVE/LatticeVE-k3s-images/releases/download/k3s-" + strings.ReplaceAll(version, "+", "-") + "/" + artifact,
+			OSType:             "almalinux-10-k3s",
+			Format:             "firecracker_ext4",
+			MinimumCPUs:        2,
+			MinimumMemoryBytes: 1 << 30,
+			SourceURL:          "https://github.com/LatticeVE/LatticeVE-k3s-images/releases/download/k3s-" + strings.ReplaceAll(version, "+", "-") + "/" + artifact,
+			SourceSHA256:       strings.Repeat("a", 64),
+			K3sVersion:         version,
+			KernelVersion:      "6.1.155",
+			KernelURL:          "https://github.com/LatticeVE/LatticeVE-k3s-images/releases/download/kernel-v6.1.155/vmlinux-6.1.155-k8s",
+			KernelSHA256:       strings.Repeat("b", 64),
+			CiliumVersion:      "1.20.6",
+		}
+	}
+	officialRawDigest := sha256.Sum256([]byte("official k3s rootfs fixture"))
+	const officialRawBytes = 16 << 20
+	makeOfficialReady := func(tpl catalog.Template) catalog.Template {
+		t.Helper()
+		if err := catalogStore.RecordVerifiedRawTemplate(ctx, tpl.ID, officialRawBytes, officialRawDigest); err != nil {
+			t.Fatalf("record official template %s ready: %v", tpl.Name, err)
+		}
+		return tpl
+	}
+	official134, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.4+k3s1", "official-k3s-v1.31.4", "almalinux10-k3s-v1.31.4-k3s1-amd64.ext4"))
+	if err != nil || !official134.OfficialK3s || official134.State != "preparing" {
+		t.Fatalf("UpsertOfficialK3sTemplate v1.31.4 = %#v err=%v", official134, err)
+	}
+	official134 = makeOfficialReady(official134)
+	official134Again, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.4+k3s1", "official-k3s-v1.31.4", "almalinux10-k3s-v1.31.4-k3s1-amd64.ext4"))
+	if err != nil || official134Again.State != "ready" || official134Again.RawSizeBytes != officialRawBytes || official134Again.ID != official134.ID {
+		t.Fatalf("idempotent official upsert = %#v err=%v", official134Again, err)
+	}
+	official135, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.5+k3s1", "official-k3s-v1.31.5", "almalinux10-k3s-v1.31.5-k3s1-amd64.ext4"))
+	if err != nil {
+		t.Fatalf("UpsertOfficialK3sTemplate v1.31.5: %v", err)
+	}
+	official135 = makeOfficialReady(official135)
+	official136, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.6+k3s1", "official-k3s-v1.31.6", "almalinux10-k3s-v1.31.6-k3s1-amd64.ext4"))
+	if err != nil {
+		t.Fatalf("UpsertOfficialK3sTemplate v1.31.6: %v", err)
+	}
+	official136 = makeOfficialReady(official136)
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.templates SET state = 'error', import_error = 'download failed' WHERE id = $1`, official136.ID); err != nil {
+		t.Fatal(err)
+	}
+	official136Retry, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.6+k3s1", "official-k3s-v1.31.6", "almalinux10-k3s-v1.31.6-k3s1-amd64.ext4"))
+	if err != nil || official136Retry.State != "preparing" || official136Retry.RawSizeBytes != 0 {
+		t.Fatalf("failed official import retry = %#v err=%v", official136Retry, err)
+	}
+	official136 = makeOfficialReady(official136Retry)
+	official136Spec := officialSpec("v1.31.6+k3s1", "official-k3s-v1.31.6", "almalinux10-k3s-v1.31.6-k3s1-amd64.ext4")
+	official136Spec.SourceURL = "https://github.com/LatticeVE/LatticeVE-k3s-images/releases/download/k3s-v1.31.6-k3s1/almalinux10-k3s-v1.31.6-k3s1-amd64-v2.ext4"
+	official136Spec.ImageRef = official136Spec.SourceURL
+	official136Spec.SourceSHA256 = strings.Repeat("c", 64)
+	official136Updated, err := catalogStore.UpsertOfficialK3sTemplate(ctx, official136Spec)
+	if err != nil || official136Updated.State != "preparing" || official136Updated.RawSizeBytes != 0 || official136Updated.ID != official136.ID {
+		t.Fatalf("updated official Source reset = %#v err=%v", official136Updated, err)
+	}
+	official136 = makeOfficialReady(official136Updated)
+	// Missing official images are rejected on create.
+	if _, _, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
+		ProjectID:              projectID,
+		NetworkID:              networkID,
+		Name:                   "k3s-missing-image",
+		K3sVersion:             "v1.31.9+k3s1",
+		ControlPlaneOfferingID: vmOfferingID,
+		WorkerOfferingID:       vmOfferingID,
+		ControlPlaneCount:      1,
+	}); !errors.Is(err, catalog.ErrK3sImageUnavailable) {
+		t.Fatalf("CreateK3sCluster missing official image err = %v, want ErrK3sImageUnavailable", err)
+	}
+	if _, _, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
+		ProjectID:              projectID,
+		NetworkID:              networkID,
+		Name:                   "k3s-template-mismatch",
+		K3sVersion:             "v1.31.4+k3s1",
+		TemplateID:             official135.ID,
+		ControlPlaneOfferingID: vmOfferingID,
+		WorkerOfferingID:       vmOfferingID,
+		ControlPlaneCount:      1,
+	}); !errors.Is(err, catalog.ErrTemplateVersionMismatch) {
+		t.Fatalf("CreateK3sCluster mismatched official template err = %v, want ErrTemplateVersionMismatch", err)
+	}
+
 	// Verify k3s cluster creation, node provisioning, scaling, and deletion.
 	cluster, joinTok, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
 		ProjectID:              projectID,
 		NetworkID:              networkID,
 		Name:                   "k3s-dev",
 		K3sVersion:             "v1.31.4+k3s1",
-		TemplateID:             vmTemplateID,
 		ControlPlaneOfferingID: vmOfferingID,
 		WorkerOfferingID:       vmOfferingID,
 		ControlPlaneCount:      1,
 		WorkerCount:            1,
 	})
-	if err != nil || joinTok == "" || cluster.State != "creating" {
+	if err != nil || joinTok == "" || cluster.State != "creating" || cluster.TemplateID != official134.ID || cluster.Runtime != "firecracker" {
 		t.Fatalf("CreateK3sCluster = %#v token=%t err=%v", cluster, joinTok != "", err)
 	}
 	sNode, err := catalogStore.ProvisionK3sNode(ctx, cluster.ID, "server", 0)
@@ -1600,8 +2406,9 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if !sawServer || !sawAgent {
 		t.Fatalf("ListVMs missing k3s node VMs: sawServer=%t sawAgent=%t", sawServer, sawAgent)
 	}
-	if _, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, cluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"}); err != nil {
-		t.Fatalf("ScaleOrUpgradeK3sCluster: %v", err)
+	upgraded, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, cluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"})
+	if err != nil || upgraded.TemplateID != official135.ID || upgraded.State != "upgrading" {
+		t.Fatalf("ScaleOrUpgradeK3sCluster = %#v err=%v", upgraded, err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_clusters SET state = 'ready', auto_upgrade_enabled = true WHERE id = $1`, cluster.ID); err != nil {
 		t.Fatal(err)
@@ -1609,24 +2416,144 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := catalogStore.ApplyK3sAutoUpgrade(ctx, cluster.ID, "v1.31.4+k3s1", "v1.31.5+k3s1", "channel patch"); err != nil {
 		t.Fatalf("ApplyK3sAutoUpgrade stale expectedVersion: %v", err)
 	}
-	var autoVer, autoState string
-	if err := pool.QueryRow(ctx, `SELECT k3s_version, state FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState); err != nil {
+	var autoVer, autoState, autoTemplate string
+	if err := pool.QueryRow(ctx, `SELECT k3s_version, state, template_id::text FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState, &autoTemplate); err != nil {
 		t.Fatal(err)
 	}
-	if autoVer != "v1.31.5+k3s1" || autoState != "ready" {
-		t.Fatalf("stale ApplyK3sAutoUpgrade mutated cluster: ver=%s state=%s", autoVer, autoState)
+	if autoVer != "v1.31.5+k3s1" || autoState != "ready" || autoTemplate != official135.ID {
+		t.Fatalf("stale ApplyK3sAutoUpgrade mutated cluster: ver=%s state=%s template=%s", autoVer, autoState, autoTemplate)
+	}
+	if err := catalogStore.ApplyK3sAutoUpgrade(ctx, cluster.ID, "v1.31.5+k3s1", "v1.31.7+k3s1", "channel patch"); err != nil {
+		t.Fatalf("ApplyK3sAutoUpgrade without target image: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT k3s_version, state, template_id::text FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState, &autoTemplate); err != nil {
+		t.Fatal(err)
+	}
+	if autoVer != "v1.31.5+k3s1" || autoState != "ready" || autoTemplate != official135.ID {
+		t.Fatalf("ApplyK3sAutoUpgrade without target image mutated cluster: ver=%s state=%s template=%s", autoVer, autoState, autoTemplate)
 	}
 	if err := catalogStore.ApplyK3sAutoUpgrade(ctx, cluster.ID, "v1.31.5+k3s1", "v1.31.6+k3s1", "channel patch"); err != nil {
 		t.Fatalf("ApplyK3sAutoUpgrade matching expectedVersion: %v", err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT k3s_version, state FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT k3s_version, state, template_id::text FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState, &autoTemplate); err != nil {
 		t.Fatal(err)
 	}
-	if autoVer != "v1.31.6+k3s1" || autoState != "upgrading" {
-		t.Fatalf("ApplyK3sAutoUpgrade = (%s, %s), want (v1.31.6+k3s1, upgrading)", autoVer, autoState)
+	if autoVer != "v1.31.6+k3s1" || autoState != "upgrading" || autoTemplate != official136.ID {
+		t.Fatalf("ApplyK3sAutoUpgrade = (%s, %s, %s), want (v1.31.6+k3s1, upgrading, %s)", autoVer, autoState, autoTemplate, official136.ID)
 	}
+
+	// Verify K3s Day-2 OVN LoadBalancer sync (shared VIP across ports + standalone network reconciliation + prune)
+	// and etcd snapshot lifecycle.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_clusters SET state = 'ready' WHERE id = $1`, cluster.ID); err != nil {
+		t.Fatal(err)
+	}
+	lbHTTP, err := catalogStore.SyncK3sClusterLoadBalancerPort(ctx, cluster.ID, "default", "web", "http", "tcp", 80, []catalog.LoadBalancerBackend{{IP: "10.0.0.20", Port: 30080}})
+	if err != nil {
+		t.Fatalf("SyncK3sClusterLoadBalancerPort http: %v", err)
+	}
+	lbHTTPS, err := catalogStore.SyncK3sClusterLoadBalancerPort(ctx, cluster.ID, "default", "web", "https", "tcp", 443, []catalog.LoadBalancerBackend{{IP: "10.0.0.20", Port: 30443}})
+	if err != nil {
+		t.Fatalf("SyncK3sClusterLoadBalancerPort https: %v", err)
+	}
+	if lbHTTP.VIP == "" || lbHTTP.VIP != lbHTTPS.VIP {
+		t.Fatalf("multi-port K3s LB VIP mismatch: http=%q https=%q", lbHTTP.VIP, lbHTTPS.VIP)
+	}
+	lbUpdated, err := catalogStore.SyncK3sClusterLoadBalancerPort(ctx, cluster.ID, "default", "web", "http", "tcp", 80, []catalog.LoadBalancerBackend{{IP: "10.0.0.21", Port: 30080}})
+	if err != nil || lbUpdated.DesiredGeneration != lbHTTP.DesiredGeneration+1 {
+		t.Fatalf("SyncK3sClusterLoadBalancerPort backend update: gen=%d want %d err=%v", lbUpdated.DesiredGeneration, lbHTTP.DesiredGeneration+1, err)
+	}
+	ovnLBs, err := catalogStore.ListLoadBalancersToReconcile(ctx)
+	if err != nil || len(ovnLBs) == 0 {
+		t.Fatalf("ListLoadBalancersToReconcile: len=%d err=%v", len(ovnLBs), err)
+	}
+	if err := catalogStore.PruneK3sClusterLoadBalancers(ctx, cluster.ID, []string{lbHTTP.ID}); err != nil {
+		t.Fatalf("PruneK3sClusterLoadBalancers: %v", err)
+	}
+	remainingLBs, err := catalogStore.ListK3sLoadBalancers(ctx, projectID, cluster.ID)
+	if err != nil || len(remainingLBs) != 1 || remainingLBs[0].ID != lbHTTP.ID {
+		t.Fatalf("ListK3sLoadBalancers after prune = %#v, err=%v", remainingLBs, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'stopped', host_id = $2, storage_pool_id = $3, root_disk_id = coalesce(root_disk_id, gen_random_uuid()) WHERE id = $1`, sNode.VMID, host.ID, execPool.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded' WHERE status IN ('queued','running')`); err != nil {
+		t.Fatal(err)
+	}
+	etcdSnap, err := catalogStore.CreateK3sEtcdSnapshot(ctx, adminIdentity, projectID, cluster.ID, catalog.K3sEtcdSnapshotCreateSpec{
+		Name:        "pre-day2",
+		Description: "integration test snapshot",
+	})
+	if err != nil {
+		t.Fatalf("CreateK3sEtcdSnapshot: %v", err)
+	}
+	completeStorageTask("vm_snapshot_create")
+	etcdList, err := catalogStore.ListK3sEtcdSnapshots(ctx, projectID, cluster.ID)
+	if err != nil || len(etcdList) != 1 || etcdList[0].ID != etcdSnap.ID || etcdList[0].State != "ready" {
+		t.Fatalf("ListK3sEtcdSnapshots = %#v, err=%v", etcdList, err)
+	}
+	if err := catalogStore.DeleteK3sEtcdSnapshot(ctx, adminIdentity, projectID, cluster.ID, etcdSnap.ID); err != nil {
+		t.Fatalf("DeleteK3sEtcdSnapshot: %v", err)
+	}
+	completeStorageTask("vm_snapshot_delete")
+
 	if _, err := catalogStore.DeleteK3sCluster(ctx, adminIdentity, projectID, cluster.ID); err != nil {
 		t.Fatalf("DeleteK3sCluster: %v", err)
+	}
+
+	// Verify non-official libvirt clusters can upgrade without explicit template_id,
+	// while custom non-official Firecracker clusters require explicit template_id.
+	lvCluster, _, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
+		ProjectID:              projectID,
+		NetworkID:              networkID,
+		Name:                   "k3s-libvirt-upgrade",
+		K3sVersion:             "v1.31.4+k3s1",
+		TemplateID:             vmTemplateID,
+		ControlPlaneOfferingID: vmOfferingID,
+		WorkerOfferingID:       vmOfferingID,
+		ControlPlaneCount:      1,
+	})
+	if err != nil {
+		t.Fatalf("CreateK3sCluster libvirt: %v", err)
+	}
+	lvUpgraded, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, lvCluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"})
+	if err != nil || lvUpgraded.TemplateID != vmTemplateID || lvUpgraded.State != "upgrading" {
+		t.Fatalf("ScaleOrUpgradeK3sCluster libvirt = %#v err=%v", lvUpgraded, err)
+	}
+	if _, err := catalogStore.DeleteK3sCluster(ctx, adminIdentity, projectID, lvCluster.ID); err != nil {
+		t.Fatalf("DeleteK3sCluster libvirt: %v", err)
+	}
+
+	customFCTplID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.templates
+		(id, project_id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state)
+		VALUES ($1, $2, 'k3s-custom-fc-tpl', 'custom-fc-image', 'linux', 'firecracker_ext4', 1, 536870912, 'ready')`,
+		customFCTplID, projectID); err != nil {
+		t.Fatal(err)
+	}
+	customFCCluster, _, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
+		ProjectID:              projectID,
+		NetworkID:              networkID,
+		Name:                   "k3s-custom-fc",
+		K3sVersion:             "v1.31.4+k3s1",
+		TemplateID:             customFCTplID,
+		ControlPlaneOfferingID: vmOfferingID,
+		WorkerOfferingID:       vmOfferingID,
+		ControlPlaneCount:      1,
+	})
+	if err != nil {
+		t.Fatalf("CreateK3sCluster custom fc: %v", err)
+	}
+	if _, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, customFCCluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"}); !errors.Is(err, catalog.ErrK3sImageUnavailable) {
+		t.Fatalf("ScaleOrUpgradeK3sCluster custom fc err = %v, want ErrK3sImageUnavailable", err)
+	}
+	if _, err := catalogStore.DeleteK3sCluster(ctx, adminIdentity, projectID, customFCCluster.ID); err != nil {
+		t.Fatalf("DeleteK3sCluster custom fc: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.k3s_clusters WHERE id IN ($1, $2)`, lvCluster.ID, customFCCluster.ID); err != nil {
+		t.Fatal(err)
 	}
 
 	// Verify deleting a running VM and an error VM with observed_generation > 0,
@@ -1850,6 +2777,81 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := catalogStore.ReportK3sClusterHealth(ctx, cluster.ID, true, ""); err != nil {
 		t.Fatalf("ReportK3sClusterHealth healthy: %v", err)
 	}
+
+	// Track 4 Observability & Alerting: MetricsSnapshot, AlertWebhooks, and EnsureOpenAlert deduplication.
+	metricsSnap, err := catalogStore.CollectMetricsSnapshot(ctx)
+	if err != nil || len(metricsSnap.HostsByState) == 0 {
+		t.Fatalf("CollectMetricsSnapshot: %#v err=%v", metricsSnap, err)
+	}
+	wh, err := catalogStore.CreateAlertWebhook(ctx, catalog.AlertWebhookSpec{
+		Name:        "it-webhook",
+		URL:         "https://hooks.example.test/latticeve",
+		Secret:      "wh-secret-123",
+		MinSeverity: "warning",
+		Categories:  []string{"host", "quota", "k3s"},
+	})
+	if err != nil || !wh.HasSecret {
+		t.Fatalf("CreateAlertWebhook: %#v err=%v", wh, err)
+	}
+	enabledWH, err := catalogStore.LoadEnabledAlertWebhooks(ctx)
+	if err != nil || len(enabledWH) != 1 || enabledWH[0].Secret != "wh-secret-123" {
+		t.Fatalf("LoadEnabledAlertWebhooks: %#v err=%v", enabledWH, err)
+	}
+	if err := catalogStore.RecordAlertWebhookDelivery(ctx, wh.ID, 202, ""); err != nil {
+		t.Fatalf("RecordAlertWebhookDelivery: %v", err)
+	}
+	if err := catalogStore.DeleteAlertWebhook(ctx, wh.ID); err != nil {
+		t.Fatalf("DeleteAlertWebhook: %v", err)
+	}
+	_, created1, err := catalogStore.EnsureOpenAlert(ctx, catalog.AlertSpec{
+		Severity: "warning", Category: "quota", Title: "Quota high", Message: "88%",
+		ResourceType: "project_quota", ResourceID: "p1:vcpus",
+	})
+	if err != nil || !created1 {
+		t.Fatalf("EnsureOpenAlert #1: created=%t err=%v", created1, err)
+	}
+	_, created2, err := catalogStore.EnsureOpenAlert(ctx, catalog.AlertSpec{
+		Severity: "warning", Category: "quota", Title: "Quota high", Message: "88%",
+		ResourceType: "project_quota", ResourceID: "p1:vcpus",
+	})
+	if err != nil || created2 {
+		t.Fatalf("EnsureOpenAlert #2 deduplication failed: created=%t err=%v", created2, err)
+	}
+	if err := catalogStore.ResolveAlertsByKey(ctx, "quota", "project_quota", "p1:vcpus"); err != nil {
+		t.Fatalf("ResolveAlertsByKey: %v", err)
+	}
+	type ensureResult struct {
+		created bool
+		err     error
+	}
+	ensureResults := make(chan ensureResult, 8)
+	for range cap(ensureResults) {
+		go func() {
+			_, created, err := catalogStore.EnsureOpenAlert(ctx, catalog.AlertSpec{
+				Severity: "warning", Category: "quota", Title: "Quota race", Message: "race",
+				ResourceType: "project_quota", ResourceID: "race:vcpus",
+			})
+			ensureResults <- ensureResult{created: created, err: err}
+		}()
+	}
+	createdTotal := 0
+	for range cap(ensureResults) {
+		result := <-ensureResults
+		if result.err != nil {
+			t.Fatalf("concurrent EnsureOpenAlert: %v", result.err)
+		}
+		if result.created {
+			createdTotal++
+		}
+	}
+	var raceOpen int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.alerts
+		WHERE category = 'quota' AND resource_type = 'project_quota' AND resource_id = 'race:vcpus' AND state = 'open'`).Scan(&raceOpen); err != nil || createdTotal != 1 || raceOpen != 1 {
+		t.Fatalf("EnsureOpenAlert race created=%d open=%d err=%v", createdTotal, raceOpen, err)
+	}
+	if err := catalogStore.ResolveAlertsByKey(ctx, "quota", "project_quota", "race:vcpus"); err != nil {
+		t.Fatalf("ResolveAlertsByKey race: %v", err)
+	}
 	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&degradedState); err != nil || degradedState != "ready" {
 		t.Fatalf("cluster state after recovery = %q err=%v", degradedState, err)
 	}
@@ -1941,14 +2943,19 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		}
 		hb := catalog.HostHeartbeat{
 			AgentVersion: "0.1.4", Architecture: "amd64", CPUs: 8, MemoryBytes: 32 << 30,
+			CPUPercent: 18.5, MemoryUsedBytes: 12 << 30, Load1m: 0.85,
 			KVMAvailable: true, LibvirtVersion: "10.0.0",
 			StoragePools: []catalog.HostStoragePoolReport{{
 				PoolID: cgPool.ID, LocalPath: "/var/lib/latticeve/pools/cg",
 				CapacityBytes: 100 << 30, AvailableBytes: 100 << 30, Reachable: true,
 			}},
 		}
-		if _, err := catalogStore.RecordHostHeartbeat(ctx, h.id, h.fp, hb); err != nil {
+		recHost, err := catalogStore.RecordHostHeartbeat(ctx, h.id, h.fp, hb)
+		if err != nil {
 			t.Fatalf("RecordHostHeartbeat %s: %v", h.id, err)
+		}
+		if recHost.CPUPercent != 18.5 || recHost.MemoryUsedBytes != 12<<30 || recHost.Load1m != 0.85 {
+			t.Fatalf("RecordHostHeartbeat metrics = %#v", recHost)
 		}
 	}
 
@@ -2422,6 +3429,81 @@ func testRemainingFeaturesPostgres(
 		t.Fatalf("DeleteFloatingIP: %v", err)
 	}
 
+	// Explicit zero public_ipv4 quota must deny every public IPv4 allocation path,
+	// and concurrent allocations on distinct provider networks must serialize on
+	// the project quota lock.
+	var quotaAccountID string
+	if err := pool.QueryRow(ctx, `SELECT account_id::text FROM latticeve.projects WHERE id = $1`, projID).Scan(&quotaAccountID); err != nil {
+		t.Fatalf("lookup quota test account: %v", err)
+	}
+	quotaProject, err := catalogStore.CreateProject(ctx, quotaAccountID, "public-ipv4-quota-project", map[string]int64{"public_ipv4": 0})
+	if err != nil {
+		t.Fatalf("create public_ipv4 quota project: %v", err)
+	}
+	if _, err := catalogStore.CreateFloatingIP(ctx, catalog.FloatingIPCreateSpec{
+		ProjectID: quotaProject.ID, ZoneID: zoneID, ProviderNetworkID: providerNetID,
+	}); !errors.Is(err, catalog.ErrQuotaExceeded) {
+		t.Fatalf("zero public_ipv4 CreateFloatingIP error = %v, want ErrQuotaExceeded", err)
+	}
+	if _, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: quotaProject.ID, ZoneID: zoneID, Name: "quota-vpc", CIDR: "10.240.0.0/16", ExternalProviderNetworkID: providerNetID,
+	}); !errors.Is(err, catalog.ErrQuotaExceeded) {
+		t.Fatalf("zero public_ipv4 CreateVPC external SNAT error = %v, want ErrQuotaExceeded", err)
+	}
+	var quotaOfferingID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM latticeve.network_offerings WHERE topology = 'routed' AND ipv4_enabled = true ORDER BY created_at, id LIMIT 1`).Scan(&quotaOfferingID); err != nil {
+		t.Fatalf("lookup routed network offering: %v", err)
+	}
+	quotaNetID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: quotaNetID, ProjectID: quotaProject.ID, ZoneID: zoneID, OfferingID: quotaOfferingID,
+		Name: "quota-ext-net", IPv4CIDR: "10.241.0.0/24", IPv4Gateway: "10.241.0.1",
+		ExternalProviderNetworkID: providerNetID,
+	}); !errors.Is(err, networking.ErrQuotaExceeded) {
+		t.Fatalf("zero public_ipv4 CreateNetwork external SNAT error = %v, want ErrQuotaExceeded", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.project_quotas SET hard_limit = 1 WHERE project_id = $1 AND resource = 'public_ipv4'`, quotaProject.ID); err != nil {
+		t.Fatalf("set public_ipv4 quota to 1: %v", err)
+	}
+	providerB, err := catalogStore.CreateProviderNetwork(ctx, catalog.ProviderNetworkSpec{
+		ZoneID: zoneID, Name: "quota-uplink-b", PhysicalNetwork: "uplink-quota", VLANID: 44, MTU: 1450,
+		IPv4CIDR: "198.18.0.0/24", IPv4Gateway: "198.18.0.1", IPv4AllocationStart: "198.18.0.10", IPv4AllocationEnd: "198.18.0.100",
+	})
+	if err != nil {
+		t.Fatalf("create second provider network: %v", err)
+	}
+	if _, err := catalogStore.SetProviderNetworkState(ctx, zoneID, providerB.ID, "enabled"); err != nil {
+		t.Fatalf("enable second provider network: %v", err)
+	}
+	quotaResults := make(chan error, 2)
+	for _, prov := range []string{providerNetID, providerB.ID} {
+		prov := prov
+		go func() {
+			_, err := catalogStore.CreateFloatingIP(ctx, catalog.FloatingIPCreateSpec{
+				ProjectID: quotaProject.ID, ZoneID: zoneID, ProviderNetworkID: prov,
+			})
+			quotaResults <- err
+		}()
+	}
+	var quotaSuccesses, quotaExceeded int
+	for range 2 {
+		err := <-quotaResults
+		switch {
+		case err == nil:
+			quotaSuccesses++
+		case errors.Is(err, catalog.ErrQuotaExceeded):
+			quotaExceeded++
+		default:
+			t.Fatalf("concurrent public_ipv4 CreateFloatingIP: %v", err)
+		}
+	}
+	if quotaSuccesses != 1 || quotaExceeded != 1 {
+		t.Fatalf("concurrent public_ipv4 quota: successes=%d exceeded=%d", quotaSuccesses, quotaExceeded)
+	}
+
 	vpn, err := catalogStore.CreateVPNTunnel(ctx, catalog.VPNTunnelSpec{
 		ProjectID: projID, VPCID: vpcA.ID, Name: "branch-vpn", Protocol: "ipsec", PeerGatewayIP: "198.51.100.1", PeerCIDR: "10.240.0.0/16", PreSharedKey: "super-secret-psk",
 	})
@@ -2553,5 +3635,108 @@ func testRemainingFeaturesPostgres(
 	}
 	if err := catalogStore.RevokeInvite(ctx, "project", projID, inv2.ID); err != nil {
 		t.Fatalf("RevokeInvite: %v", err)
+	}
+	disabledInvitePrincipalID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.principals (id, issuer, subject, principal_type, state)
+		VALUES ($1, $2, 'disabled-invite-user', 'user', 'disabled')`, disabledInvitePrincipalID, issuer); err != nil {
+		t.Fatalf("create disabled invite principal: %v", err)
+	}
+	_, disabledInviteToken, err := catalogStore.CreateInvite(ctx, adminIdentity, catalog.InviteSpec{
+		Scope: "project", ScopeID: projID, Email: "disabled-dev@example.com", Role: "project_reader",
+	})
+	if err != nil {
+		t.Fatalf("CreateInvite disabled: %v", err)
+	}
+	if _, _, err := catalogStore.AcceptInvite(ctx, catalog.Principal{Issuer: issuer, Subject: "disabled-invite-user", Type: "user"}, disabledInviteToken); !errors.Is(err, catalog.ErrForbidden) {
+		t.Fatalf("disabled AcceptInvite err = %v, want ErrForbidden", err)
+	}
+
+	// Verify deleting a VM automatically detaches any attached data volumes so they are not orphaned.
+	orphanVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, projID, catalog.VMCreateSpec{
+		Name: "orphan-vol-check", TemplateID: vmTemplateID, OfferingID: vmOfferingID, StoragePoolID: poolID,
+		IdempotencyKey: "orphan-vol-check-create",
+	})
+	if err != nil {
+		t.Fatalf("CreateVM(orphan-vol-check): %v", err)
+	}
+	for {
+		createClaim, ok, err := catalogStore.ClaimHostVMTask(ctx, hostID, hostFP, time.Minute)
+		if err != nil || !ok {
+			t.Fatalf("ClaimHostVMTask(orphan-vol-check create): vmHost=%s host=%s ok=%t err=%v", orphanVM.HostID, hostID, ok, err)
+		}
+		if err := catalogStore.CompleteHostVMTask(ctx, hostID, hostFP, createClaim.JobID, createClaim.FencingToken); err != nil {
+			t.Fatalf("CompleteHostVMTask(orphan-vol-check create): %v", err)
+		}
+		if createClaim.VMID == orphanVM.ID && createClaim.Action == "create" {
+			break
+		}
+	}
+	attachedVol, err := catalogStore.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: projID, ZoneID: zoneID, StoragePoolID: poolID, Name: "orphan-check-vol", SizeBytes: 1 << 30, Format: "raw",
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume(orphan-check-vol): %v", err)
+	}
+	if _, err := catalogStore.AttachVolume(ctx, projID, attachedVol.ID, orphanVM.ID, "vdb"); err != nil {
+		t.Fatalf("AttachVolume(orphan-check-vol): %v (volState=%s vmState=%s vmHost=%s)", err, attachedVol.State, orphanVM.State, orphanVM.HostID)
+	}
+	if _, _, err := catalogStore.QueueVMAction(ctx, adminIdentity, projID, orphanVM.ID, "delete", "orphan-vol-check-delete"); err != nil {
+		t.Fatalf("QueueVMAction(delete orphan-vol-check): %v", err)
+	}
+	for {
+		delClaim, ok, err := catalogStore.ClaimHostVMTask(ctx, hostID, hostFP, time.Minute)
+		if err != nil || !ok {
+			t.Fatalf("ClaimHostVMTask(orphan-vol-check delete): ok=%t err=%v", ok, err)
+		}
+		if err := catalogStore.CompleteHostVMTask(ctx, hostID, hostFP, delClaim.JobID, delClaim.FencingToken); err != nil {
+			t.Fatalf("CompleteHostVMTask(orphan-vol-check delete): %v", err)
+		}
+		if delClaim.VMID == orphanVM.ID && delClaim.Action == "delete" {
+			break
+		}
+	}
+	volsAfterDel, err := catalogStore.ListVolumes(ctx, projID)
+	if err != nil {
+		t.Fatalf("ListVolumes after VM delete: %v", err)
+	}
+	foundDetached := false
+	for _, v := range volsAfterDel {
+		if v.ID == attachedVol.ID {
+			if v.State != "available" || v.AttachedVMID != "" {
+				t.Fatalf("volume after VM delete = %#v, want available and detached", v)
+			}
+			foundDetached = true
+		}
+	}
+	if !foundDetached {
+		t.Fatalf("volume %s missing after VM delete", attachedVol.ID)
+	}
+	if err := catalogStore.DeleteVolume(ctx, projID, attachedVol.ID); err != nil {
+		t.Fatalf("DeleteVolume after VM delete: %v", err)
+	}
+
+	// Verify unreferenced templates can be deleted while referenced/mismatched
+	// templates are rejected, allowing provider create-failure cleanup.
+	unusedTemplate, err := catalogStore.CreateTemplate(ctx, catalog.TemplateSpec{
+		Name: "template-delete-check", ImageRef: "local://unused", OSType: "linux", Format: "raw",
+		MinimumCPUs: 1, MinimumMemoryBytes: 1 << 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateTemplate(template-delete-check): %v", err)
+	}
+	if err := catalogStore.DeleteTemplate(ctx, projID, unusedTemplate.ID); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("DeleteTemplate project mismatch err = %v, want ErrNotFound", err)
+	}
+	if err := catalogStore.DeleteTemplate(ctx, "", unusedTemplate.ID); err != nil {
+		t.Fatalf("DeleteTemplate unreferenced: %v", err)
+	}
+	if err := catalogStore.DeleteTemplate(ctx, "", unusedTemplate.ID); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("DeleteTemplate repeat err = %v, want ErrNotFound", err)
+	}
+	if err := catalogStore.DeleteTemplate(ctx, "", vmTemplateID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteTemplate referenced err = %v, want ErrConflict", err)
 	}
 }

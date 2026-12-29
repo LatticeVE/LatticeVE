@@ -9,6 +9,10 @@ install -d -o latticeve -g latticeve -m 700 /etc/latticeve/pki
 install -d -o latticeve -g latticeve -m 750 /var/lib/latticeve
 install -d -o latticeve -g latticeve -m 750 /var/lib/latticeve/templates
 
+if [ -f /etc/latticeve/controller.env.example ]; then
+    chown root:latticeve /etc/latticeve/controller.env.example
+    chmod 640 /etc/latticeve/controller.env.example
+fi
 if [ -f /etc/latticeve/controller.env ]; then
     chown root:latticeve /etc/latticeve/controller.env
     chmod 640 /etc/latticeve/controller.env

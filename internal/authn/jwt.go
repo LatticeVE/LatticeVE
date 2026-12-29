@@ -19,23 +19,25 @@ import (
 )
 
 type JWTConfig struct {
-	Issuer     string
-	Audience   string
-	JWKSURL    string
-	HTTPClient *http.Client
-	KeySet     *JWKSKeySet
-	Now        func() time.Time
+	Issuer        string
+	Audience      string
+	JWKSURL       string
+	HTTPClient    *http.Client
+	KeySet        *JWKSKeySet
+	Now           func() time.Time
+	AllowLoopback bool
 }
 
 type JWTAuthenticator struct {
-	issuer   string
-	audience string
-	keySet   *JWKSKeySet
-	now      func() time.Time
+	issuer        string
+	audience      string
+	keySet        *JWKSKeySet
+	now           func() time.Time
+	allowLoopback bool
 }
 
 func NewJWTAuthenticator(config JWTConfig) (*JWTAuthenticator, error) {
-	if err := validateHTTPSURL(config.Issuer); err != nil {
+	if err := validateHTTPSURLWithLoopback(config.Issuer, config.AllowLoopback); err != nil {
 		return nil, errors.New("trusted issuer must be an explicit HTTPS URL")
 	}
 	if strings.TrimSpace(config.Audience) == "" {
@@ -44,7 +46,7 @@ func NewJWTAuthenticator(config JWTConfig) (*JWTAuthenticator, error) {
 	keySet := config.KeySet
 	if keySet == nil {
 		var err error
-		keySet, err = NewJWKSKeySet(config.JWKSURL, config.HTTPClient)
+		keySet, err = newJWKSKeySet(config.JWKSURL, config.HTTPClient, config.AllowLoopback)
 		if err != nil {
 			return nil, err
 		}
@@ -54,10 +56,11 @@ func NewJWTAuthenticator(config JWTConfig) (*JWTAuthenticator, error) {
 		now = time.Now
 	}
 	return &JWTAuthenticator{
-		issuer:   config.Issuer,
-		audience: config.Audience,
-		keySet:   keySet,
-		now:      now,
+		issuer:        config.Issuer,
+		audience:      config.Audience,
+		keySet:        keySet,
+		now:           now,
+		allowLoopback: config.AllowLoopback,
 	}, nil
 }
 

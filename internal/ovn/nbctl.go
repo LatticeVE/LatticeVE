@@ -3,14 +3,25 @@ package ovn
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os/exec"
 	"strconv"
 	"strings"
 
 	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+const (
+	defaultDHCPLeaseTime             = "3600"
+	defaultDHCPv4DNS                 = "{1.1.1.1,8.8.8.8}"
+	defaultDHCPv6DNS                 = "{2606:4700:4700::1111,2001:4860:4860::8888}"
+	defaultIPv6RDNSS                 = "2606:4700:4700::1111"
+	defaultSecurityGroupDenyPriority       = 0
+	defaultSecurityGroupInfraAllowPriority = 1
 )
 
 type Runner interface {
@@ -45,6 +56,9 @@ type NetworkDesiredState struct {
 	IPv4Gateway               string
 	IPv6Prefix                string
 	IPv6Gateway               string
+	DHCP4Enabled              bool
+	DHCP6Enabled              bool
+	RAEnabled                 bool
 	PhysicalNetwork           string
 	VLANID                    int
 	MTU                       int
@@ -66,6 +80,10 @@ type PortDesiredState struct {
 	State            string
 	Addresses        []string
 	SecurityGroupIDs []string
+	DHCP4Enabled     bool
+	DHCP6Enabled     bool
+	RAEnabled        bool
+	IPv6Prefix       string
 	Generation       int64
 }
 
@@ -137,6 +155,7 @@ type LoadBalancerBackend struct {
 type LoadBalancerDesiredState struct {
 	ID         string
 	VPCID      string
+	RouterName string
 	VIP        string
 	Protocol   string
 	VIPPort    int
@@ -178,17 +197,60 @@ func NewClient(runner Runner) (*Client, error) {
 	return &Client{runner: runner}, nil
 }
 
+func validateChassisName(name string) error {
+	if len(name) == 0 || len(name) > 253 {
+		return errors.New("invalid OVN gateway chassis name")
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlnum {
+				return errors.New("invalid OVN gateway chassis name")
+			}
+			continue
+		}
+		if !isAlnum && c != '.' && c != '_' && c != '-' {
+			return errors.New("invalid OVN gateway chassis name")
+		}
+	}
+	return nil
+}
+
+func validatePhysicalNetworkName(name string) error {
+	if len(name) == 0 || len(name) > 128 {
+		return errors.New("invalid physical network name")
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == ':' || c == '-' {
+			continue
+		}
+		return errors.New("invalid physical network name")
+	}
+	return nil
+}
+
 func (c *Client) EnsureNetwork(ctx context.Context, net NetworkDesiredState) error {
 	if !catalog.ValidUUID(net.ID) || !catalog.ValidUUID(net.ZoneID) {
 		return errors.New("invalid network or zone UUID")
+	}
+	if net.ExternalProviderNetworkID != "" && net.SNATIP != "" {
+		if !catalog.ValidUUID(net.ExternalProviderNetworkID) {
+			return errors.New("invalid external provider network configuration")
+		}
+		if err := validatePhysicalNetworkName(net.ExternalPhysicalNetwork); err != nil {
+			return err
+		}
 	}
 	ls := SwitchName(net.ID)
 	if err := c.run(ctx, "--may-exist", "ls-add", ls); err != nil {
 		return err
 	}
 	if net.PhysicalNetwork != "" {
-		if strings.ContainsAny(net.PhysicalNetwork, " \t\r\n\x00=") {
-			return errors.New("invalid physical network name")
+		if err := validatePhysicalNetworkName(net.PhysicalNetwork); err != nil {
+			return err
 		}
 		ln := LocalnetPortName(net.ID)
 		if err := c.run(ctx, "--may-exist", "lsp-add", ls, ln); err != nil {
@@ -234,6 +296,29 @@ func (c *Client) EnsureNetwork(ctx context.Context, net NetworkDesiredState) err
 		if err := c.run(ctx, lrpArgs...); err != nil {
 			return err
 		}
+		if err := c.run(ctx, "clear", "Logical_Router_Port", lrp, "ipv6_ra_configs"); err != nil {
+			return err
+		}
+		if net.RAEnabled && net.IPv6Prefix != "" && net.IPv6Gateway != "" {
+			addressMode := "slaac"
+			if net.DHCP6Enabled {
+				addressMode = "dhcpv6_stateful"
+			}
+			raArgs := []string{
+				"set", "Logical_Router_Port", lrp,
+				"ipv6_ra_configs:address_mode=" + addressMode,
+				"ipv6_ra_configs:send_periodic=true",
+				"ipv6_ra_configs:min_interval=30",
+				"ipv6_ra_configs:max_interval=60",
+				"ipv6_ra_configs:rdnss=" + defaultIPv6RDNSS,
+			}
+			if net.MTU >= 1280 {
+				raArgs = append(raArgs, "ipv6_ra_configs:mtu="+strconv.Itoa(net.MTU))
+			}
+			if err := c.run(ctx, raArgs...); err != nil {
+				return err
+			}
+		}
 		lspRtr := SwitchRouterPortName(net.ID)
 		if err := c.run(ctx, "--may-exist", "lsp-add", ls, lspRtr); err != nil {
 			return err
@@ -253,12 +338,41 @@ func (c *Client) EnsureNetwork(ctx context.Context, net NetworkDesiredState) err
 			}
 		}
 	}
+	if net.DHCP4Enabled && net.IPv4CIDR != "" {
+		opts, err := buildDHCPv4Options(net)
+		if err != nil {
+			return err
+		}
+		if _, err := c.ensureDHCPOptions(ctx, net.ID, "v4", net.IPv4CIDR, opts); err != nil {
+			return err
+		}
+	} else {
+		if err := c.deleteDHCPOptions(ctx, net.ID, "v4"); err != nil {
+			return err
+		}
+	}
+	if net.DHCP6Enabled && net.IPv6Prefix != "" {
+		opts, err := buildDHCPv6Options(net)
+		if err != nil {
+			return err
+		}
+		if _, err := c.ensureDHCPOptions(ctx, net.ID, "v6", net.IPv6Prefix, opts); err != nil {
+			return err
+		}
+	} else {
+		if err := c.deleteDHCPOptions(ctx, net.ID, "v6"); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 func (c *Client) ensureExternalGateway(ctx context.Context, lr string, net NetworkDesiredState) error {
-	if !catalog.ValidUUID(net.ExternalProviderNetworkID) || strings.TrimSpace(net.ExternalPhysicalNetwork) == "" {
+	if !catalog.ValidUUID(net.ExternalProviderNetworkID) {
 		return errors.New("invalid external provider network configuration")
+	}
+	if err := validatePhysicalNetworkName(net.ExternalPhysicalNetwork); err != nil {
+		return err
 	}
 	extLS := ExternalSwitchName(net.ExternalProviderNetworkID)
 	if err := c.run(ctx, "--may-exist", "ls-add", extLS); err != nil {
@@ -293,6 +407,9 @@ func (c *Client) ensureExternalGateway(ctx context.Context, lr string, net Netwo
 		return err
 	}
 	for i, chassis := range net.GatewayChassis {
+		if err := validateChassisName(chassis); err != nil {
+			return err
+		}
 		prio := len(net.GatewayChassis) - i
 		if prio < 1 {
 			prio = 1
@@ -338,7 +455,13 @@ func (c *Client) DeleteNetwork(ctx context.Context, net NetworkDesiredState) err
 			_ = c.run(ctx, "--if-exists", "lr-del", TenantRouterName(net.ID))
 		}
 	}
-	return c.run(ctx, "--if-exists", "ls-del", SwitchName(net.ID))
+	if err := c.run(ctx, "--if-exists", "ls-del", SwitchName(net.ID)); err != nil {
+		return err
+	}
+	if err := c.deleteDHCPOptions(ctx, net.ID, "v4"); err != nil {
+		return err
+	}
+	return c.deleteDHCPOptions(ctx, net.ID, "v6")
 }
 
 func (c *Client) EnsurePort(ctx context.Context, port PortDesiredState) error {
@@ -350,15 +473,56 @@ func (c *Client) EnsurePort(ctx context.Context, port PortDesiredState) error {
 	if err := c.run(ctx, "--may-exist", "lsp-add", ls, lsp); err != nil {
 		return err
 	}
+	addrs := append([]string(nil), port.Addresses...)
+	hasV4 := hasIPFamily(addrs, false)
+	hasV6 := hasIPFamily(addrs, true)
+	if port.RAEnabled && !port.DHCP6Enabled && port.IPv6Prefix != "" && !hasV6 {
+		if eui, err := EUI64IPv6(port.IPv6Prefix, port.MAC); err == nil {
+			addrs = append(addrs, eui)
+			hasV6 = true
+		}
+	}
 	addrEntry := port.MAC
-	if len(port.Addresses) > 0 {
-		addrEntry = port.MAC + " " + strings.Join(port.Addresses, " ")
+	if len(addrs) > 0 {
+		addrEntry = port.MAC + " " + strings.Join(addrs, " ")
 	}
 	if err := c.run(ctx, "lsp-set-addresses", lsp, addrEntry); err != nil {
 		return err
 	}
 	if err := c.run(ctx, "lsp-set-port-security", lsp, addrEntry); err != nil {
 		return err
+	}
+	if port.DHCP4Enabled && hasV4 {
+		uuids, err := c.findDHCPOptions(ctx, port.NetworkID, "v4")
+		if err != nil {
+			return err
+		}
+		if len(uuids) == 0 {
+			return fmt.Errorf("DHCPv4 options not provisioned for network %s", port.NetworkID)
+		}
+		if err := c.run(ctx, "lsp-set-dhcpv4-options", lsp, uuids[0]); err != nil {
+			return err
+		}
+	} else {
+		if err := c.run(ctx, "clear", "Logical_Switch_Port", lsp, "dhcpv4_options"); err != nil {
+			return err
+		}
+	}
+	if port.DHCP6Enabled && hasV6 {
+		uuids, err := c.findDHCPOptions(ctx, port.NetworkID, "v6")
+		if err != nil {
+			return err
+		}
+		if len(uuids) == 0 {
+			return fmt.Errorf("DHCPv6 options not provisioned for network %s", port.NetworkID)
+		}
+		if err := c.run(ctx, "lsp-set-dhcpv6-options", lsp, uuids[0]); err != nil {
+			return err
+		}
+	} else {
+		if err := c.run(ctx, "clear", "Logical_Switch_Port", lsp, "dhcpv6_options"); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -375,37 +539,83 @@ func (c *Client) EnsureSecurityGroup(ctx context.Context, sg SecurityGroupDesire
 		return errors.New("invalid security group UUID")
 	}
 	pg := PortGroupName(sg.ID)
+	type aclSpec struct {
+		dir      string
+		priority int
+		match    string
+		verdict  string
+	}
+	for _, pid := range sg.PortIDs {
+		if !catalog.ValidUUID(pid) {
+			return errors.New("invalid port UUID in security group")
+		}
+	}
+	// Build every ACL before touching OVN so an invalid rule cannot remove
+	// existing rules or leave the port group without default-deny rules.
+	acls := make([]aclSpec, 0, len(sg.Rules)+8)
+	for _, rule := range sg.Rules {
+		dir, match, verdict, err := BuildACLMatch(pg, rule)
+		if err != nil {
+			return err
+		}
+		prio := rule.Priority
+		if prio < 2 {
+			prio = 2
+		} else if prio > 32767 {
+			prio = 32767
+		}
+		acls = append(acls, aclSpec{dir: dir, priority: prio, match: match, verdict: verdict})
+	}
+	// Allow DHCPv4, DHCPv6, and IPv6 Neighbor Discovery / Router Solicitation
+	// above default-deny so ports remain reachable and can acquire leases.
+	acls = append(acls,
+		aclSpec{dir: "from-lport", priority: defaultSecurityGroupInfraAllowPriority, match: "inport == @" + pg + " && ip4 && udp.src == 68 && udp.dst == 67", verdict: "allow"},
+		aclSpec{dir: "from-lport", priority: defaultSecurityGroupInfraAllowPriority, match: "inport == @" + pg + " && ip6 && udp.src == 546 && udp.dst == 547", verdict: "allow"},
+		aclSpec{dir: "from-lport", priority: defaultSecurityGroupInfraAllowPriority, match: "inport == @" + pg + " && ip6 && (nd_rs || nd_ns || nd_na)", verdict: "allow"},
+		aclSpec{dir: "to-lport", priority: defaultSecurityGroupInfraAllowPriority, match: "outport == @" + pg + " && ip6 && (nd_ra || nd_ns || nd_na)", verdict: "allow"},
+	)
+	// Default-deny IPv4 and IPv6 ingress and egress at the lowest priority.
+	// Explicit rules with higher priorities override these defaults.
+	for _, direction := range []string{"ingress", "egress"} {
+		for _, cidr := range []string{"0.0.0.0/0", "::/0"} {
+			rule := SecurityGroupRule{
+				Direction:  direction,
+				Priority:   defaultSecurityGroupDenyPriority,
+				Action:     "deny",
+				Protocol:   "any",
+				RemoteCIDR: cidr,
+			}
+			dir, match, verdict, err := BuildACLMatch(pg, rule)
+			if err != nil {
+				return err
+			}
+			acls = append(acls, aclSpec{dir: dir, priority: rule.Priority, match: match, verdict: verdict})
+		}
+	}
 	// pg-add has no --may-exist in older OVN; ignore "already exists" errors.
 	if out, err := c.runner.Run(ctx, "pg-add", pg); err != nil {
 		if !strings.Contains(strings.ToLower(string(out)), "already exists") {
 			return fmt.Errorf("ovn-nbctl pg-add: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
+	// Update ports and replace all ACLs in one ovn-nbctl transaction (commands
+	// separated by "--"). On failure the transaction rolls back, leaving the
+	// previous ports and ACLs intact rather than exposing a default-allow gap.
+	args := make([]string, 0, 4+len(sg.PortIDs)+len(acls)*10)
 	if len(sg.PortIDs) == 0 {
-		if err := c.run(ctx, "clear", "Port_Group", pg, "ports"); err != nil {
-			return err
-		}
+		args = append(args, "clear", "Port_Group", pg, "ports")
 	} else {
-		args := make([]string, 0, 2+len(sg.PortIDs))
 		args = append(args, "pg-set-ports", pg)
 		for _, pid := range sg.PortIDs {
 			args = append(args, PortName(pid))
 		}
-		if err := c.run(ctx, args...); err != nil {
-			return err
-		}
 	}
-	if err := c.run(ctx, "acl-del", pg); err != nil {
+	args = append(args, "--", "--type=port-group", "acl-del", pg)
+	for _, acl := range acls {
+		args = append(args, "--", "--type=port-group", "--may-exist", "acl-add", pg, acl.dir, strconv.Itoa(acl.priority), acl.match, acl.verdict)
+	}
+	if err := c.run(ctx, args...); err != nil {
 		return err
-	}
-	for _, rule := range sg.Rules {
-		dir, match, verdict, err := BuildACLMatch(pg, rule)
-		if err != nil {
-			return err
-		}
-		if err := c.run(ctx, "--type=port-group", "acl-add", pg, dir, strconv.Itoa(rule.Priority), match, verdict); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -462,14 +672,19 @@ func (c *Client) EnsureVPC(ctx context.Context, vpc VPCDesiredState) error {
 	if !catalog.ValidUUID(vpc.ID) || !catalog.ValidUUID(vpc.ZoneID) {
 		return errors.New("invalid VPC or zone UUID")
 	}
+	if vpc.ExternalProviderNetworkID != "" && vpc.SNATIP != "" {
+		if !catalog.ValidUUID(vpc.ExternalProviderNetworkID) {
+			return errors.New("invalid external provider network configuration")
+		}
+		if err := validatePhysicalNetworkName(vpc.ExternalPhysicalNetwork); err != nil {
+			return err
+		}
+	}
 	lr := VPCRouterName(vpc.ID)
 	if err := c.run(ctx, "--may-exist", "lr-add", lr); err != nil {
 		return err
 	}
 	if vpc.ExternalProviderNetworkID != "" && vpc.SNATIP != "" {
-		if !catalog.ValidUUID(vpc.ExternalProviderNetworkID) || strings.TrimSpace(vpc.ExternalPhysicalNetwork) == "" {
-			return errors.New("invalid external provider network configuration")
-		}
 		extLS := ExternalSwitchName(vpc.ExternalProviderNetworkID)
 		if err := c.run(ctx, "--may-exist", "ls-add", extLS); err != nil {
 			return err
@@ -502,6 +717,9 @@ func (c *Client) EnsureVPC(ctx context.Context, vpc VPCDesiredState) error {
 			return err
 		}
 		for i, chassis := range vpc.GatewayChassis {
+			if err := validateChassisName(chassis); err != nil {
+				return err
+			}
 			prio := len(vpc.GatewayChassis) - i
 			if prio < 1 {
 				prio = 1
@@ -650,7 +868,7 @@ func (c *Client) DeleteVPCPeering(ctx context.Context, p VPCPeeringDesiredState)
 }
 
 func (c *Client) EnsureLoadBalancer(ctx context.Context, lb LoadBalancerDesiredState) error {
-	if !catalog.ValidUUID(lb.ID) || !catalog.ValidUUID(lb.VPCID) || strings.TrimSpace(lb.VIP) == "" {
+	if !catalog.ValidUUID(lb.ID) || (!catalog.ValidUUID(lb.VPCID) && len(lb.SubnetIDs) == 0) || strings.TrimSpace(lb.VIP) == "" {
 		return errors.New("invalid load balancer specification")
 	}
 	name := LoadBalancerName(lb.ID)
@@ -668,8 +886,14 @@ func (c *Client) EnsureLoadBalancer(ctx context.Context, lb LoadBalancerDesiredS
 	if err := c.run(ctx, "lb-add", name, vip, strings.Join(targets, ","), lb.Protocol); err != nil {
 		return err
 	}
-	if err := c.run(ctx, "lr-lb-add", VPCRouterName(lb.VPCID), name); err != nil {
-		return err
+	router := strings.TrimSpace(lb.RouterName)
+	if catalog.ValidUUID(lb.VPCID) {
+		router = VPCRouterName(lb.VPCID)
+	}
+	if router != "" {
+		if err := c.run(ctx, "lr-lb-add", router, name); err != nil {
+			return err
+		}
 	}
 	for _, subnetID := range lb.SubnetIDs {
 		if err := c.run(ctx, "ls-lb-add", SwitchName(subnetID), name); err != nil {
@@ -754,4 +978,174 @@ func deterministicRouterMAC(networkID string) string {
 	// Set locally-administered unicast bit.
 	b0 := (sum[0] & 0xfe) | 0x02
 	return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", b0, sum[1], sum[2], sum[3], sum[4], sum[5])
+}
+
+// EUI64IPv6 computes the SLAAC EUI-64 IPv6 address for a /64 prefix and 6-byte MAC.
+func EUI64IPv6(prefixText, macText string) (string, error) {
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(prefixText))
+	if err != nil || !prefix.IsValid() || !prefix.Addr().Is6() || prefix.Addr().Is4In6() || prefix.Bits() != 64 {
+		return "", fmt.Errorf("invalid IPv6 /64 prefix %q", prefixText)
+	}
+	hw, err := net.ParseMAC(strings.TrimSpace(macText))
+	if err != nil || len(hw) != 6 {
+		return "", fmt.Errorf("invalid 6-byte MAC %q", macText)
+	}
+	ip := prefix.Masked().Addr().As16()
+	ip[8] = hw[0] ^ 0x02
+	ip[9] = hw[1]
+	ip[10] = hw[2]
+	ip[11] = 0xff
+	ip[12] = 0xfe
+	ip[13] = hw[3]
+	ip[14] = hw[4]
+	ip[15] = hw[5]
+	return netip.AddrFrom16(ip).String(), nil
+}
+
+func lastUsableIPv4(prefix netip.Prefix) string {
+	ip4 := prefix.Masked().Addr().As4()
+	u := binary.BigEndian.Uint32(ip4[:])
+	hostMask := (uint64(1) << (32 - prefix.Bits())) - 1
+	bcast := uint64(u) | hostMask
+	var target uint32
+	switch {
+	case prefix.Bits() == 32:
+		target = u
+	case prefix.Bits() == 31:
+		target = uint32(bcast)
+	default:
+		target = uint32(bcast - 1)
+	}
+	var out [4]byte
+	binary.BigEndian.PutUint32(out[:], target)
+	return netip.AddrFrom4(out).String()
+}
+
+func hasIPFamily(addresses []string, wantV6 bool) bool {
+	for _, raw := range addresses {
+		addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil || !addr.IsValid() {
+			continue
+		}
+		if wantV6 && addr.Is6() && !addr.Is4In6() {
+			return true
+		}
+		if !wantV6 && addr.Is4() {
+			return true
+		}
+	}
+	return false
+}
+
+func buildDHCPv4Options(net NetworkDesiredState) ([]string, error) {
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(net.IPv4CIDR))
+	if err != nil || !prefix.IsValid() || !prefix.Addr().Is4() || prefix.Bits() < 1 || prefix.Bits() > 32 {
+		return nil, fmt.Errorf("invalid IPv4 CIDR %q for DHCPv4", net.IPv4CIDR)
+	}
+	gw := strings.TrimSpace(net.IPv4Gateway)
+	serverID := gw
+	if serverID == "" {
+		serverID = lastUsableIPv4(prefix)
+	} else {
+		addr, err := netip.ParseAddr(serverID)
+		if err != nil || !addr.Is4() {
+			return nil, fmt.Errorf("invalid IPv4 gateway %q for DHCPv4", net.IPv4Gateway)
+		}
+	}
+	opts := []string{
+		"dns_server=" + defaultDHCPv4DNS,
+		"lease_time=" + defaultDHCPLeaseTime,
+	}
+	if net.MTU > 0 {
+		opts = append(opts, "mtu="+strconv.Itoa(net.MTU))
+	}
+	if gw != "" {
+		opts = append(opts, "router="+gw)
+	}
+	opts = append(opts,
+		"server_id="+serverID,
+		"server_mac="+deterministicRouterMAC(net.ID),
+	)
+	return opts, nil
+}
+
+func buildDHCPv6Options(net NetworkDesiredState) ([]string, error) {
+	prefix, err := netip.ParsePrefix(strings.TrimSpace(net.IPv6Prefix))
+	if err != nil || !prefix.IsValid() || !prefix.Addr().Is6() || prefix.Addr().Is4In6() {
+		return nil, fmt.Errorf("invalid IPv6 prefix %q for DHCPv6", net.IPv6Prefix)
+	}
+	return []string{
+		"dns_server=" + defaultDHCPv6DNS,
+		"server_id=" + deterministicRouterMAC(net.ID),
+	}, nil
+}
+
+func (c *Client) findDHCPOptions(ctx context.Context, networkID, family string) ([]string, error) {
+	out, err := c.runner.Run(ctx,
+		"--bare", "--columns=_uuid", "find", "DHCP_Options",
+		"external_ids:latticeve_network_id="+strings.ToLower(networkID),
+		"external_ids:latticeve_ip_family="+family,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("ovn-nbctl find DHCP_Options: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	var uuids []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			uuids = append(uuids, line)
+		}
+	}
+	return uuids, nil
+}
+
+func (c *Client) ensureDHCPOptions(ctx context.Context, networkID, family, cidr string, opts []string) (string, error) {
+	uuids, err := c.findDHCPOptions(ctx, networkID, family)
+	if err != nil {
+		return "", err
+	}
+	var uuid string
+	if len(uuids) == 0 {
+		if err := c.run(ctx,
+			"dhcp-options-create", cidr,
+			"latticeve_network_id="+strings.ToLower(networkID),
+			"latticeve_ip_family="+family,
+		); err != nil {
+			return "", err
+		}
+		uuids, err = c.findDHCPOptions(ctx, networkID, family)
+		if err != nil {
+			return "", err
+		}
+		if len(uuids) == 0 {
+			return "", errors.New("ovn-nbctl dhcp-options-create did not create a DHCP_Options row")
+		}
+		uuid = uuids[0]
+	} else {
+		uuid = uuids[0]
+		if err := c.run(ctx, "set", "DHCP_Options", uuid, fmt.Sprintf("cidr=%q", cidr)); err != nil {
+			return "", err
+		}
+		for _, dup := range uuids[1:] {
+			_ = c.run(ctx, "dhcp-options-del", dup)
+		}
+	}
+	args := append([]string{"dhcp-options-set-options", uuid}, opts...)
+	if err := c.run(ctx, args...); err != nil {
+		return "", err
+	}
+	return uuid, nil
+}
+
+func (c *Client) deleteDHCPOptions(ctx context.Context, networkID, family string) error {
+	uuids, err := c.findDHCPOptions(ctx, networkID, family)
+	if err != nil {
+		return err
+	}
+	for _, uuid := range uuids {
+		if err := c.run(ctx, "dhcp-options-del", uuid); err != nil {
+			return err
+		}
+	}
+	return nil
 }

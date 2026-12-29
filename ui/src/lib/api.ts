@@ -36,7 +36,7 @@ export function connect(bearer: string, expired: () => void) {
       if (csrf && request.method !== 'GET') request.headers.set('X-CSRF-Token', csrf);
     },
     onResponse({ response, schemaPath }) {
-      if (response.status === 401 && schemaPath !== '/auth/me') expired();
+      if (response.status === 401 && schemaPath !== '/auth/me' && schemaPath !== '/auth/logout') expired();
       // Keep proxy errors (including HTML) from obscuring the HTTP status.
       if (!response.ok && !response.headers.get('content-type')?.includes('json')) {
         return new Response(null, { status: response.status, statusText: response.statusText });
@@ -79,6 +79,7 @@ export function connect(bearer: string, expired: () => void) {
   }
   return {
     client, consoleClient, upload,
+    setCSRF(token: string) { csrf = token; },
     async identify() {
       const me = await unwrap(client.GET('/auth/me'));
       csrf = me.csrf_token;

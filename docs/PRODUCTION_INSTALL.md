@@ -15,39 +15,34 @@ LatticeVE ships as a controller binary/package (`latticeve`), a pull-based host 
 
 1. Install PostgreSQL and create the database/role with a strong password. Install OVN central if you are using LatticeVE SDN.
 
-2. Install the controller package (`nfpm-controller.yaml` / `packaging/latticeve.service`) and place TLS material under `/etc/latticeve/pki/`:
+2. Install the controller package (`nfpm-controller.yaml` / `packaging/latticeve.service`) and either place existing TLS material under `/etc/latticeve/pki/` or let `latticeve init` generate a self-signed controller CA (`ca.crt`/`ca.key`), full-chain `server.crt`/`server.key`, and agent mTLS CA (`agent-ca/host-agent-ca.{crt,key}`):
    - `server.crt` / `server.key`: valid certificate/key for the controller TLS endpoint. The certificate chain is published through the public enrollment CA endpoint; its leaf SHA-256 fingerprint is returned by host join and shown by the Setup Wizard for agent pinning. Use a CA-issued certificate or a self-signed certificate with the controller DNS name/IP in the SAN.
    - Agent mTLS CA: create it once with `latticeve agent-ca init /etc/latticeve/pki/agent-ca` (or let `latticeve init --agent-ca-dir ...` create it). Distribute only `host-agent-ca.crt`; keep `host-agent-ca.key` mode `0600` on controllers.
 
-3. Initialize the schema, secrets, and environment file:
+3. Bootstrap the role/database (optional via `--admin-database-url`), schema, TLS/CA material, secrets, and environment file:
 
    ```sh
    export LATTICEVE_DATABASE_URL='postgres://latticeve:<url-encoded-password>@db.internal:5432/latticeve?sslmode=require'
    sudo -u latticeve latticeve init \
+     --admin-database-url 'postgres://postgres:<admin-password>@db.internal:5432/postgres?sslmode=require' \
      --database-url "$LATTICEVE_DATABASE_URL" \
+     --tls-dir /etc/latticeve/pki \
+     --tls-san latticeve.example.com,10.0.10.10 \
      --agent-ca-dir /etc/latticeve/pki/agent-ca \
+     --ovn-nb-db unix:/run/ovn/ovnnb_db.sock \
      --env-file /etc/latticeve/controller.env \
      --listen 0.0.0.0:8443 \
      --public-url https://latticeve.example.com:8443 \
      --skip-token
    ```
 
-   `latticeve init` runs migrations, creates the agent CA if absent, generates `LATTICEVE_SECRET_KEY`, and writes `/etc/latticeve/controller.env` with mode `0600`. Add/confirm at least:
+   `latticeve init` optionally creates the PostgreSQL role and database (without overwriting an existing role's password), runs migrations, initializes the controller TLS CA/server cert and agent CA if absent, generates `LATTICEVE_SECRET_KEY`, and writes `/etc/latticeve/controller.env` with mode `0600`. Verify preflight readiness before starting the service:
 
-   ```dotenv
-   LATTICEVE_DATABASE_URL=postgres://latticeve:<url-encoded-password>@db.internal:5432/latticeve?sslmode=require
-   LATTICEVE_LISTEN=0.0.0.0:8443
-   LATTICEVE_SECRET_KEY=<generated>
-   LATTICEVE_PUBLIC_URL=https://latticeve.example.com:8443
-   LATTICEVE_TLS_CERT_FILE=/etc/latticeve/pki/server.crt
-   LATTICEVE_TLS_KEY_FILE=/etc/latticeve/pki/server.key
-   LATTICEVE_AGENT_CA_CERT_FILE=/etc/latticeve/pki/agent-ca/host-agent-ca.crt
-   LATTICEVE_AGENT_CA_KEY_FILE=/etc/latticeve/pki/agent-ca/host-agent-ca.key
-   LATTICEVE_TEMPLATE_STORE_DIR=/var/lib/latticeve/templates
-   LATTICEVE_OVN_NB_DB=unix:/run/ovn/ovnnb_db.sock
+   ```sh
+   sudo -u latticeve latticeve doctor --env-file /etc/latticeve/controller.env
    ```
 
-   Ensure `/var/lib/latticeve/templates`, `/var/lib/latticeve/pools`, and CA files are owned appropriately by the `latticeve` service user (the CA key must not be world-readable). If you do not set TLS files, the controller refuses non-loopback listeners; loopback-only development can omit TLS, but hosts cannot enroll over plain HTTP.
+   Ensure `/var/lib/latticeve/templates`, `/var/lib/latticeve/pools`, and CA files are owned appropriately by the `latticeve` service user (private keys must be mode `0600` and never world-readable). If you do not set TLS files, the controller refuses non-loopback listeners; loopback-only development can omit TLS, but hosts cannot enroll over plain HTTP.
 
 4. Enable the service and issue a setup token:
 
@@ -114,11 +109,54 @@ Run two or more controller nodes with identical configuration and the same Postg
 1. Install/migrate once (`latticeve init` / `latticeve migrate` on one node), then deploy the same `controller.env`, TLS cert/key, and agent CA cert/key to every controller. All nodes must share the same `LATTICEVE_SECRET_KEY` and agent CA key material.
 2. Point `LATTICEVE_TEMPLATE_STORE_DIR` at shared storage (for example NFS) so template uploads/URL imports/artifact downloads are visible to whichever controller is leader and serves host requests. Only the elected leader runs background reconcilers and the template import loop; PostgreSQL leader election (`LATTICEVE_CONTROLLER_ID`) makes this safe.
 3. Expose the controllers behind a single L4/VIP or TCP health-checked load balancer on 8443, using `/healthz` (liveness) and `/readyz` (database readiness). Host agents are configured with that single `--controller` HTTPS endpoint and retry through failover.
-4. PostgreSQL itself must be HA (managed service, synchronous/async replica with automated failover, or Patroni-style cluster). Back up along with:
-   - PostgreSQL dumps,
+   - **Console WebSocket stickiness (`ConsoleHub`):** VNC/serial console tickets and host-agent console WebSocket channels are held in process-local memory on the controller instance that issued the ticket. Route all traffic to one active controller (active/passive `backup` backend) or enable source-IP stickiness so browser WebSockets and host-agent console WebSockets land on the same controller.
+
+   **HAProxy L4 passthrough example (active/passive with TLS passthrough):**
+
+   ```haproxy
+   frontend latticeve_https
+     bind *:8443
+     mode tcp
+     default_backend latticeve_controllers
+
+   backend latticeve_controllers
+     mode tcp
+     balance source
+     option httpchk GET /readyz
+     http-check expect status 204
+     server ctrl1 10.0.10.11:8443 check check-ssl verify required ca-file /etc/latticeve/pki/ca.crt
+     server ctrl2 10.0.10.12:8443 check check-ssl verify required ca-file /etc/latticeve/pki/ca.crt backup
+   ```
+
+   **NGINX `stream` L4 passthrough example:**
+
+   ```nginx
+   stream {
+     upstream latticeve_controllers {
+       hash $remote_addr consistent;
+       server 10.0.10.11:8443 max_fails=3 fail_timeout=10s;
+       server 10.0.10.12:8443 max_fails=3 fail_timeout=10s;
+     }
+     server {
+       listen 8443;
+       proxy_pass latticeve_controllers;
+     }
+   }
+   ```
+
+4. **OVN Central HA:** for production SDN HA, run a 3-node OVN Central RAFT cluster (`ovn-nb` and `ovn-sb`) with TLS (`ssl:...`) listeners, and point `LATTICEVE_OVN_NB_DB` at the comma-separated RAFT endpoints (`ssl:10.0.10.11:6641,ssl:10.0.10.12:6641,ssl:10.0.10.13:6641`).
+5. **Host-agent CA rotation:** rotate the agent mTLS CA without downtime:
+   - `latticeve agent-ca stage <new-ca.crt>`
+   - Wait for enrolled agents to refresh their trust bundle (`/api/agent/v1/ca-bundle`).
+   - Deploy the matching new `host-agent-ca.crt` and `host-agent-ca.key` files to every controller (same paths as `LATTICEVE_AGENT_CA_*`, key mode `0600`).
+   - Immediately promote: `latticeve agent-ca promote <sha256>` (running controllers reload the CA files when the active fingerprint changes).
+   - Wait for enrolled agents to renew their client certificates onto the promoted CA, then retire the old CA: `latticeve agent-ca retire <old-sha256>`.
+   - For homelab/private-LAN deployments hosting OIDC IdPs, alert webhooks, or K3s image mirrors on RFC1918/ULA/CGNAT/internal addresses, set `LATTICEVE_ALLOW_PRIVATE_URLS=true` (or per-feature `LATTICEVE_ALLOW_PRIVATE_OIDC`, `LATTICEVE_ALLOW_PRIVATE_WEBHOOKS`, `LATTICEVE_ALLOW_PRIVATE_K3S_MANIFEST`). Loopback and cloud metadata addresses remain blocked.
+6. **PostgreSQL HA and Backup/Restore:** PostgreSQL itself must be HA (managed service, synchronous/async replica with automated failover, or Patroni-style cluster). Back up:
+   - PostgreSQL database (`pg_dump -Fc latticeve > latticeve.dump`),
    - `LATTICEVE_TEMPLATE_STORE_DIR`,
-   - TLS keys and host-agent CA cert/key.
-5. Keep firewall rules tight: only load balancer/admin networks reach controller 8443; only controllers reach PostgreSQL; only compute hosts exchange OVN tunnel traffic.
+   - `/etc/latticeve/controller.env` and `/etc/latticeve/pki/` (TLS keys and host-agent CA cert/key).
+7. Keep firewall rules tight: only load balancer/admin networks reach controller 8443; only controllers reach PostgreSQL; only compute hosts exchange OVN tunnel traffic.
 
 ### Compute hosts and failover behavior
 
@@ -137,6 +175,7 @@ export LATTICEVE_PUBLIC_URL="https://latticeve.example.com:8443"
 mkdir -p config pki
 install -m 0644 /path/to/server.crt config/server.crt
 install -m 0600 /path/to/server.key config/server.key
+chown 10001:10001 config/server.key
 docker compose -f packaging/compose.yaml run --rm controller init \
   --agent-ca-dir /var/lib/latticeve/pki/agent-ca
 docker compose -f packaging/compose.yaml up -d
@@ -146,6 +185,7 @@ The reference requires a non-empty PostgreSQL password, does not publish Postgre
 
 ## 7. Verification Checklist
 
+- `latticeve doctor --env-file /etc/latticeve/controller.env` reports zero `fail` checks on every controller.
 - `GET /readyz` returns 204 on every controller; `/healthz` returns 204.
 - `GET /api/v1/setup/readiness` (system admin) reports required checks green; OVN/template-store warnings acknowledged or resolved.
 - Each host shows `enabled`, KVM available, fresh heartbeat; each storage pool shows `enabled` with nonzero available bytes.

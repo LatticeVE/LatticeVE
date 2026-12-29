@@ -55,12 +55,13 @@ func (c *Catalog) CreateFloatingIP(ctx context.Context, spec catalog.FloatingIPC
 	}
 	defer tx.Rollback(context.Background())
 
-	var projExists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.projects p JOIN latticeve.accounts a ON a.id = p.account_id
-		WHERE p.id = $1 AND p.state = 'enabled' AND a.state = 'enabled')`, spec.ProjectID).Scan(&projExists); err != nil {
-		return catalog.FloatingIP{}, err
-	}
-	if !projExists {
+	var projState, acctState string
+	err = tx.QueryRow(ctx, `SELECT p.state, a.state FROM latticeve.projects p JOIN latticeve.accounts a ON a.id = p.account_id
+		WHERE p.id = $1 FOR UPDATE OF p`, spec.ProjectID).Scan(&projState, &acctState)
+	if errors.Is(err, pgx.ErrNoRows) || projState != "enabled" || acctState != "enabled" {
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return catalog.FloatingIP{}, err
+		}
 		return catalog.FloatingIP{}, catalog.ErrNotFound
 	}
 
@@ -87,22 +88,8 @@ func (c *Catalog) CreateFloatingIP(ctx context.Context, spec catalog.FloatingIPC
 		return catalog.FloatingIP{}, catalog.ErrOfferingUnavailable
 	}
 
-	var quota int64
-	if err := tx.QueryRow(ctx, `SELECT coalesce(hard_limit, 0) FROM latticeve.project_quotas
-		WHERE project_id = $1 AND resource = 'public_ipv4'`, spec.ProjectID).Scan(&quota); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err := checkProjectPublicIPv4QuotaInTx(ctx, tx, spec.ProjectID); err != nil {
 		return catalog.FloatingIP{}, err
-	}
-	var usedPublic int64
-	if err := tx.QueryRow(ctx, `SELECT
-		(SELECT count(*) FROM latticeve.ip_allocations WHERE project_id = $1 AND allocation_type = 'public') +
-		(SELECT count(*) FROM latticeve.floating_ips WHERE project_id = $1 AND state <> 'deleting') +
-		(SELECT count(*) FROM latticeve.networks WHERE project_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting') +
-		(SELECT count(*) FROM latticeve.vpcs WHERE project_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting')`,
-		spec.ProjectID).Scan(&usedPublic); err != nil {
-		return catalog.FloatingIP{}, err
-	}
-	if quota > 0 && usedPublic >= quota {
-		return catalog.FloatingIP{}, catalog.ErrQuotaExceeded
 	}
 
 	used := make(map[netip.Addr]struct{})

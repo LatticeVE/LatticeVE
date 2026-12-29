@@ -1,0 +1,20 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: latticeve-controller
+    metrics_path: /metrics
+    scheme: https
+    tls_config:
+      insecure_skip_verify: false
+      # ca_file: /etc/latticeve/pki/ca.crt
+    authorization:
+      type: Bearer
+      # Set LATTICEVE_METRICS_TOKEN on the controller and place the matching token in this 0600 file:
+      credentials_file: /etc/prometheus/secrets/latticeve_metrics_token
+    static_configs:
+      - targets: ["controller.example.com:8443"]

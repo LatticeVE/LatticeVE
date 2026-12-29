@@ -33,8 +33,11 @@ import (
 	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/k3s"
 	"github.com/latticeve/latticeve/internal/mailer"
+	"github.com/latticeve/latticeve/internal/observability"
 	"github.com/latticeve/latticeve/internal/ovn"
 	"github.com/latticeve/latticeve/internal/templates"
+	"github.com/latticeve/latticeve/internal/version"
+	"github.com/latticeve/latticeve/internal/worker"
 	"github.com/latticeve/latticeve/ui"
 )
 
@@ -46,8 +49,15 @@ func main() {
 }
 
 func run() error {
+	if len(os.Args) == 2 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "-v") {
+		fmt.Println(version.Format("latticeve"))
+		return nil
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "init" {
 		return runInit(os.Args[2:])
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "doctor" {
+		return runDoctor(os.Args[2:])
 	}
 	if len(os.Args) == 4 && os.Args[1] == "agent-ca" {
 		switch os.Args[2] {
@@ -58,7 +68,7 @@ func run() error {
 		}
 	}
 	if len(os.Args) != 2 || (os.Args[1] != "serve" && os.Args[1] != "migrate" && os.Args[1] != "setup-token" && os.Args[1] != "login-token") {
-		return errors.New("usage: latticeve init [flags] | serve | migrate | setup-token | login-token | agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
+		return errors.New("usage: latticeve version | init [flags] | doctor [flags] | serve | migrate | setup-token | login-token | agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
 	}
 	dsn := os.Getenv("LATTICEVE_DATABASE_URL")
 	if dsn == "" {
@@ -66,7 +76,23 @@ func run() error {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, dsn)
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return errors.New("invalid PostgreSQL configuration")
+	}
+	if poolCfg.ConnConfig.RuntimeParams == nil {
+		poolCfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	if _, ok := poolCfg.ConnConfig.RuntimeParams["statement_timeout"]; !ok {
+		poolCfg.ConnConfig.RuntimeParams["statement_timeout"] = "30000"
+	}
+	if _, ok := poolCfg.ConnConfig.RuntimeParams["lock_timeout"]; !ok {
+		poolCfg.ConnConfig.RuntimeParams["lock_timeout"] = "5000"
+	}
+	if _, ok := poolCfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"]; !ok {
+		poolCfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "60000"
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return errors.New("invalid PostgreSQL configuration")
 	}
@@ -107,7 +133,8 @@ func run() error {
 		agentCAFingerprint = append([]byte(nil), fingerprint[:]...)
 		tlsConfig.ClientCAs = ca.CertPool()
 		tlsConfig.ClientAuth = tls.VerifyClientCertIfGiven
-		enrollment, err = controller.NewHostEnrollmentService(database.NewCatalog(pool), ca)
+		rotationCatalog := database.NewCatalog(pool)
+		enrollment, err = controller.NewHostEnrollmentServiceWithCA(rotationCatalog, newDynamicHostAgentCA(caCertFile, caKeyFile, rotationCatalog, ca))
 		if err != nil {
 			return err
 		}
@@ -206,22 +233,67 @@ func run() error {
 		}
 	}
 	alertMailer := mailer.New()
+	webhookDispatcher := observability.NewWebhookDispatcher(catalogStore)
+	alertQueue := make(chan catalog.Alert, 128)
+	var alertMu sync.Mutex
+	alertClosed := false
+	var alertWG sync.WaitGroup
+	for range 2 {
+		alertWG.Add(1)
+		go func() {
+			defer alertWG.Done()
+			for a := range alertQueue {
+				mailCtx, mailCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				cfg, cfgErr := catalogStore.LoadSMTPConfig(mailCtx)
+				if cfgErr == nil && cfg.Enabled && cfg.NotifyAlerts && len(cfg.AlertRecipients) > 0 && mailer.SeverityMeetsThreshold(a.Severity, cfg.MinAlertSeverity) {
+					if sendErr := alertMailer.SendAlert(mailCtx, cfg, a); sendErr != nil {
+						log.Printf("alert email delivery failed: %v", sendErr)
+					}
+				}
+				mailCancel()
+
+				whCtx, whCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if whErr := webhookDispatcher.DispatchAlert(whCtx, a); whErr != nil {
+					log.Printf("alert webhook delivery failed: %v", whErr)
+				}
+				whCancel()
+			}
+		}()
+	}
+	stopAlertWorkers := func() {
+		alertMu.Lock()
+		if !alertClosed {
+			alertClosed = true
+			close(alertQueue)
+		}
+		alertMu.Unlock()
+		doneCh := make(chan struct{})
+		go func() {
+			alertWG.Wait()
+			close(doneCh)
+		}()
+		select {
+		case <-doneCh:
+		case <-time.After(10 * time.Second):
+			log.Printf("timed out waiting for alert delivery workers to drain")
+		}
+	}
 	catalogStore.SetOnAlert(func(alert catalog.Alert) {
-		go func(a catalog.Alert) {
-			mailCtx, mailCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer mailCancel()
-			cfg, cfgErr := catalogStore.LoadSMTPConfig(mailCtx)
-			if cfgErr != nil || !cfg.Enabled || !cfg.NotifyAlerts || len(cfg.AlertRecipients) == 0 {
-				return
-			}
-			if !mailer.SeverityMeetsThreshold(a.Severity, cfg.MinAlertSeverity) {
-				return
-			}
-			if sendErr := alertMailer.SendAlert(mailCtx, cfg, a); sendErr != nil {
-				log.Printf("alert email delivery failed: %v", sendErr)
-			}
-		}(alert)
+		alertMu.Lock()
+		defer alertMu.Unlock()
+		if alertClosed {
+			return
+		}
+		select {
+		case alertQueue <- alert:
+		default:
+			log.Printf("alert delivery queue full; dropping notification for alert %s", alert.ID)
+		}
 	})
+	alertEvaluator, err := observability.NewAlertEvaluator(catalogStore)
+	if err != nil {
+		return err
+	}
 	k3sReconciler, err := k3s.NewReconciler(catalogStore)
 	if err != nil {
 		return err
@@ -230,8 +302,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	snapshotScheduler, err := worker.NewSnapshotScheduler(snapshotPolicyAdapter{catalog: catalogStore})
+	if err != nil {
+		return err
+	}
 	var templateStore controller.TemplateContentStore
 	var templateImporter *controller.TemplateImporter
+	var k3sImageSyncer *controller.K3sImageSyncer
 	if templateDir := os.Getenv("LATTICEVE_TEMPLATE_STORE_DIR"); templateDir != "" {
 		opened, err := templates.OpenStore(templateDir)
 		if err != nil {
@@ -240,9 +317,34 @@ func run() error {
 		defer opened.Close()
 		templateStore = opened
 		templateImporter = &controller.TemplateImporter{Store: opened, Catalog: catalogStore, Logf: log.Printf}
+		manifestURL := strings.TrimSpace(os.Getenv("LATTICEVE_K3S_IMAGE_MANIFEST_URL"))
+		if manifestURL == "" {
+			manifestURL = k3s.DefaultImageCatalogURL
+		}
+		switch strings.ToLower(manifestURL) {
+		case "off", "disabled":
+		default:
+			interval := 5 * time.Minute
+			if raw := strings.TrimSpace(os.Getenv("LATTICEVE_K3S_IMAGE_SYNC_INTERVAL")); raw != "" {
+				parsed, parseErr := time.ParseDuration(raw)
+				if parseErr != nil || parsed <= 0 {
+					return errors.New("LATTICEVE_K3S_IMAGE_SYNC_INTERVAL must be a positive duration")
+				}
+				interval = parsed
+			}
+			k3sImageSyncer = &controller.K3sImageSyncer{
+				Store:       catalogStore,
+				ManifestURL: manifestURL,
+				Interval:    interval,
+				Timeout:     30 * time.Second,
+				Logf:        log.Printf,
+			}
+		}
 	}
 	controllerID := controllerHolderID()
+	leaderDone := make(chan struct{})
 	go func() {
+		defer close(leaderDone)
 		err := controller.RunAsLeader(ctx, catalogStore, "controller-loops", controllerID, 15*time.Second, func(leadCtx context.Context) {
 			var loops sync.WaitGroup
 			loops.Add(1)
@@ -283,6 +385,17 @@ func run() error {
 					}
 				}()
 			}
+			if k3sImageSyncer != nil {
+				loops.Add(1)
+				go func() {
+					defer loops.Done()
+					if err := k3sImageSyncer.Run(leadCtx, func(err error) {
+						log.Printf("k3s image catalog sync error: %v", err)
+					}); err != nil && leadCtx.Err() == nil {
+						log.Printf("k3s image catalog syncer stopped: %v", err)
+					}
+				}()
+			}
 			if ovnReconciler != nil {
 				loops.Add(1)
 				go func() {
@@ -294,6 +407,24 @@ func run() error {
 					}
 				}()
 			}
+			loops.Add(1)
+			go func() {
+				defer loops.Done()
+				if err := snapshotScheduler.Run(leadCtx, 30*time.Second, func(err error) {
+					log.Printf("snapshot scheduler failed: %v", err)
+				}); err != nil {
+					log.Printf("snapshot scheduler stopped: %v", err)
+				}
+			}()
+			loops.Add(1)
+			go func() {
+				defer loops.Done()
+				if err := alertEvaluator.Run(leadCtx, time.Minute, func(err error) {
+					log.Printf("alert evaluator failed: %v", err)
+				}); err != nil {
+					log.Printf("alert evaluator stopped: %v", err)
+				}
+			}()
 			loops.Wait()
 		}, func(err error) {
 			log.Printf("controller leader election error: %v", err)
@@ -316,6 +447,7 @@ func run() error {
 		Accounts:          catalogStore,
 		Memberships:       catalogStore,
 		Authenticator:     authenticator,
+		PrincipalStates:   catalogStore,
 		Authorizer:        policy,
 		AccountAuthorizer: policy,
 		HostTasks:         catalogStore,
@@ -339,7 +471,6 @@ func run() error {
 	}
 	if enrollment != nil {
 		opts.Enrollment = enrollment
-		opts.AgentCAPEM = enrollment.AgentCAPEM()
 	}
 	opts.ControllerCAPEM = controllerCAPEM
 	opts.ControllerCASHA256 = controllerCASHA256
@@ -350,6 +481,8 @@ func run() error {
 	opts.OnOIDCChange = reloadOIDC
 	opts.SMTP = catalogStore
 	opts.Mailer = mailer.New()
+	opts.Observability = catalogStore
+	opts.MetricsToken = strings.TrimSpace(os.Getenv("LATTICEVE_METRICS_TOKEN"))
 	opts.PublicURL = os.Getenv("LATTICEVE_PUBLIC_URL")
 	opts.SetupReadiness = &controller.SetupReadinessDependencies{
 		Database:          check,
@@ -389,8 +522,19 @@ func run() error {
 		}
 		done <- srv.Serve(listener)
 	}()
+	waitLeader := func() {
+		cancel()
+		select {
+		case <-leaderDone:
+		case <-time.After(10 * time.Second):
+			log.Printf("timed out waiting for controller leader loops to stop")
+		}
+	}
 	select {
 	case err := <-done:
+		consoleHub.Close()
+		waitLeader()
+		stopAlertWorkers()
 		return err
 	case <-ctx.Done():
 		shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
@@ -400,6 +544,9 @@ func run() error {
 			_ = srv.Close()
 		}
 		serveErr := <-done
+		consoleHub.Close()
+		waitLeader()
+		stopAlertWorkers()
 		if err != nil {
 			return err
 		}
@@ -408,6 +555,74 @@ func run() error {
 		}
 		return nil
 	}
+}
+
+type hostAgentCAStore interface {
+	TrustedAgentCABundle(context.Context) (catalog.AgentCABundle, error)
+}
+
+// dynamicHostAgentCA keeps the live signing CA aligned with the active CA in
+// installation_ca_certificates, reloading certificate/key files after a
+// promotion instead of retaining the CA loaded at process startup.
+type dynamicHostAgentCA struct {
+	certFile string
+	keyFile  string
+	store    hostAgentCAStore
+
+	mu      sync.Mutex
+	current *hostagent.CertificateAuthority
+}
+
+func newDynamicHostAgentCA(certFile, keyFile string, store hostAgentCAStore, initial *hostagent.CertificateAuthority) *dynamicHostAgentCA {
+	return &dynamicHostAgentCA{certFile: certFile, keyFile: keyFile, store: store, current: initial}
+}
+
+func (d *dynamicHostAgentCA) resolve(ctx context.Context) (*hostagent.CertificateAuthority, error) {
+	bundle, err := d.store.TrustedAgentCABundle(ctx)
+	if err != nil {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.current != nil {
+			return d.current, nil
+		}
+		return nil, err
+	}
+	active := strings.ToLower(strings.TrimSpace(bundle.ActiveFingerprint))
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.current != nil && active != "" {
+		if fingerprint, err := d.current.CertificateFingerprint(); err == nil && hex.EncodeToString(fingerprint[:]) == active {
+			return d.current, nil
+		}
+	}
+	reloaded, err := hostagent.LoadCertificateAuthority(d.certFile, d.keyFile)
+	if err != nil {
+		return nil, err
+	}
+	if active != "" {
+		fingerprint, err := reloaded.CertificateFingerprint()
+		if err != nil || hex.EncodeToString(fingerprint[:]) != active {
+			return nil, errors.New("host-agent CA files do not match the active installation CA")
+		}
+	}
+	d.current = reloaded
+	return reloaded, nil
+}
+
+func (d *dynamicHostAgentCA) IssueContext(ctx context.Context, hostID string, csr []byte) (hostagent.IssuedCertificate, error) {
+	ca, err := d.resolve(ctx)
+	if err != nil {
+		return hostagent.IssuedCertificate{}, fmt.Errorf("%w: %w", catalog.ErrInvalidState, err)
+	}
+	return ca.Issue(hostID, csr)
+}
+
+func (d *dynamicHostAgentCA) CertificatePEM(ctx context.Context) []byte {
+	ca, err := d.resolve(ctx)
+	if err != nil || ca == nil {
+		return nil
+	}
+	return ca.CertificatePEM()
 }
 
 func initializeAgentCA(directory string) error {
@@ -433,7 +648,23 @@ func runAgentCACommand(action, arg string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	pool, err := pgxpool.New(ctx, dsn)
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return errors.New("invalid PostgreSQL configuration")
+	}
+	if poolCfg.ConnConfig.RuntimeParams == nil {
+		poolCfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	if _, ok := poolCfg.ConnConfig.RuntimeParams["statement_timeout"]; !ok {
+		poolCfg.ConnConfig.RuntimeParams["statement_timeout"] = "30000"
+	}
+	if _, ok := poolCfg.ConnConfig.RuntimeParams["lock_timeout"]; !ok {
+		poolCfg.ConnConfig.RuntimeParams["lock_timeout"] = "5000"
+	}
+	if _, ok := poolCfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"]; !ok {
+		poolCfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "60000"
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		return errors.New("invalid PostgreSQL configuration")
 	}
@@ -491,24 +722,40 @@ func dynamicClientCAConfig(base *tls.Config, fallbackCA *hostagent.CertificateAu
 	var mu sync.Mutex
 	var cachedPool *x509.CertPool
 	var cachedAt time.Time
+	var retryAfter time.Time
+	var refreshing bool
 	return func(_ *tls.ClientHelloInfo) (*tls.Config, error) {
+		now := time.Now()
 		mu.Lock()
 		pool := cachedPool
-		fresh := pool != nil && time.Since(cachedAt) < 30*time.Second
+		fresh := pool != nil && now.Sub(cachedAt) < 30*time.Second
+		shouldRefresh := !fresh && !refreshing && !now.Before(retryAfter)
+		if shouldRefresh {
+			refreshing = true
+		}
 		mu.Unlock()
-		if !fresh {
+		if shouldRefresh {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			bundle, err := rotation.TrustedAgentCABundle(ctx)
 			cancel()
+			var parsed *x509.CertPool
 			if err == nil && bundle.BundlePEM != "" {
-				if parsed, parseErr := hostagent.ParseCABundle([]byte(bundle.BundlePEM)); parseErr == nil {
-					pool = parsed
-					mu.Lock()
-					cachedPool = pool
-					cachedAt = time.Now()
-					mu.Unlock()
+				parsed, err = hostagent.ParseCABundle([]byte(bundle.BundlePEM))
+			}
+			mu.Lock()
+			refreshing = false
+			if err == nil && parsed != nil {
+				cachedPool = parsed
+				cachedAt = time.Now()
+				retryAfter = time.Time{}
+				pool = parsed
+			} else {
+				retryAfter = time.Now().Add(5 * time.Second)
+				if pool == nil {
+					pool = cachedPool
 				}
 			}
+			mu.Unlock()
 		}
 		if pool == nil {
 			pool = fallbackCA.CertPool()
@@ -662,9 +909,10 @@ func authFromEnv(stateStore authn.OIDCStateStore) (controller.TokenAuthenticator
 				configuredAuth++
 			case "jwt":
 				jwtAuth, err := authn.NewJWTAuthenticator(authn.JWTConfig{
-					Issuer:   entry.Issuer,
-					Audience: entry.Audience,
-					JWKSURL:  entry.JWKSURL,
+					Issuer:        entry.Issuer,
+					Audience:      entry.Audience,
+					JWKSURL:       entry.JWKSURL,
+					AllowLoopback: true,
 				})
 				if err != nil {
 					return nil, nil, fmt.Errorf("provider %q: %w", entry.Name, err)
@@ -739,4 +987,17 @@ func loopbackAddress(address string) (string, error) {
 		return "", errors.New("LATTICEVE_LISTEN must be an explicit loopback IP and nonzero port")
 	}
 	return address, nil
+}
+
+type snapshotPolicyAdapter struct {
+	catalog *database.Catalog
+}
+
+func (a snapshotPolicyAdapter) ListDueSnapshotPolicies(ctx context.Context) ([]string, error) {
+	return a.catalog.ListDueSnapshotPolicies(ctx)
+}
+
+func (a snapshotPolicyAdapter) ExecuteSnapshotPolicy(ctx context.Context, policyID string) error {
+	_, err := a.catalog.ExecuteSnapshotPolicy(ctx, policyID)
+	return err
 }

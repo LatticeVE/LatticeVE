@@ -3,6 +3,7 @@ package hostagent
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -53,6 +54,32 @@ type fakeTaskExec struct {
 
 func (e fakeTaskExec) Execute(ctx context.Context, task catalog.HostVMTask) error {
 	return e.fn(ctx, task)
+}
+
+func TestTaskClientNilReceiverGuards(t *testing.T) {
+	var client *TaskClient
+	if _, _, err := client.Claim(context.Background(), 30*time.Second); err == nil || !strings.Contains(err.Error(), "not configured") {
+		t.Fatalf("nil Claim error = %v", err)
+	}
+	for name, err := range map[string]error{
+		"Renew":    client.Renew(context.Background(), "job-1", 1, 30*time.Second),
+		"Complete": client.Complete(context.Background(), "job-1", 1),
+		"Fail":     client.Fail(context.Background(), "job-1", 1, errors.New("boom"), time.Second),
+	} {
+		if err == nil || !strings.Contains(err.Error(), "not configured") {
+			t.Fatalf("nil %s error = %v", name, err)
+		}
+	}
+	if _, err := client.OpenRawTemplate(context.Background(), "00000000-0000-4000-8000-000000000001"); err == nil || !strings.Contains(err.Error(), "invalid template download request") {
+		t.Fatalf("nil OpenRawTemplate error = %v", err)
+	}
+	empty := &TaskClient{}
+	if _, _, err := empty.Claim(context.Background(), 30*time.Second); err == nil || !strings.Contains(err.Error(), "not configured") {
+		t.Fatalf("empty Claim error = %v", err)
+	}
+	if err := empty.Complete(context.Background(), "job-1", 1); err == nil || !strings.Contains(err.Error(), "not configured") {
+		t.Fatalf("empty Complete error = %v", err)
+	}
 }
 
 func TestRunTaskOnceCompleteAndFail(t *testing.T) {

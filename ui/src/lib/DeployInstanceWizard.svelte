@@ -10,7 +10,9 @@
   import { scopedHref } from './scopeLinks';
   import type { components } from './schema';
   import Badge from './Badge.svelte';
+  import CloudInitEditor from './CloudInitEditor.svelte';
   import Copy from './Copy.svelte';
+  import SSHKeyQuickCreate from './SSHKeyQuickCreate.svelte';
 
   type Template = components['schemas']['Template'];
   type VMOffer = components['schemas']['VMOffering'];
@@ -122,20 +124,15 @@
   });
 
   const quotaExceeded = $derived(quotaImpact.some(q => q.over));
+  const cloudInitBytes = $derived(new TextEncoder().encode(cloudInit).length);
   const canSubmit = $derived(
     !!scope.projectID && !!name.trim() && name.trim().length <= 128 &&
     !!selectedTemplate && !!selectedOffering && !incompatibleReason(selectedOffering, selectedTemplate) &&
-    !networkUnavailable && !busy
+    !networkUnavailable && cloudInitBytes <= 32768 && !busy
   );
 
   function toggleKey(id: string) {
     selectedKeys = selectedKeys.includes(id) ? selectedKeys.filter(k => k !== id) : [...selectedKeys, id];
-    idempotencyKey = newKey();
-  }
-
-  function insertSkeleton() {
-    cloudInit = `#cloud-config\npackage_update: true\npackages:\n  - curl\n  - htop\n`;
-    showCloudInit = true;
     idempotencyKey = newKey();
   }
 
@@ -336,6 +333,13 @@
               {/each}
             </div>
           {/if}
+          {#if scope.projectID}
+            <SSHKeyQuickCreate {client} projectID={scope.projectID} {notify} onCreated={key => {
+              if (!selectedKeys.includes(key.id)) selectedKeys = [...selectedKeys, key.id];
+              idempotencyKey = newKey();
+              void catalog.refresh();
+            }}/>
+          {/if}
         </section>
 
         <!-- 5. Instance Details -->
@@ -365,10 +369,9 @@
                 {#if showCloudInit}<ChevronDown size={14}/>{:else}<ChevronRight size={14}/>{/if}
                 Cloud-init user data (optional)
               </button>
-              <button type="button" class="btn small" onclick={insertSkeleton}>Insert #cloud-config</button>
             </div>
             {#if showCloudInit}
-              <textarea class="input mono text-xs" rows="6" maxlength="32768" bind:value={cloudInit} placeholder="#cloud-config" oninput={() => idempotencyKey = newKey()}></textarea>
+              <CloudInitEditor value={cloudInit} onchange={v => { cloudInit = v; idempotencyKey = newKey(); }} />
             {/if}
           </div>
         </section>
@@ -391,6 +394,7 @@
           <div><dt>Root disk</dt><dd class="mono">{selectedOffering ? bytes(selectedOffering.root_disk_bytes) : '—'}</dd></div>
           <div><dt>Network</dt><dd>{selectedNetwork?.name ?? (networkUnavailable ? 'Selection unavailable' : 'Isolated (no NIC)')}</dd></div>
           <div><dt>SSH keys</dt><dd>{selectedKeys.length ? `${selectedKeys.length} selected` : 'None'}</dd></div>
+          <div><dt>Cloud-init</dt><dd>{cloudInit.trim() ? `Provided (${bytes(cloudInitBytes)})` : 'None'}</dd></div>
         </dl>
 
         {#if quotaImpact.length}

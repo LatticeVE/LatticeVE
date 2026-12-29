@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/latticeve/latticeve/internal/netguard"
 )
 
 func TestValidateSourceURLRestrictions(t *testing.T) {
@@ -53,11 +55,11 @@ func TestValidateSourceURLRestrictions(t *testing.T) {
 		}
 	}
 	for _, addr := range []string{"127.0.0.1", "10.1.2.3", "192.0.2.1", "198.18.0.1", "224.0.0.1", "2001:db8::1", "::1", "::ffff:127.0.0.1"} {
-		if isPublicTemplateAddr(mustAddr(t, addr)) {
-			t.Errorf("isPublicTemplateAddr(%s) = true, want false", addr)
+		if netguard.IsAllowedAddr(mustAddr(t, addr), templateNetguardOpts) {
+			t.Errorf("netguard.IsAllowedAddr(%s) = true, want false", addr)
 		}
 	}
-	if !isPublicTemplateAddr(mustAddr(t, "203.0.114.10")) {
+	if !netguard.IsAllowedAddr(mustAddr(t, "203.0.114.10"), templateNetguardOpts) {
 		t.Error("public address rejected")
 	}
 }

@@ -48,6 +48,8 @@ type Reconciler struct {
 	autoscaleStore         AutoscaleStore
 	autoUpgradeStore       AutoUpgradeStore
 	healthStore            HealthStore
+	loadBalancerStore      LoadBalancerStore
+	loadBalancerClient     LoadBalancerClient
 	healthFailureThreshold int
 	healthFailures         map[string]int
 	upgradeClient          UpgradeClient
@@ -66,6 +68,7 @@ func NewReconciler(store Store) (*Reconciler, error) {
 		healthFailureThreshold: 3,
 		healthFailures:         make(map[string]int),
 		upgradeClient:          HTTPUpgradeClient{},
+		loadBalancerClient:     HTTPLoadBalancerClient{},
 		pendingPodsFn:          CountUnschedulablePendingPods,
 		channelsFn:             feed.FetchChannels,
 		now:                    time.Now,
@@ -78,6 +81,9 @@ func NewReconciler(store Store) (*Reconciler, error) {
 	}
 	if hs, ok := store.(HealthStore); ok {
 		r.healthStore = hs
+	}
+	if lbs, ok := store.(LoadBalancerStore); ok {
+		r.loadBalancerStore = lbs
 	}
 	return r, nil
 }
@@ -92,6 +98,14 @@ func (r *Reconciler) SetAutoUpgradeStore(au AutoUpgradeStore) {
 
 func (r *Reconciler) SetHealthStore(hs HealthStore) {
 	r.healthStore = hs
+}
+
+func (r *Reconciler) SetLoadBalancerStore(lbs LoadBalancerStore) {
+	r.loadBalancerStore = lbs
+}
+
+func (r *Reconciler) SetLoadBalancerClient(client LoadBalancerClient) {
+	r.loadBalancerClient = client
 }
 
 func (r *Reconciler) SetHealthFailureThreshold(n int) {
@@ -128,6 +142,28 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	if r.healthStore != nil {
 		if err := r.reconcileHealth(ctx); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if r.loadBalancerStore != nil {
+		if err := r.reconcileLoadBalancers(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Reconciler) reconcileLoadBalancers(ctx context.Context) error {
+	if r.loadBalancerStore == nil || r.loadBalancerClient == nil {
+		return nil
+	}
+	clusters, err := r.loadBalancerStore.ListK3sClustersForLoadBalancerSync(ctx)
+	if err != nil || len(clusters) == 0 {
+		return err
+	}
+	var errs []error
+	for _, c := range clusters {
+		if err := SyncClusterLoadBalancers(ctx, r.loadBalancerStore, r.loadBalancerClient, c); err != nil {
+			errs = append(errs, fmt.Errorf("k3s lb sync %s: %w", c.ID, err))
 		}
 	}
 	return errors.Join(errs...)
@@ -206,20 +242,23 @@ func (r *Reconciler) reconcileAutoscaling(ctx context.Context) error {
 	if probe == nil {
 		probe = CountUnschedulablePendingPods
 	}
+	var errs []error
 	for _, c := range clusters {
-		pending := 0
-		if c.KubeconfigYAML != "" {
-			if n, err := probe(ctx, c.KubeconfigYAML); err == nil {
-				pending = n
-			}
+		if c.KubeconfigYAML == "" {
+			continue
+		}
+		pending, err := probe(ctx, c.KubeconfigYAML)
+		if err != nil {
+			// Pending pod state is unknown; do not evaluate scaling decisions.
+			continue
 		}
 		if nextWorkers, reason, shouldScale := EvaluateAutoscale(c, pending, now); shouldScale {
 			if err := r.autoscaleStore.ApplyK3sAutoscaleDecision(ctx, c.ID, nextWorkers, reason); err != nil {
-				return err
+				errs = append(errs, fmt.Errorf("autoscale cluster %s: %w", c.ID, err))
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (r *Reconciler) isReplacementReady(ctx context.Context, cluster ClusterState, node NodeState) (bool, error) {
@@ -245,13 +284,19 @@ func (r *Reconciler) drainAndDelete(ctx context.Context, cluster ClusterState, n
 	}
 	if cluster.KubeconfigYAML != "" && r.upgradeClient != nil {
 		drained, err := r.upgradeClient.CordonAndDrainNode(ctx, cluster.KubeconfigYAML, node.NodeIP, node.NodeName)
-		if err != nil || !drained {
+		if err != nil {
 			return err
+		}
+		if !drained {
+			return nil
 		}
 		if node.Role == "server" && survivingServerIP != "" {
 			ready, err := r.upgradeClient.IsServerAPIReady(ctx, cluster.KubeconfigYAML, survivingServerIP)
-			if err != nil || !ready {
+			if err != nil {
 				return err
+			}
+			if !ready {
+				return nil
 			}
 		}
 	}
@@ -468,19 +513,21 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 	}
 
 	// Scale down excess workers first, then excess servers (never delete the last server).
+	// Delete at most one node per reconcile tick and wait until it is drained and
+	// deletion has actually started before selecting the next node.
 	if len(deletingAgents) == 0 && len(activeAgents) > cluster.WorkerCount {
-		for i := len(activeAgents) - 1; i >= cluster.WorkerCount; i-- {
-			if err := r.drainAndDelete(ctx, cluster, activeAgents[i], ""); err != nil {
-				return err
-			}
+		target := activeAgents[len(activeAgents)-1]
+		if err := r.drainAndDelete(ctx, cluster, target, ""); err != nil {
+			return err
 		}
+		return r.store.SyncK3sClusterState(ctx, cluster.ID)
 	}
 	if len(deletingServers) == 0 && len(activeServers) > cluster.ControlPlaneCount && len(activeServers) > 1 {
-		for i := len(activeServers) - 1; i >= cluster.ControlPlaneCount && i > 0; i-- {
-			if err := r.drainAndDelete(ctx, cluster, activeServers[i], activeServers[0].NodeIP); err != nil {
-				return err
-			}
+		target := activeServers[len(activeServers)-1]
+		if err := r.drainAndDelete(ctx, cluster, target, activeServers[0].NodeIP); err != nil {
+			return err
 		}
+		return r.store.SyncK3sClusterState(ctx, cluster.ID)
 	}
 
 	return r.store.SyncK3sClusterState(ctx, cluster.ID)

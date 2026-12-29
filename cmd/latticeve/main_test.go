@@ -180,3 +180,14 @@ func TestAuthFromEnvMultiProviderFile(t *testing.T) {
 		t.Fatal("accepted unsupported provider type")
 	}
 }
+
+func TestRunVersion(t *testing.T) {
+	origArgs := os.Args
+	t.Cleanup(func() { os.Args = origArgs })
+	for _, arg := range []string{"version", "--version", "-v"} {
+		os.Args = []string{"latticeve", arg}
+		if err := run(); err != nil {
+			t.Fatalf("run(%q) error = %v", arg, err)
+		}
+	}
+}

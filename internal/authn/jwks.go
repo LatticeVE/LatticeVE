@@ -7,16 +7,21 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rsa"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/netguard"
 )
 
 var ErrUnknownKey = errors.New("signing key is unknown")
@@ -48,17 +53,26 @@ type JWKSKeySet struct {
 }
 
 func NewJWKSKeySet(jwksURL string, httpClient *http.Client) (*JWKSKeySet, error) {
-	if err := validateHTTPSURL(jwksURL); err != nil {
-		return nil, errors.New("JWKS URL must be an explicit HTTPS URL without credentials or query")
+	return newJWKSKeySet(jwksURL, httpClient, false)
+}
+
+func newJWKSKeySet(jwksURL string, httpClient *http.Client, allowLoopback bool) (*JWKSKeySet, error) {
+	if err := validateHTTPSURLWithLoopback(jwksURL, allowLoopback); err != nil {
+		return nil, err
 	}
-	client := &http.Client{}
+	var client *http.Client
 	if httpClient != nil {
-		*client = *httpClient
+		copied := *httpClient
+		if copied.Timeout == 0 {
+			copied.Timeout = 5 * time.Second
+		}
+		copied.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &copied
+	} else if allowLoopback && isExplicitLoopbackHTTPSURL(jwksURL) {
+		client = newLoopbackAuthnHTTPClient(5 * time.Second)
+	} else {
+		client = newSafeAuthnHTTPClient(5 * time.Second)
 	}
-	if client.Timeout == 0 {
-		client.Timeout = 5 * time.Second
-	}
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &JWKSKeySet{
 		jwksURL:      jwksURL,
 		client:       client,
@@ -69,12 +83,113 @@ func NewJWKSKeySet(jwksURL string, httpClient *http.Client) (*JWKSKeySet, error)
 	}, nil
 }
 
+func isExplicitLoopbackHTTPSURL(raw string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(parsed.Scheme, "https") || parsed.Opaque != "" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.RawFragment != "" {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Zone() == "" && addr.Unmap().IsLoopback()
+}
+
+func validateHTTPSURLWithLoopback(raw string, allowLoopback bool) error {
+	if allowLoopback && isExplicitLoopbackHTTPSURL(raw) {
+		return nil
+	}
+	return validateHTTPSURL(raw)
+}
+
+func newLoopbackAuthnHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+	tr := &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil || host == "" || port == "" {
+				return nil, netguard.ErrUnsafeURL
+			}
+			var candidates []netip.Addr
+			if parsed, parseErr := netip.ParseAddr(host); parseErr == nil {
+				candidates = []netip.Addr{parsed}
+			} else if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+				resolved, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+				if lookupErr != nil || len(resolved) == 0 {
+					return nil, netguard.ErrUnsafeURL
+				}
+				candidates = resolved
+			} else {
+				return nil, netguard.ErrUnsafeURL
+			}
+			var lastErr error
+			for _, ip := range candidates {
+				unmapped := ip.Unmap()
+				if !unmapped.IsLoopback() {
+					continue
+				}
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(unmapped.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, netguard.ErrUnsafeURL
+		},
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSHandshakeTimeout:   timeout,
+		ResponseHeaderTimeout: timeout,
+		IdleConnTimeout:       30 * time.Second,
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func authnNetguardOpts() netguard.Options {
+	return netguard.Options{
+		AllowPrivate:   netguard.AllowPrivateOIDC(),
+		AllowHTTP:      false,
+		AllowRedirects: false,
+	}
+}
+
 func validateHTTPSURL(raw string) error {
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return errors.New("URL must be an explicit HTTPS URL")
+	opts := authnNetguardOpts()
+	parsed, err := netguard.ValidateURL(raw, opts)
+	if err != nil {
+		if opts.AllowPrivate {
+			return errors.New("URL must be an explicit HTTPS URL (loopback and metadata addresses are blocked)")
+		}
+		return errors.New("URL must be an explicit public HTTPS URL")
+	}
+	if parsed.RawQuery != "" {
+		return errors.New("URL must not contain query parameters")
 	}
 	return nil
+}
+
+func newSafeAuthnHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	client := netguard.NewSafeHTTPClient(timeout, authnNetguardOpts())
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return client
 }
 
 func (s *JWKSKeySet) Key(ctx context.Context, kid string) (JWKKey, error) {

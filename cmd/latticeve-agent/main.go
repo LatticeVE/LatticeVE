@@ -17,9 +17,10 @@ import (
 	"time"
 
 	"github.com/latticeve/latticeve/internal/hostagent"
+	buildversion "github.com/latticeve/latticeve/internal/version"
 )
 
-const agentUsage = "usage: latticeve-agent [enroll [--controller <url>] [--token <token>] ... | doctor [--json] | bootstrap [flags] | fc-console --socket <path> [--lock <path>] -- <cmd...>]"
+const agentUsage = "usage: latticeve-agent [version | enroll [--controller <url>] [--token <token>] ... | doctor [--json] | bootstrap [flags] | fc-console --socket <path> [--lock <path>] -- <cmd...>]"
 
 func main() {
 	if len(os.Args) == 1 {
@@ -37,6 +38,9 @@ func main() {
 
 func runCLI(args []string, stdout, stderr io.Writer) error {
 	switch args[0] {
+	case "version", "--version", "-v":
+		_, err := fmt.Fprintln(stdout, buildversion.Format("latticeve-agent"))
+		return err
 	case "enroll":
 		if len(args) == 1 {
 			return enroll()
@@ -113,6 +117,9 @@ func run() error {
 	caFile := os.Getenv("LATTICEVE_CONTROLLER_CA_FILE")
 	agentCAFile := os.Getenv("LATTICEVE_AGENT_CA_CERT_FILE")
 	version := os.Getenv("LATTICEVE_AGENT_VERSION")
+	if version == "" && buildversion.Version != "" && buildversion.Version != "dev" {
+		version = buildversion.Version
+	}
 	if controllerURL == "" || certificateFile == "" || keyFile == "" || caFile == "" || agentCAFile == "" || version == "" {
 		return errors.New("controller URL, controller CA, agent CA, agent certificate/key, and agent version are required")
 	}

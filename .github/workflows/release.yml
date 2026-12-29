@@ -1,0 +1,301 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.8 or v0.1.8)"
+        required: true
+        type: string
+      publish:
+        description: "Publish GitHub Release and push GHCR container image"
+        required: false
+        default: true
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+      owner_lc: ${{ steps.meta.outputs.owner_lc }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+    steps:
+      - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            raw="$INPUT_VERSION"
+          else
+            raw="$REF_NAME"
+          fi
+          version="${raw#v}"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "invalid release version: $raw" >&2
+            exit 1
+          fi
+          tag="v${version}"
+          commit="${GITHUB_SHA::12}"
+          prerelease=false
+          case "$version" in
+            *-*) prerelease=true ;;
+          esac
+          publish=true
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${INPUT_PUBLISH:-true}" != "true" ]; then
+            publish=false
+          fi
+          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          build_date="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "commit=$commit"
+            echo "prerelease=$prerelease"
+            echo "publish=$publish"
+            echo "owner_lc=$owner_lc"
+            echo "build_date=$build_date"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Check and build UI
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run check
+          npm --prefix ui run build
+
+      - name: Verify Go modules and run tests
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race ./...
+
+  build-ui:
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build embedded UI assets
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run build
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
+        with:
+          name: ui-build
+          path: ui/build
+          if-no-files-found: error
+          retention-days: 1
+
+  packages:
+    needs: [prepare, build-ui]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4
+        with:
+          name: ui-build
+          path: ui/build
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install nFPM
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.45.0
+
+      - name: Build RPM, DEB, Firecracker packages, and tarballs
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          make SKIP_UI=1 VERSION="$VERSION" COMMIT="$COMMIT" BUILD_DATE="$BUILD_DATE" ARCH="$ARCH" packages-all tarballs
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
+        with:
+          name: packages-${{ matrix.arch }}
+          path: dist/packages/*
+          if-no-files-found: error
+          retention-days: 1
+
+  container:
+    needs: [prepare, build-ui]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4
+        with:
+          name: ui-build
+          path: ui/build
+
+      - uses: docker/setup-qemu-action@29109295f81e9208d7d86ff16801fc9383637136 # v3.3.0
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        if: needs.prepare.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@902fa8ec7d6ecbf8d84d5a8b9c23b2843b0ef7bf # v5.6.1
+        with:
+          images: ghcr.io/${{ needs.prepare.outputs.owner_lc }}/latticeve
+          tags: |
+            type=raw,value=${{ needs.prepare.outputs.version }}
+            type=raw,value=latest,enable=${{ needs.prepare.outputs.prerelease == 'false' }}
+
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.prepare.outputs.publish == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            UI_SOURCE=ui-prebuilt
+            VERSION=${{ needs.prepare.outputs.version }}
+            COMMIT=${{ needs.prepare.outputs.commit }}
+            BUILD_DATE=${{ needs.prepare.outputs.build_date }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - uses: sigstore/cosign-installer@d1314d79d630d0d5b4cb882794dfcfcc325d7426 # v3.8.1
+        if: needs.prepare.outputs.publish == 'true'
+
+      - name: Sign GHCR container image with Cosign
+        if: needs.prepare.outputs.publish == 'true'
+        env:
+          IMAGE_REF: ghcr.io/${{ needs.prepare.outputs.owner_lc }}/latticeve@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE_REF"
+
+      - uses: actions/attest-build-provenance@934d402377484df39c148f33f99e320f785fcb8b # v2.1.2
+        if: needs.prepare.outputs.publish == 'true'
+        with:
+          subject-name: ghcr.io/${{ needs.prepare.outputs.owner_lc }}/latticeve
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  release:
+    needs: [prepare, packages, container]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4
+        with:
+          name: packages-amd64
+          path: dist/packages
+
+      - uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4
+        with:
+          name: packages-arm64
+          path: dist/packages
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist/packages
+          sha256sum *.rpm *.deb *.tar.gz > SHA256SUMS
+
+      - uses: sigstore/cosign-installer@d1314d79d630d0d5b4cb882794dfcfcc325d7426 # v3.8.1
+
+      - name: Sign SHA256SUMS with Cosign
+        run: |
+          cosign sign-blob --yes \
+            --bundle dist/packages/SHA256SUMS.sigstore.json \
+            --output-signature dist/packages/SHA256SUMS.sig \
+            --output-certificate dist/packages/SHA256SUMS.pem \
+            dist/packages/SHA256SUMS
+
+      - uses: actions/attest-build-provenance@934d402377484df39c148f33f99e320f785fcb8b # v2.1.2
+        with:
+          subject-path: |
+            dist/packages/*.rpm
+            dist/packages/*.deb
+            dist/packages/*.tar.gz
+            dist/packages/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "error: release $TAG already exists; refusing to overwrite published release artifacts" >&2
+            exit 1
+          fi
+          flags=(--title "LatticeVE ${VERSION}" --generate-notes --target "$GITHUB_SHA")
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" "${flags[@]}" dist/packages/*

@@ -9,7 +9,9 @@
 #
 # First run (migrate database + create persistent agent CA):
 #   mkdir -p config pki
-#   cp /path/to/server.crt config/server.crt && cp /path/to/server.key config/server.key
+#   install -m 0644 /path/to/server.crt config/server.crt
+#   install -m 0600 /path/to/server.key config/server.key
+#   chown 10001:10001 config/server.key
 #   docker compose -f packaging/compose.yaml run --rm controller init --agent-ca-dir /var/lib/latticeve/pki/agent-ca
 #   docker compose -f packaging/compose.yaml up -d
 

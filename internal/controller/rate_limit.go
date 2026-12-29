@@ -22,11 +22,12 @@ type rateWindow struct {
 // peer IP. It protects unauthenticated authentication and enrollment endpoints
 // without trusting forwarded headers.
 type ipRateLimiter struct {
-	mu      sync.Mutex
-	limit   int
-	window  time.Duration
-	entries map[string]rateWindow
-	now     func() time.Time
+	mu         sync.Mutex
+	limit      int
+	window     time.Duration
+	maxEntries int
+	entries    map[string]rateWindow
+	now        func() time.Time
 }
 
 func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
@@ -37,10 +38,11 @@ func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
 		window = time.Minute
 	}
 	return &ipRateLimiter{
-		limit:   limit,
-		window:  window,
-		entries: make(map[string]rateWindow),
-		now:     time.Now,
+		limit:      limit,
+		window:     window,
+		maxEntries: rateLimiterMaxEntries,
+		entries:    make(map[string]rateWindow),
+		now:        time.Now,
 	}
 }
 
@@ -48,16 +50,29 @@ func (l *ipRateLimiter) allow(ip string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	if len(l.entries) >= rateLimiterMaxEntries {
-		for key, entry := range l.entries {
-			if !now.Before(entry.reset) {
-				delete(l.entries, key)
-			}
-		}
+	maxEntries := l.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = rateLimiterMaxEntries
 	}
 	entry, ok := l.entries[ip]
-	if !ok && len(l.entries) >= rateLimiterMaxEntries {
-		return false, l.window
+	if !ok {
+		if len(l.entries) >= maxEntries {
+			var oldestKey string
+			var oldestReset time.Time
+			first := true
+			for key, existing := range l.entries {
+				if !now.Before(existing.reset) {
+					delete(l.entries, key)
+					continue
+				}
+				if first || existing.reset.Before(oldestReset) {
+					oldestKey, oldestReset, first = key, existing.reset, false
+				}
+			}
+			if len(l.entries) >= maxEntries && !first {
+				delete(l.entries, oldestKey)
+			}
+		}
 	}
 	if !ok || !now.Before(entry.reset) {
 		entry = rateWindow{reset: now.Add(l.window)}
@@ -80,11 +95,15 @@ func (l *ipRateLimiter) wrap(next http.HandlerFunc) http.HandlerFunc {
 				seconds = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(seconds))
-			writeProblem(w, "too many authentication requests; retry later", http.StatusTooManyRequests)
+			writeProblem(w, "too many requests; retry later", http.StatusTooManyRequests)
 			return
 		}
 		next(w, r)
 	}
+}
+
+func (l *ipRateLimiter) wrapHandler(next http.Handler) http.Handler {
+	return l.wrap(next.ServeHTTP)
 }
 
 func requestPeerIP(r *http.Request) string {

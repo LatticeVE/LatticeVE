@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/catalog"
 )
 
 type LibvirtRunner interface {
@@ -342,6 +344,9 @@ func (m *LibvirtManager) StartDomain(ctx context.Context, vmID string) error {
 	if state == "running" {
 		return nil
 	}
+	if state == "paused" {
+		return m.ResumeDomain(ctx, vmID)
+	}
 	if out, err := m.runner.Run(ctx, "start", strings.ToLower(vmID)); err != nil {
 		return fmt.Errorf("virsh start: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
@@ -519,6 +524,31 @@ func (m *LibvirtManager) UndefineDomain(ctx context.Context, vmID string) error 
 			return nil
 		}
 		return fmt.Errorf("virsh undefine: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (m *LibvirtManager) MigrateDomain(ctx context.Context, vmID, targetAddress string, live bool) error {
+	targetAddress = strings.TrimSpace(targetAddress)
+	if !catalog.ValidUUID(vmID) || targetAddress == "" || strings.ContainsAny(targetAddress, " \t\r\n\x00") {
+		return errors.New("invalid migration target")
+	}
+	tmpl := strings.TrimSpace(os.Getenv("LATTICEVE_LIBVIRT_MIGRATE_URI_TEMPLATE"))
+	if tmpl == "" {
+		tmpl = "qemu+tcp://%s/system"
+	}
+	destURI := fmt.Sprintf(tmpl, targetAddress)
+	args := []string{"migrate"}
+	if live {
+		args = append(args, "--live")
+	}
+	migrateHost := targetAddress
+	if strings.Contains(migrateHost, ":") && !strings.HasPrefix(migrateHost, "[") {
+		migrateHost = "[" + migrateHost + "]"
+	}
+	args = append(args, "--persistent", "--undefinesource", "--unsafe", "--migrateuri", "tcp://"+migrateHost, strings.ToLower(vmID), destURI)
+	if out, err := m.runner.Run(ctx, args...); err != nil {
+		return fmt.Errorf("virsh migrate: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

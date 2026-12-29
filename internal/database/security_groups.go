@@ -138,7 +138,7 @@ func (c *Catalog) DeleteSecurityGroup(ctx context.Context, projectID, sgID strin
 func (c *Catalog) AddSecurityGroupRule(ctx context.Context, spec catalog.SecurityGroupRuleSpec) (catalog.SecurityGroupRule, error) {
 	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.SecurityGroupID) ||
 		(spec.Direction != "ingress" && spec.Direction != "egress") ||
-		spec.Priority < 0 || spec.Priority > 65535 ||
+		spec.Priority < 2 || spec.Priority > 32767 ||
 		(spec.Action != "allow" && spec.Action != "deny") ||
 		(spec.Protocol != "any" && spec.Protocol != "tcp" && spec.Protocol != "udp" && spec.Protocol != "icmp" && spec.Protocol != "icmpv6") {
 		return catalog.SecurityGroupRule{}, catalog.ErrInvalidSpecification

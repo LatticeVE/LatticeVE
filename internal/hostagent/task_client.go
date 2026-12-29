@@ -26,8 +26,11 @@ func NewTaskClient(heartbeat *HeartbeatClient) (*TaskClient, error) {
 }
 
 func (c *TaskClient) Claim(ctx context.Context, lease time.Duration) (catalog.HostVMTask, bool, error) {
+	if c == nil || c.heartbeat == nil {
+		return catalog.HostVMTask{}, false, errors.New("task client is not configured")
+	}
 	httpClient := c.heartbeat.httpClient()
-	if c == nil || httpClient == nil {
+	if httpClient == nil {
 		return catalog.HostVMTask{}, false, errors.New("task client is not configured")
 	}
 	seconds := int(lease.Seconds())
@@ -109,8 +112,11 @@ func (c *TaskClient) Fail(ctx context.Context, jobID string, fencingToken int64,
 }
 
 func (c *TaskClient) OpenRawTemplate(ctx context.Context, templateID string) (io.ReadCloser, error) {
+	if c == nil || c.heartbeat == nil || !catalog.ValidUUID(templateID) {
+		return nil, errors.New("invalid template download request")
+	}
 	httpClient := c.heartbeat.httpClient()
-	if c == nil || httpClient == nil || !catalog.ValidUUID(templateID) {
+	if httpClient == nil {
 		return nil, errors.New("invalid template download request")
 	}
 	// Clone client without short request timeout for large template streaming.
@@ -133,8 +139,11 @@ func (c *TaskClient) OpenRawTemplate(ctx context.Context, templateID string) (io
 }
 
 func (c *TaskClient) postTaskAction(ctx context.Context, path string, payload any) error {
+	if c == nil || c.heartbeat == nil {
+		return errors.New("task client is not configured")
+	}
 	httpClient := c.heartbeat.httpClient()
-	if c == nil || httpClient == nil {
+	if httpClient == nil {
 		return errors.New("task client is not configured")
 	}
 	body, err := json.Marshal(payload)

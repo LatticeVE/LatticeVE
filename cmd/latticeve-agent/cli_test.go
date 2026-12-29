@@ -245,3 +245,15 @@ func TestRunCLIUsage(t *testing.T) {
 		t.Fatalf("incomplete fc-console error=%v", err)
 	}
 }
+
+func TestRunCLIVersion(t *testing.T) {
+	for _, arg := range []string{"version", "--version", "-v"} {
+		var stdout, stderr bytes.Buffer
+		if err := runCLI([]string{arg}, &stdout, &stderr); err != nil {
+			t.Fatalf("runCLI(%q) error = %v", arg, err)
+		}
+		if !strings.HasPrefix(stdout.String(), "latticeve-agent ") {
+			t.Fatalf("runCLI(%q) output = %q", arg, stdout.String())
+		}
+	}
+}

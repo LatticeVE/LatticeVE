@@ -1,0 +1,128 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  go-test:
+    needs: ui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4
+        with:
+          name: ui-build
+          path: ui/build
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        run: go test -race ./...
+
+  postgres-integration:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:19
+        env:
+          POSTGRES_DB: latticeve_disposable_test
+          POSTGRES_USER: latticeve_test
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U latticeve_test -d latticeve_disposable_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Create local-access test database
+        run: |
+          PGHOST=127.0.0.1 PGUSER=latticeve_test createdb latticeve_local_access_disposable_test
+
+      - name: Run PostgreSQL integration tests
+        env:
+          LATTICEVE_TEST_DATABASE_URL: postgres://latticeve_test@127.0.0.1:5432/latticeve_disposable_test?sslmode=disable
+          LATTICEVE_TEST_LOCAL_ACCESS_DATABASE_URL: postgres://latticeve_test@127.0.0.1:5432/latticeve_local_access_disposable_test?sslmode=disable
+        run: |
+          go test -count=1 ./internal/database -run '^(TestMigrateAndReadyPostgres|TestLocalAccessPostgres)$'
+
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install UI dependencies
+        run: npm --prefix ui ci
+
+      - name: Typecheck and generate schema
+        run: npm --prefix ui run check
+
+      - name: Verify generated OpenAPI TypeScript schema is committed
+        run: git diff --exit-code ui/src/lib/schema.d.ts
+
+      - name: Build UI bundle
+        run: npm --prefix ui run build
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
+        with:
+          name: ui-build
+          path: ui/build
+          if-no-files-found: error
+          retention-days: 1
+
+  packaging-lint:
+    needs: ui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4
+        with:
+          name: ui-build
+          path: ui/build
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Shell syntax and shellcheck
+        run: |
+          bash -n scripts/*.sh packaging/install.sh packaging/scripts/*.sh
+          shellcheck -S warning packaging/install.sh scripts/test-postgres-integration.sh
+
+      - name: Smoke cross-compile Linux binaries (amd64 & arm64)
+        run: |
+          make SKIP_UI=1 VERSION=0.0.0-ci ARCH=amd64 build
+          make SKIP_UI=1 VERSION=0.0.0-ci ARCH=arm64 build

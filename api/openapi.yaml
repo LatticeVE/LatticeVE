@@ -803,6 +803,9 @@ paths:
                 architecture: { type: string, enum: [amd64, arm64] }
                 cpus: { type: integer, minimum: 1 }
                 memory_bytes: { type: integer, format: int64, minimum: 1 }
+                cpu_percent: { type: number, minimum: 0, maximum: 100 }
+                memory_used_bytes: { type: integer, format: int64, minimum: 0 }
+                load_1m: { type: number, minimum: 0 }
                 kvm_available: { type: boolean }
                 libvirt_version: { type: string, maxLength: 128 }
                 storage_pools:
@@ -986,6 +989,96 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/cluster/alert-webhooks:
+    get:
+      tags: [Cluster]
+      operationId: listAlertWebhooks
+      summary: List configured alert webhooks
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Alert webhooks.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AlertWebhookListResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Cluster]
+      operationId: createAlertWebhook
+      summary: Create an alert webhook
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AlertWebhookCreateRequest' }
+      responses:
+        '201':
+          description: Alert webhook created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [webhook]
+                properties:
+                  webhook: { $ref: '#/components/schemas/AlertWebhook' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/cluster/alert-webhooks/{webhookID}:
+    parameters:
+      - name: webhookID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Cluster]
+      operationId: updateAlertWebhook
+      summary: Update an alert webhook
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AlertWebhookUpdateRequest' }
+      responses:
+        '200':
+          description: Alert webhook updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [webhook]
+                properties:
+                  webhook: { $ref: '#/components/schemas/AlertWebhook' }
+    delete:
+      tags: [Cluster]
+      operationId: deleteAlertWebhook
+      summary: Delete an alert webhook
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Alert webhook deleted. }
+  /api/v1/cluster/alert-webhooks/{webhookID}/test:
+    parameters:
+      - name: webhookID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Cluster]
+      operationId: testAlertWebhook
+      summary: Send a test alert payload to an alert webhook
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Test webhook delivered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string }
   /api/v1/cluster/smtp/test:
     post:
       tags: [Cluster]
@@ -1315,6 +1408,23 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/templates/{templateID}:
+    parameters:
+      - name: templateID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Infrastructure]
+      operationId: deleteTemplate
+      summary: Delete an unreferenced template
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/templates/{templateID}/import-url:
     parameters:
       - name: templateID
@@ -2562,7 +2672,7 @@ paths:
               required: [direction, priority, action, protocol, remote_cidr]
               properties:
                 direction: { type: string, enum: [ingress, egress] }
-                priority: { type: integer, minimum: 0, maximum: 65535 }
+                priority: { type: integer, minimum: 2, maximum: 32767 }
                 action: { type: string, enum: [allow, deny] }
                 protocol: { type: string, enum: [any, tcp, udp, icmp, icmpv6] }
                 remote_cidr: { type: string }
@@ -2863,6 +2973,24 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/templates/{templateID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: templateID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Projects]
+      operationId: deleteProjectTemplate
+      summary: Delete an unreferenced project template
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/projects/{projectID}/templates/{templateID}/import:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -3074,7 +3202,7 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [name, network_id, k3s_version, template_id, control_plane_offering_id, worker_offering_id]
+              required: [name, network_id, k3s_version, control_plane_offering_id, worker_offering_id]
               properties:
                 name: { $ref: '#/components/schemas/ResourceName' }
                 network_id: { type: string, format: uuid }
@@ -3082,7 +3210,7 @@ paths:
                 runtime: { type: string, enum: [libvirt, firecracker], description: "Defaults from template format ('firecracker' for firecracker_ext4, 'libvirt' for raw)." }
                 cni: { type: string, enum: [cilium, flannel], default: cilium }
                 k3s_version: { type: string, minLength: 8, maxLength: 64 }
-                template_id: { type: string, format: uuid }
+                template_id: { type: string, format: uuid, description: "Optional template override. For Firecracker clusters this defaults to the ready official image matching k3s_version." }
                 control_plane_offering_id: { type: string, format: uuid }
                 worker_offering_id: { type: string, format: uuid }
                 control_plane_count: { type: integer, enum: [1, 3, 5], default: 1 }
@@ -3273,6 +3401,341 @@ paths:
         '500': { $ref: '#/components/responses/InternalError' }
         '502': { $ref: '#/components/responses/K3sBadGateway' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: listK3sClusterWorkloads
+      summary: List live Kubernetes Deployments, StatefulSets, and DaemonSets for a k3s cluster
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema: { type: string }
+        - name: refresh
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Live workloads snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sWorkloadsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/events:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: listK3sClusterEvents
+      summary: List live Kubernetes events for a k3s cluster
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema: { type: string }
+        - name: type
+          in: query
+          required: false
+          schema: { type: string, enum: [Normal, Warning] }
+        - name: refresh
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Live events snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sEventsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/services:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: listK3sClusterServices
+      summary: List live Kubernetes Services and Endpoints for a k3s cluster
+      parameters:
+        - name: namespace
+          in: query
+          required: false
+          schema: { type: string }
+        - name: refresh
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Live services and endpoints snapshot.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sServicesResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/health:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: getK3sClusterHealth
+      summary: Get live Kubernetes health, capacity, and autoscaler status for a k3s cluster
+      parameters:
+        - name: refresh
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Cluster health and autoscaler summary.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sClusterHealthResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods/{namespace}/{podName}/logs:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: namespace
+        in: path
+        required: true
+        schema: { type: string }
+      - name: podName
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Tenancy]
+      operationId: getK3sClusterPodLogs
+      summary: Fetch bounded pod container logs from a k3s cluster
+      parameters:
+        - name: container
+          in: query
+          required: false
+          schema: { type: string }
+        - name: tail_lines
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 200 }
+        - name: previous
+          in: query
+          required: false
+          schema: { type: boolean, default: false }
+        - name: since_seconds
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 86400 }
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Bounded pod logs.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sPodLogsResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods/{namespace}/{podName}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: namespace
+        in: path
+        required: true
+        schema: { type: string }
+      - name: podName
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteK3sClusterPod
+      summary: Delete a Kubernetes pod in a k3s cluster
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Pod deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads/{kind}/{namespace}/{name}/restart:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: kind
+        in: path
+        required: true
+        schema: { type: string, enum: [deployments, statefulsets, daemonsets] }
+      - name: namespace
+        in: path
+        required: true
+        schema: { type: string }
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Tenancy]
+      operationId: restartK3sClusterWorkload
+      summary: Trigger a rolling restart for a Deployment, StatefulSet, or DaemonSet
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Workload rollout restart triggered.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sWorkloadRestartResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads/{kind}/{namespace}/{name}/scale:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: kind
+        in: path
+        required: true
+        schema: { type: string, enum: [deployments, statefulsets] }
+      - name: namespace
+        in: path
+        required: true
+        schema: { type: string }
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Tenancy]
+      operationId: scaleK3sClusterWorkload
+      summary: Scale a Deployment or StatefulSet replica count
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/K3sWorkloadScaleInput' }
+      responses:
+        '200':
+          description: Workload scaled.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sWorkloadScaleResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes/{nodeName}/action:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: nodeName
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Tenancy]
+      operationId: actionK3sClusterLiveNode
+      summary: Cordon, uncordon, or drain a live Kubernetes node
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/K3sNodeActionInput' }
+      responses:
+        '200':
+          description: Node action completed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sNodeActionResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/internal/k3s/{clusterID}/kubeconfig:
     parameters:
       - name: clusterID
@@ -3303,6 +3766,186 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/upgrade-plan:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: getK3sUpgradePlan
+      summary: Evaluate guided rolling upgrade preflight checks, available target versions, and upgrade progress
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: target_version
+          in: query
+          required: false
+          schema: { type: string }
+        - name: template_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+        - name: refresh
+          in: query
+          required: false
+          schema: { type: boolean }
+      responses:
+        '200':
+          description: Upgrade plan and preflight checks.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sUpgradePlan' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: listK3sEtcdSnapshots
+      summary: List K3s etcd / control-plane snapshots
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Snapshot list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sEtcdSnapshotListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Tenancy]
+      operationId: createK3sEtcdSnapshot
+      summary: Create a K3s etcd / control-plane snapshot
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/K3sEtcdSnapshotCreateRequest' }
+      responses:
+        '201':
+          description: Snapshot creation queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot]
+                properties:
+                  snapshot: { $ref: '#/components/schemas/K3sEtcdSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots/{snapshotID}/restore:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: snapshotID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: restoreK3sEtcdSnapshot
+      summary: Restore K3s control-plane state from an etcd snapshot
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: Snapshot restore queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [snapshot]
+                properties:
+                  snapshot: { $ref: '#/components/schemas/K3sEtcdSnapshot' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots/{snapshotID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: snapshotID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteK3sEtcdSnapshot
+      summary: Delete a K3s etcd / control-plane snapshot
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Snapshot deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/load-balancers:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: listK3sLoadBalancers
+      summary: List OVN L4 load balancers synced for a K3s cluster
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: K3s OVN load balancers.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sLoadBalancerListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/load-balancers/sync:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: syncK3sLoadBalancers
+      summary: Sync Kubernetes LoadBalancer services to OVN L4 load balancers
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Synced K3s OVN load balancers.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/K3sLoadBalancerListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -3326,6 +3969,7 @@ paths:
                 control_plane_count: { type: integer, enum: [1, 3, 5] }
                 worker_count: { type: integer, minimum: 0, maximum: 100 }
                 k3s_version: { type: string, minLength: 8, maxLength: 64 }
+                template_id: { type: string, format: uuid, description: "Optional template override for a version upgrade. Official clusters otherwise switch to the ready official image for k3s_version." }
                 autoscale_enabled: { type: boolean }
                 min_workers: { type: integer, minimum: 0, maximum: 100 }
                 max_workers: { type: integer, minimum: 0, maximum: 100 }
@@ -4244,6 +4888,185 @@ paths:
                 properties:
                   snapshot: { $ref: '#/components/schemas/VMSnapshot' }
         '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/vms/{vmID}/migrate:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Compute]
+      operationId: migrateVM
+      summary: Migrate a VM across compute hosts (live or cold)
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VMMigrateRequest' }
+      responses:
+        '200':
+          description: Cold migration completed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMMigrateResponse' }
+        '202':
+          description: Live migration queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMMigrateResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/vms/{vmID}/migrations:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Compute]
+      operationId: listVMMigrations
+      summary: List migration history for a VM
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: VM migrations.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMMigrationListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/clone:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: snapshotID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: cloneVMFromSnapshot
+      summary: Clone a new VM (root and attached data disks) from a ready VM snapshot
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VMCloneFromSnapshotRequest' }
+      responses:
+        '201':
+          description: Cloned VM provisioning queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vm]
+                properties:
+                  vm: { $ref: '#/components/schemas/VM' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/snapshot-policies:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Storage]
+      operationId: listSnapshotPolicies
+      summary: List scheduled snapshot retention policies
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Snapshot policies.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SnapshotPolicyListResponse' }
+    post:
+      tags: [Storage]
+      operationId: createSnapshotPolicy
+      summary: Create a scheduled snapshot retention policy
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SnapshotPolicyCreateRequest' }
+      responses:
+        '201':
+          description: Snapshot policy created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [policy]
+                properties:
+                  policy: { $ref: '#/components/schemas/SnapshotPolicy' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/snapshot-policies/{policyID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: policyID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Storage]
+      operationId: updateSnapshotPolicy
+      summary: Update a scheduled snapshot retention policy
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SnapshotPolicyUpdateRequest' }
+      responses:
+        '200':
+          description: Snapshot policy updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [policy]
+                properties:
+                  policy: { $ref: '#/components/schemas/SnapshotPolicy' }
+    delete:
+      tags: [Storage]
+      operationId: deleteSnapshotPolicy
+      summary: Delete a scheduled snapshot retention policy
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Snapshot policy deleted. }
+  /api/v1/projects/{projectID}/snapshot-policies/{policyID}/run:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: policyID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: runSnapshotPolicyNow
+      summary: Trigger a scheduled snapshot policy immediately
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: Snapshot policy execution triggered.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [policy]
+                properties:
+                  policy: { $ref: '#/components/schemas/SnapshotPolicy' }
   /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -5430,6 +6253,9 @@ components:
         state: { type: string, enum: [discovered, enabled, disabled, maintenance, unreachable] }
         cpus: { type: integer, minimum: 0, description: Zero until reported by an authenticated host heartbeat }
         memory_bytes: { type: integer, format: int64, minimum: 0, description: Zero until reported by an authenticated host heartbeat }
+        cpu_percent: { type: number, minimum: 0, maximum: 100, description: Latest reported host CPU utilization percentage }
+        memory_used_bytes: { type: integer, format: int64, minimum: 0, description: Latest reported host memory used in bytes }
+        load_1m: { type: number, minimum: 0, description: Latest reported host 1-minute load average }
         architecture: { type: string, enum: ['', amd64, arm64] }
         kvm_available: { type: boolean }
         libvirt_version: { type: string }
@@ -5509,6 +6335,10 @@ components:
         raw_sha256: { type: string }
         import_error: { type: string, description: Bounded safe error for a failed URL import; source URLs are never returned. }
         state: { type: string, enum: [preparing, ready, disabled, error] }
+        official_k3s: { type: boolean, description: True for templates managed from the official LatticeVE K3s image catalog. }
+        k3s_version: { type: string, description: K3s version embedded in an official image template. }
+        kernel_version: { type: string, description: Firecracker guest kernel version paired with an official image. }
+        cilium_version: { type: string, description: Cilium version embedded in an official image. }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     CreateVMOfferingInput:
@@ -5581,6 +6411,10 @@ components:
         restarts: { type: integer }
         node_name: { type: string }
         pod_ip: { type: string }
+        containers:
+          type: array
+          items: { type: string }
+        unschedulable: { type: boolean }
         created_at: { type: string, format: date-time }
         cpu_millicores: { type: integer, format: int64 }
         memory_bytes: { type: integer, format: int64 }
@@ -5629,6 +6463,454 @@ components:
         pod_counts_available: { type: boolean }
         nodes_truncated: { type: boolean }
         observed_at: { type: string, format: date-time }
+    K3sLiveWorkload:
+      type: object
+      required: [kind, name, namespace, desired, ready, available, updated, images]
+      properties:
+        kind: { type: string, enum: [Deployment, StatefulSet, DaemonSet] }
+        name: { type: string }
+        namespace: { type: string }
+        desired: { type: integer }
+        ready: { type: integer }
+        available: { type: integer }
+        updated: { type: integer }
+        images:
+          type: array
+          items: { type: string }
+        created_at: { type: string, format: date-time }
+    K3sWorkloadsResponse:
+      type: object
+      required: [workloads, namespaces, observed_at]
+      properties:
+        workloads:
+          type: array
+          items: { $ref: '#/components/schemas/K3sLiveWorkload' }
+        namespaces:
+          type: array
+          items: { type: string }
+        truncated: { type: boolean }
+        observed_at: { type: string, format: date-time }
+    K3sLiveEvent:
+      type: object
+      required: [type, reason, message, count]
+      properties:
+        type: { type: string, enum: [Normal, Warning] }
+        reason: { type: string }
+        message: { type: string }
+        namespace: { type: string }
+        involved_kind: { type: string }
+        involved_name: { type: string }
+        count: { type: integer }
+        first_seen: { type: string }
+        last_seen: { type: string }
+    K3sEventsResponse:
+      type: object
+      required: [events, namespaces, observed_at]
+      properties:
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/K3sLiveEvent' }
+        namespaces:
+          type: array
+          items: { type: string }
+        truncated: { type: boolean }
+        observed_at: { type: string, format: date-time }
+    K3sPodLogsResponse:
+      type: object
+      required: [namespace, pod, logs, truncated, observed_at]
+      properties:
+        namespace: { type: string }
+        pod: { type: string }
+        container: { type: string }
+        logs: { type: string }
+        truncated: { type: boolean }
+        observed_at: { type: string, format: date-time }
+    K3sWorkloadRestartResponse:
+      type: object
+      required: [kind, namespace, name, restarted_at]
+      properties:
+        kind: { type: string }
+        namespace: { type: string }
+        name: { type: string }
+        restarted_at: { type: string, format: date-time }
+    K3sWorkloadScaleInput:
+      type: object
+      additionalProperties: false
+      required: [replicas]
+      properties:
+        replicas: { type: integer, minimum: 0, maximum: 100 }
+    K3sWorkloadScaleResponse:
+      type: object
+      required: [kind, namespace, name, replicas]
+      properties:
+        kind: { type: string }
+        namespace: { type: string }
+        name: { type: string }
+        replicas: { type: integer }
+    K3sNodeActionInput:
+      type: object
+      additionalProperties: false
+      required: [action]
+      properties:
+        action: { type: string, enum: [cordon, uncordon, drain] }
+    K3sNodeActionResponse:
+      type: object
+      required: [node, action, unschedulable, evicted, pdb_blocked, remaining]
+      properties:
+        node: { type: string }
+        action: { type: string }
+        unschedulable: { type: boolean }
+        evicted: { type: integer }
+        pdb_blocked: { type: integer }
+        remaining: { type: integer }
+    K3sServicePort:
+      type: object
+      required: [protocol, port]
+      properties:
+        name: { type: string }
+        protocol: { type: string }
+        port: { type: integer }
+        target_port: { type: string }
+        node_port: { type: integer }
+    K3sLiveService:
+      type: object
+      required: [name, namespace, type, ports]
+      properties:
+        name: { type: string }
+        namespace: { type: string }
+        type: { type: string }
+        cluster_ip: { type: string }
+        external_ips:
+          type: array
+          items: { type: string }
+        ports:
+          type: array
+          items: { $ref: '#/components/schemas/K3sServicePort' }
+        ready_endpoints: { type: integer }
+        total_endpoints: { type: integer }
+        created_at: { type: string, format: date-time }
+    K3sServicesResponse:
+      type: object
+      required: [services, namespaces, endpoints_available, observed_at]
+      properties:
+        services:
+          type: array
+          items: { $ref: '#/components/schemas/K3sLiveService' }
+        namespaces:
+          type: array
+          items: { type: string }
+        endpoints_available: { type: boolean }
+        truncated: { type: boolean }
+        observed_at: { type: string, format: date-time }
+    K3sClusterLiveHealth:
+      type: object
+      required: [api_reachable, nodes_ready, nodes_total, nodes_cordoned, pods_total, pods_running, pods_pending, pods_failed, unschedulable_pending_pods, warning_events, warning_events_available, metrics_available, observed_at]
+      properties:
+        api_reachable: { type: boolean }
+        api_error: { type: string }
+        nodes_ready: { type: integer }
+        nodes_total: { type: integer }
+        nodes_cordoned: { type: integer }
+        nodes_truncated: { type: boolean }
+        pods_total: { type: integer }
+        pods_running: { type: integer }
+        pods_pending: { type: integer }
+        pods_failed: { type: integer }
+        unschedulable_pending_pods: { type: integer }
+        pods_truncated: { type: boolean }
+        warning_events: { type: integer }
+        warning_events_available: { type: boolean }
+        metrics_available: { type: boolean }
+        cpu_capacity_millicores: { type: integer, format: int64 }
+        cpu_usage_millicores: { type: integer, format: int64 }
+        memory_capacity_bytes: { type: integer, format: int64 }
+        memory_usage_bytes: { type: integer, format: int64 }
+        observed_at: { type: string, format: date-time }
+    K3sAutoscalerStatus:
+      type: object
+      required: [enabled, status, desired_workers, observed_workers, provisioning_workers, min_workers, max_workers, scale_up_cpu_percent, scale_down_cpu_percent, cooldown_seconds, cooldown_remaining_seconds, unschedulable_pending_pods]
+      properties:
+        enabled: { type: boolean }
+        status: { type: string, enum: [disabled, scaling, cooldown, at_max, pressure, idle] }
+        desired_workers: { type: integer }
+        observed_workers: { type: integer }
+        provisioning_workers: { type: integer }
+        min_workers: { type: integer }
+        max_workers: { type: integer }
+        scale_up_cpu_percent: { type: integer }
+        scale_down_cpu_percent: { type: integer }
+        cooldown_seconds: { type: integer }
+        cooldown_remaining_seconds: { type: integer }
+        last_scaled_at: { type: string, format: date-time }
+        last_scale_reason: { type: string }
+        unschedulable_pending_pods: { type: integer }
+    K3sClusterHealthResponse:
+      type: object
+      required: [cluster_state, kubeconfig_ready, desired_generation, observed_generation, live, autoscaler]
+      properties:
+        cluster_state: { type: string }
+        kubeconfig_ready: { type: boolean }
+        last_error: { type: string }
+        desired_generation: { type: integer, format: int64 }
+        observed_generation: { type: integer, format: int64 }
+        live: { $ref: '#/components/schemas/K3sClusterLiveHealth' }
+        autoscaler: { $ref: '#/components/schemas/K3sAutoscalerStatus' }
+    K3sUpgradePreflightCheck:
+      type: object
+      required: [key, label, status, message]
+      properties:
+        key: { type: string }
+        label: { type: string }
+        status: { type: string, enum: [pass, warn, fail] }
+        message: { type: string }
+    K3sUpgradeTargetOption:
+      type: object
+      required: [k3s_version, template_id, template_name, official_k3s, upgrade_valid]
+      properties:
+        k3s_version: { type: string }
+        template_id: { type: string, format: uuid }
+        template_name: { type: string }
+        official_k3s: { type: boolean }
+        cilium_version: { type: string }
+        upgrade_valid: { type: boolean }
+        reason: { type: string }
+    K3sUpgradeNodeProgress:
+      type: object
+      required: [node_id, role, ordinal, k3s_version, state, at_target]
+      properties:
+        node_id: { type: string, format: uuid }
+        role: { type: string }
+        ordinal: { type: integer }
+        k3s_version: { type: string }
+        state: { type: string }
+        at_target: { type: boolean }
+    K3sUpgradeProgress:
+      type: object
+      required: [phase, target_version, control_plane_ready, control_plane_target, workers_ready, workers_target, nodes]
+      properties:
+        phase: { type: string, enum: [idle, control_plane, workers, complete] }
+        target_version: { type: string }
+        control_plane_ready: { type: integer }
+        control_plane_target: { type: integer }
+        workers_ready: { type: integer }
+        workers_target: { type: integer }
+        nodes:
+          type: array
+          items: { $ref: '#/components/schemas/K3sUpgradeNodeProgress' }
+    K3sUpgradePlan:
+      type: object
+      required: [cluster_id, current_version, runtime, can_upgrade, checks, available_versions, progress, evaluated_at]
+      properties:
+        cluster_id: { type: string, format: uuid }
+        current_version: { type: string }
+        target_version: { type: string }
+        target_template_id: { type: string, format: uuid }
+        runtime: { type: string }
+        can_upgrade: { type: boolean }
+        checks:
+          type: array
+          items: { $ref: '#/components/schemas/K3sUpgradePreflightCheck' }
+        available_versions:
+          type: array
+          items: { $ref: '#/components/schemas/K3sUpgradeTargetOption' }
+        progress: { $ref: '#/components/schemas/K3sUpgradeProgress' }
+        evaluated_at: { type: string, format: date-time }
+    K3sEtcdSnapshotMember:
+      type: object
+      required: [node_id, vm_id, vm_snapshot_id, ordinal]
+      properties:
+        node_id: { type: string, format: uuid }
+        vm_id: { type: string, format: uuid }
+        vm_snapshot_id: { type: string, format: uuid }
+        ordinal: { type: integer }
+    K3sEtcdSnapshot:
+      type: object
+      required: [id, cluster_id, project_id, name, k3s_version, control_plane_count, vm_snapshots, size_bytes, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        cluster_id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        k3s_version: { type: string }
+        control_plane_count: { type: integer }
+        vm_snapshots:
+          type: array
+          items: { $ref: '#/components/schemas/K3sEtcdSnapshotMember' }
+        size_bytes: { type: integer, format: int64 }
+        state: { type: string, enum: [creating, ready, restoring, deleting, deleted, error] }
+        last_error: { type: string }
+        created_by_subject: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    K3sEtcdSnapshotListResponse:
+      type: object
+      required: [snapshots]
+      properties:
+        snapshots:
+          type: array
+          items: { $ref: '#/components/schemas/K3sEtcdSnapshot' }
+    K3sEtcdSnapshotCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        description: { type: string, maxLength: 1024 }
+    K3sLoadBalancerListResponse:
+      type: object
+      required: [load_balancers]
+      properties:
+        load_balancers:
+          type: array
+          items: { $ref: '#/components/schemas/LoadBalancer' }
+    VMMigration:
+      type: object
+      required: [id, project_id, vm_id, source_host_id, target_host_id, mode, state, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        vm_id: { type: string, format: uuid }
+        source_host_id: { type: string, format: uuid }
+        target_host_id: { type: string, format: uuid }
+        mode: { type: string, enum: [cold, live] }
+        state: { type: string, enum: [migrating, completed, failed] }
+        error: { type: string }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+    VMMigrateRequest:
+      type: object
+      additionalProperties: false
+      required: [target_host_id]
+      properties:
+        target_host_id: { type: string, format: uuid }
+        mode: { type: string, enum: [auto, cold, live] }
+    VMMigrateResponse:
+      type: object
+      required: [vm, migration]
+      properties:
+        vm: { $ref: '#/components/schemas/VM' }
+        migration: { $ref: '#/components/schemas/VMMigration' }
+    VMMigrationListResponse:
+      type: object
+      required: [migrations]
+      properties:
+        migrations:
+          type: array
+          items: { $ref: '#/components/schemas/VMMigration' }
+    VMCloneFromSnapshotRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        offering_id: { type: string, format: uuid }
+        network_id: { type: string, format: uuid }
+        ssh_authorized_keys:
+          type: array
+          items: { type: string }
+        ssh_key_ids:
+          type: array
+          items: { type: string, format: uuid }
+    SnapshotPolicy:
+      type: object
+      required: [id, project_id, name, target_type, target_id, interval_minutes, retention_count, retention_days, quiesce, enabled, next_run_at, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        target_type: { type: string, enum: [vm, volume] }
+        target_id: { type: string, format: uuid }
+        interval_minutes: { type: integer }
+        retention_count: { type: integer }
+        retention_days: { type: integer }
+        quiesce: { type: boolean }
+        enabled: { type: boolean }
+        last_run_at: { type: string, format: date-time }
+        next_run_at: { type: string, format: date-time }
+        last_error: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    SnapshotPolicyCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, target_type, target_id, interval_minutes, retention_count]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        target_type: { type: string, enum: [vm, volume] }
+        target_id: { type: string, format: uuid }
+        interval_minutes: { type: integer, minimum: 15, maximum: 43200 }
+        retention_count: { type: integer, minimum: 1, maximum: 100 }
+        retention_days: { type: integer, minimum: 0, maximum: 3650 }
+        quiesce: { type: boolean }
+        enabled: { type: boolean }
+    SnapshotPolicyUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        interval_minutes: { type: integer, minimum: 15, maximum: 43200 }
+        retention_count: { type: integer, minimum: 1, maximum: 100 }
+        retention_days: { type: integer, minimum: 0, maximum: 3650 }
+        quiesce: { type: boolean }
+        enabled: { type: boolean }
+    SnapshotPolicyListResponse:
+      type: object
+      required: [policies]
+      properties:
+        policies:
+          type: array
+          items: { $ref: '#/components/schemas/SnapshotPolicy' }
+    AlertWebhook:
+      type: object
+      required: [id, name, url, has_secret, min_severity, categories, enabled, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        url: { type: string }
+        has_secret: { type: boolean }
+        min_severity: { type: string, enum: [info, warning, critical] }
+        categories:
+          type: array
+          items: { type: string }
+        enabled: { type: boolean }
+        last_status_code: { type: integer }
+        last_error: { type: string }
+        last_delivered_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    AlertWebhookCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, url]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        url: { type: string, minLength: 8, maxLength: 2048 }
+        secret: { type: string }
+        min_severity: { type: string, enum: [info, warning, critical] }
+        categories:
+          type: array
+          items: { type: string }
+        enabled: { type: boolean }
+    AlertWebhookUpdateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        url: { type: string, minLength: 8, maxLength: 2048 }
+        secret: { type: string }
+        min_severity: { type: string, enum: [info, warning, critical] }
+        categories:
+          type: array
+          items: { type: string }
+        enabled: { type: boolean }
+    AlertWebhookListResponse:
+      type: object
+      required: [webhooks]
+      properties:
+        webhooks:
+          type: array
+          items: { $ref: '#/components/schemas/AlertWebhook' }
     CreateNetworkOfferingInput:
       type: object
       additionalProperties: false
@@ -5792,12 +7074,17 @@ components:
         port: { type: integer, minimum: 1, maximum: 65535 }
     LoadBalancer:
       type: object
-      required: [id, project_id, zone_id, vpc_id, name, vip, protocol, vip_port, backends, state, desired_generation, observed_generation, created_at, updated_at]
+      required: [id, project_id, zone_id, name, vip, protocol, vip_port, backends, state, desired_generation, observed_generation, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         project_id: { type: string, format: uuid }
         zone_id: { type: string, format: uuid }
         vpc_id: { type: string, format: uuid }
+        network_id: { type: string, format: uuid }
+        k3s_cluster_id: { type: string, format: uuid }
+        k3s_service_namespace: { type: string }
+        k3s_service_name: { type: string }
+        k3s_port_name: { type: string }
         name: { type: string }
         vip: { type: string, format: ipv4 }
         protocol: { type: string, enum: [tcp, udp] }
@@ -5806,6 +7093,7 @@ components:
           type: array
           items: { $ref: '#/components/schemas/LoadBalancerBackend' }
         state: { type: string, enum: [pending, ready, error, deleting] }
+        ovn_error: { type: string }
         desired_generation: { type: integer, format: int64 }
         observed_generation: { type: integer, format: int64 }
         created_at: { type: string, format: date-time }

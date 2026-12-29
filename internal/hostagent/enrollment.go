@@ -25,9 +25,11 @@ import (
 )
 
 type EnrollmentClient struct {
-	base     string
-	endpoint string
-	client   *http.Client
+	base                 string
+	endpoint             string
+	client               *http.Client
+	hasPinnedFingerprint bool
+	pinnedFingerprint    [32]byte
 }
 
 // EnrollmentOptions configures controller TLS verification for enrollment and
@@ -98,7 +100,13 @@ func NewEnrollmentClientWithOptions(opts EnrollmentOptions) (*EnrollmentClient, 
 	}
 	transport := &http.Transport{TLSClientConfig: tlsConfig}
 	client := &http.Client{Transport: transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	return &EnrollmentClient{base: base, endpoint: base + "/api/agent/v1/enroll", client: client}, nil
+	return &EnrollmentClient{
+		base:                 base,
+		endpoint:             base + "/api/agent/v1/enroll",
+		client:               client,
+		hasPinnedFingerprint: opts.HasFingerprint && opts.Roots == nil,
+		pinnedFingerprint:    opts.Fingerprint,
+	}, nil
 }
 
 func parseControllerBaseURL(controllerURL string) (string, error) {
@@ -111,8 +119,43 @@ func parseControllerBaseURL(controllerURL string) (string, error) {
 
 func verifyPinnedCertificate(fingerprint [32]byte) func([][]byte, [][]*x509.Certificate) error {
 	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-		for _, raw := range rawCerts {
+		if len(rawCerts) == 0 {
+			return errors.New("controller presented no TLS certificates")
+		}
+		leaf, err := x509.ParseCertificate(rawCerts[0])
+		if err != nil {
+			return errors.New("controller presented an invalid leaf certificate")
+		}
+		now := time.Now()
+		if now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+			return errors.New("controller TLS certificate is expired or not yet valid")
+		}
+		if sha256.Sum256(rawCerts[0]) == fingerprint {
+			return nil
+		}
+		// If pinning a CA certificate in the chain, require the leaf to cryptographically
+		// verify under that pinned CA so an attacker cannot append a public cert to a rogue leaf.
+		intermediates := x509.NewCertPool()
+		var pinnedRoot *x509.Certificate
+		for _, raw := range rawCerts[1:] {
+			cert, parseErr := x509.ParseCertificate(raw)
+			if parseErr != nil {
+				continue
+			}
 			if sha256.Sum256(raw) == fingerprint {
+				pinnedRoot = cert
+			} else {
+				intermediates.AddCert(cert)
+			}
+		}
+		if pinnedRoot != nil {
+			roots := x509.NewCertPool()
+			roots.AddCert(pinnedRoot)
+			if _, verifyErr := leaf.Verify(x509.VerifyOptions{
+				Roots:         roots,
+				Intermediates: intermediates,
+				CurrentTime:   now,
+			}); verifyErr == nil {
 				return nil
 			}
 		}
@@ -334,6 +377,9 @@ func FetchEnrollmentCA(ctx context.Context, opts EnrollmentOptions) (EnrollmentC
 	}
 	if !matchedOK {
 		return EnrollmentCA{}, errors.New("controller CA fingerprint does not match the returned controller CA bundle")
+	}
+	if client.hasPinnedFingerprint && matched != client.pinnedFingerprint {
+		return EnrollmentCA{}, errors.New("controller CA bundle fingerprint does not match the pinned TLS fingerprint")
 	}
 	if _, err := ParseCABundle([]byte(result.AgentCAPEM)); err != nil {
 		return EnrollmentCA{}, errors.New("controller returned an invalid agent CA bundle")

@@ -5,9 +5,12 @@
   import type { ConsoleClient } from './consoleClient';
   import { consoleUnavailable } from './consoleAvailability';
   import {
-    ArrowLeft, ArrowRight, ArrowUpRight, Boxes, ChevronDown, ChevronRight, Download, KeyRound, Link2, Pencil,
-    Play, Plus, RefreshCw, Shield, Square, SquareTerminal, Trash2, Unlink
+    ArrowLeft, ArrowRight, ArrowUpCircle, ArrowUpRight, Boxes, ChevronDown, ChevronRight, Download, FileText, KeyRound, Link2, Pencil,
+    Play, Plus, RefreshCw, RotateCw, Shield, Square, SquareTerminal, Trash2, Unlink
   } from '@lucide/svelte';
+  import K3sPodLogsModal from './K3sPodLogsModal.svelte';
+  import K3sUpgradeModal from './K3sUpgradeModal.svelte';
+  import VmMigrateModal from './VmMigrateModal.svelte';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
   import { columns, display, shortKey } from './columns';
@@ -27,6 +30,18 @@
   type PodsResponse = components['schemas']['K3sPodsResponse'];
   type LiveNode = components['schemas']['K3sLiveNode'];
   type LiveNodesResponse = components['schemas']['K3sLiveNodesResponse'];
+  type LiveWorkload = components['schemas']['K3sLiveWorkload'];
+  type WorkloadsResponse = components['schemas']['K3sWorkloadsResponse'];
+  type LiveEvent = components['schemas']['K3sLiveEvent'];
+  type EventsResponse = components['schemas']['K3sEventsResponse'];
+  type LiveService = components['schemas']['K3sLiveService'];
+  type ServicesResponse = components['schemas']['K3sServicesResponse'];
+  type ClusterHealthResponse = components['schemas']['K3sClusterHealthResponse'];
+  type K3sUpgradePlan = components['schemas']['K3sUpgradePlan'];
+  type K3sEtcdSnapshot = components['schemas']['K3sEtcdSnapshot'];
+  type K3sEtcdSnapshotListResponse = components['schemas']['K3sEtcdSnapshotListResponse'];
+  type K3sLoadBalancerListResponse = components['schemas']['K3sLoadBalancerListResponse'];
+  type SnapshotPolicyListResponse = components['schemas']['SnapshotPolicyListResponse'];
 
   let {
     kind, row, catalog, client, consoleClient, initialTab, refreshTick = 0, canViewSystem = true,
@@ -45,22 +60,63 @@
   let vpcBusy = $state(false);
   let nodesForceSeq = $state(0);
   let podsForceSeq = $state(0);
+  let workloadsForceSeq = $state(0);
+  let eventsForceSeq = $state(0);
+  let servicesForceSeq = $state(0);
+  let healthForceSeq = $state(0);
   let lastLiveNodesSeq = 0;
   let lastNodePodsSeq = 0;
   let lastPodsSeq = 0;
+  let lastWorkloadsSeq = 0;
+  let lastEventsSeq = 0;
+  let lastServicesSeq = 0;
+  let lastHealthSeq = 0;
   let liveNodes = $state<Promise<LiveNodesResponse | { error: string }> | undefined>(undefined);
   let nodeTabPods = $state<Promise<Record<string, PodsResponse | { error: string }>> | undefined>(undefined);
   let clusterPods = $state<Promise<PodsResponse | { error: string }> | undefined>(undefined);
+  let clusterWorkloads = $state<Promise<WorkloadsResponse | { error: string }> | undefined>(undefined);
+  let clusterEvents = $state<Promise<EventsResponse | { error: string }> | undefined>(undefined);
+  let clusterServices = $state<Promise<ServicesResponse | { error: string }> | undefined>(undefined);
+  let clusterHealth = $state<Promise<ClusterHealthResponse | { error: string }> | undefined>(undefined);
+  let clusterUpgradePlan = $state<Promise<K3sUpgradePlan | { error: string }> | undefined>(undefined);
+  let clusterEtcdSnapshots = $state<Promise<K3sEtcdSnapshotListResponse | { error: string }> | undefined>(undefined);
+  let clusterLoadBalancers = $state<Promise<K3sLoadBalancerListResponse | { error: string }> | undefined>(undefined);
+  let upgradeModalOpen = $state(false);
+  let etcdSnapName = $state('');
+  let etcdSnapDesc = $state('');
+  let etcdSnapBusy = $state(false);
+  let lbSyncBusy = $state(false);
+  let migrateModalOpen = $state(false);
+  let snapshotPolicies = $state<Promise<SnapshotPolicyListResponse | { error: string }> | undefined>(undefined);
+  let policyName = $state('');
+  let policyInterval = $state(1440);
+  let policyKeepCount = $state(7);
+  let policyKeepDays = $state(0);
+  let policyBusy = $state(false);
+  let cloneSnapID = $state('');
+  let cloneName = $state('');
+  let cloneBusy = $state(false);
   const emptyNodePods: Promise<Record<string, PodsResponse | { error: string }>> = Promise.resolve({});
   let podNamespace = $state('');
   let podNode = $state('');
   let podFilter = $state('');
+  let workloadNamespace = $state('');
+  let workloadKind = $state('');
+  let workloadFilter = $state('');
+  let eventNamespace = $state('');
+  let eventType = $state('');
+  let eventFilter = $state('');
+  let serviceNamespace = $state('');
+  let serviceType = $state('');
+  let serviceFilter = $state('');
   let expandedNodes = $state<Record<string, boolean>>({});
+  let k8sActionBusy = $state(false);
+  let logPod = $state<LivePod | null>(null);
 
   const tabs = $derived([
     ...(kind === 'vpcs' ? ['Topology', 'Details'] : ['Details']),
     ...(kind === 'vms' ? ['Networking', 'Storage', 'Snapshots', 'Events / Jobs', 'Console']
-      : kind === 'clusters' ? ['Nodes', 'Pods']
+      : kind === 'clusters' ? ['Nodes', 'Pods', 'Workloads', 'Services', 'Backups', 'Events']
       : kind === 'instance-groups' || kind === 'affinity-groups' ? ['Instances']
       : kind === 'security-groups' ? ['Rules', 'Ports']
       : kind === 'vpcs' ? ['Subnets', 'Routes', 'Peerings', 'Load balancers']
@@ -81,10 +137,24 @@
       podNamespace = '';
       podNode = '';
       podFilter = '';
+      workloadNamespace = '';
+      workloadKind = '';
+      workloadFilter = '';
+      eventNamespace = '';
+      eventType = '';
+      eventFilter = '';
+      serviceNamespace = '';
+      serviceType = '';
+      serviceFilter = '';
       expandedNodes = {};
+      logPod = null;
       lastLiveNodesSeq = nodesForceSeq;
       lastNodePodsSeq = nodesForceSeq;
       lastPodsSeq = podsForceSeq;
+      lastWorkloadsSeq = workloadsForceSeq;
+      lastEventsSeq = eventsForceSeq;
+      lastServicesSeq = servicesForceSeq;
+      lastHealthSeq = healthForceSeq;
     }
   });
 
@@ -220,6 +290,266 @@
       }
     })).catch((err): { error: string } => ({ error: message(err) }));
   });
+
+  $effect(() => {
+    const seq = workloadsForceSeq;
+    const force = seq !== lastWorkloadsSeq;
+    lastWorkloadsSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Workloads' || !row.kubeconfig_ready) {
+      clusterWorkloads = undefined;
+      return;
+    }
+    clusterWorkloads = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads', {
+      params: {
+        path: { projectID: row.project_id, clusterID: row.id },
+        query: {
+          ...(workloadNamespace ? { namespace: workloadNamespace } : {}),
+          ...(force ? { refresh: true } : {})
+        }
+      }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    const seq = eventsForceSeq;
+    const force = seq !== lastEventsSeq;
+    lastEventsSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Events' || !row.kubeconfig_ready) {
+      clusterEvents = undefined;
+      return;
+    }
+    clusterEvents = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/events', {
+      params: {
+        path: { projectID: row.project_id, clusterID: row.id },
+        query: {
+          ...(eventNamespace ? { namespace: eventNamespace } : {}),
+          ...(eventType ? { type: eventType as 'Normal' | 'Warning' } : {}),
+          ...(force ? { refresh: true } : {})
+        }
+      }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    const seq = servicesForceSeq;
+    const force = seq !== lastServicesSeq;
+    lastServicesSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Services' || !row.kubeconfig_ready) {
+      clusterServices = undefined;
+      return;
+    }
+    clusterServices = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/services', {
+      params: {
+        path: { projectID: row.project_id, clusterID: row.id },
+        query: {
+          ...(serviceNamespace ? { namespace: serviceNamespace } : {}),
+          ...(force ? { refresh: true } : {})
+        }
+      }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+    clusterLoadBalancers = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/load-balancers', {
+      params: { path: { projectID: row.project_id, clusterID: row.id } }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    tick;
+    if (kind !== 'clusters' || tab !== 'Backups') {
+      clusterEtcdSnapshots = undefined;
+      return;
+    }
+    clusterEtcdSnapshots = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots', {
+      params: { path: { projectID: row.project_id, clusterID: row.id } }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    tick;
+    if (kind !== 'vms' || tab !== 'Snapshots') {
+      snapshotPolicies = undefined;
+      return;
+    }
+    snapshotPolicies = unwrap(client.GET('/api/v1/projects/{projectID}/snapshot-policies', {
+      params: { path: { projectID: row.project_id } }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    tick;
+    if (kind !== 'clusters' || row.state !== 'upgrading' || (tab !== 'Details' && tab !== 'Nodes')) {
+      clusterUpgradePlan = undefined;
+      return;
+    }
+    clusterUpgradePlan = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/upgrade-plan', {
+      params: { path: { projectID: row.project_id, clusterID: row.id } }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  $effect(() => {
+    const seq = healthForceSeq;
+    const force = seq !== lastHealthSeq;
+    lastHealthSeq = seq;
+    tick;
+    if (kind !== 'clusters' || tab !== 'Details') {
+      clusterHealth = undefined;
+      return;
+    }
+    clusterHealth = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/health', {
+      params: {
+        path: { projectID: row.project_id, clusterID: row.id },
+        query: force ? { refresh: true } : undefined
+      }
+    })).catch((err): { error: string } => ({ error: message(err) }));
+  });
+
+  function workloadResourceKind(k: LiveWorkload['kind']): 'deployments' | 'statefulsets' | 'daemonsets' {
+    if (k === 'Deployment') return 'deployments';
+    if (k === 'StatefulSet') return 'statefulsets';
+    return 'daemonsets';
+  }
+
+  function filterWorkloads(items: LiveWorkload[] | undefined, kindFilter: string, query: string): LiveWorkload[] {
+    if (!items?.length) return [];
+    const q = query.trim().toLowerCase();
+    return items.filter(w => {
+      if (kindFilter && w.kind !== kindFilter) return false;
+      if (!q) return true;
+      return w.name.toLowerCase().includes(q) || w.namespace.toLowerCase().includes(q) || w.images.some(img => img.toLowerCase().includes(q));
+    });
+  }
+
+  function filterEvents(items: LiveEvent[] | undefined, query: string): LiveEvent[] {
+    if (!items?.length) return [];
+    const q = query.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(ev =>
+      ev.reason.toLowerCase().includes(q) ||
+      ev.message.toLowerCase().includes(q) ||
+      (ev.namespace ?? '').toLowerCase().includes(q) ||
+      (ev.involved_name ?? '').toLowerCase().includes(q) ||
+      (ev.involved_kind ?? '').toLowerCase().includes(q)
+    );
+  }
+
+  function filterServices(items: LiveService[] | undefined, typeFilter: string, query: string): LiveService[] {
+    if (!items?.length) return [];
+    const q = query.trim().toLowerCase();
+    return items.filter(s => {
+      if (typeFilter && s.type !== typeFilter) return false;
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.namespace.toLowerCase().includes(q) ||
+        (s.cluster_ip ?? '').toLowerCase().includes(q) ||
+        (s.external_ips ?? []).some(ip => ip.toLowerCase().includes(q))
+      );
+    });
+  }
+
+  function formatServicePorts(ports: LiveService['ports']): string {
+    if (!ports?.length) return '—';
+    return ports.map(p => {
+      let s = `${p.port}/${p.protocol}`;
+      if (p.target_port && p.target_port !== String(p.port)) s += `→${p.target_port}`;
+      if (p.node_port) s += ` (:${p.node_port})`;
+      return s;
+    }).join(', ');
+  }
+
+  function autoscalerStatusLabel(status: string): string {
+    switch (status) {
+      case 'disabled': return 'Disabled';
+      case 'scaling': return 'Scaling';
+      case 'cooldown': return 'Cooldown';
+      case 'at_max': return 'At max';
+      case 'pressure': return 'Pending pressure';
+      default: return 'Idle';
+    }
+  }
+
+  function pct(used: number | undefined, cap: number | undefined): number {
+    if (used == null || !cap || cap <= 0) return 0;
+    return Math.min(100, Math.max(0, Math.round((used / cap) * 100)));
+  }
+
+  async function runNodeAction(nodeName: string, action: 'cordon' | 'uncordon' | 'drain') {
+    if (mutationBlocked || k8sActionBusy) return;
+    if (action !== 'uncordon' && !window.confirm(`${title(action)} Kubernetes node ${nodeName}?`)) return;
+    k8sActionBusy = true;
+    try {
+      const res = await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes/{nodeName}/action', {
+        params: { path: { projectID: row.project_id, clusterID: row.id, nodeName } },
+        body: { action }
+      }));
+      nodesForceSeq++;
+      podsForceSeq++;
+      localTick++;
+      if (action === 'drain') {
+        notify(`Drained ${res.node}: ${res.evicted} evicted${res.pdb_blocked ? `, ${res.pdb_blocked} blocked by PDB` : ''}`);
+      } else {
+        notify(`${title(action)}ed node ${res.node}`);
+      }
+    } catch (e) { notify(message(e)); }
+    finally { k8sActionBusy = false; }
+  }
+
+  async function deleteK8sPod(pod: LivePod) {
+    if (mutationBlocked || k8sActionBusy) return;
+    if (!window.confirm(`Delete pod ${pod.namespace}/${pod.name}?`)) return;
+    k8sActionBusy = true;
+    try {
+      await unwrap(client.DELETE('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/pods/{namespace}/{podName}', {
+        params: { path: { projectID: row.project_id, clusterID: row.id, namespace: pod.namespace, podName: pod.name } }
+      }));
+      podsForceSeq++;
+      nodesForceSeq++;
+      localTick++;
+      notify(`Deleted pod ${pod.namespace}/${pod.name}`);
+    } catch (e) { notify(message(e)); }
+    finally { k8sActionBusy = false; }
+  }
+
+  async function restartK8sWorkload(w: LiveWorkload) {
+    if (mutationBlocked || k8sActionBusy) return;
+    if (!window.confirm(`Trigger rolling restart of ${w.kind} ${w.namespace}/${w.name}?`)) return;
+    k8sActionBusy = true;
+    try {
+      await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads/{kind}/{namespace}/{name}/restart', {
+        params: { path: { projectID: row.project_id, clusterID: row.id, kind: workloadResourceKind(w.kind), namespace: w.namespace, name: w.name } }
+      }));
+      workloadsForceSeq++;
+      podsForceSeq++;
+      localTick++;
+      notify(`Restart triggered for ${w.namespace}/${w.name}`);
+    } catch (e) { notify(message(e)); }
+    finally { k8sActionBusy = false; }
+  }
+
+  async function scaleK8sWorkload(w: LiveWorkload) {
+    if (mutationBlocked || k8sActionBusy || w.kind === 'DaemonSet') return;
+    const raw = window.prompt(`Scale ${w.kind} ${w.namespace}/${w.name} replicas (0-100):`, String(w.desired));
+    if (raw == null) return;
+    const replicas = Number(raw.trim());
+    if (!Number.isInteger(replicas) || replicas < 0 || replicas > 100) {
+      notify('Replicas must be an integer between 0 and 100');
+      return;
+    }
+    k8sActionBusy = true;
+    try {
+      await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/workloads/{kind}/{namespace}/{name}/scale', {
+        params: { path: { projectID: row.project_id, clusterID: row.id, kind: w.kind === 'Deployment' ? 'deployments' : 'statefulsets', namespace: w.namespace, name: w.name } },
+        body: { replicas }
+      }));
+      workloadsForceSeq++;
+      podsForceSeq++;
+      localTick++;
+      notify(`Scaled ${w.namespace}/${w.name} to ${replicas}`);
+    } catch (e) { notify(message(e)); }
+    finally { k8sActionBusy = false; }
+  }
 
   function toggleNodePods(nodeName: string) {
     expandedNodes = { ...expandedNodes, [nodeName]: !expandedNodes[nodeName] };
@@ -466,6 +796,7 @@
         {:else}
           {#if row.state === 'stopped'}<button class="btn primary" type="button" onclick={() => request('start', [row])}><Play size={14}/>Start</button>{/if}
           {#if row.state === 'running'}<button class="btn" type="button" onclick={() => request('stop', [row])}><Square size={14}/>Stop</button>{/if}
+          {#if row.state === 'stopped' || row.state === 'running'}<button class="btn" type="button" onclick={() => migrateModalOpen = true}><ArrowRight size={14}/>Migrate</button>{/if}
           {#if row.state === 'stopped' || row.state === 'error'}<button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>{/if}
         {/if}
         {#if tab !== 'Console'}
@@ -473,6 +804,7 @@
           {#if unavailable}<p class="console-reason text-xs muted" id={consoleReasonID}>{unavailable}</p>{/if}
         {/if}
       {:else if kind === 'clusters' && !['deleted', 'deleting'].includes(row.state)}
+        <button class="btn primary" type="button" disabled={row.state === 'upgrading'} onclick={() => upgradeModalOpen = true}><ArrowUpCircle size={14}/>Upgrade</button>
         <button class="btn" type="button" onclick={() => request('scale', [row])}>Scale or upgrade</button>
         {#if row.kubeconfig_ready}<button class="btn" type="button" onclick={() => request('kubeconfig', [row])}><Download size={14}/>Kubeconfig</button>{/if}
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
@@ -625,8 +957,217 @@
           <Tabs.Content value={label} class={label === 'Console' ? 'console-wrap' : 'detail-content overflow-x-auto'}>
             {#if label === 'Details'}
               {#if kind === 'jobs'}<JobProgress job={row}/>{/if}
+              {#if kind === 'hosts'}
+                {const hostCPUPct = $derived(Math.min(100, Math.max(0, Number(row.cpu_percent ?? 0))))}
+                {const hostMemTotal = $derived(Number(row.memory_bytes ?? 0))}
+                {const hostMemUsed = $derived(Number(row.memory_used_bytes ?? 0))}
+                {const hostMemPct = $derived(hostMemTotal > 0 ? Math.min(100, Math.round((hostMemUsed / hostMemTotal) * 100)) : 0)}
+                {const hostLoad = $derived(Number(row.load_1m ?? 0))}
+                <div class="panel p-4 mb-6 grid sm:grid-cols-3 gap-4 bg-(--raised)">
+                  <div class="grid gap-1.5 text-xs">
+                    <div class="row justify-between"><span class="muted">CPU utilization</span><span class="mono font-medium">{hostCPUPct.toFixed(1)}% · {row.cpus} cores</span></div>
+                    <div class="h-1.5 rounded bg-border overflow-hidden"><div class="h-full bg-primary" style:width={hostCPUPct + '%'}></div></div>
+                  </div>
+                  <div class="grid gap-1.5 text-xs">
+                    <div class="row justify-between"><span class="muted">Memory used</span><span class="mono font-medium">{hostMemTotal > 0 ? `${bytes(hostMemUsed)} / ${bytes(hostMemTotal)} (${hostMemPct}%)` : '—'}</span></div>
+                    <div class="h-1.5 rounded bg-border overflow-hidden"><div class="h-full bg-primary" style:width={hostMemPct + '%'}></div></div>
+                  </div>
+                  <div class="grid gap-1 text-xs">
+                    <span class="muted">Load average (1m)</span>
+                    <span class="mono font-semibold text-sm">{Number.isFinite(hostLoad) ? hostLoad.toFixed(2) : '—'}</span>
+                  </div>
+                </div>
+              {/if}
               {#if kind === 'invites'}
                 <p class="muted mb-4">The email is for tracking only. No email is sent or verified. Share the token only through a trusted channel: any authenticated holder can redeem it.</p>
+              {/if}
+              {#if kind === 'ssh-keys'}
+                {const pubKey = $derived(String(row.public_key ?? '').trim())}
+                {const algo = $derived(pubKey.split(/\s+/)[0] || 'ssh-key')}
+                {const safeName = $derived(String(row.name ?? 'key').replace(/[^a-z0-9._-]/gi, '-'))}
+                <div class="panel p-4 mb-6 grid gap-3 bg-(--raised)">
+                  <div class="row flex-wrap gap-2">
+                    <span class="row gap-2 font-medium text-sm"><KeyRound size={15} class="muted"/>SSH Public Key</span>
+                    <span class="pill mono text-xs">{algo}</span>
+                    <span class="spacer"></span>
+                    <button type="button" class="btn small" onclick={() => {
+                      const link = document.createElement('a');
+                      link.href = URL.createObjectURL(new Blob([pubKey + '\n'], { type: 'text/plain' }));
+                      link.download = `${safeName}.pub`;
+                      link.click();
+                      setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                    }}><Download size={13}/>Download .pub</button>
+                  </div>
+                  <div class="grid gap-1">
+                    <span class="text-xs muted">Fingerprint (SHA-256)</span>
+                    <div class="row gap-2"><code class="mono text-xs flex-1 break-all">{row.fingerprint}</code><Copy value={row.fingerprint}/></div>
+                  </div>
+                  <div class="grid gap-1">
+                    <span class="text-xs muted">OpenSSH public key</span>
+                    <div class="panel p-2.5 bg-(--bg) row items-start gap-2">
+                      <pre class="mono text-xs flex-1 whitespace-pre-wrap break-all m-0">{pubKey}</pre>
+                      <Copy value={pubKey}/>
+                    </div>
+                  </div>
+                  <div class="grid gap-1">
+                    <span class="text-xs muted">Quick connect</span>
+                    <div class="row gap-2"><code class="mono text-xs flex-1 break-all">ssh -i ~/.ssh/{safeName}.pem &lt;user&gt;@&lt;instance-ip&gt;</code><Copy value={`ssh -i ~/.ssh/${safeName}.pem <user>@<instance-ip>`}/></div>
+                  </div>
+                </div>
+              {/if}
+              {#if kind === 'vms'}
+  <VmMigrateModal
+    open={migrateModalOpen}
+    projectID={row.project_id}
+    vmID={row.id}
+    vmName={row.name}
+    vmRuntime={row.runtime}
+    vmState={row.state}
+    currentHostID={row.host_id ?? ''}
+    {catalog}
+    {client}
+    onClose={() => migrateModalOpen = false}
+    onMigrated={() => { notify(`Migration started for ${row.name}.`); refreshAll(); }}
+  />
+{/if}
+{#if kind === 'clusters'}
+                {#if row.state === 'upgrading'}
+                  {#await clusterUpgradePlan then up}
+                    {#if up && !('error' in up)}
+                      <div class="panel p-4 mb-6 grid gap-2 bg-(--raised)">
+                        <div class="row flex-wrap gap-2">
+                          <span class="font-semibold text-sm">Rolling Upgrade Progress</span>
+                          <span class="pill text-xs">{title(up.progress.phase.replace('_', ' '))}</span>
+                          <span class="spacer"></span>
+                          <span class="mono text-xs muted">Target {up.progress.target_version}</span>
+                        </div>
+                        <div class="grid sm:grid-cols-2 gap-3 text-xs">
+                          <div>Control plane: <span class="mono font-medium">{up.progress.control_plane_ready}/{up.progress.control_plane_target}</span> ready</div>
+                          <div>Workers: <span class="mono font-medium">{up.progress.workers_ready}/{up.progress.workers_target}</span> ready</div>
+                        </div>
+                      </div>
+                    {/if}
+                  {/await}
+                {/if}
+                {#await clusterHealth}
+                  <div class="panel p-4 mb-6 text-xs muted">Loading cluster health &amp; autoscaler status…</div>
+                {:then h}
+                  {#if h && 'error' in h}
+                    <div class="panel p-3 mb-6 row text-xs">
+                      <span class="error">Unable to load cluster health: {h.error}</span>
+                      <span class="spacer"></span>
+                      <button class="btn small" type="button" onclick={() => { healthForceSeq++; localTick++; }}><RefreshCw size={12}/>Retry</button>
+                    </div>
+                  {:else if h}
+                    <div class="mb-6 grid gap-3">
+                      <div class="row flex-wrap gap-2">
+                        <h3 class="text-sm font-semibold">Cluster Health &amp; Autoscaler</h3>
+                        <span class="spacer"></span>
+                        <span class="text-xs muted">Observed {time(h.live.observed_at)}</span>
+                        <button class="btn small" type="button" onclick={() => { healthForceSeq++; localTick++; }}><RefreshCw size={12}/>Refresh</button>
+                      </div>
+                      {#if h.last_error}
+                        <div class="panel p-3 text-xs border-danger/40 bg-danger/10 text-danger">Last error: {h.last_error}</div>
+                      {/if}
+                      {#if !h.live.api_reachable}
+                        <div class="panel p-3 text-xs muted">{h.live.api_error || 'Kubernetes API is currently unreachable.'}</div>
+                      {/if}
+                      <div class="grid sm:grid-cols-2 gap-4">
+                        <div class="panel p-4 grid gap-3 bg-(--raised)">
+                          <div class="row flex-wrap gap-2">
+                            <span class="font-medium text-sm">Kubernetes Health</span>
+                            <span class="spacer"></span>
+                            <Badge value={h.live.api_reachable ? 'ready' : 'warning'}/>
+                            <span class="pill text-xs">{h.live.metrics_available ? 'Metrics active' : 'Metrics unavailable'}</span>
+                          </div>
+                          <div class="grid grid-cols-2 gap-3 text-xs">
+                            <div>
+                              <div class="muted">Nodes ready</div>
+                              <div class="font-medium mono mt-0.5">{h.live.api_reachable ? `${h.live.nodes_ready}/${h.live.nodes_total}` : '—'}{#if h.live.nodes_cordoned > 0} <span class="muted">({h.live.nodes_cordoned} cordoned)</span>{/if}</div>
+                            </div>
+                            <div>
+                              <div class="muted">Warning events</div>
+                              <div class="mt-0.5">
+                                {#if h.live.warning_events_available}
+                                  <button type="button" class="link font-medium mono" onclick={() => { eventType = 'Warning'; tab = 'Events'; }}>{h.live.warning_events}</button>
+                                {:else}
+                                  <span class="muted">—</span>
+                                {/if}
+                              </div>
+                            </div>
+                            <div>
+                              <div class="muted">Pods (Run / Pend / Fail)</div>
+                              <div class="font-medium mono mt-0.5">
+                                {#if h.live.api_reachable}
+                                  {h.live.pods_running} / {h.live.pods_pending} / {h.live.pods_failed}
+                                {:else}—{/if}
+                              </div>
+                            </div>
+                            <div>
+                              <div class="muted">Unschedulable pending</div>
+                              <div class={['font-medium mono mt-0.5', { 'text-warning': h.live.unschedulable_pending_pods > 0 }]}>
+                                {h.live.api_reachable ? h.live.unschedulable_pending_pods : '—'}
+                              </div>
+                            </div>
+                          </div>
+                          {#if h.live.api_reachable && h.live.metrics_available}
+                            {const cpuPct = $derived(pct(h.live.cpu_usage_millicores, h.live.cpu_capacity_millicores))}
+                            {const memPct = $derived(pct(h.live.memory_usage_bytes, h.live.memory_capacity_bytes))}
+                            <div class="grid gap-2 text-xs pt-1 border-t border-border">
+                              <div>
+                                <div class="row mb-1"><span class="muted">CPU</span><span class="spacer"></span><span class="mono">{formatMillicores(h.live.cpu_usage_millicores)} / {formatMillicores(h.live.cpu_capacity_millicores)} ({cpuPct}%)</span></div>
+                                <div class="h-1.5 rounded bg-border overflow-hidden"><div class="h-full bg-primary" style:width={cpuPct + '%'}></div></div>
+                              </div>
+                              <div>
+                                <div class="row mb-1"><span class="muted">Memory</span><span class="spacer"></span><span class="mono">{h.live.memory_usage_bytes != null ? bytes(h.live.memory_usage_bytes) : '—'} / {h.live.memory_capacity_bytes ? bytes(h.live.memory_capacity_bytes) : '—'} ({memPct}%)</span></div>
+                                <div class="h-1.5 rounded bg-border overflow-hidden"><div class="h-full bg-primary" style:width={memPct + '%'}></div></div>
+                              </div>
+                            </div>
+                          {/if}
+                        </div>
+
+                        <div class="panel p-4 grid gap-3 bg-(--raised)">
+                          <div class="row flex-wrap gap-2">
+                            <span class="font-medium text-sm">Worker Autoscaler</span>
+                            <span class="spacer"></span>
+                            <Badge value={h.autoscaler.status === 'pressure' || h.autoscaler.status === 'scaling' ? 'warning' : h.autoscaler.status === 'disabled' ? 'disabled' : 'ready'}/>
+                            <span class="pill text-xs">{autoscalerStatusLabel(h.autoscaler.status)}</span>
+                          </div>
+                          <div class="grid grid-cols-2 gap-3 text-xs">
+                            <div>
+                              <div class="muted">Workers (Obs / Des)</div>
+                              <div class="font-medium mono mt-0.5">{h.autoscaler.observed_workers} / {h.autoscaler.desired_workers}{#if h.autoscaler.provisioning_workers > 0} <span class="muted">(+{h.autoscaler.provisioning_workers} prov.)</span>{/if}</div>
+                            </div>
+                            <div>
+                              <div class="muted">Bounds (Min–Max)</div>
+                              <div class="font-medium mono mt-0.5">{h.autoscaler.min_workers}–{h.autoscaler.max_workers}</div>
+                            </div>
+                            <div>
+                              <div class="muted">CPU thresholds (Up / Down)</div>
+                              <div class="font-medium mono mt-0.5">{h.autoscaler.scale_up_cpu_percent}% / {h.autoscaler.scale_down_cpu_percent}%</div>
+                            </div>
+                            <div>
+                              <div class="muted">Cooldown</div>
+                              <div class="font-medium mono mt-0.5">
+                                {#if h.autoscaler.cooldown_remaining_seconds > 0}
+                                  {h.autoscaler.cooldown_remaining_seconds}s left ({h.autoscaler.cooldown_seconds}s)
+                                {:else}
+                                  Ready ({h.autoscaler.cooldown_seconds}s)
+                                {/if}
+                              </div>
+                            </div>
+                          </div>
+                          <div class="text-xs pt-1 border-t border-border grid gap-1">
+                            <div class="row"><span class="muted">Last scaled</span><span class="spacer"></span><span class="mono">{h.autoscaler.last_scaled_at ? time(h.autoscaler.last_scaled_at) : 'Never'}</span></div>
+                            {#if h.autoscaler.last_scale_reason}
+                              <div class="muted truncate" title={h.autoscaler.last_scale_reason}>Reason: {h.autoscaler.last_scale_reason}</div>
+                            {/if}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  {/if}
+                {/await}
               {/if}
               {@render properties(fields)}
             {:else if label === 'Console' && tab === 'Console'}
@@ -680,14 +1221,194 @@
                         <td><Badge value={snap.state}/></td>
                         <td class="mono text-xs muted">{time(snap.created_at)}</td>
                         <td class="text-right row justify-end">
+                          {#if snap.state === 'ready'}
+                            <button class="btn small" type="button" onclick={() => { cloneSnapID = snap.id; cloneName = `${row.name}-clone`; }}>Clone VM</button>
+                          {/if}
                           <button class="btn small" type="button" onclick={() => request('revert', [snap])}>Revert</button>
                           <button class="icon" type="button" aria-label={`Delete ${snap.name}`} onclick={() => request('delete', [snap])}><Trash2 size={14}/></button>
                         </td>
                       </tr>
+                      {#if cloneSnapID === snap.id}
+                        <tr>
+                          <td colspan="6">
+                            <form
+                              class="row flex-wrap gap-2 py-1"
+                              onsubmit={async (e) => {
+                                e.preventDefault();
+                                if (!cloneName.trim() || cloneBusy) return;
+                                cloneBusy = true;
+                                try {
+                                  await unwrap(client.POST('/api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/clone', {
+                                    params: { path: { projectID: row.project_id, snapshotID: snap.id } },
+                                    body: { name: cloneName.trim() }
+                                  }));
+                                  notify(`Cloning VM ${cloneName.trim()} from snapshot ${snap.name}.`);
+                                  cloneSnapID = '';
+                                  cloneName = '';
+                                  refreshAll();
+                                } catch (err) {
+                                  notify(message(err));
+                                } finally {
+                                  cloneBusy = false;
+                                }
+                              }}
+                            >
+                              <input class="input small" type="text" required placeholder="Cloned VM name" bind:value={cloneName} disabled={cloneBusy}/>
+                              <button class="btn small primary" type="submit" disabled={cloneBusy || !cloneName.trim()}>{cloneBusy ? 'Cloning…' : 'Create Cloned VM'}</button>
+                              <button class="btn small" type="button" disabled={cloneBusy} onclick={() => { cloneSnapID = ''; }}>Cancel</button>
+                            </form>
+                          </td>
+                        </tr>
+                      {/if}
                     {/each}
                   </tbody>
                 </table>
               {:else}<p class="muted">No snapshots for this instance yet.</p>{/if}
+
+              <div class="mt-6 pt-5 border-t border-[var(--line)] grid gap-3">
+                <h3 class="text-sm font-semibold">Scheduled Snapshot Retention Policies</h3>
+                <form
+                  class="panel p-4 grid sm:grid-cols-[1.4fr_1fr_1fr_1fr_auto] gap-3 items-end"
+                  onsubmit={async (e) => {
+                    e.preventDefault();
+                    if (!policyName.trim() || policyBusy) return;
+                    policyBusy = true;
+                    try {
+                      await unwrap(client.POST('/api/v1/projects/{projectID}/snapshot-policies', {
+                        params: { path: { projectID: row.project_id } },
+                        body: {
+                          name: policyName.trim(),
+                          target_type: 'vm',
+                          target_id: row.id,
+                          interval_minutes: Number(policyInterval),
+                          retention_count: Number(policyKeepCount),
+                          retention_days: Number(policyKeepDays)
+                        }
+                      }));
+                      notify(`Created snapshot policy ${policyName.trim()}.`);
+                      policyName = '';
+                      localTick++;
+                    } catch (err) {
+                      notify(message(err));
+                    } finally {
+                      policyBusy = false;
+                    }
+                  }}
+                >
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Policy name</span>
+                    <input class="input" type="text" required placeholder="e.g. daily-vm" bind:value={policyName} disabled={policyBusy}/>
+                  </label>
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Interval (min)</span>
+                    <input class="input mono" type="number" min="15" max="43200" bind:value={policyInterval} disabled={policyBusy}/>
+                  </label>
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Keep count</span>
+                    <input class="input mono" type="number" min="1" max="100" bind:value={policyKeepCount} disabled={policyBusy}/>
+                  </label>
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Keep days (0=off)</span>
+                    <input class="input mono" type="number" min="0" max="3650" bind:value={policyKeepDays} disabled={policyBusy}/>
+                  </label>
+                  <button class="btn primary" type="submit" disabled={policyBusy || !policyName.trim()}>
+                    <Plus size={14}/>{policyBusy ? 'Saving…' : 'Add Policy'}
+                  </button>
+                </form>
+
+                {#await snapshotPolicies}
+                  <p class="text-xs muted">Loading snapshot policies…</p>
+                {:then polRes}
+                  {#if polRes && 'error' in polRes}
+                    <p class="text-xs error">{polRes.error}</p>
+                  {:else if polRes}
+                    {const vmPolicies = polRes.policies.filter(p => p.target_type === 'vm' && p.target_id === row.id)}
+                    {#if vmPolicies.length}
+                      <table class="sub-table">
+                        <thead><tr><th>Name</th><th>Schedule</th><th>Retention</th><th>Next Run</th><th>State</th><th>Actions</th></tr></thead>
+                        <tbody>
+                          {#each vmPolicies as pol (pol.id)}
+                            <tr>
+                              <td>
+                                <div class="font-medium text-xs">{pol.name}</div>
+                                {#if pol.last_error}<div class="text-xs error">{pol.last_error}</div>{/if}
+                              </td>
+                              <td class="mono text-xs">Every {pol.interval_minutes}m</td>
+                              <td class="mono text-xs">Keep {pol.retention_count}{pol.retention_days > 0 ? ` / ${pol.retention_days}d` : ''}</td>
+                              <td class="mono text-xs muted">{time(pol.next_run_at)}</td>
+                              <td><Badge value={pol.enabled ? 'enabled' : 'disabled'}/></td>
+                              <td>
+                                <div class="row gap-1.5">
+                                  <button
+                                    class="btn small"
+                                    type="button"
+                                    disabled={policyBusy}
+                                    onclick={async () => {
+                                      policyBusy = true;
+                                      try {
+                                        await unwrap(client.POST('/api/v1/projects/{projectID}/snapshot-policies/{policyID}/run', {
+                                          params: { path: { projectID: row.project_id, policyID: pol.id } }
+                                        }));
+                                        notify(`Triggered snapshot policy ${pol.name}.`);
+                                        localTick++;
+                                        refreshAll();
+                                      } catch (err) {
+                                        notify(message(err));
+                                      } finally {
+                                        policyBusy = false;
+                                      }
+                                    }}
+                                  >Run Now</button>
+                                  <button
+                                    class="btn small"
+                                    type="button"
+                                    disabled={policyBusy}
+                                    onclick={async () => {
+                                      policyBusy = true;
+                                      try {
+                                        await unwrap(client.PATCH('/api/v1/projects/{projectID}/snapshot-policies/{policyID}', {
+                                          params: { path: { projectID: row.project_id, policyID: pol.id } },
+                                          body: { enabled: !pol.enabled }
+                                        }));
+                                        localTick++;
+                                      } catch (err) {
+                                        notify(message(err));
+                                      } finally {
+                                        policyBusy = false;
+                                      }
+                                    }}
+                                  >{pol.enabled ? 'Pause' : 'Enable'}</button>
+                                  <button
+                                    class="btn small danger-outline"
+                                    type="button"
+                                    disabled={policyBusy}
+                                    onclick={async () => {
+                                      policyBusy = true;
+                                      try {
+                                        await unwrap(client.DELETE('/api/v1/projects/{projectID}/snapshot-policies/{policyID}', {
+                                          params: { path: { projectID: row.project_id, policyID: pol.id } }
+                                        }));
+                                        notify(`Deleted policy ${pol.name}.`);
+                                        localTick++;
+                                      } catch (err) {
+                                        notify(message(err));
+                                      } finally {
+                                        policyBusy = false;
+                                      }
+                                    }}
+                                  ><Trash2 size={12}/></button>
+                                </div>
+                              </td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}
+                      <p class="text-xs muted">No scheduled snapshot policies configured for this instance.</p>
+                    {/if}
+                  {/if}
+                {/await}
+              </div>
             {:else if label === 'Events / Jobs'}
               <div class="stack">
                 <section aria-labelledby="vm-jobs-heading">
@@ -800,7 +1521,22 @@
               {:else}<p class="muted">No instances in this group yet.</p>{/if}
             {:else if label === 'Nodes'}
               {#if row.state === 'upgrading'}
-                <div class="panel p-3 mb-4 text-xs muted">Rolling upgrade in progress toward <span class="mono">{row.k3s_version}</span> — surging replacement nodes before draining old nodes.</div>
+                {#await clusterUpgradePlan}
+                  <div class="panel p-3 mb-4 text-xs muted">Rolling upgrade in progress toward <span class="mono">{row.k3s_version}</span> — surging replacement nodes before draining old nodes.</div>
+                {:then up}
+                  {#if up && !('error' in up)}
+                    <div class="panel p-3 mb-4 grid gap-1.5 text-xs">
+                      <div class="row flex-wrap gap-2">
+                        <span class="font-semibold">Rolling upgrade in progress toward <span class="mono">{up.progress.target_version}</span></span>
+                        <span class="pill">{title(up.progress.phase.replace('_', ' '))}</span>
+                        <span class="spacer"></span>
+                        <span class="mono muted">CP {up.progress.control_plane_ready}/{up.progress.control_plane_target} · Workers {up.progress.workers_ready}/{up.progress.workers_target}</span>
+                      </div>
+                    </div>
+                  {:else}
+                    <div class="panel p-3 mb-4 text-xs muted">Rolling upgrade in progress toward <span class="mono">{row.k3s_version}</span> — surging replacement nodes before draining old nodes.</div>
+                  {/if}
+                {/await}
               {/if}
               {#await Promise.all([cluster, liveNodes ?? Promise.resolve(undefined)])}<p class="muted">Loading nodes…</p>{:then [result, live]}
                 <div class="row mb-3">
@@ -822,7 +1558,7 @@
                 </div>
                 {#if result?.nodes?.length}
                   <table class="sub-table">
-                    <thead><tr><th>Role</th><th>Ordinal</th><th>Version</th><th>Catalog</th><th>K8s</th><th>Pods</th><th>CPU</th><th>Memory</th><th>Node IP</th><th>VM</th></tr></thead>
+                    <thead><tr><th>Role</th><th>Ordinal</th><th>Version</th><th>Catalog</th><th>K8s</th><th>Pods</th><th>CPU</th><th>Memory</th><th>Node IP</th><th>VM</th><th>Actions</th></tr></thead>
                     <tbody>
                       {#each result.nodes as node (node.id)}
                         {const liveNode = $derived(matchLiveNode(liveResponse(live)?.nodes, node.node_ip))}
@@ -858,10 +1594,30 @@
                           <td class="mono text-xs">{liveNode ? `${liveNode.memory_usage_bytes != null ? bytes(liveNode.memory_usage_bytes) : '—'} / ${liveNode.memory_capacity_bytes ? bytes(liveNode.memory_capacity_bytes) : '—'}` : '—'}</td>
                           <td class="mono">{node.node_ip || '—'}</td>
                           <td class="mono text-xs">{#if node.vm_id}<a class="link" href={resourceHref('vms', node.vm_id)}>{node.vm_id}</a>{:else}<span class="muted">—</span>{/if}</td>
+                          <td>
+                            {#if liveNode}
+                              <div class="row gap-1">
+                                <button
+                                  class="btn small"
+                                  type="button"
+                                  disabled={k8sActionBusy || !!mutationBlocked}
+                                  title={mutationBlocked || (liveNode.unschedulable ? 'Uncordon node' : 'Cordon node')}
+                                  onclick={() => void runNodeAction(liveNode.name, liveNode.unschedulable ? 'uncordon' : 'cordon')}
+                                >{liveNode.unschedulable ? 'Uncordon' : 'Cordon'}</button>
+                                <button
+                                  class="btn small"
+                                  type="button"
+                                  disabled={k8sActionBusy || !!mutationBlocked}
+                                  title={mutationBlocked || 'Drain node'}
+                                  onclick={() => void runNodeAction(liveNode.name, 'drain')}
+                                >Drain</button>
+                              </div>
+                            {:else}<span class="muted">—</span>{/if}
+                          </td>
                         </tr>
                         {#if liveNode && expandedNodes[liveNode.name]}
                           <tr class="node-pods-row">
-                            <td colspan="10">
+                            <td colspan="11">
                               <div class="node-pods-panel">
                                 <div class="row mb-2">
                                   <span class="text-xs font-medium">Pods on <span class="mono">{liveNode.name}</span></span>
@@ -882,18 +1638,29 @@
                                   {#if nodePodRes && !('error' in nodePodRes)}
                                     {#if podsForNode(nodePodRes, liveNode.name).length}
                                       <table class="sub-table">
-                                        <thead><tr><th>Namespace</th><th>Name</th><th>Phase</th><th>Ready</th><th>Restarts</th><th>Pod IP</th><th>CPU</th><th>Memory</th></tr></thead>
+                                        <thead><tr><th>Namespace</th><th>Name</th><th>Phase</th><th>Ready</th><th>Restarts</th><th>Pod IP</th><th>CPU</th><th>Memory</th><th></th></tr></thead>
                                         <tbody>
                                           {#each podsForNode(nodePodRes, liveNode.name) as pod (`${pod.namespace}/${pod.name}`)}
                                             <tr>
                                               <td class="mono text-xs muted">{pod.namespace}</td>
                                               <td class="font-medium mono text-xs">{pod.name}</td>
-                                              <td><Badge value={pod.phase.toLowerCase()}/></td>
+                                              <td>
+                                <div class="row gap-1 flex-wrap">
+                                  <Badge value={pod.phase.toLowerCase()}/>
+                                  {#if pod.unschedulable}<span class="pill text-xs">Unschedulable</span>{/if}
+                                </div>
+                              </td>
                                               <td class="mono">{pod.ready}</td>
                                               <td class="mono">{pod.restarts}</td>
                                               <td class="mono text-xs">{pod.pod_ip || '—'}</td>
                                               <td class="mono text-xs">{formatMillicores(pod.cpu_millicores)}</td>
                                               <td class="mono text-xs">{pod.memory_bytes != null ? bytes(pod.memory_bytes) : '—'}</td>
+                                              <td class="text-right">
+                                                <div class="row justify-end gap-1">
+                                                  <button class="icon" type="button" disabled={!!mutationBlocked} aria-label="View logs" title={mutationBlocked || 'View logs'} onclick={() => logPod = pod}><FileText size={14}/></button>
+                                                  <button class="icon" type="button" disabled={k8sActionBusy || !!mutationBlocked} aria-label="Delete pod" title={mutationBlocked || 'Delete pod'} onclick={() => void deleteK8sPod(pod)}><Trash2 size={14}/></button>
+                                                </div>
+                                              </td>
                                             </tr>
                                           {/each}
                                         </tbody>
@@ -950,13 +1717,18 @@
                     {/if}
                     {#if filterPods(res.pods, podFilter).length}
                       <table class="sub-table">
-                        <thead><tr><th>Namespace</th><th>Name</th><th>Phase</th><th>Ready</th><th>Restarts</th><th>Node</th><th>Pod IP</th><th>CPU</th><th>Memory</th><th>Created</th></tr></thead>
+                        <thead><tr><th>Namespace</th><th>Name</th><th>Phase</th><th>Ready</th><th>Restarts</th><th>Node</th><th>Pod IP</th><th>CPU</th><th>Memory</th><th>Created</th><th></th></tr></thead>
                         <tbody>
                           {#each filterPods(res.pods, podFilter) as pod (`${pod.namespace}/${pod.name}`)}
                             <tr>
                               <td class="mono text-xs muted">{pod.namespace}</td>
                               <td class="font-medium mono text-xs">{pod.name}</td>
-                              <td><Badge value={pod.phase.toLowerCase()}/></td>
+                              <td>
+                                <div class="row gap-1 flex-wrap">
+                                  <Badge value={pod.phase.toLowerCase()}/>
+                                  {#if pod.unschedulable}<span class="pill text-xs">Unschedulable</span>{/if}
+                                </div>
+                              </td>
                               <td class="mono">{pod.ready}</td>
                               <td class="mono">{pod.restarts}</td>
                               <td class="mono text-xs">{pod.node_name || '—'}</td>
@@ -964,11 +1736,356 @@
                               <td class="mono text-xs">{formatMillicores(pod.cpu_millicores)}</td>
                               <td class="mono text-xs">{pod.memory_bytes != null ? bytes(pod.memory_bytes) : '—'}</td>
                               <td class="mono text-xs muted">{pod.created_at ? time(pod.created_at) : '—'}</td>
+                              <td class="text-right">
+                                <div class="row justify-end gap-1">
+                                  <button class="icon" type="button" disabled={!!mutationBlocked} aria-label="View logs" title={mutationBlocked || 'View logs'} onclick={() => logPod = pod}><FileText size={14}/></button>
+                                  <button class="icon" type="button" disabled={k8sActionBusy || !!mutationBlocked} aria-label="Delete pod" title={mutationBlocked || 'Delete pod'} onclick={() => void deleteK8sPod(pod)}><Trash2 size={14}/></button>
+                                </div>
+                              </td>
                             </tr>
                           {/each}
                         </tbody>
                       </table>
                     {:else}<p class="muted">No matching pods found.</p>{/if}
+                  {/if}
+                {/await}
+              {/if}
+            {:else if label === 'Workloads'}
+              {#if !row.kubeconfig_ready}
+                <p class="muted">Kubeconfig is not ready yet; live workloads will appear once the control plane initializes.</p>
+              {:else}
+                {#await clusterWorkloads}<p class="muted">Loading workloads…</p>{:then res}
+                  {#if res && 'error' in res}
+                    <div class="row mb-3">
+                      <p class="error">Unable to query cluster workloads: {res.error}</p>
+                      <span class="spacer"></span>
+                      <button class="btn small" type="button" onclick={() => { workloadsForceSeq++; localTick++; }}><RefreshCw size={13}/>Retry</button>
+                    </div>
+                  {:else if res}
+                    <div class="row flex-wrap mb-3">
+                      <select class="input small" aria-label="Workload namespace filter" bind:value={workloadNamespace}>
+                        <option value="">All namespaces</option>
+                        {#each res.namespaces as ns (ns)}
+                          <option value={ns}>{ns}</option>
+                        {/each}
+                      </select>
+                      <select class="input small" aria-label="Workload kind filter" bind:value={workloadKind}>
+                        <option value="">All kinds</option>
+                        <option value="Deployment">Deployment</option>
+                        <option value="StatefulSet">StatefulSet</option>
+                        <option value="DaemonSet">DaemonSet</option>
+                      </select>
+                      <input class="input small" type="search" placeholder="Filter name or image…" bind:value={workloadFilter}/>
+                      <span class="spacer"></span>
+                      <span class="text-xs muted">{filterWorkloads(res.workloads, workloadKind, workloadFilter).length} workload{filterWorkloads(res.workloads, workloadKind, workloadFilter).length === 1 ? '' : 's'}</span>
+                      <button class="btn small" type="button" onclick={() => { workloadsForceSeq++; localTick++; }}><RefreshCw size={13}/>Refresh</button>
+                    </div>
+                    {#if res.truncated}
+                      <div class="panel p-2 mb-3 text-xs muted">Workload list is truncated; filter by namespace to narrow results.</div>
+                    {/if}
+                    {#if filterWorkloads(res.workloads, workloadKind, workloadFilter).length}
+                      <table class="sub-table">
+                        <thead><tr><th>Kind</th><th>Namespace</th><th>Name</th><th>Ready</th><th>Updated</th><th>Available</th><th>Images</th><th>Created</th><th>Actions</th></tr></thead>
+                        <tbody>
+                          {#each filterWorkloads(res.workloads, workloadKind, workloadFilter) as w (`${w.kind}/${w.namespace}/${w.name}`)}
+                            <tr>
+                              <td><span class="pill">{w.kind}</span></td>
+                              <td class="mono text-xs muted">{w.namespace}</td>
+                              <td class="font-medium mono text-xs">{w.name}</td>
+                              <td class="mono">{w.ready}/{w.desired}</td>
+                              <td class="mono">{w.updated}</td>
+                              <td class="mono">{w.available}</td>
+                              <td class="mono text-xs muted">{w.images.join(', ') || '—'}</td>
+                              <td class="mono text-xs muted">{w.created_at ? time(w.created_at) : '—'}</td>
+                              <td>
+                                <div class="row gap-1">
+                                  <button class="btn small" type="button" disabled={k8sActionBusy || !!mutationBlocked} title={mutationBlocked || 'Rolling restart'} onclick={() => void restartK8sWorkload(w)}><RotateCw size={12}/>Restart</button>
+                                  {#if w.kind !== 'DaemonSet'}
+                                    <button class="btn small" type="button" disabled={k8sActionBusy || !!mutationBlocked} title={mutationBlocked || 'Scale replicas'} onclick={() => void scaleK8sWorkload(w)}>Scale</button>
+                                  {/if}
+                                </div>
+                              </td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}<p class="muted">No matching workloads found.</p>{/if}
+                  {/if}
+                {/await}
+              {/if}
+            {:else if label === 'Services'}
+              {#if !row.kubeconfig_ready}
+                <p class="muted">Kubeconfig is not ready yet; live services will appear once the control plane initializes.</p>
+              {:else}
+                {#await clusterServices}<p class="muted">Loading services…</p>{:then res}
+                  {#if res && 'error' in res}
+                    <div class="row mb-3">
+                      <p class="error">Unable to query cluster services: {res.error}</p>
+                      <span class="spacer"></span>
+                      <button class="btn small" type="button" onclick={() => { servicesForceSeq++; localTick++; }}><RefreshCw size={13}/>Retry</button>
+                    </div>
+                  {:else if res}
+                    <div class="row flex-wrap mb-3">
+                      <select class="input small" aria-label="Service namespace filter" bind:value={serviceNamespace}>
+                        <option value="">All namespaces</option>
+                        {#each res.namespaces as ns (ns)}
+                          <option value={ns}>{ns}</option>
+                        {/each}
+                      </select>
+                      <select class="input small" aria-label="Service type filter" bind:value={serviceType}>
+                        <option value="">All types</option>
+                        <option value="ClusterIP">ClusterIP</option>
+                        <option value="NodePort">NodePort</option>
+                        <option value="LoadBalancer">LoadBalancer</option>
+                        <option value="ExternalName">ExternalName</option>
+                      </select>
+                      <input class="input small" type="search" placeholder="Filter name or IP…" bind:value={serviceFilter}/>
+                      <span class="spacer"></span>
+                      <span class="text-xs muted">{filterServices(res.services, serviceType, serviceFilter).length} service{filterServices(res.services, serviceType, serviceFilter).length === 1 ? '' : 's'}</span>
+                      <button class="btn small" type="button" onclick={() => { servicesForceSeq++; localTick++; }}><RefreshCw size={13}/>Refresh</button>
+                    </div>
+                    {#if !res.endpoints_available}
+                      <div class="panel p-2 mb-3 text-xs muted">Kubernetes Endpoints unavailable — endpoint counts are omitted.</div>
+                    {/if}
+                    {#if res.truncated}
+                      <div class="panel p-2 mb-3 text-xs muted">Service list is truncated; filter by namespace to narrow results.</div>
+                    {/if}
+                    {#if filterServices(res.services, serviceType, serviceFilter).length}
+                      <table class="sub-table">
+                        <thead><tr><th>Namespace</th><th>Name</th><th>Type</th><th>Cluster IP</th><th>External IPs</th><th>Ports</th><th>Endpoints</th><th>Created</th></tr></thead>
+                        <tbody>
+                          {#each filterServices(res.services, serviceType, serviceFilter) as svc (`${svc.namespace}/${svc.name}`)}
+                            <tr>
+                              <td class="mono text-xs muted">{svc.namespace}</td>
+                              <td class="font-medium mono text-xs">{svc.name}</td>
+                              <td><span class="pill">{svc.type}</span></td>
+                              <td class="mono text-xs">{svc.cluster_ip || '—'}</td>
+                              <td class="mono text-xs muted">{svc.external_ips?.join(', ') || '—'}</td>
+                              <td class="mono text-xs">{formatServicePorts(svc.ports)}</td>
+                              <td class="mono text-xs">{svc.ready_endpoints != null && svc.total_endpoints != null ? `${svc.ready_endpoints}/${svc.total_endpoints}` : '—'}</td>
+                              <td class="mono text-xs muted">{svc.created_at ? time(svc.created_at) : '—'}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}<p class="muted">No matching services found.</p>{/if}
+                  {/if}
+                {/await}
+                <div class="mt-6 pt-5 border-t border-[var(--line)] grid gap-3">
+                  <div class="row flex-wrap gap-2">
+                    <h3 class="text-sm font-semibold">OVN L4 Load Balancers</h3>
+                    <span class="spacer"></span>
+                    <button
+                      class="btn small"
+                      type="button"
+                      disabled={lbSyncBusy || !row.kubeconfig_ready}
+                      onclick={async () => {
+                        lbSyncBusy = true;
+                        try {
+                          await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/load-balancers/sync', {
+                            params: { path: { projectID: row.project_id, clusterID: row.id } }
+                          }));
+                          notify('Synced Kubernetes LoadBalancer services to OVN.');
+                          servicesForceSeq++;
+                          localTick++;
+                        } catch (err) {
+                          notify(message(err));
+                        } finally {
+                          lbSyncBusy = false;
+                        }
+                      }}
+                    >
+                      <RefreshCw size={13} class={lbSyncBusy ? 'animate-spin' : ''}/>
+                      {lbSyncBusy ? 'Syncing…' : 'Sync LoadBalancers'}
+                    </button>
+                  </div>
+                  {#await clusterLoadBalancers}
+                    <p class="text-xs muted">Loading OVN load balancers…</p>
+                  {:then lbRes}
+                    {#if lbRes && 'error' in lbRes}
+                      <p class="text-xs error">{lbRes.error}</p>
+                    {:else if lbRes?.load_balancers?.length}
+                      <table class="sub-table">
+                        <thead><tr><th>Service</th><th>VIP</th><th>Port</th><th>Backends</th><th>OVN State</th><th>Error</th></tr></thead>
+                        <tbody>
+                          {#each lbRes.load_balancers as lb (lb.id)}
+                            <tr>
+                              <td class="mono text-xs">{lb.k3s_service_namespace}/{lb.k3s_service_name}</td>
+                              <td class="mono text-xs font-medium">{lb.vip}</td>
+                              <td class="mono text-xs">{lb.protocol.toUpperCase()} {lb.vip_port}</td>
+                              <td class="mono text-xs">{lb.backends.length}</td>
+                              <td><Badge value={lb.state}/></td>
+                              <td class="text-xs muted">{lb.ovn_error || '—'}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}
+                      <p class="text-xs muted">No OVN load balancers synced yet. Create a Kubernetes Service with <span class="mono">type: LoadBalancer</span> and click Sync.</p>
+                    {/if}
+                  {/await}
+                </div>
+              {/if}
+            {:else if label === 'Backups'}
+              <div class="grid gap-4">
+                <form
+                  class="panel p-4 grid sm:grid-cols-[1fr_1.5fr_auto] gap-3 items-end"
+                  onsubmit={async (e) => {
+                    e.preventDefault();
+                    if (!etcdSnapName.trim() || etcdSnapBusy) return;
+                    etcdSnapBusy = true;
+                    try {
+                      await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots', {
+                        params: { path: { projectID: row.project_id, clusterID: row.id } },
+                        body: { name: etcdSnapName.trim(), ...(etcdSnapDesc.trim() ? { description: etcdSnapDesc.trim() } : {}) }
+                      }));
+                      notify(`Snapshot ${etcdSnapName.trim()} queued.`);
+                      etcdSnapName = '';
+                      etcdSnapDesc = '';
+                      localTick++;
+                    } catch (err) {
+                      notify(message(err));
+                    } finally {
+                      etcdSnapBusy = false;
+                    }
+                  }}
+                >
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Snapshot name</span>
+                    <input class="input" type="text" required placeholder="e.g. pre-upgrade-20261229" bind:value={etcdSnapName} disabled={etcdSnapBusy}/>
+                  </label>
+                  <label class="grid gap-1 text-xs">
+                    <span class="font-medium">Description (optional)</span>
+                    <input class="input" type="text" placeholder="Control-plane backup before upgrade" bind:value={etcdSnapDesc} disabled={etcdSnapBusy}/>
+                  </label>
+                  <button class="btn primary" type="submit" disabled={etcdSnapBusy || !etcdSnapName.trim()}>
+                    <Plus size={14}/>{etcdSnapBusy ? 'Creating…' : 'Create Snapshot'}
+                  </button>
+                </form>
+
+                {#await clusterEtcdSnapshots}
+                  <p class="muted">Loading etcd / control-plane snapshots…</p>
+                {:then snapRes}
+                  {#if snapRes && 'error' in snapRes}
+                    <p class="error">{snapRes.error}</p>
+                  {:else if snapRes?.snapshots?.length}
+                    <table class="sub-table">
+                      <thead><tr><th>Name</th><th>K3s Version</th><th>CP Nodes</th><th>Size</th><th>State</th><th>Created</th><th>Actions</th></tr></thead>
+                      <tbody>
+                        {#each snapRes.snapshots as snap (snap.id)}
+                          <tr>
+                            <td>
+                              <div class="font-medium text-xs">{snap.name}</div>
+                              {#if snap.description}<div class="text-xs muted">{snap.description}</div>{/if}
+                              {#if snap.last_error}<div class="text-xs error">{snap.last_error}</div>{/if}
+                            </td>
+                            <td class="mono text-xs">{snap.k3s_version}</td>
+                            <td class="mono text-xs">{snap.control_plane_count}</td>
+                            <td class="mono text-xs">{bytes(snap.size_bytes)}</td>
+                            <td><Badge value={snap.state}/></td>
+                            <td class="mono text-xs muted">{time(snap.created_at)}</td>
+                            <td>
+                              <div class="row gap-1.5">
+                                <button
+                                  class="btn small"
+                                  type="button"
+                                  disabled={etcdSnapBusy || (snap.state !== 'ready' && snap.state !== 'error')}
+                                  onclick={async () => {
+                                    if (!confirm(`Restore control-plane state from snapshot "${snap.name}"? Stop Firecracker control-plane VMs first.`)) return;
+                                    etcdSnapBusy = true;
+                                    try {
+                                      await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots/{snapshotID}/restore', {
+                                        params: { path: { projectID: row.project_id, clusterID: row.id, snapshotID: snap.id } }
+                                      }));
+                                      notify(`Restore from ${snap.name} queued.`);
+                                      localTick++;
+                                    } catch (err) {
+                                      notify(message(err));
+                                    } finally {
+                                      etcdSnapBusy = false;
+                                    }
+                                  }}
+                                >Restore</button>
+                                <button
+                                  class="btn small danger-outline"
+                                  type="button"
+                                  disabled={etcdSnapBusy}
+                                  onclick={async () => {
+                                    etcdSnapBusy = true;
+                                    try {
+                                      await unwrap(client.DELETE('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots/{snapshotID}', {
+                                        params: { path: { projectID: row.project_id, clusterID: row.id, snapshotID: snap.id } }
+                                      }));
+                                      notify(`Deleted snapshot ${snap.name}.`);
+                                      localTick++;
+                                    } catch (err) {
+                                      notify(message(err));
+                                    } finally {
+                                      etcdSnapBusy = false;
+                                    }
+                                  }}
+                                ><Trash2 size={12}/></button>
+                              </div>
+                            </td>
+                          </tr>
+                        {/each}
+                      </tbody>
+                    </table>
+                  {:else}
+                    <p class="muted">No etcd / control-plane snapshots yet.</p>
+                  {/if}
+                {/await}
+              </div>
+            {:else if label === 'Events'}
+              {#if !row.kubeconfig_ready}
+                <p class="muted">Kubeconfig is not ready yet; live events will appear once the control plane initializes.</p>
+              {:else}
+                {#await clusterEvents}<p class="muted">Loading events…</p>{:then res}
+                  {#if res && 'error' in res}
+                    <div class="row mb-3">
+                      <p class="error">Unable to query cluster events: {res.error}</p>
+                      <span class="spacer"></span>
+                      <button class="btn small" type="button" onclick={() => { eventsForceSeq++; localTick++; }}><RefreshCw size={13}/>Retry</button>
+                    </div>
+                  {:else if res}
+                    <div class="row flex-wrap mb-3">
+                      <select class="input small" aria-label="Event namespace filter" bind:value={eventNamespace}>
+                        <option value="">All namespaces</option>
+                        {#each res.namespaces as ns (ns)}
+                          <option value={ns}>{ns}</option>
+                        {/each}
+                      </select>
+                      <select class="input small" aria-label="Event type filter" bind:value={eventType}>
+                        <option value="">All types</option>
+                        <option value="Warning">Warning</option>
+                        <option value="Normal">Normal</option>
+                      </select>
+                      <input class="input small" type="search" placeholder="Filter reason, object, message…" bind:value={eventFilter}/>
+                      <span class="spacer"></span>
+                      <span class="text-xs muted">{filterEvents(res.events, eventFilter).length} event{filterEvents(res.events, eventFilter).length === 1 ? '' : 's'}</span>
+                      <button class="btn small" type="button" onclick={() => { eventsForceSeq++; localTick++; }}><RefreshCw size={13}/>Refresh</button>
+                    </div>
+                    {#if res.truncated}
+                      <div class="panel p-2 mb-3 text-xs muted">Event list is truncated; filter by namespace or type to narrow results.</div>
+                    {/if}
+                    {#if filterEvents(res.events, eventFilter).length}
+                      <table class="sub-table">
+                        <thead><tr><th>Type</th><th>Reason</th><th>Object</th><th>Namespace</th><th>Count</th><th>Last seen</th><th>Message</th></tr></thead>
+                        <tbody>
+                          {#each filterEvents(res.events, eventFilter) as ev, idx (`${ev.namespace ?? ''}/${ev.involved_name ?? ''}/${ev.reason}/${idx}`)}
+                            <tr>
+                              <td><Badge value={ev.type === 'Warning' ? 'warning' : 'info'}/></td>
+                              <td class="font-medium text-xs">{ev.reason}</td>
+                              <td class="mono text-xs">{ev.involved_kind ? `${ev.involved_kind}/${ev.involved_name}` : (ev.involved_name || '—')}</td>
+                              <td class="mono text-xs muted">{ev.namespace || '—'}</td>
+                              <td class="mono">{ev.count}</td>
+                              <td class="mono text-xs muted">{ev.last_seen ? time(ev.last_seen) : '—'}</td>
+                              <td class="text-xs">{ev.message}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}<p class="muted">No matching events found.</p>{/if}
                   {/if}
                 {/await}
               {/if}
@@ -1232,6 +2349,42 @@
     </section>
   </div>
 </div>
+
+{#if kind === 'vms'}
+  <VmMigrateModal
+    open={migrateModalOpen}
+    projectID={row.project_id}
+    vmID={row.id}
+    vmName={row.name}
+    vmRuntime={row.runtime}
+    vmState={row.state}
+    currentHostID={row.host_id ?? ''}
+    {catalog}
+    {client}
+    onClose={() => migrateModalOpen = false}
+    onMigrated={() => { notify(`Migration started for ${row.name}.`); refreshAll(); }}
+  />
+{/if}
+{#if kind === 'clusters'}
+  <K3sPodLogsModal
+    open={logPod !== null}
+    projectID={row.project_id}
+    clusterID={row.id}
+    pod={logPod}
+    {client}
+    onClose={() => logPod = null}
+  />
+  <K3sUpgradeModal
+    open={upgradeModalOpen}
+    projectID={row.project_id}
+    clusterID={row.id}
+    clusterName={row.name}
+    currentVersion={row.k3s_version}
+    {client}
+    onClose={() => upgradeModalOpen = false}
+    onUpgraded={() => { notify(`Rolling upgrade started for ${row.name}.`); localTick++; refreshAll(); }}
+  />
+{/if}
 
 <style>
   .detail-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; container: detail / inline-size; }

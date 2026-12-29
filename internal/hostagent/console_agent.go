@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -36,6 +37,8 @@ func RunConsoleLoop(ctx context.Context, client *HeartbeatClient, opener Console
 		logf = func(string, ...any) {}
 	}
 	var active atomic.Int32
+	var sessionsWG sync.WaitGroup
+	defer sessionsWG.Wait()
 	released := make(chan struct{}, 1)
 	backoff := time.Second
 	for {
@@ -81,8 +84,10 @@ func RunConsoleLoop(ctx context.Context, client *HeartbeatClient, opener Console
 			continue
 		}
 		active.Add(1)
+		sessionsWG.Add(1)
 		go func() {
 			defer func() {
+				sessionsWG.Done()
 				active.Add(-1)
 				select {
 				case released <- struct{}{}:

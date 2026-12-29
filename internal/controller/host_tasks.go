@@ -37,6 +37,7 @@ type HandlerOptions struct {
 	Accounts           catalog.Accounts
 	Memberships        catalog.Memberships
 	Authenticator      TokenAuthenticator
+	PrincipalStates    PrincipalStateChecker
 	Authorizer         SystemAuthorizer
 	AccountAuthorizer  AccountAuthorizer
 	Enrollment         HostEnrollment
@@ -57,6 +58,9 @@ type HandlerOptions struct {
 	AgentCARotation    catalog.AgentCARotation
 	K3sClusters        catalog.K3sClusters
 	K3sInspector       k3s.ClusterInspector
+	K3sEtcdSnapshots   catalog.K3sEtcdSnapshots
+	K3sLoadBalancers   catalog.K3sLoadBalancers
+	K3sLBClient        k3s.LoadBalancerClient
 	SecurityGroups     catalog.SecurityGroups
 	FloatingIPs        catalog.FloatingIPs
 	ProjectCatalog     catalog.ProjectCatalog
@@ -64,12 +68,15 @@ type HandlerOptions struct {
 	Extras             catalog.PlatformExtras
 	Ops                catalog.OpsStore
 	Storage            catalog.StorageStore
+	VMStorageMaturity  catalog.VMStorageMaturityStore
 	ComputeGroups      catalog.ComputeGroupsStore
 	AdvancedNet        catalog.AdvancedNetworkStore
 	OIDCProviders      catalog.OIDCProviders
 	OnOIDCChange       func(context.Context) error
 	SMTP               catalog.SMTPStore
 	Mailer             MailSender
+	Observability      catalog.ObservabilityStore
+	MetricsToken       string
 	PublicURL          string
 	Console            *ConsoleHub
 	UI                 fs.FS

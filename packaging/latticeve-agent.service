@@ -1,8 +1,8 @@
 [Unit]
 Description=LatticeVE Host Agent
 Documentation=https://github.com/LatticeVE/LatticeVE
-After=network-online.target libvirtd.service openvswitch.service ovn-controller.service
-Wants=network-online.target libvirtd.service openvswitch.service ovn-controller.service
+After=network-online.target remote-fs.target libvirtd.service openvswitch.service ovn-controller.service
+Wants=network-online.target remote-fs.target libvirtd.service openvswitch.service ovn-controller.service
 
 [Service]
 Type=simple
@@ -20,6 +20,14 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=latticeve-agent
 LimitNOFILE=65536
+UMask=0027
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

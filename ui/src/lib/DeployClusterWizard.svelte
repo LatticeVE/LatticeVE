@@ -10,6 +10,7 @@
   import { scopedHref } from './scopeLinks';
   import type { components } from './schema';
   import Copy from './Copy.svelte';
+  import SSHKeyQuickCreate from './SSHKeyQuickCreate.svelte';
 
   type Template = components['schemas']['Template'];
   type VMOffer = components['schemas']['VMOffering'];
@@ -28,6 +29,14 @@
 
   const networks = $derived((catalog.data.networks as Net[]).filter(n => n.state === 'ready'));
   const templates = $derived((catalog.data.templates as Template[]).filter(t => t.state === 'ready'));
+  function compareVersions(a: string, b: string): number {
+    const parse = (v: string) => v.replace(/^v/, '').split('+')[0].split('.').map(Number);
+    const pa = parse(a), pb = parse(b);
+    for (let i = 0; i < 3; i++) {
+      if ((pa[i] || 0) !== (pb[i] || 0)) return (pb[i] || 0) - (pa[i] || 0);
+    }
+    return b.localeCompare(a);
+  }
   const offerings = $derived((catalog.data['vm-offerings'] as VMOffer[]).filter(o => o.state === 'enabled'));
   const sshKeys = $derived(catalog.data['ssh-keys'] as SSHKey[]);
   const vpcMap = $derived(new Map((catalog.data.vpcs as VPC[]).map(v => [v.id, v.name])));
@@ -57,6 +66,19 @@
   let busy = $state(false);
   let error = $state('');
   let receipt = $state<{ clusterID: string; clusterName: string; joinToken: string }>();
+  let officialInitialized = $state(false);
+
+  const compatibleTemplates = $derived(templates.filter(t =>
+    runtime === 'firecracker' ? t.format === 'firecracker_ext4' : t.format !== 'firecracker_ext4'
+  ));
+  const officialTemplates = $derived(compatibleTemplates.filter(t => t.official_k3s && t.k3s_version));
+  const officialVersions = $derived(
+    [...new Set(officialTemplates.map(t => t.k3s_version).filter((v): v is string => !!v))].sort(compareVersions)
+  );
+  const versionSuggestions = $derived(
+    officialVersions.length ? officialVersions : ['v1.32.2+k3s1', 'v1.31.6+k3s1']
+  );
+  const officialTemplate = $derived(officialTemplates.find(t => t.k3s_version === k3sVersion));
 
   function incompatibleReason(o: VMOffer, t: Template | undefined): string | undefined {
     if (!t) return undefined;
@@ -79,8 +101,25 @@
 
   $effect(() => {
     if (!templateID && templates.length) {
-      const preferred = templates.find(t => runtime === 'firecracker' ? t.format === 'firecracker_ext4' : t.format !== 'firecracker_ext4');
+      const preferred = officialTemplates[0] ?? templates.find(t => runtime === 'firecracker' ? t.format === 'firecracker_ext4' : t.format !== 'firecracker_ext4');
       templateID = preferred?.id ?? templates[0].id;
+    }
+  });
+
+  $effect(() => {
+    if (!officialTemplates.length) return;
+    const match = officialTemplates.find(t => t.k3s_version === k3sVersion);
+    if (match) {
+      if (!templateID || selectedTemplate?.official_k3s) templateID = match.id;
+      officialInitialized = true;
+      return;
+    }
+    if (!officialInitialized) {
+      const latest = officialVersions[0];
+      if (latest) k3sVersion = latest;
+      const latestTemplate = officialTemplates.find(t => t.k3s_version === latest);
+      if (latestTemplate && (!templateID || selectedTemplate?.official_k3s)) templateID = latestTemplate.id;
+      officialInitialized = true;
     }
   });
 
@@ -239,10 +278,13 @@
               <span class="label">K3s version</span>
               <input class="input mono" bind:value={k3sVersion} required minlength="8" maxlength="64"/>
               <div class="row flex-wrap gap-1.5">
-                {#each ['v1.32.2+k3s1', 'v1.31.6+k3s1'] as ver}
+                {#each versionSuggestions as ver}
                   <button type="button" class={['btn small mono', { primary: k3sVersion === ver }]} onclick={() => k3sVersion = ver}>{ver}</button>
                 {/each}
               </div>
+              {#if officialVersions.length}
+                <span class="text-xs muted">Published official images are available for the versions above.</span>
+              {/if}
             </div>
           </div>
 
@@ -305,6 +347,13 @@
           </div>
           <div class="grid gap-2">
             <span class="label">Node template</span>
+            {#if officialTemplate}
+              <div class="panel p-3 bg-(--raised) row flex-wrap items-center gap-2 text-xs muted">
+                <span class="pill">Official</span>
+                <span>Using the published image for <span class="mono">{officialTemplate.k3s_version}</span> automatically.</span>
+                {#if officialTemplate.kernel_version}<span>Kernel <span class="mono">{officialTemplate.kernel_version}</span></span>{/if}
+              </div>
+            {/if}
             {#if !templates.length}
               <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-2">
                 <span class="text-sm muted">No ready templates in this project.</span>
@@ -318,6 +367,8 @@
                     <div class="row justify-between gap-2"><span class="row font-medium truncate"><Disc3 size={14} class="muted"/>{t.name}</span>{#if selected}<Check size={15} color="var(--accent)"/>{/if}</div>
                     <div class="row gap-1.5 text-xs muted mt-1">
                       <span class="pill mono">{t.format}</span>
+                      {#if t.official_k3s}<span class="pill">Official</span>{/if}
+                      {#if t.k3s_version}<span class="mono">{t.k3s_version}</span>{/if}
                       <span>{t.os_type}</span>
                       <span class="mono">{t.raw_size_bytes ? bytes(t.raw_size_bytes) : '—'}</span>
                     </div>
@@ -492,6 +543,12 @@
                   </button>
                 {/each}
               </div>
+            {/if}
+            {#if scope.projectID}
+              <SSHKeyQuickCreate {client} projectID={scope.projectID} {notify} onCreated={key => {
+                if (!selectedKeys.includes(key.id)) selectedKeys = [...selectedKeys, key.id];
+                void catalog.refresh();
+              }}/>
             {/if}
             <label class="grid gap-1.5">
               <span class="label">Additional SSH public keys (one per line, optional)</span>

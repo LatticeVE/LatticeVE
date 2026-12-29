@@ -18,6 +18,8 @@ var ErrUnsupportedFeature = errors.New("requested feature is not supported")
 var ErrSecretKeyMissing = errors.New("LATTICEVE_SECRET_KEY is required to encrypt secrets")
 var ErrRateLimited = errors.New("request rate limited")
 var ErrTemplateTooLarge = errors.New("raw template exceeds size limit")
+var ErrTemplateVersionMismatch = errors.New("template does not match requested k3s version")
+var ErrK3sImageUnavailable = errors.New("no ready official k3s image is available")
 
 type Zone struct {
 	ID          string    `json:"id"`
@@ -111,6 +113,9 @@ type Host struct {
 	State             string     `json:"state"`
 	CPUs              int        `json:"cpus"`
 	MemoryBytes       int64      `json:"memory_bytes"`
+	CPUPercent        float64    `json:"cpu_percent"`
+	MemoryUsedBytes   int64      `json:"memory_used_bytes"`
+	Load1m            float64    `json:"load_1m"`
 	Architecture      string     `json:"architecture"`
 	KVMAvailable      bool       `json:"kvm_available"`
 	LibvirtVersion    string     `json:"libvirt_version"`
@@ -136,14 +141,17 @@ type HostVMMetricReport struct {
 }
 
 type HostHeartbeat struct {
-	AgentVersion   string
-	Architecture   string
-	CPUs           int
-	MemoryBytes    int64
-	KVMAvailable   bool
-	LibvirtVersion string
-	StoragePools   []HostStoragePoolReport
-	VMMetrics      []HostVMMetricReport
+	AgentVersion    string
+	Architecture    string
+	CPUs            int
+	MemoryBytes     int64
+	CPUPercent      float64
+	MemoryUsedBytes int64
+	Load1m          float64
+	KVMAvailable    bool
+	LibvirtVersion  string
+	StoragePools    []HostStoragePoolReport
+	VMMetrics       []HostVMMetricReport
 }
 
 type HostSpec struct {
@@ -219,10 +227,16 @@ type Template struct {
 	RawSHA256          string    `json:"raw_sha256,omitempty"`
 	ImportError        string    `json:"import_error,omitempty"`
 	State              string    `json:"state"`
+	OfficialK3s        bool      `json:"official_k3s,omitempty"`
+	K3sVersion         string    `json:"k3s_version,omitempty"`
+	KernelVersion      string    `json:"kernel_version,omitempty"`
+	CiliumVersion      string    `json:"cilium_version,omitempty"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
 	SourceURL          string    `json:"-"`
 	SourceSHA256       string    `json:"-"`
+	KernelURL          string    `json:"-"`
+	KernelSHA256       string    `json:"-"`
 }
 
 type TemplateSpec struct {
@@ -235,6 +249,22 @@ type TemplateSpec struct {
 	MinimumMemoryBytes int64
 	SourceURL          string
 	SourceSHA256       string
+}
+
+type OfficialK3sTemplateSpec struct {
+	Name               string
+	ImageRef           string
+	OSType             string
+	Format             string
+	MinimumCPUs        int
+	MinimumMemoryBytes int64
+	SourceURL          string
+	SourceSHA256       string
+	K3sVersion         string
+	KernelVersion      string
+	KernelURL          string
+	KernelSHA256       string
+	CiliumVersion      string
 }
 
 type TemplateImport struct {
@@ -500,10 +530,13 @@ type HostVMTask struct {
 	BootArgs       string            `json:"boot_args,omitempty"`
 	FencingToken   int64             `json:"fencing_token"`
 	VMGeneration   int64             `json:"vm_generation"`
-	DiskGeneration int64             `json:"disk_generation,omitempty"`
-	DiskHostID     string            `json:"disk_host_id,omitempty"`
-	LeaseSeconds   int               `json:"lease_seconds"`
-	Storage        *HostStorageTask  `json:"storage,omitempty"`
+	DiskGeneration         int64             `json:"disk_generation,omitempty"`
+	DiskHostID             string            `json:"disk_host_id,omitempty"`
+	LeaseSeconds           int               `json:"lease_seconds"`
+	MigrationTargetHostID  string            `json:"migration_target_host_id,omitempty"`
+	MigrationTargetAddress string            `json:"migration_target_address,omitempty"`
+	MigrationLive          bool              `json:"migration_live,omitempty"`
+	Storage                *HostStorageTask  `json:"storage,omitempty"`
 }
 
 type HostStorageDisk struct {
@@ -536,6 +569,7 @@ type HostStorageTask struct {
 	PauseVM          bool              `json:"pause_vm,omitempty"`
 	WasRunning       bool              `json:"was_running,omitempty"`
 	Disks            []HostStorageDisk `json:"disks,omitempty"`
+	TargetDisks      []HostStorageDisk `json:"target_disks,omitempty"`
 	Interfaces       []HostVMInterface `json:"interfaces,omitempty"`
 }
 
@@ -620,6 +654,7 @@ type K3sNode struct {
 	NodeIP     string    `json:"node_ip,omitempty"`
 	K3sVersion string    `json:"k3s_version"`
 	State      string    `json:"state"`
+	VMState    string    `json:"vm_state,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }
@@ -653,6 +688,7 @@ type K3sClusterScaleSpec struct {
 	ControlPlaneCount   *int
 	WorkerCount         *int
 	K3sVersion          string
+	TemplateID          string
 	AutoscaleEnabled    *bool
 	MinWorkers          *int
 	MaxWorkers          *int
@@ -672,6 +708,48 @@ type K3sClusters interface {
 	ListK3sNodes(context.Context, string, string) ([]K3sNode, error)
 	RecordK3sKubeconfig(context.Context, string, string, string) error
 	GetK3sKubeconfig(context.Context, string, string) (string, error)
+}
+
+type K3sEtcdSnapshotMember struct {
+	NodeID       string `json:"node_id"`
+	VMID         string `json:"vm_id"`
+	VMSnapshotID string `json:"vm_snapshot_id"`
+	Ordinal      int    `json:"ordinal"`
+}
+
+type K3sEtcdSnapshot struct {
+	ID                string                  `json:"id"`
+	ClusterID         string                  `json:"cluster_id"`
+	ProjectID         string                  `json:"project_id"`
+	Name              string                  `json:"name"`
+	Description       string                  `json:"description,omitempty"`
+	K3sVersion        string                  `json:"k3s_version"`
+	ControlPlaneCount int                     `json:"control_plane_count"`
+	VMSnapshots       []K3sEtcdSnapshotMember `json:"vm_snapshots"`
+	SizeBytes         int64                   `json:"size_bytes"`
+	State             string                  `json:"state"`
+	LastError         string                  `json:"last_error,omitempty"`
+	CreatedBySubject  string                  `json:"created_by_subject,omitempty"`
+	CreatedAt         time.Time               `json:"created_at"`
+	UpdatedAt         time.Time               `json:"updated_at"`
+}
+
+type K3sEtcdSnapshotCreateSpec struct {
+	Name        string
+	Description string
+}
+
+type K3sEtcdSnapshots interface {
+	ListK3sEtcdSnapshots(ctx context.Context, projectID, clusterID string) ([]K3sEtcdSnapshot, error)
+	CreateK3sEtcdSnapshot(ctx context.Context, actor Principal, projectID, clusterID string, spec K3sEtcdSnapshotCreateSpec) (K3sEtcdSnapshot, error)
+	RestoreK3sEtcdSnapshot(ctx context.Context, actor Principal, projectID, clusterID, snapshotID string) (K3sEtcdSnapshot, error)
+	DeleteK3sEtcdSnapshot(ctx context.Context, actor Principal, projectID, clusterID, snapshotID string) error
+}
+
+type K3sLoadBalancers interface {
+	ListK3sLoadBalancers(ctx context.Context, projectID, clusterID string) ([]LoadBalancer, error)
+	SyncK3sClusterLoadBalancerPort(ctx context.Context, clusterID, serviceNamespace, serviceName, portName, protocol string, vipPort int, backends []LoadBalancerBackend) (LoadBalancer, error)
+	PruneK3sClusterLoadBalancers(ctx context.Context, clusterID string, keepIDs []string) error
 }
 
 type SecurityGroup struct {
@@ -841,20 +919,26 @@ type LoadBalancerBackend struct {
 }
 
 type LoadBalancer struct {
-	ID                 string                `json:"id"`
-	ProjectID          string                `json:"project_id"`
-	ZoneID             string                `json:"zone_id"`
-	VPCID              string                `json:"vpc_id"`
-	Name               string                `json:"name"`
-	VIP                string                `json:"vip"`
-	Protocol           string                `json:"protocol"`
-	VIPPort            int                   `json:"vip_port"`
-	Backends           []LoadBalancerBackend `json:"backends"`
-	State              string                `json:"state"`
-	DesiredGeneration  int64                 `json:"desired_generation"`
-	ObservedGeneration int64                 `json:"observed_generation"`
-	CreatedAt          time.Time             `json:"created_at"`
-	UpdatedAt          time.Time             `json:"updated_at"`
+	ID                  string                `json:"id"`
+	ProjectID           string                `json:"project_id"`
+	ZoneID              string                `json:"zone_id"`
+	VPCID               string                `json:"vpc_id,omitempty"`
+	NetworkID           string                `json:"network_id,omitempty"`
+	K3sClusterID        string                `json:"k3s_cluster_id,omitempty"`
+	K3sServiceNamespace string                `json:"k3s_service_namespace,omitempty"`
+	K3sServiceName      string                `json:"k3s_service_name,omitempty"`
+	K3sPortName         string                `json:"k3s_port_name,omitempty"`
+	Name                string                `json:"name"`
+	VIP                 string                `json:"vip"`
+	Protocol            string                `json:"protocol"`
+	VIPPort             int                   `json:"vip_port"`
+	Backends            []LoadBalancerBackend `json:"backends"`
+	State               string                `json:"state"`
+	OVNError            string                `json:"ovn_error,omitempty"`
+	DesiredGeneration   int64                 `json:"desired_generation"`
+	ObservedGeneration  int64                 `json:"observed_generation"`
+	CreatedAt           time.Time             `json:"created_at"`
+	UpdatedAt           time.Time             `json:"updated_at"`
 }
 
 type LoadBalancerSpec struct {
@@ -1056,6 +1140,7 @@ type VolumeSnapshot struct {
 	ID            string    `json:"id"`
 	ProjectID     string    `json:"project_id"`
 	VolumeID      string    `json:"volume_id"`
+	PolicyID      string    `json:"policy_id,omitempty"`
 	Name          string    `json:"name"`
 	Description   string    `json:"description,omitempty"`
 	SizeBytes     int64     `json:"size_bytes"`
@@ -1070,6 +1155,7 @@ type VolumeSnapshot struct {
 type VolumeSnapshotSpec struct {
 	ProjectID   string
 	VolumeID    string
+	PolicyID    string
 	Name        string
 	Description string
 }
@@ -1088,6 +1174,7 @@ type VMSnapshot struct {
 	ID            string           `json:"id"`
 	ProjectID     string           `json:"project_id"`
 	VMID          string           `json:"vm_id"`
+	PolicyID      string           `json:"policy_id,omitempty"`
 	Name          string           `json:"name"`
 	Description   string           `json:"description,omitempty"`
 	IncludeMemory bool             `json:"include_memory"`
@@ -1103,6 +1190,7 @@ type VMSnapshot struct {
 type VMSnapshotSpec struct {
 	ProjectID     string
 	VMID          string
+	PolicyID      string
 	Name          string
 	Description   string
 	IncludeMemory bool
@@ -1462,6 +1550,179 @@ type SMTPStore interface {
 	GetSMTPSettings(ctx context.Context) (SMTPSettings, error)
 	UpsertSMTPSettings(ctx context.Context, spec SMTPSettingsUpdateSpec) (SMTPSettings, error)
 	LoadSMTPConfig(ctx context.Context) (SMTPConfig, error)
+}
+
+type VMMigration struct {
+	ID           string     `json:"id"`
+	ProjectID    string     `json:"project_id"`
+	VMID         string     `json:"vm_id"`
+	SourceHostID string     `json:"source_host_id"`
+	TargetHostID string     `json:"target_host_id"`
+	Mode         string     `json:"mode"`
+	State        string     `json:"state"`
+	Error        string     `json:"error,omitempty"`
+	CreatedAt    time.Time  `json:"created_at"`
+	CompletedAt  *time.Time `json:"completed_at,omitempty"`
+}
+
+type VMMigrateSpec struct {
+	ProjectID    string
+	VMID         string
+	TargetHostID string
+	Mode         string // "auto", "live", "cold"
+}
+
+type VMCloneFromSnapshotSpec struct {
+	ProjectID         string
+	SnapshotID        string
+	Name              string
+	OfferingID        string
+	NetworkID         string
+	SSHAuthorizedKeys []string
+	SSHKeyIDs         []string
+}
+
+type SnapshotPolicy struct {
+	ID              string     `json:"id"`
+	ProjectID       string     `json:"project_id"`
+	Name            string     `json:"name"`
+	TargetType      string     `json:"target_type"`
+	TargetID        string     `json:"target_id"`
+	IntervalMinutes int        `json:"interval_minutes"`
+	RetentionCount  int        `json:"retention_count"`
+	RetentionDays   int        `json:"retention_days"`
+	Quiesce         bool       `json:"quiesce"`
+	Enabled         bool       `json:"enabled"`
+	LastRunAt       *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt       time.Time  `json:"next_run_at"`
+	LastError       string     `json:"last_error,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+type SnapshotPolicySpec struct {
+	ProjectID       string
+	Name            string
+	TargetType      string
+	TargetID        string
+	IntervalMinutes int
+	RetentionCount  int
+	RetentionDays   int
+	Quiesce         bool
+	Enabled         *bool
+}
+
+type SnapshotPolicyUpdateSpec struct {
+	Name            *string
+	IntervalMinutes *int
+	RetentionCount  *int
+	RetentionDays   *int
+	Quiesce         *bool
+	Enabled         *bool
+}
+
+type VMStorageMaturityStore interface {
+	MigrateVM(ctx context.Context, actor Principal, spec VMMigrateSpec) (VM, VMMigration, error)
+	ListVMMigrations(ctx context.Context, projectID, vmID string) ([]VMMigration, error)
+	CloneVMFromSnapshot(ctx context.Context, actor Principal, spec VMCloneFromSnapshotSpec) (VM, error)
+	ListSnapshotPolicies(ctx context.Context, projectID string) ([]SnapshotPolicy, error)
+	CreateSnapshotPolicy(ctx context.Context, spec SnapshotPolicySpec) (SnapshotPolicy, error)
+	UpdateSnapshotPolicy(ctx context.Context, projectID, policyID string, spec SnapshotPolicyUpdateSpec) (SnapshotPolicy, error)
+	DeleteSnapshotPolicy(ctx context.Context, projectID, policyID string) error
+	RunSnapshotPolicyNow(ctx context.Context, projectID, policyID string) (SnapshotPolicy, error)
+}
+
+type AlertWebhook struct {
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	URL             string     `json:"url"`
+	HasSecret       bool       `json:"has_secret"`
+	MinSeverity     string     `json:"min_severity"`
+	Categories      []string   `json:"categories"`
+	Enabled         bool       `json:"enabled"`
+	LastStatusCode  *int       `json:"last_status_code,omitempty"`
+	LastError       string     `json:"last_error,omitempty"`
+	LastDeliveredAt *time.Time `json:"last_delivered_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+type AlertWebhookSpec struct {
+	Name        string
+	URL         string
+	Secret      string
+	MinSeverity string
+	Categories  []string
+	Enabled     *bool
+}
+
+type AlertWebhookUpdateSpec struct {
+	Name        *string
+	URL         *string
+	Secret      *string
+	MinSeverity *string
+	Categories  []string
+	Enabled     *bool
+}
+
+type AlertWebhookDeliveryConfig struct {
+	AlertWebhook
+	Secret string
+}
+
+type HostMetricSample struct {
+	Name                string
+	ZoneID              string
+	State               string
+	CPUs                int
+	MemoryBytes         int64
+	CPUPercent          float64
+	MemoryUsedBytes     int64
+	Load1m              float64
+	HeartbeatAgeSeconds float64
+}
+
+type StoragePoolMetricSample struct {
+	Name          string
+	ZoneID        string
+	State         string
+	CapacityBytes int64
+	ReservedBytes int64
+}
+
+type VMMetricSample struct {
+	ID              string
+	Name            string
+	ProjectID       string
+	CPUPercent      float64
+	MemoryUsedBytes int64
+}
+
+type MetricsSnapshot struct {
+	JobsByStatus       map[string]int
+	AlertsOpenBySev    map[string]int
+	HostsByState       map[string]int
+	HostSamples        []HostMetricSample
+	StoragePools       []StoragePoolMetricSample
+	OVNNetworksByState map[string]int
+	OVNLBsByState      map[string]int
+	OVNSGsByState      map[string]int
+	OVNPortsByState    map[string]int
+	VMsByRuntimeState  map[string]int // key: runtime + "\x00" + state
+	VMSamples          []VMMetricSample
+	K3sByState         map[string]int
+}
+
+type ObservabilityStore interface {
+	CollectMetricsSnapshot(ctx context.Context) (MetricsSnapshot, error)
+	ListAlertWebhooks(ctx context.Context) ([]AlertWebhook, error)
+	CreateAlertWebhook(ctx context.Context, spec AlertWebhookSpec) (AlertWebhook, error)
+	UpdateAlertWebhook(ctx context.Context, id string, spec AlertWebhookUpdateSpec) (AlertWebhook, error)
+	DeleteAlertWebhook(ctx context.Context, id string) error
+	LoadEnabledAlertWebhooks(ctx context.Context) ([]AlertWebhookDeliveryConfig, error)
+	RecordAlertWebhookDelivery(ctx context.Context, id string, statusCode int, errMsg string) error
+	EnsureOpenAlert(ctx context.Context, spec AlertSpec) (Alert, bool, error)
+	ResolveAlertsByKey(ctx context.Context, category, resourceType, resourceID string) error
 }
 
 // ValidUUID reports whether value is a canonical 36-character hexadecimal UUID string.

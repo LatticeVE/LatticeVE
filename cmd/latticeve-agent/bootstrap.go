@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/latticeve/latticeve/internal/hostagent"
+	buildversion "github.com/latticeve/latticeve/internal/version"
 )
 
 var runBootstrap = hostagent.RunBootstrap
@@ -47,7 +48,7 @@ func runBootstrapCommand(args []string, stdout, stderr io.Writer) error {
 	envFile := flags.String("env-file", "/etc/latticeve/agent.env", "host agent environment file")
 	var storagePools stringListFlag
 	flags.Var(&storagePools, "storage-pool", "storage pool mapping <pool-uuid>=<abs-path> (repeatable)")
-	version := flags.String("version", envValueOr("LATTICEVE_AGENT_VERSION", "dev"), "reported agent version")
+	version := flags.String("version", envValueOr("LATTICEVE_AGENT_VERSION", buildversion.Version), "reported agent version")
 	defaultHeartbeat := time.Duration(0)
 	if raw := strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_HEARTBEAT_INTERVAL")); raw != "" {
 		if parsed, err := time.ParseDuration(raw); err == nil {

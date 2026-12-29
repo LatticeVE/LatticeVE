@@ -3,7 +3,15 @@ package mailer
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
 	"net"
+	"net/smtp"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,6 +35,7 @@ func startMockSMTPServer(t *testing.T) (string, int, <-chan capturedMail) {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
+	serverTLS := testSMTPServerTLS(t)
 	ch := make(chan capturedMail, 4)
 	go func() {
 		for {
@@ -51,7 +60,16 @@ func startMockSMTPServer(t *testing.T) (string, int, <-chan capturedMail) {
 					switch {
 					case strings.HasPrefix(upper, "EHLO "), strings.HasPrefix(upper, "HELO "):
 						writeLine("250-localhost")
+						writeLine("250-STARTTLS")
 						writeLine("250 AUTH PLAIN")
+					case upper == "STARTTLS":
+						writeLine("220 2.0.0 Ready to start TLS")
+						tlsConn := tls.Server(c, serverTLS)
+						if err := tlsConn.Handshake(); err != nil {
+							return
+						}
+						c = tlsConn
+						r = bufio.NewReader(c)
 					case strings.HasPrefix(upper, "AUTH "):
 						msg.authLine = line
 						writeLine("235 2.7.0 Authentication successful")
@@ -93,15 +111,39 @@ func startMockSMTPServer(t *testing.T) (string, int, <-chan capturedMail) {
 	return host, port, ch
 }
 
+func testSMTPServerTLS(t *testing.T) *tls.Config {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, MinVersion: tls.VersionTLS12}
+}
+
 func TestMailerSendInviteAndAlert(t *testing.T) {
 	host, port, ch := startMockSMTPServer(t)
 	m := New()
+	m.allowLoopback = true
+	m.TLSConfig = &tls.Config{InsecureSkipVerify: true}
 	cfg := catalog.SMTPConfig{
 		SMTPSettings: catalog.SMTPSettings{
 			Enabled:          true,
 			Host:             host,
 			Port:             port,
-			TLSMode:          "none",
+			TLSMode:          "starttls",
 			Username:         "mailer",
 			FromAddress:      "noreply@latticeve.test",
 			FromName:         "LatticeVE",
@@ -148,6 +190,24 @@ func TestMailerSendInviteAndAlert(t *testing.T) {
 	}
 }
 
+func TestMailerBlocksLoopbackAndMetadata(t *testing.T) {
+	m := New()
+	for _, host := range []string{"127.0.0.1", "::1", "localhost", "169.254.169.254", "metadata.google.internal"} {
+		cfg := catalog.SMTPConfig{
+			SMTPSettings: catalog.SMTPSettings{
+				Enabled:     true,
+				Host:        host,
+				Port:        2525,
+				TLSMode:     "none",
+				FromAddress: "noreply@latticeve.test",
+			},
+		}
+		if err := m.Send(context.Background(), cfg, []string{"ops@latticeve.test"}, "test", "body"); err == nil {
+			t.Fatalf("expected SMTP send to %q to be blocked", host)
+		}
+	}
+}
+
 func TestMailerRejectsHeaderInjectionAndSeverityThreshold(t *testing.T) {
 	m := New()
 	cfg := catalog.SMTPConfig{
@@ -166,3 +226,27 @@ func TestMailerRejectsHeaderInjectionAndSeverityThreshold(t *testing.T) {
 		t.Fatal("unexpected SeverityMeetsThreshold result")
 	}
 }
+
+func TestMailerRefusesPlaintextAuthentication(t *testing.T) {
+	m := New()
+	cfg := catalog.SMTPConfig{
+		SMTPSettings: catalog.SMTPSettings{
+			Enabled:     true,
+			Host:        "127.0.0.1",
+			Port:        2525,
+			TLSMode:     "none",
+			Username:    "mailer",
+			FromAddress: "noreply@latticeve.test",
+		},
+		Password: "secret",
+	}
+	if err := m.Send(context.Background(), cfg, []string{"user@example.com"}, "subject", "body"); err == nil || !strings.Contains(err.Error(), "requires TLS") {
+		t.Fatalf("plaintext auth error = %v, want TLS requirement", err)
+	}
+	auth := &plainAuth{username: "mailer", password: "secret", host: "smtp.example.com"}
+	if _, _, err := auth.Start(&smtpServerInfoNoTLS); err == nil {
+		t.Fatal("plainAuth.Start accepted a non-TLS server")
+	}
+}
+
+var smtpServerInfoNoTLS = smtp.ServerInfo{Name: "smtp.example.com"}

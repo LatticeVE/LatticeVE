@@ -173,6 +173,12 @@ func (c *Catalog) RetireAgentCA(ctx context.Context, fingerprint []byte) (catalo
 	}
 	defer tx.Rollback(context.Background())
 
+	var pinned []byte
+	pinnedErr := tx.QueryRow(ctx, `SELECT host_agent_ca_fingerprint FROM latticeve.installation_identity WHERE singleton = true FOR SHARE`).Scan(&pinned)
+	if pinnedErr != nil && !errors.Is(pinnedErr, pgx.ErrNoRows) {
+		return catalog.AgentCARecord{}, pinnedErr
+	}
+
 	var rec catalog.AgentCARecord
 	err = tx.QueryRow(ctx, `SELECT encode(fingerprint, 'hex'), certificate_pem, state, not_after, created_at, updated_at
 		FROM latticeve.installation_ca_certificates WHERE fingerprint = $1 FOR UPDATE`, fingerprint).
@@ -185,6 +191,18 @@ func (c *Catalog) RetireAgentCA(ctx context.Context, fingerprint []byte) (catalo
 	}
 	if rec.State == "active" {
 		return catalog.AgentCARecord{}, catalog.ErrConflict
+	}
+	if rec.State == "retiring" {
+		var activeCount int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM latticeve.installation_ca_certificates WHERE state = 'active'`).Scan(&activeCount); err != nil {
+			return catalog.AgentCARecord{}, err
+		}
+		if activeCount != 1 || errors.Is(pinnedErr, pgx.ErrNoRows) {
+			return catalog.AgentCARecord{}, catalog.ErrConflict
+		}
+		if len(pinned) == sha256.Size && subtle.ConstantTimeCompare(pinned, fingerprint) == 1 {
+			return catalog.AgentCARecord{}, catalog.ErrConflict
+		}
 	}
 	if rec.State != "retired" {
 		err = tx.QueryRow(ctx, `UPDATE latticeve.installation_ca_certificates

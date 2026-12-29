@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,7 +44,32 @@ func (s *Store) Close() error {
 	return s.root.Close()
 }
 
+// ImportRaw verifies and stores a raw template image, returning
+// catalog.ErrConflict if a different artifact already exists for templateID.
 func (s *Store) ImportRaw(ctx context.Context, templateID string, src io.Reader, maxBytes int64) (int64, [sha256.Size]byte, bool, error) {
+	return s.importRaw(ctx, templateID, src, maxBytes, false, nil)
+}
+
+// ReplaceRaw verifies and stores a raw template image, atomically replacing any
+// existing artifact when content differs (used for URL re-import updates).
+func (s *Store) ReplaceRaw(ctx context.Context, templateID string, src io.Reader, maxBytes int64) (int64, [sha256.Size]byte, bool, error) {
+	return s.importRaw(ctx, templateID, src, maxBytes, true, nil)
+}
+
+// ReplaceRawVerified verifies an optional expected SHA-256 digest before
+// atomically publishing or replacing the template artifact, so mismatched
+// downloads never overwrite an existing good artifact.
+func (s *Store) ReplaceRawVerified(ctx context.Context, templateID string, src io.Reader, maxBytes int64, expectedSHA256 string) (int64, [sha256.Size]byte, bool, error) {
+	var expected []byte
+	if normalized, ok := ValidSourceSHA256(expectedSHA256); !ok {
+		return 0, [sha256.Size]byte{}, false, catalog.ErrInvalidSpecification
+	} else if normalized != "" {
+		expected, _ = hex.DecodeString(normalized)
+	}
+	return s.importRaw(ctx, templateID, src, maxBytes, true, expected)
+}
+
+func (s *Store) importRaw(ctx context.Context, templateID string, src io.Reader, maxBytes int64, allowReplace bool, expectedDigest []byte) (int64, [sha256.Size]byte, bool, error) {
 	var zero [sha256.Size]byte
 	if s == nil || s.root == nil || !catalog.ValidUUID(templateID) || src == nil || maxBytes <= 0 {
 		return 0, zero, false, catalog.ErrInvalidSpecification
@@ -76,6 +102,9 @@ func (s *Store) ImportRaw(ctx context.Context, templateID string, src io.Reader,
 	}
 	var digest [sha256.Size]byte
 	copy(digest[:], hasher.Sum(nil))
+	if len(expectedDigest) == sha256.Size && subtle.ConstantTimeCompare(digest[:], expectedDigest) != 1 {
+		return sizeBytes, digest, false, ErrChecksumMismatch
+	}
 
 	finalName := rawFilename(templateID)
 	err = s.root.Link(tmpName, finalName)
@@ -84,24 +113,38 @@ func (s *Store) ImportRaw(ctx context.Context, templateID string, src io.Reader,
 		if statErr != nil {
 			return 0, zero, false, statErr
 		}
-		if info.Size() != sizeBytes {
+		if !info.Mode().IsRegular() {
 			return 0, zero, false, catalog.ErrConflict
 		}
 		if existingDigest, ok := s.cachedDigest(templateID, info); ok {
-			if existingDigest != digest {
-				return 0, zero, false, catalog.ErrConflict
+			if existingDigest == digest && info.Size() == sizeBytes {
+				return sizeBytes, digest, false, nil
 			}
-			return sizeBytes, digest, false, nil
+		} else {
+			existingSize, existingDigest, checkErr := s.hashExisting(finalName)
+			if checkErr != nil {
+				return 0, zero, false, checkErr
+			}
+			if existingSize == sizeBytes && existingDigest == digest {
+				_ = s.writeDigestSidecar(templateID, existingDigest, info)
+				return sizeBytes, digest, false, nil
+			}
 		}
-		existingSize, existingDigest, checkErr := s.hashExisting(finalName)
-		if checkErr != nil {
-			return 0, zero, false, checkErr
-		}
-		if existingSize != sizeBytes || existingDigest != digest {
+		if !allowReplace {
 			return 0, zero, false, catalog.ErrConflict
 		}
-		_ = s.writeDigestSidecar(templateID, existingDigest, info)
-		return sizeBytes, digest, false, nil
+		// Template source updates reuse the same template ID. Atomically replace
+		// the existing artifact instead of failing with a Link conflict.
+		if err := s.root.Rename(tmpName, finalName); err != nil {
+			return 0, zero, false, err
+		}
+		if err := syncRootDir(s.root); err != nil {
+			return 0, zero, true, err
+		}
+		if newInfo, statErr := s.root.Stat(finalName); statErr == nil {
+			_ = s.writeDigestSidecar(templateID, digest, newInfo)
+		}
+		return sizeBytes, digest, true, nil
 	}
 	if err != nil {
 		return 0, zero, false, err

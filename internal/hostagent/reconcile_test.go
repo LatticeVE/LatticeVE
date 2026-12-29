@@ -55,6 +55,14 @@ func TestHostVMReconcilerStopsOnlyOrphans(t *testing.T) {
 	virshRunner := &fakeVirshRunner{}
 	fcMgr := NewFirecrackerManager("/usr/bin/firecracker", "/var/lib/latticeve/vmlinux", t.TempDir())
 	fcMgr.Runner = runner
+	orphanPort := "aaaaaaaa-0000-4000-8000-000000000011"
+	assignedPort := "bbbbbbbb-0000-4000-8000-000000000012"
+	if err := fcMgr.saveInterfaceState(orphanFCID, []DomainInterface{{Bridge: "br-int", MACAddress: "02:11:22:33:44:55", OVNPort: orphanPort}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fcMgr.saveInterfaceState(assignedID, []DomainInterface{{Bridge: "br-int", MACAddress: "02:11:22:33:44:56", OVNPort: assignedPort}}); err != nil {
+		t.Fatal(err)
+	}
 
 	reconciler := &HostVMReconciler{
 		Libvirt:     NewLibvirtManager(virshRunner),
@@ -65,6 +73,19 @@ func TestHostVMReconcilerStopsOnlyOrphans(t *testing.T) {
 	stopped := reconciler.ReconcileAssigned(context.Background(), []string{assignedID})
 	if len(stopped) != 2 {
 		t.Fatalf("stopped = %v, want 2 orphans", stopped)
+	}
+	var orphanCleaned, assignedCleaned bool
+	for _, call := range runner.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "ip link del "+TAPName(orphanPort)) {
+			orphanCleaned = true
+		}
+		if strings.Contains(joined, "ip link del "+TAPName(assignedPort)) {
+			assignedCleaned = true
+		}
+	}
+	if !orphanCleaned || assignedCleaned {
+		t.Fatalf("orphan TAP cleanup=%v assigned TAP cleanup=%v calls=%v", orphanCleaned, assignedCleaned, runner.calls)
 	}
 	for _, call := range virshRunner.calls {
 		if len(call) >= 2 && call[0] == "undefine" && call[1] == assignedID {

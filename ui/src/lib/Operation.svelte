@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from 'svelte';
   import { Dialog } from 'bits-ui';
-  import { ArrowLeft, ArrowRight, Check, CircleCheck, LoaderCircle, TriangleAlert, X } from '@lucide/svelte';
+  import { ArrowLeft, ArrowRight, Check, CircleCheck, Download, LoaderCircle, TriangleAlert, X } from '@lucide/svelte';
   import { bytes, keyOf, nameOf, projectKinds, views, zoneKinds, type Action, type Data, type Kind, type Row, type Scope } from './model';
   import type { Client } from './api';
   import { allNetworkRuleWarning, initialValues, storagePoolFieldVisible, workflow } from './operationFields';
@@ -234,9 +234,29 @@
                 {#each Object.entries(receipt.fields) as [label, value]}
                   <div>
                     <div class="label mb-1">{label}</div>
-                    <div class="receipt row"><code>{value}</code><Copy {value} /></div>
+                    <div class="receipt row">
+                      {#if value.includes('\n')}
+                        <pre class="mono text-xs flex-1 overflow-x-auto whitespace-pre-wrap break-all m-0">{value}</pre>
+                      {:else}
+                        <code>{value}</code>
+                      {/if}
+                      <Copy {value} />
+                    </div>
                   </div>
                 {/each}
+              </div>
+            {/if}
+            {#if receipt.download}
+              {const dl = $derived(receipt.download)}
+              <div class="row flex-wrap gap-3 pt-1">
+                <button type="button" class="btn primary" onclick={() => {
+                  const link = document.createElement('a');
+                  link.href = URL.createObjectURL(new Blob([dl.content], { type: dl.mime ?? 'text/plain' }));
+                  link.download = dl.filename;
+                  link.click();
+                  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+                }}><Download size={14}/>{dl.label ?? dl.filename}</button>
+                <span class="text-xs muted">Run <code class="mono">chmod 600 {dl.filename}</code> before using with <code class="mono">ssh -i</code>.</span>
               </div>
             {/if}
           {:else}

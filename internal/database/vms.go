@@ -98,18 +98,17 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		return catalog.VM{}, "", catalog.ErrOfferingUnavailable
 	}
 	var usedInstances, usedCPUs int64
-	var usedMemory, usedDisk int64
-	err = tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(cpus),0), COALESCE(sum(memory_bytes),0), COALESCE(sum(root_disk_bytes),0)
+	var usedMemory int64
+	err = tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(cpus),0), COALESCE(sum(memory_bytes),0)
 		FROM latticeve.virtual_machines WHERE project_id=$1 AND state <> 'deleted'`, projectID).
-		Scan(&usedInstances, &usedCPUs, &usedMemory, &usedDisk)
+		Scan(&usedInstances, &usedCPUs, &usedMemory)
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
-	var usedTemplateDisk int64
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(raw_size_bytes),0) FROM latticeve.templates WHERE project_id=$1 AND raw_size_bytes IS NOT NULL`, projectID).Scan(&usedTemplateDisk); err != nil {
+	usedDisk, err := storageUsedBytesTx(ctx, tx, projectID)
+	if err != nil {
 		return catalog.VM{}, "", err
 	}
-	usedDisk += usedTemplateDisk
 	var limits map[string]int64 = make(map[string]int64)
 	rows, err := tx.Query(ctx, `SELECT resource, hard_limit FROM latticeve.project_quotas WHERE project_id=$1`, projectID)
 	if err != nil {
@@ -196,12 +195,12 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, portID, projectID, spec.NetworkID, vmID, portMAC); err != nil {
 			return catalog.VM{}, "", mapConflict(err)
 		}
-		ip, prefixBits, gw, err := allocateAutoPortIPInTx(ctx, tx, projectID, spec.NetworkID, portID)
+		alloc, err := allocateAutoPortIPsInTx(ctx, tx, projectID, spec.NetworkID, portID, portMAC)
 		if err != nil {
 			return catalog.VM{}, "", err
 		}
-		if ip != "" {
-			netConfig = renderCloudInitNetworkConfig(portMAC, ip, prefixBits, gw)
+		if alloc.IPv4 != "" || alloc.IPv6 != "" {
+			netConfig = renderCloudInitNetworkConfig(portMAC, alloc)
 			if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET cloud_init_network_config = $2 WHERE id = $1`, vmID, netConfig); err != nil {
 				return catalog.VM{}, "", err
 			}
@@ -268,8 +267,8 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
-	var active bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.jobs WHERE project_id=$1 AND resource_id=$2 AND status IN ('queued','running'))`, projectID, vmID).Scan(&active); err != nil {
+	active, err := vmHasActiveJob(ctx, tx, projectID, vmID)
+	if err != nil {
 		return catalog.VM{}, "", err
 	}
 	if active {
@@ -311,6 +310,11 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 		}
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET port_id = NULL, updated_at = clock_timestamp()
 			WHERE project_id = $2 AND vm_id = $1 AND port_id IS NOT NULL`, vmID, projectID); err != nil {
+			return catalog.VM{}, "", err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.volumes
+			SET state = 'available', attached_vm_id = NULL, device_name = '', updated_at = clock_timestamp()
+			WHERE project_id = $2 AND attached_vm_id = $1 AND state IN ('attached', 'attaching', 'detaching')`, vmID, projectID); err != nil {
 			return catalog.VM{}, "", err
 		}
 		job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vmID, Action: action, IdempotencyKey: idempotencyKey, Request: request})

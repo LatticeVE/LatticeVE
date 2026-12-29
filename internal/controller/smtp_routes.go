@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -91,7 +92,8 @@ func testSMTPSettings(store catalog.SMTPStore, sender MailSender) http.HandlerFu
 		sendCtx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		defer cancel()
 		if err := sender.SendTest(sendCtx, cfg, to); err != nil {
-			writeProblem(w, "SMTP test delivery failed: "+err.Error(), http.StatusBadGateway)
+			log.Printf("SMTP test delivery failed: %v", err)
+			writeProblem(w, "SMTP test delivery failed", http.StatusBadGateway)
 			return
 		}
 		writeJSON(w, http.StatusOK, struct {

@@ -44,9 +44,11 @@ type LivePod struct {
 	ReadyContainers int    `json:"ready_containers"`
 	TotalContainers int    `json:"total_containers"`
 	Restarts        int32  `json:"restarts"`
-	NodeName        string `json:"node_name,omitempty"`
-	PodIP           string `json:"pod_ip,omitempty"`
-	CreatedAt       string `json:"created_at,omitempty"`
+	NodeName        string   `json:"node_name,omitempty"`
+	PodIP           string   `json:"pod_ip,omitempty"`
+	Containers      []string `json:"containers,omitempty"`
+	Unschedulable   bool     `json:"unschedulable,omitempty"`
+	CreatedAt       string   `json:"created_at,omitempty"`
 	CPUMillicores   *int64 `json:"cpu_millicores,omitempty"`
 	MemoryBytes     *int64 `json:"memory_bytes,omitempty"`
 }
@@ -91,6 +93,15 @@ type LiveNodesSnapshot struct {
 type ClusterInspector interface {
 	ListPods(ctx context.Context, clusterID, kubeconfigYAML, namespace, nodeName string, forceRefresh bool) (PodsSnapshot, error)
 	ListLiveNodes(ctx context.Context, clusterID, kubeconfigYAML string, forceRefresh bool) (LiveNodesSnapshot, error)
+	ListWorkloads(ctx context.Context, clusterID, kubeconfigYAML, namespace string, forceRefresh bool) (WorkloadsSnapshot, error)
+	ListEvents(ctx context.Context, clusterID, kubeconfigYAML, namespace, eventType string, forceRefresh bool) (EventsSnapshot, error)
+	ListServices(ctx context.Context, clusterID, kubeconfigYAML, namespace string, forceRefresh bool) (ServicesSnapshot, error)
+	GetClusterHealth(ctx context.Context, clusterID, kubeconfigYAML string, forceRefresh bool) (ClusterLiveHealth, error)
+	GetPodLogs(ctx context.Context, clusterID, kubeconfigYAML, namespace, podName string, opts PodLogsOptions) (PodLogsResponse, error)
+	DeletePod(ctx context.Context, clusterID, kubeconfigYAML, namespace, podName string) error
+	RestartWorkload(ctx context.Context, clusterID, kubeconfigYAML, kind, namespace, name string) (WorkloadRestartResult, error)
+	ScaleWorkload(ctx context.Context, clusterID, kubeconfigYAML, kind, namespace, name string, replicas int32) (WorkloadScaleResult, error)
+	NodeAction(ctx context.Context, clusterID, kubeconfigYAML, nodeName, action string) (NodeActionResult, error)
 }
 
 type cachedPodsEntry struct {
@@ -103,14 +114,27 @@ type cachedNodesEntry struct {
 	expiresAt time.Time
 }
 
+type cachedWorkloadsEntry struct {
+	snapshot  WorkloadsSnapshot
+	expiresAt time.Time
+}
+
+type cachedEventsEntry struct {
+	snapshot  EventsSnapshot
+	expiresAt time.Time
+}
+
 // Inspector implements ClusterInspector with a bounded in-memory TTL cache.
 type Inspector struct {
 	ttl time.Duration
 	now func() time.Time
 
-	mu    sync.Mutex
-	pods  map[string]cachedPodsEntry
-	nodes map[string]cachedNodesEntry
+	mu        sync.Mutex
+	pods      map[string]cachedPodsEntry
+	nodes     map[string]cachedNodesEntry
+	workloads map[string]cachedWorkloadsEntry
+	events    map[string]cachedEventsEntry
+	services  map[string]cachedServicesEntry
 }
 
 // NewInspector creates a ClusterInspector with the given cache TTL.
@@ -119,10 +143,13 @@ func NewInspector(ttl time.Duration) *Inspector {
 		ttl = defaultInspectCacheTTL
 	}
 	return &Inspector{
-		ttl:   ttl,
-		now:   time.Now,
-		pods:  make(map[string]cachedPodsEntry),
-		nodes: make(map[string]cachedNodesEntry),
+		ttl:       ttl,
+		now:       time.Now,
+		pods:      make(map[string]cachedPodsEntry),
+		nodes:     make(map[string]cachedNodesEntry),
+		workloads: make(map[string]cachedWorkloadsEntry),
+		events:    make(map[string]cachedEventsEntry),
+		services:  make(map[string]cachedServicesEntry),
 	}
 }
 
@@ -378,6 +405,7 @@ func clonePodsSnapshot(s PodsSnapshot) PodsSnapshot {
 	out.Pods = make([]LivePod, len(s.Pods))
 	for idx, p := range s.Pods {
 		out.Pods[idx] = p
+		out.Pods[idx].Containers = append([]string(nil), p.Containers...)
 		out.Pods[idx].CPUMillicores = cloneInt64Ptr(p.CPUMillicores)
 		out.Pods[idx].MemoryBytes = cloneInt64Ptr(p.MemoryBytes)
 	}
@@ -694,12 +722,19 @@ func fetchPodsSnapshot(ctx context.Context, server string, client *http.Client, 
 			CreationTimestamp string `json:"creationTimestamp"`
 		} `json:"metadata"`
 		Spec struct {
-			NodeName   string     `json:"nodeName"`
-			Containers []struct{} `json:"containers"`
+			NodeName   string `json:"nodeName"`
+			Containers []struct {
+				Name string `json:"name"`
+			} `json:"containers"`
 		} `json:"spec"`
 		Status struct {
-			Phase                 string `json:"phase"`
-			PodIP                 string `json:"podIP"`
+			Phase      string `json:"phase"`
+			PodIP      string `json:"podIP"`
+			Conditions []struct {
+				Type   string `json:"type"`
+				Status string `json:"status"`
+				Reason string `json:"reason"`
+			} `json:"conditions"`
 			InitContainerStatuses []struct {
 				RestartCount int32 `json:"restartCount"`
 			} `json:"initContainerStatuses"`
@@ -790,6 +825,21 @@ func fetchPodsSnapshot(ctx context.Context, server string, client *http.Client, 
 		if restarts > math.MaxInt32 {
 			restarts = math.MaxInt32
 		}
+		containers := make([]string, 0, len(item.Spec.Containers))
+		for _, c := range item.Spec.Containers {
+			if c.Name != "" {
+				containers = append(containers, c.Name)
+			}
+		}
+		unschedulable := false
+		if item.Status.Phase == "Pending" {
+			for _, cond := range item.Status.Conditions {
+				if cond.Type == "PodScheduled" && cond.Status == "False" && cond.Reason == "Unschedulable" {
+					unschedulable = true
+					break
+				}
+			}
+		}
 		pod := LivePod{
 			Name:            item.Metadata.Name,
 			Namespace:       item.Metadata.Namespace,
@@ -800,6 +850,8 @@ func fetchPodsSnapshot(ctx context.Context, server string, client *http.Client, 
 			Restarts:        int32(restarts),
 			NodeName:        item.Spec.NodeName,
 			PodIP:           item.Status.PodIP,
+			Containers:      containers,
+			Unschedulable:   unschedulable,
 			CreatedAt:       item.Metadata.CreationTimestamp,
 		}
 		if m, ok := podMetrics[item.Metadata.Namespace+"/"+item.Metadata.Name]; ok {

@@ -57,7 +57,7 @@
   }
 
   const capacity = $derived.by(() => {
-    let cpus = 0, memory = 0, enabledCPUs = 0, enabledMemory = 0, enabledHosts = 0;
+    let cpus = 0, memory = 0, enabledCPUs = 0, enabledMemory = 0, usedMemory = 0, cpuWeighted = 0, enabledHosts = 0;
     for (const host of data.hosts) {
       cpus += host.cpus;
       memory += host.memory_bytes;
@@ -65,8 +65,11 @@
         enabledHosts++;
         enabledCPUs += host.cpus;
         enabledMemory += host.memory_bytes;
+        usedMemory += host.memory_used_bytes ?? 0;
+        cpuWeighted += (host.cpu_percent ?? 0) * host.cpus;
       }
     }
+    const cpuAvg = enabledCPUs > 0 ? cpuWeighted / enabledCPUs : 0;
     let available = 0, storage = 0, totalPools = 0, enabledPools = 0;
     for (const pool of data['storage-pools']) {
       totalPools++;
@@ -84,10 +87,10 @@
     const zoneSNATs = data.vpcs.filter(v => v.snat_ip && (!zoneID || v.zone_id === zoneID)).length;
     const usedIPs = zoneFIPs + zoneSNATs;
     return {
-      cpus, memory, enabledCPUs, enabledMemory, enabledHosts,
+      cpus, memory, enabledCPUs, enabledMemory, usedMemory, cpuAvg, enabledHosts,
       available, storage, usedStorage, totalPools, enabledPools,
-      memPct: pct(enabledMemory, memory),
-      cpuPct: pct(enabledCPUs, cpus),
+      memPct: pct(usedMemory, enabledMemory),
+      cpuPct: enabledCPUs > 0 ? Math.min(100, Math.round(cpuAvg)) : undefined,
       hostPct: pct(enabledHosts, data.hosts.length),
       storagePct: pct(usedStorage, storage),
       storageAvailPct: pct(available, storage),
@@ -118,8 +121,8 @@
   ]);
 
   const computeMetrics = $derived([
-    { label: 'Memory', percent: capacity.memPct, bar: true, detail: capacity.memory > 0 ? `${bytes(capacity.enabledMemory)} enabled | ${bytes(capacity.memory)} total` : 'No host memory reported' },
-    { label: 'CPU cores', percent: capacity.cpuPct, bar: true, detail: capacity.cpus > 0 ? `${capacity.enabledCPUs} enabled | ${capacity.cpus} total` : 'No host CPU reported' },
+    { label: 'Memory', percent: capacity.memPct, bar: true, detail: capacity.enabledMemory > 0 ? `${bytes(capacity.usedMemory)} used | ${bytes(capacity.enabledMemory)} total` : 'No host memory reported' },
+    { label: 'CPU', percent: capacity.cpuPct, bar: true, detail: capacity.enabledCPUs > 0 ? `${capacity.cpuAvg.toFixed(1)}% avg | ${capacity.enabledCPUs} cores` : 'No host CPU reported' },
     { label: 'Hosts enabled', percent: capacity.hostPct, bar: true, detail: data.hosts.length > 0 ? `${capacity.enabledHosts} enabled | ${data.hosts.length} total` : 'No hosts registered' }
   ]);
 

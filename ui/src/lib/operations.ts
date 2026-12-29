@@ -9,6 +9,7 @@ export type Receipt = {
   description: string;
   fields?: Record<string, string>;
   secret?: boolean;
+  download?: { filename: string; content: string; label?: string; mime?: string };
   link?: { label: string; href: string };
 };
 
@@ -331,10 +332,12 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
         params: project, body: body('createSSHKey', values)
       }));
       if (private_key_pem) {
+        const filename = `${ssh_key.name.replace(/[^a-z0-9._-]/gi, '-')}.pem`;
         return {
           title: 'SSH keypair generated', secret: true,
           description: 'Save this private key now. It is returned only once and cannot be retrieved again.',
-          fields: { Name: ssh_key.name, Fingerprint: ssh_key.fingerprint, 'Private key (OpenSSH PEM)': private_key_pem }
+          fields: { Name: ssh_key.name, Fingerprint: ssh_key.fingerprint, 'Private key (OpenSSH PEM)': private_key_pem },
+          download: { filename, content: private_key_pem, label: `Download ${filename}`, mime: 'application/x-pem-file' }
         };
       }
       return 'SSH key imported';

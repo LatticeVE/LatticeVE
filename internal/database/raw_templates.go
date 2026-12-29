@@ -82,6 +82,20 @@ func (c *Catalog) RecordVerifiedRawTemplate(ctx context.Context, templateID stri
 		return err
 	}
 	defer tx.Rollback(context.Background())
+	var unlockedProjectID string
+	err = tx.QueryRow(ctx, `SELECT coalesce(project_id::text, '') FROM latticeve.templates WHERE id=$1`, templateID).Scan(&unlockedProjectID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrInvalidState
+	}
+	if err != nil {
+		return err
+	}
+	if unlockedProjectID != "" {
+		var lockedProject string
+		if err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.projects WHERE id=$1 FOR UPDATE`, unlockedProjectID).Scan(&lockedProject); err != nil {
+			return err
+		}
+	}
 	var projectID, state string
 	var existingSize int64
 	var existingDigest []byte
@@ -106,10 +120,6 @@ func (c *Catalog) RecordVerifiedRawTemplate(ctx context.Context, templateID stri
 		return catalog.ErrInvalidState
 	}
 	if projectID != "" {
-		var lockedProject string
-		if err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.projects WHERE id=$1 FOR UPDATE`, projectID).Scan(&lockedProject); err != nil {
-			return err
-		}
 		hasLimit, remaining, err := templateQuotaRemaining(ctx, tx, projectID, templateID)
 		if err != nil {
 			return err

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -107,7 +108,7 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 		input.Runtime = strings.TrimSpace(input.Runtime)
 		input.CNI = strings.TrimSpace(input.CNI)
 		input.UpgradeChannel = strings.TrimSpace(input.UpgradeChannel)
-		if !ok || !catalog.ValidUUID(input.NetworkID) || !catalog.ValidUUID(input.TemplateID) ||
+		if !ok || !catalog.ValidUUID(input.NetworkID) || (input.TemplateID != "" && !catalog.ValidUUID(input.TemplateID)) ||
 			(input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID)) ||
 			!catalog.ValidUUID(input.ControlPlaneOfferingID) || !catalog.ValidUUID(input.WorkerOfferingID) ||
 			(input.Runtime != "" && input.Runtime != "libvirt" && input.Runtime != "firecracker") ||
@@ -184,6 +185,7 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			ControlPlaneCount   *int   `json:"control_plane_count"`
 			WorkerCount         *int   `json:"worker_count"`
 			K3sVersion          string `json:"k3s_version"`
+			TemplateID          string `json:"template_id"`
 			AutoscaleEnabled    *bool  `json:"autoscale_enabled"`
 			MinWorkers          *int   `json:"min_workers"`
 			MaxWorkers          *int   `json:"max_workers"`
@@ -197,8 +199,9 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			return
 		}
 		input.K3sVersion = strings.TrimSpace(input.K3sVersion)
+		input.TemplateID = strings.TrimSpace(input.TemplateID)
 		input.UpgradeChannel = strings.TrimSpace(input.UpgradeChannel)
-		if input.ControlPlaneCount == nil && input.WorkerCount == nil && input.K3sVersion == "" &&
+		if input.ControlPlaneCount == nil && input.WorkerCount == nil && input.K3sVersion == "" && input.TemplateID == "" &&
 			input.AutoscaleEnabled == nil && input.MinWorkers == nil && input.MaxWorkers == nil &&
 			input.ScaleUpCPUPercent == nil && input.ScaleDownCPUPercent == nil && input.CooldownSeconds == nil &&
 			input.AutoUpgradeEnabled == nil && input.UpgradeChannel == "" {
@@ -217,6 +220,10 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			writeProblem(w, "k3s_version is invalid", http.StatusBadRequest)
 			return
 		}
+		if input.TemplateID != "" && !catalog.ValidUUID(input.TemplateID) {
+			writeProblem(w, "template_id must be a UUID", http.StatusBadRequest)
+			return
+		}
 		if input.UpgradeChannel != "" && !k3s.ValidUpgradeChannel(input.UpgradeChannel) {
 			writeProblem(w, "upgrade_channel must be stable, latest, or patch", http.StatusBadRequest)
 			return
@@ -228,6 +235,7 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 				ControlPlaneCount:   input.ControlPlaneCount,
 				WorkerCount:         input.WorkerCount,
 				K3sVersion:          input.K3sVersion,
+				TemplateID:          input.TemplateID,
 				AutoscaleEnabled:    input.AutoscaleEnabled,
 				MinWorkers:          input.MinWorkers,
 				MaxWorkers:          input.MaxWorkers,
@@ -281,10 +289,18 @@ func mapK3sError(w http.ResponseWriter, err error) bool {
 		writeProblem(w, "forbidden", http.StatusForbidden)
 	case errors.Is(err, catalog.ErrNotFound):
 		writeProblem(w, "k3s cluster, network, template, or offering not found", http.StatusNotFound)
+	case errors.Is(err, catalog.ErrTemplateVersionMismatch):
+		writeProblem(w, "template does not match the requested k3s version", http.StatusConflict)
+	case errors.Is(err, catalog.ErrK3sImageUnavailable):
+		writeProblem(w, "no ready official image is available for the requested k3s version", http.StatusConflict)
 	case errors.Is(err, catalog.ErrInvalidSpecification):
 		writeProblem(w, "invalid k3s cluster specification", http.StatusBadRequest)
 	case errors.Is(err, catalog.ErrOfferingUnavailable):
 		writeProblem(w, "VM offering does not meet template requirements", http.StatusUnprocessableEntity)
+	case errors.Is(err, catalog.ErrQuotaExceeded):
+		writeProblem(w, "project quota would be exceeded", http.StatusConflict)
+	case errors.Is(err, catalog.ErrSecretKeyMissing):
+		writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
 	case errors.Is(err, catalog.ErrInvalidState), errors.Is(err, catalog.ErrConflict):
 		writeProblem(w, "k3s cluster name or state conflicts with existing state", http.StatusConflict)
 	default:
@@ -311,6 +327,10 @@ func getK3sKubeconfig(clusters catalog.K3sClusters) http.HandlerFunc {
 		}
 		if errors.Is(err, catalog.ErrInvalidState) {
 			writeProblem(w, "k3s kubeconfig is not ready yet", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
 			return
 		}
 		if err != nil {
@@ -346,16 +366,16 @@ func postK3sKubeconfigCallback(clusters catalog.K3sClusters) http.HandlerFunc {
 			return
 		}
 		err = clusters.RecordK3sKubeconfig(r.Context(), clusterID, token, string(body))
-		if errors.Is(err, catalog.ErrForbidden) {
-			writeProblem(w, "invalid cluster callback token", http.StatusUnauthorized)
-			return
-		}
-		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "k3s cluster not found", http.StatusNotFound)
+		if errors.Is(err, catalog.ErrForbidden) || errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "invalid cluster callback credentials", http.StatusUnauthorized)
 			return
 		}
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
 			writeProblem(w, "invalid kubeconfig callback request", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
 			return
 		}
 		if err != nil {
@@ -398,6 +418,10 @@ func listK3sClusterPods(clusters catalog.K3sClusters, inspector k3s.ClusterInspe
 			writeProblem(w, "k3s kubeconfig is not ready yet", http.StatusConflict)
 			return
 		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "k3s kubeconfig unavailable", http.StatusInternalServerError)
 			return
@@ -422,6 +446,7 @@ func listK3sClusterPods(clusters catalog.K3sClusters, inspector k3s.ClusterInspe
 	}
 }
 
+
 func listK3sClusterLiveNodes(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if clusters == nil || inspector == nil {
@@ -443,6 +468,10 @@ func listK3sClusterLiveNodes(clusters catalog.K3sClusters, inspector k3s.Cluster
 			writeProblem(w, "k3s kubeconfig is not ready yet", http.StatusConflict)
 			return
 		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "k3s kubeconfig unavailable", http.StatusInternalServerError)
 			return
@@ -456,5 +485,431 @@ func listK3sClusterLiveNodes(clusters catalog.K3sClusters, inspector k3s.Cluster
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, http.StatusOK, snap)
+	}
+}
+
+func loadK3sInspectContext(w http.ResponseWriter, r *http.Request, clusters catalog.K3sClusters, inspector k3s.ClusterInspector) (clusterID, kubeconfig string, ok bool) {
+	if clusters == nil || inspector == nil {
+		writeProblem(w, "k3s inspection is not configured", http.StatusServiceUnavailable)
+		return "", "", false
+	}
+	clusterID = r.PathValue("clusterID")
+	if !catalog.ValidUUID(clusterID) {
+		writeProblem(w, "clusterID must be a UUID", http.StatusBadRequest)
+		return "", "", false
+	}
+	kubeconfig, err := clusters.GetK3sKubeconfig(r.Context(), r.PathValue("projectID"), clusterID)
+	if errors.Is(err, catalog.ErrNotFound) {
+		writeProblem(w, "k3s cluster not found", http.StatusNotFound)
+		return "", "", false
+	}
+	if errors.Is(err, catalog.ErrInvalidState) {
+		writeProblem(w, "k3s kubeconfig is not ready yet", http.StatusConflict)
+		return "", "", false
+	}
+	if err != nil {
+		writeProblem(w, "k3s kubeconfig unavailable", http.StatusInternalServerError)
+		return "", "", false
+	}
+	return clusterID, kubeconfig, true
+}
+
+func writeK3sInspectError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, k3s.ErrInvalidNamespace):
+		writeProblem(w, "namespace must be a valid DNS label", http.StatusBadRequest)
+	case errors.Is(err, k3s.ErrInvalidNodeName):
+		writeProblem(w, "node must be a valid DNS subdomain", http.StatusBadRequest)
+	case errors.Is(err, k3s.ErrInvalidResourceName):
+		writeProblem(w, "resource name must be a valid DNS subdomain", http.StatusBadRequest)
+	case errors.Is(err, k3s.ErrInvalidWorkloadKind):
+		writeProblem(w, "invalid workload kind", http.StatusBadRequest)
+	case errors.Is(err, k3s.ErrInvalidAction):
+		writeProblem(w, "invalid kubernetes action or parameter", http.StatusBadRequest)
+	case errors.Is(err, k3s.ErrInvalidLogOptions):
+		writeProblem(w, "invalid pod log options", http.StatusBadRequest)
+	case errors.Is(err, k3s.ErrResourceNotFound):
+		writeProblem(w, "kubernetes resource not found", http.StatusNotFound)
+	default:
+		writeProblem(w, "cluster kubernetes API is unreachable", http.StatusBadGateway)
+	}
+}
+
+func listK3sClusterWorkloads(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clusterID, kubeconfig, ok := loadK3sInspectContext(w, r, clusters, inspector)
+		if !ok {
+			return
+		}
+		namespace := strings.TrimSpace(r.URL.Query().Get("namespace"))
+		if !k3s.ValidNamespace(namespace) {
+			writeProblem(w, "namespace must be a valid DNS label", http.StatusBadRequest)
+			return
+		}
+		forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true")
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		snap, err := inspector.ListWorkloads(ctx, clusterID, kubeconfig, namespace, forceRefresh)
+		if err != nil {
+			writeK3sInspectError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, snap)
+	}
+}
+
+func listK3sClusterEvents(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clusterID, kubeconfig, ok := loadK3sInspectContext(w, r, clusters, inspector)
+		if !ok {
+			return
+		}
+		namespace := strings.TrimSpace(r.URL.Query().Get("namespace"))
+		if !k3s.ValidNamespace(namespace) {
+			writeProblem(w, "namespace must be a valid DNS label", http.StatusBadRequest)
+			return
+		}
+		eventType := strings.TrimSpace(r.URL.Query().Get("type"))
+		if eventType != "" && eventType != "Normal" && eventType != "Warning" {
+			writeProblem(w, "type must be Normal or Warning", http.StatusBadRequest)
+			return
+		}
+		forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true")
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		snap, err := inspector.ListEvents(ctx, clusterID, kubeconfig, namespace, eventType, forceRefresh)
+		if err != nil {
+			writeK3sInspectError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, snap)
+	}
+}
+
+func getK3sClusterPodLogs(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clusterID, kubeconfig, ok := loadK3sInspectContext(w, r, clusters, inspector)
+		if !ok {
+			return
+		}
+		namespace := strings.TrimSpace(r.PathValue("namespace"))
+		podName := strings.TrimSpace(r.PathValue("podName"))
+		if namespace == "" || !k3s.ValidNamespace(namespace) || podName == "" || !k3s.ValidNodeName(podName) {
+			writeProblem(w, "invalid namespace or pod name", http.StatusBadRequest)
+			return
+		}
+		opts := k3s.PodLogsOptions{
+			Container: strings.TrimSpace(r.URL.Query().Get("container")),
+			Previous:  strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("previous")), "true"),
+		}
+		if rawTail := strings.TrimSpace(r.URL.Query().Get("tail_lines")); rawTail != "" {
+			v, err := strconv.Atoi(rawTail)
+			if err != nil || v < 1 || v > 1000 {
+				writeProblem(w, "tail_lines must be between 1 and 1000", http.StatusBadRequest)
+				return
+			}
+			opts.TailLines = v
+		}
+		if rawSince := strings.TrimSpace(r.URL.Query().Get("since_seconds")); rawSince != "" {
+			v, err := strconv.Atoi(rawSince)
+			if err != nil || v < 1 || v > 86400 {
+				writeProblem(w, "since_seconds must be between 1 and 86400", http.StatusBadRequest)
+				return
+			}
+			opts.SinceSeconds = v
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		logs, err := inspector.GetPodLogs(ctx, clusterID, kubeconfig, namespace, podName, opts)
+		if err != nil {
+			writeK3sInspectError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, logs)
+	}
+}
+
+func deleteK3sClusterPod(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clusterID, kubeconfig, ok := loadK3sInspectContext(w, r, clusters, inspector)
+		if !ok {
+			return
+		}
+		namespace := strings.TrimSpace(r.PathValue("namespace"))
+		podName := strings.TrimSpace(r.PathValue("podName"))
+		if namespace == "" || !k3s.ValidNamespace(namespace) || podName == "" || !k3s.ValidNodeName(podName) {
+			writeProblem(w, "invalid namespace or pod name", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		if err := inspector.DeletePod(ctx, clusterID, kubeconfig, namespace, podName); err != nil {
+			writeK3sInspectError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func restartK3sClusterWorkload(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clusterID, kubeconfig, ok := loadK3sInspectContext(w, r, clusters, inspector)
+		if !ok {
+			return
+		}
+		kind := strings.TrimSpace(r.PathValue("kind"))
+		namespace := strings.TrimSpace(r.PathValue("namespace"))
+		name := strings.TrimSpace(r.PathValue("name"))
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		res, err := inspector.RestartWorkload(ctx, clusterID, kubeconfig, kind, namespace, name)
+		if err != nil {
+			writeK3sInspectError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
+func scaleK3sClusterWorkload(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clusterID, kubeconfig, ok := loadK3sInspectContext(w, r, clusters, inspector)
+		if !ok {
+			return
+		}
+		var input struct {
+			Replicas *int32 `json:"replicas"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		if input.Replicas == nil {
+			writeProblem(w, "replicas is required", http.StatusBadRequest)
+			return
+		}
+		if *input.Replicas < 0 || *input.Replicas > 100 {
+			writeProblem(w, "replicas must be between 0 and 100", http.StatusBadRequest)
+			return
+		}
+		kind := strings.TrimSpace(r.PathValue("kind"))
+		namespace := strings.TrimSpace(r.PathValue("namespace"))
+		name := strings.TrimSpace(r.PathValue("name"))
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		res, err := inspector.ScaleWorkload(ctx, clusterID, kubeconfig, kind, namespace, name, *input.Replicas)
+		if err != nil {
+			writeK3sInspectError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
+func actionK3sClusterLiveNode(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clusterID, kubeconfig, ok := loadK3sInspectContext(w, r, clusters, inspector)
+		if !ok {
+			return
+		}
+		var input struct {
+			Action string `json:"action"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		action := strings.ToLower(strings.TrimSpace(input.Action))
+		if action != "cordon" && action != "uncordon" && action != "drain" {
+			writeProblem(w, "action must be cordon, uncordon, or drain", http.StatusBadRequest)
+			return
+		}
+		nodeName := strings.TrimSpace(r.PathValue("nodeName"))
+		timeout := 6 * time.Second
+		if action == "drain" {
+			timeout = 10 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		res, err := inspector.NodeAction(ctx, clusterID, kubeconfig, nodeName, action)
+		if err != nil {
+			writeK3sInspectError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
+type k3sAutoscalerStatus struct {
+	Enabled                  bool       `json:"enabled"`
+	Status                   string     `json:"status"`
+	DesiredWorkers           int        `json:"desired_workers"`
+	ObservedWorkers          int        `json:"observed_workers"`
+	ProvisioningWorkers      int        `json:"provisioning_workers"`
+	MinWorkers               int        `json:"min_workers"`
+	MaxWorkers               int        `json:"max_workers"`
+	ScaleUpCPUPercent        int        `json:"scale_up_cpu_percent"`
+	ScaleDownCPUPercent      int        `json:"scale_down_cpu_percent"`
+	CooldownSeconds          int        `json:"cooldown_seconds"`
+	CooldownRemainingSeconds int        `json:"cooldown_remaining_seconds"`
+	LastScaledAt             *time.Time `json:"last_scaled_at,omitempty"`
+	LastScaleReason          string     `json:"last_scale_reason,omitempty"`
+	UnschedulablePendingPods int        `json:"unschedulable_pending_pods"`
+}
+
+type k3sClusterHealthResponse struct {
+	ClusterState       string                `json:"cluster_state"`
+	KubeconfigReady    bool                  `json:"kubeconfig_ready"`
+	LastError          string                `json:"last_error,omitempty"`
+	DesiredGeneration  int64                 `json:"desired_generation"`
+	ObservedGeneration int64                 `json:"observed_generation"`
+	Live               k3s.ClusterLiveHealth `json:"live"`
+	Autoscaler         k3sAutoscalerStatus  `json:"autoscaler"`
+}
+
+func listK3sClusterServices(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		clusterID, kubeconfig, ok := loadK3sInspectContext(w, r, clusters, inspector)
+		if !ok {
+			return
+		}
+		namespace := strings.TrimSpace(r.URL.Query().Get("namespace"))
+		if !k3s.ValidNamespace(namespace) {
+			writeProblem(w, "namespace must be a valid DNS label", http.StatusBadRequest)
+			return
+		}
+		forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true")
+		ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+		defer cancel()
+		snap, err := inspector.ListServices(ctx, clusterID, kubeconfig, namespace, forceRefresh)
+		if err != nil {
+			writeK3sInspectError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, snap)
+	}
+}
+
+func getK3sClusterHealth(clusters catalog.K3sClusters, inspector k3s.ClusterInspector) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if clusters == nil {
+			writeProblem(w, "k3s clusters are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		projectID := r.PathValue("projectID")
+		clusterID := r.PathValue("clusterID")
+		if !catalog.ValidUUID(clusterID) {
+			writeProblem(w, "clusterID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		cluster, err := clusters.GetK3sCluster(r.Context(), projectID, clusterID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "k3s cluster not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "failed to load k3s cluster", http.StatusInternalServerError)
+			return
+		}
+		nodes, err := clusters.ListK3sNodes(r.Context(), projectID, clusterID)
+		if err != nil {
+			writeProblem(w, "failed to load k3s cluster nodes", http.StatusInternalServerError)
+			return
+		}
+
+		observedWorkers := 0
+		provisioningWorkers := 0
+		for _, n := range nodes {
+			if n.Role != "agent" {
+				continue
+			}
+			if n.State == "ready" {
+				observedWorkers++
+			} else if n.State != "deleted" {
+				provisioningWorkers++
+			}
+		}
+
+		now := time.Now().UTC()
+		cooldownRemaining := 0
+		if cluster.LastScaledAt != nil && cluster.CooldownSeconds > 0 {
+			until := cluster.LastScaledAt.UTC().Add(time.Duration(cluster.CooldownSeconds) * time.Second)
+			if until.After(now) {
+				cooldownRemaining = int(until.Sub(now).Seconds())
+				if cooldownRemaining == 0 {
+					cooldownRemaining = 1
+				}
+			}
+		}
+
+		live := k3s.ClusterLiveHealth{
+			APIReachable: false,
+			ObservedAt:   now,
+		}
+		if !cluster.KubeconfigReady {
+			live.APIError = "kubeconfig is not ready yet"
+		} else if inspector == nil {
+			live.APIError = "k3s inspection is not configured"
+		} else {
+			kubeconfig, err := clusters.GetK3sKubeconfig(r.Context(), projectID, clusterID)
+			if err != nil {
+				live.APIError = "k3s kubeconfig unavailable"
+			} else {
+				forceRefresh := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true")
+				ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+				defer cancel()
+				if got, err := inspector.GetClusterHealth(ctx, clusterID, kubeconfig, forceRefresh); err == nil {
+					live = got
+				} else {
+					live.APIError = "cluster kubernetes API is unreachable"
+				}
+			}
+		}
+
+		autoStatus := "idle"
+		switch {
+		case !cluster.AutoscaleEnabled:
+			autoStatus = "disabled"
+		case cluster.DesiredGeneration != cluster.ObservedGeneration || cluster.State == "reconciling" || provisioningWorkers > 0:
+			autoStatus = "scaling"
+		case cooldownRemaining > 0:
+			autoStatus = "cooldown"
+		case cluster.WorkerCount >= cluster.MaxWorkers:
+			autoStatus = "at_max"
+		case live.UnschedulablePendingPods > 0:
+			autoStatus = "pressure"
+		}
+
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, k3sClusterHealthResponse{
+			ClusterState:       cluster.State,
+			KubeconfigReady:    cluster.KubeconfigReady,
+			LastError:          cluster.LastError,
+			DesiredGeneration:  cluster.DesiredGeneration,
+			ObservedGeneration: cluster.ObservedGeneration,
+			Live:               live,
+			Autoscaler: k3sAutoscalerStatus{
+				Enabled:                  cluster.AutoscaleEnabled,
+				Status:                   autoStatus,
+				DesiredWorkers:           cluster.WorkerCount,
+				ObservedWorkers:          observedWorkers,
+				ProvisioningWorkers:      provisioningWorkers,
+				MinWorkers:               cluster.MinWorkers,
+				MaxWorkers:               cluster.MaxWorkers,
+				ScaleUpCPUPercent:        cluster.ScaleUpCPUPercent,
+				ScaleDownCPUPercent:      cluster.ScaleDownCPUPercent,
+				CooldownSeconds:          cluster.CooldownSeconds,
+				CooldownRemainingSeconds: cooldownRemaining,
+				LastScaledAt:             cluster.LastScaledAt,
+				LastScaleReason:          cluster.LastScaleReason,
+				UnschedulablePendingPods: live.UnschedulablePendingPods,
+			},
+		})
 	}
 }

@@ -63,6 +63,9 @@ func normalizeSMTPUpdate(spec catalog.SMTPSettingsUpdateSpec) (catalog.SMTPSetti
 	default:
 		return catalog.SMTPSettingsUpdateSpec{}, catalog.ErrInvalidSpecification
 	}
+	if tlsMode == "none" && username != "" {
+		return catalog.SMTPSettingsUpdateSpec{}, catalog.ErrInvalidSpecification
+	}
 	minSeverity := strings.ToLower(strings.TrimSpace(spec.MinAlertSeverity))
 	if minSeverity == "" {
 		minSeverity = "warning"
@@ -155,11 +158,7 @@ func (c *Catalog) UpsertSMTPSettings(ctx context.Context, spec catalog.SMTPSetti
 	if norm.Password != nil {
 		setPassword = true
 		if *norm.Password != "" {
-			key, err := c.oidcSecretKey(ctx)
-			if err != nil {
-				return catalog.SMTPSettings{}, err
-			}
-			passwordEnc, err = encryptSecret(key, *norm.Password)
+			passwordEnc, err = encryptScopedBlob("smtp", "smtp_settings:password:singleton", *norm.Password)
 			if err != nil {
 				return catalog.SMTPSettings{}, err
 			}
@@ -230,11 +229,7 @@ func (c *Catalog) LoadSMTPConfig(ctx context.Context) (catalog.SMTPConfig, error
 	}
 	cfg.UpdatedAt = &updatedAt
 	if len(passwordEnc) > 0 {
-		key, err := c.oidcDecryptKey(ctx)
-		if err != nil {
-			return catalog.SMTPConfig{}, err
-		}
-		plain, err := decryptSecret(key, passwordEnc)
+		plain, err := decryptScopedBlob("smtp", "smtp_settings:password:singleton", passwordEnc)
 		if err != nil {
 			return catalog.SMTPConfig{}, err
 		}

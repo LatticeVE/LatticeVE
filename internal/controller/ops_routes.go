@@ -17,14 +17,21 @@ import (
 type auditPrincipalKey struct{}
 
 type auditPrincipal struct {
-	issuer  string
-	subject string
+	issuer    string
+	subject   string
+	projectID string
 }
 
 func setAuditPrincipal(ctx context.Context, p authn.Principal) {
 	if holder, ok := ctx.Value(auditPrincipalKey{}).(*auditPrincipal); ok && holder != nil {
 		holder.issuer = p.Issuer
 		holder.subject = p.Subject
+	}
+}
+
+func setAuditProject(ctx context.Context, projectID string) {
+	if holder, ok := ctx.Value(auditPrincipalKey{}).(*auditPrincipal); ok && holder != nil {
+		holder.projectID = projectID
 	}
 }
 
@@ -104,6 +111,11 @@ func auditMiddleware(ops catalog.OpsStore, next http.Handler) http.Handler {
 			return
 		}
 		projectID, resourceType, resourceID, action := parseAuditTarget(r.Method, r.URL.Path)
+		// Only scope audit events to a project that the request was actually
+		// authorized for; a client-supplied path project ID is not evidence.
+		if projectID != "" && projectID != holder.projectID {
+			projectID = ""
+		}
 		level := "info"
 		if rec.status >= 500 {
 			level = "error"
@@ -112,7 +124,7 @@ func auditMiddleware(ops catalog.OpsStore, next http.Handler) http.Handler {
 		}
 		writeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = ops.RecordEvent(writeCtx, catalog.EventSpec{
+		event := catalog.EventSpec{
 			ProjectID:    projectID,
 			ActorIssuer:  holder.issuer,
 			ActorSubject: holder.subject,
@@ -122,7 +134,14 @@ func auditMiddleware(ops catalog.OpsStore, next http.Handler) http.Handler {
 			ResourceID:   resourceID,
 			Level:        level,
 			Message:      r.Method + " " + r.URL.Path + " -> " + strconv.Itoa(rec.status),
-		})
+		}
+		if recorder, ok := ops.(interface {
+			RecordAuditEvent(context.Context, catalog.EventSpec) error
+		}); ok {
+			_ = recorder.RecordAuditEvent(writeCtx, event)
+		} else {
+			_ = ops.RecordEvent(writeCtx, event)
+		}
 	})
 }
 
@@ -283,7 +302,10 @@ func createAlert(ops catalog.OpsStore, smtpStore catalog.SMTPStore, sender MailS
 			writeProblem(w, "alert could not be created", http.StatusInternalServerError)
 			return
 		}
-		if smtpStore != nil && sender != nil {
+		// Only dispatch directly when ops has no registered onAlert hook (e.g. unit tests);
+		// in production, Catalog.SetOnAlert routes notifications through the bounded worker pool.
+		hooked, hasHook := ops.(interface{ HasOnAlert() bool })
+		if smtpStore != nil && sender != nil && !(hasHook && hooked.HasOnAlert()) {
 			go func(alert catalog.Alert) {
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
@@ -338,6 +360,10 @@ func listAPIKeys(ops catalog.OpsStore) func(http.ResponseWriter, *http.Request, 
 			return
 		}
 		items, err := ops.ListAPIKeys(r.Context(), principal.Issuer, principal.Subject)
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "principal is disabled", http.StatusForbidden)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "API key catalog unavailable", http.StatusInternalServerError)
 			return
@@ -378,6 +404,10 @@ func createAPIKey(ops catalog.OpsStore) func(http.ResponseWriter, *http.Request,
 			writeProblem(w, "invalid API key specification", http.StatusBadRequest)
 			return
 		}
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "principal is disabled", http.StatusForbidden)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "API key could not be persisted", http.StatusInternalServerError)
 			return
@@ -399,6 +429,10 @@ func revokeAPIKey(ops catalog.OpsStore) func(http.ResponseWriter, *http.Request,
 		err := ops.RevokeAPIKey(r.Context(), principal.Issuer, principal.Subject, r.PathValue("keyID"))
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
 			writeProblem(w, "invalid API key id", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "principal is disabled", http.StatusForbidden)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {

@@ -2,17 +2,10 @@ package database
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
+	"encoding/base64"
 	"errors"
-	"io"
-	"log"
 	"net/url"
-	"os"
 	"strings"
-	"sync"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -26,66 +19,56 @@ func isUniqueViolation(err error) bool {
 }
 
 func encryptSecret(key [32]byte, plaintext string) ([]byte, error) {
-	block, err := aes.NewCipher(key[:])
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return nil, err
-	}
-	return gcm.Seal(nonce, nonce, []byte(plaintext), nil), nil
+	return encryptSecretAAD(key, nil, plaintext)
 }
 
 func decryptSecret(key [32]byte, blob []byte) (string, error) {
-	block, err := aes.NewCipher(key[:])
+	return decryptSecretAAD(key, nil, blob)
+}
+
+// encryptTextSecret encrypts a string for storage in a text column using the
+// standard secret key and includes a format prefix so legacy plaintext rows
+// remain readable.
+func encryptTextSecret(key [32]byte, plaintext string) (string, error) {
+	if plaintext == "" {
+		return "", nil
+	}
+	blob, err := encryptSecret(key, plaintext)
 	if err != nil {
 		return "", err
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return "", err
+	return encryptedTextSecretPrefix + base64.StdEncoding.EncodeToString(blob), nil
+}
+
+func isEncryptedTextSecret(stored string) bool {
+	return strings.HasPrefix(stored, encryptedTextSecretPrefix) || strings.HasPrefix(stored, encryptedTextSecretV2Prefix)
+}
+
+// decryptTextSecret decrypts an encrypted text secret. Legacy plaintext rows
+// without the prefix are returned unchanged.
+func decryptTextSecret(key [32]byte, stored string) (string, error) {
+	if !strings.HasPrefix(stored, encryptedTextSecretPrefix) {
+		return stored, nil
 	}
-	if len(blob) < gcm.NonceSize() {
+	blob, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, encryptedTextSecretPrefix))
+	if err != nil {
 		return "", errors.New("encrypted secret is malformed")
 	}
-	nonce, ciphertext := blob[:gcm.NonceSize()], blob[gcm.NonceSize():]
-	plain, err := gcm.Open(nil, nonce, ciphertext, nil)
-	if err != nil {
-		return "", err
-	}
-	return string(plain), nil
+	return decryptSecret(key, blob)
 }
-
-var legacySecretKeyWarning sync.Once
 
 func (c *Catalog) oidcSecretKey(ctx context.Context) ([32]byte, error) {
-	if envKey := os.Getenv("LATTICEVE_SECRET_KEY"); envKey != "" {
-		return sha256.Sum256([]byte(envKey)), nil
-	}
-	return [32]byte{}, catalog.ErrSecretKeyMissing
-}
-
-// oidcDecryptKey supports reading secrets encrypted by older releases that
-// fell back to a cluster-ID-derived key. New encryptions always require
-// LATTICEVE_SECRET_KEY.
-func (c *Catalog) oidcDecryptKey(ctx context.Context) ([32]byte, error) {
-	if envKey := os.Getenv("LATTICEVE_SECRET_KEY"); envKey != "" {
-		return sha256.Sum256([]byte(envKey)), nil
-	}
-	var clusterID string
-	err := c.pool.QueryRow(ctx, `SELECT cluster_id::text FROM latticeve.installation_identity WHERE singleton = true`).Scan(&clusterID)
+	master, err := masterSecretKey()
 	if err != nil {
 		return [32]byte{}, err
 	}
-	legacySecretKeyWarning.Do(func() {
-		log.Printf("warning: LATTICEVE_SECRET_KEY is not set; decrypting legacy secrets with the cluster-ID-derived fallback key")
-	})
-	return sha256.Sum256([]byte("latticeve-oidc-secret-v1:" + clusterID)), nil
+	return legacyMasterKey(master), nil
+}
+
+// oidcDecryptKey requires LATTICEVE_SECRET_KEY. The old cluster-ID-derived
+// fallback key was publicly derivable and is no longer used.
+func (c *Catalog) oidcDecryptKey(ctx context.Context) ([32]byte, error) {
+	return c.oidcSecretKey(ctx)
 }
 
 func normalizeOIDCSpec(spec catalog.OIDCProviderSpec, requireSecret bool) (catalog.OIDCProviderSpec, string, error) {
@@ -217,15 +200,11 @@ func (c *Catalog) CreateOIDCProvider(ctx context.Context, spec catalog.OIDCProvi
 	if err != nil {
 		return catalog.OIDCProvider{}, err
 	}
-	key, err := c.oidcSecretKey(ctx)
-	if err != nil {
-		return catalog.OIDCProvider{}, err
-	}
-	encSecret, err := encryptSecret(key, norm.ClientSecret)
-	if err != nil {
-		return catalog.OIDCProvider{}, err
-	}
 	id, err := newUUID()
+	if err != nil {
+		return catalog.OIDCProvider{}, err
+	}
+	encSecret, err := encryptScopedBlob("oidc_provider", "oidc_providers:client_secret:"+id, norm.ClientSecret)
 	if err != nil {
 		return catalog.OIDCProvider{}, err
 	}
@@ -311,11 +290,7 @@ func (c *Catalog) UpdateOIDCProvider(ctx context.Context, providerID string, spe
 	}
 	secretEnc := curSecretEnc
 	if norm.ClientSecret != "" {
-		key, err := c.oidcSecretKey(ctx)
-		if err != nil {
-			return catalog.OIDCProvider{}, err
-		}
-		secretEnc, err = encryptSecret(key, norm.ClientSecret)
+		secretEnc, err = encryptScopedBlob("oidc_provider", "oidc_providers:client_secret:"+providerID, norm.ClientSecret)
 		if err != nil {
 			return catalog.OIDCProvider{}, err
 		}
@@ -358,20 +333,20 @@ func (c *Catalog) DeleteOIDCProvider(ctx context.Context, providerID string) err
 
 func (c *Catalog) LoadEnabledOIDCProviderConfigs(ctx context.Context) ([]authn.OIDCProviderConfig, error) {
 	rows, err := c.pool.Query(ctx, `
-		SELECT name, issuer, client_id, client_secret_enc, redirect_url, auth_url, token_url, jwks_url, scopes
+		SELECT id::text, name, issuer, client_id, client_secret_enc, redirect_url, auth_url, token_url, jwks_url, scopes
 		FROM latticeve.oidc_providers WHERE enabled = true ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	type rawRow struct {
-		name, issuer, clientID, redirectURL, authURL, tokenURL, jwksURL, scopes string
-		secretEnc                                                               []byte
+		id, name, issuer, clientID, redirectURL, authURL, tokenURL, jwksURL, scopes string
+		secretEnc                                                                   []byte
 	}
 	var rawRows []rawRow
 	for rows.Next() {
 		var r rawRow
-		if err := rows.Scan(&r.name, &r.issuer, &r.clientID, &r.secretEnc, &r.redirectURL, &r.authURL, &r.tokenURL, &r.jwksURL, &r.scopes); err != nil {
+		if err := rows.Scan(&r.id, &r.name, &r.issuer, &r.clientID, &r.secretEnc, &r.redirectURL, &r.authURL, &r.tokenURL, &r.jwksURL, &r.scopes); err != nil {
 			return nil, err
 		}
 		rawRows = append(rawRows, r)
@@ -382,13 +357,9 @@ func (c *Catalog) LoadEnabledOIDCProviderConfigs(ctx context.Context) ([]authn.O
 	if len(rawRows) == 0 {
 		return nil, nil
 	}
-	key, err := c.oidcDecryptKey(ctx)
-	if err != nil {
-		return nil, err
-	}
 	configs := make([]authn.OIDCProviderConfig, 0, len(rawRows))
 	for _, r := range rawRows {
-		secret, err := decryptSecret(key, r.secretEnc)
+		secret, err := decryptScopedBlob("oidc_provider", "oidc_providers:client_secret:"+r.id, r.secretEnc)
 		if err != nil {
 			return nil, err
 		}

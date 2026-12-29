@@ -92,7 +92,11 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'size_bytes', label: 'Size', format: 'bytes' },
     { key: 'include_memory', label: 'Memory', format: 'boolean' },
     { key: 'quiesce', label: 'Quiesce', format: 'boolean', defaultHidden: true }, created],
-  hosts: [name, state, { key: 'management_address', label: 'Management IP', format: 'address' }, cpus, memory,
+  hosts: [name, state, { key: 'management_address', label: 'Management IP', format: 'address' }, cpus,
+    { key: 'cpu_percent', label: 'CPU %', format: 'percent' },
+    memory,
+    { key: 'memory_used_bytes', label: 'Memory used', format: 'bytes' },
+    { key: 'load_1m', label: 'Load (1m)', format: 'number' },
     { key: 'architecture', label: 'Arch', format: 'mono' }, { key: 'kvm_available', label: 'KVM', format: 'boolean' },
     { key: 'last_heartbeat_at', label: 'Last heartbeat', format: 'date' }],
   templates: [name, state, { key: 'project_id', label: 'Project', format: 'id', reference: 'projects' },
@@ -217,7 +221,14 @@ export function display(field: Field, row: Row): string {
     case 'list': return Array.isArray(value) && value.length ? value.join(', ') : '—';
     case 'enum': return value === 'vm' ? 'VM' : title(value);
     case 'role': return title(value);
-    case 'number': return field.key === 'attempts' ? `${value} / ${row.max_attempts}` : String(value);
+    case 'number': {
+      if (field.key === 'attempts') return `${value} / ${row.max_attempts}`;
+      if (field.key === 'load_1m') {
+        const n = Number(value);
+        return Number.isFinite(n) ? n.toFixed(2) : String(value);
+      }
+      return String(value);
+    }
     case 'percent': {
       const n = Number(value);
       return Number.isFinite(n) ? `${n.toFixed(1)}%` : String(value);

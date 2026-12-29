@@ -3,6 +3,7 @@ Description=LatticeVE Control Plane
 Documentation=https://github.com/LatticeVE/LatticeVE
 After=network-online.target postgresql.service ovn-northd.service
 Wants=network-online.target
+ConditionFileNotEmpty=/etc/latticeve/controller.env
 
 [Service]
 Type=simple
@@ -19,9 +20,19 @@ SyslogIdentifier=latticeve
 LimitNOFILE=65536
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/var/lib/latticeve /run/latticeve
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+UMask=0027
+ReadWritePaths=/var/lib/latticeve /run/latticeve -/run/ovn
 
 [Install]
 WantedBy=multi-user.target

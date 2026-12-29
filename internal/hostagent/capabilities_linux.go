@@ -3,26 +3,38 @@
 package hostagent
 
 import (
-	"bufio"
 	"context"
 	"os"
 	"os/exec"
 	"runtime"
-	"strconv"
-	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
 
 const kvmGetAPIVersion = 0xAE00
 
+var (
+	hostCPUMu    sync.Mutex
+	hasPrevCPU   bool
+	prevCPUTotal uint64
+	prevCPUIdle  uint64
+)
+
 func probeCapabilities(ctx context.Context) (Capabilities, error) {
 	caps := Capabilities{Architecture: runtime.GOARCH, CPUs: runtime.NumCPU()}
-	memory, err := totalMemoryBytes("/proc/meminfo")
+	memory, used, err := meminfoBytes("/proc/meminfo")
 	if err != nil {
 		return Capabilities{}, err
 	}
 	caps.MemoryBytes = memory
+	caps.MemoryUsedBytes = used
+	if cpuPct, ok := sampleHostCPUPercent("/proc/stat"); ok {
+		caps.CPUPercent = cpuPct
+	}
+	if load1m, ok := sampleLoadAvg1m("/proc/loadavg"); ok {
+		caps.Load1m = load1m
+	}
 	caps.KVMAvailable = probeKVM()
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -30,6 +42,52 @@ func probeCapabilities(ctx context.Context) (Capabilities, error) {
 		caps.LibvirtVersion = libvirtVersion(string(output))
 	}
 	return caps, nil
+}
+
+func meminfoBytes(path string) (int64, int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer file.Close()
+	return parseMeminfoBytes(file)
+}
+
+func sampleHostCPUPercent(path string) (float64, bool) {
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer file.Close()
+	total, idle, err := parseProcStatCPU(file)
+	if err != nil {
+		return 0, false
+	}
+	hostCPUMu.Lock()
+	defer hostCPUMu.Unlock()
+	if !hasPrevCPU {
+		prevCPUTotal = total
+		prevCPUIdle = idle
+		hasPrevCPU = true
+		return 0, false
+	}
+	pct := computeCPUPercent(prevCPUTotal, prevCPUIdle, total, idle)
+	prevCPUTotal = total
+	prevCPUIdle = idle
+	return pct, true
+}
+
+func sampleLoadAvg1m(path string) (float64, bool) {
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, false
+	}
+	defer file.Close()
+	v, err := parseLoadAvg1m(file)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func probeKVM() bool {
@@ -40,27 +98,4 @@ func probeKVM() bool {
 	defer device.Close()
 	version, _, errno := syscall.Syscall(syscall.SYS_IOCTL, device.Fd(), kvmGetAPIVersion, 0)
 	return errno == 0 && version == 12
-}
-
-func totalMemoryBytes(path string) (int64, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) >= 3 && fields[0] == "MemTotal:" && fields[2] == "kB" {
-			kib, err := strconv.ParseInt(fields[1], 10, 64)
-			if err != nil || kib <= 0 || kib > (1<<63-1)/1024 {
-				return 0, os.ErrInvalid
-			}
-			return kib * 1024, nil
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return 0, err
-	}
-	return 0, os.ErrInvalid
 }

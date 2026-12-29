@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -230,10 +231,19 @@ func injectCloudInitSSHKeys(userData string, keys []string) string {
 	}
 	var block strings.Builder
 	block.WriteString("ssh_authorized_keys:\n")
+	added := 0
 	for _, k := range keys {
+		trimmed := strings.TrimSpace(k)
+		if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+			continue
+		}
 		block.WriteString("  - ")
-		block.WriteString(k)
+		block.WriteString(strconv.Quote(trimmed))
 		block.WriteByte('\n')
+		added++
+	}
+	if added == 0 {
+		return userData
 	}
 	trimmed := strings.TrimSpace(userData)
 	if trimmed == "" {
@@ -271,11 +281,19 @@ func (c *Catalog) CreateSSHKey(ctx context.Context, spec catalog.SSHKeySpec) (ca
 	if !catalog.ValidUUID(spec.ProjectID) || name == "" || len([]rune(name)) > 128 {
 		return catalog.SSHKey{}, "", catalog.ErrInvalidSpecification
 	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return catalog.SSHKey{}, "", catalog.ErrInvalidSpecification
+		}
+	}
 	var pubKey, privPEM, fp string
 	var err error
 	if strings.TrimSpace(spec.PublicKey) == "" {
 		pubKey, privPEM, fp, err = generateEd25519Keypair(name)
 		if err != nil {
+			return catalog.SSHKey{}, "", err
+		}
+		if pubKey, fp, err = validateOpenSSHPublicKey(pubKey); err != nil {
 			return catalog.SSHKey{}, "", err
 		}
 	} else {
@@ -464,8 +482,9 @@ func (c *Catalog) AcceptInvite(ctx context.Context, actor catalog.Principal, raw
 	}
 
 	var principalID string
-	err = tx.QueryRow(ctx, `SELECT id::text FROM latticeve.principals WHERE issuer = $1 AND subject = $2`,
-		actor.Issuer, actor.Subject).Scan(&principalID)
+	var principalState string
+	err = tx.QueryRow(ctx, `SELECT id::text, state FROM latticeve.principals WHERE issuer = $1 AND subject = $2 FOR SHARE`,
+		actor.Issuer, actor.Subject).Scan(&principalID, &principalState)
 	if errors.Is(err, pgx.ErrNoRows) {
 		principalID, err = newUUID()
 		if err != nil {
@@ -477,6 +496,9 @@ func (c *Catalog) AcceptInvite(ctx context.Context, actor catalog.Principal, raw
 	}
 	if err != nil {
 		return catalog.Invite{}, catalog.Member{}, err
+	}
+	if principalState != "" && principalState != "active" {
+		return catalog.Invite{}, catalog.Member{}, catalog.ErrForbidden
 	}
 
 	if item.Scope == "account" {

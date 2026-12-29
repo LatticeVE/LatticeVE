@@ -169,17 +169,43 @@ func completeStorageTaskTx(ctx context.Context, tx pgx.Tx, projectID, action str
 			WHERE id = $1 AND project_id = $2 AND state = 'reverting'`, task.SnapshotID, projectID); err != nil {
 			return err
 		}
+		var rootDiskSize int64
+		for _, disk := range task.Disks {
+			switch disk.Kind {
+			case "root":
+				rootDiskSize = disk.SizeBytes
+			case "data":
+				if !catalog.ValidUUID(disk.VolumeID) {
+					continue
+				}
+				tag, err := tx.Exec(ctx, `UPDATE latticeve.volumes SET size_bytes = $3, updated_at = now()
+					WHERE id = $1 AND project_id = $2 AND attached_vm_id = $4 AND state <> 'deleted'`,
+					disk.VolumeID, projectID, disk.SizeBytes, task.VMID)
+				if err != nil {
+					return err
+				}
+				if tag.RowsAffected() != 1 {
+					return catalog.ErrConflict
+				}
+			}
+		}
 		targetState := "stopped"
 		if task.WasRunning {
 			targetState = "running"
 		}
-		query = `UPDATE latticeve.virtual_machines SET state = $3, updated_at = now()
+		query = `UPDATE latticeve.virtual_machines SET state = $3,
+				root_disk_bytes = CASE WHEN $4::bigint > 0 THEN $4::bigint ELSE root_disk_bytes END,
+				updated_at = now()
 			WHERE id = $1 AND project_id = $2 AND state = 'provisioning'`
-		args = []any{task.VMID, projectID, targetState}
+		args = []any{task.VMID, projectID, targetState, rootDiskSize}
 	case "vm_snapshot_delete":
 		query = `UPDATE latticeve.vm_snapshots SET state = 'deleted', error = ''
 			WHERE id = $1 AND project_id = $2 AND state = 'deleting'`
 		args = []any{task.SnapshotID, projectID}
+	case "vm_snapshot_clone":
+		query = `UPDATE latticeve.virtual_machines SET state = 'stopped', observed_generation = desired_generation, updated_at = now()
+			WHERE id = $1 AND project_id = $2 AND state = 'provisioning'`
+		args = []any{task.VMID, projectID}
 	default:
 		return catalog.ErrInvalidSpecification
 	}
@@ -227,8 +253,20 @@ func markStorageResourceFailedTx(ctx context.Context, tx pgx.Tx, projectID, acti
 			WHERE id = $1 AND project_id = $2 AND state = 'creating'`
 		args = []any{task.SnapshotID, projectID, message}
 	case "vm_snapshot_revert":
-		if _, err := tx.Exec(ctx, `UPDATE latticeve.vm_snapshots SET state = 'error', error = $3
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.vm_snapshots SET state = 'ready', error = $3
 			WHERE id = $1 AND project_id = $2 AND state = 'reverting'`, task.SnapshotID, projectID, message); err != nil {
+			return err
+		}
+		query = `UPDATE latticeve.virtual_machines SET state = 'error', updated_at = now()
+			WHERE id = $1 AND project_id = $2 AND state = 'provisioning'`
+		args = []any{task.VMID, projectID}
+	case "vm_snapshot_clone":
+		if err := releaseVMRootDiskReservationTx(ctx, tx, task.VMID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.volumes
+			SET state = 'error', attached_vm_id = NULL, device_name = '', updated_at = clock_timestamp()
+			WHERE project_id = $2 AND attached_vm_id = $1 AND state IN ('attached', 'creating')`, task.VMID, projectID); err != nil {
 			return err
 		}
 		query = `UPDATE latticeve.virtual_machines SET state = 'error', updated_at = now()

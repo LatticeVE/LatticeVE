@@ -121,7 +121,17 @@ func TestNewEnrollmentClientWithOptionsTLSModes(t *testing.T) {
 	}
 	timed.CloseIdleConnections()
 
-	fingerprint := sha256.Sum256([]byte("pinned certificate"))
+	pinnedCA, _, _, _ := createTestCA(t)
+	pinnedCACerts, err := parseCertificatePEMCerts(pinnedCA.CertificatePEM())
+	if err != nil || len(pinnedCACerts) != 1 {
+		t.Fatalf("parse pinned CA: %v", err)
+	}
+	otherCA, _, _, _ := createTestCA(t)
+	otherCACerts, err := parseCertificatePEMCerts(otherCA.CertificatePEM())
+	if err != nil || len(otherCACerts) != 1 {
+		t.Fatalf("parse other CA: %v", err)
+	}
+	fingerprint := sha256.Sum256(pinnedCACerts[0].Raw)
 	pinned, err := NewEnrollmentClientWithOptions(EnrollmentOptions{ControllerURL: "https://controller.example", Fingerprint: fingerprint, HasFingerprint: true})
 	if err != nil {
 		t.Fatalf("pinned client: %v", err)
@@ -131,10 +141,13 @@ func TestNewEnrollmentClientWithOptionsTLSModes(t *testing.T) {
 	if pinnedConfig.MinVersion != tls.VersionTLS13 || !pinnedConfig.InsecureSkipVerify || pinnedConfig.VerifyPeerCertificate == nil || pinnedConfig.RootCAs != nil {
 		t.Fatalf("unexpected pinned TLS config: %#v", pinnedConfig)
 	}
-	if err := pinnedConfig.VerifyPeerCertificate([][]byte{[]byte("other"), []byte("pinned certificate")}, nil); err != nil {
-		t.Fatalf("pinned certificate chain rejected: %v", err)
+	if err := pinnedConfig.VerifyPeerCertificate([][]byte{pinnedCACerts[0].Raw}, nil); err != nil {
+		t.Fatalf("exact pinned certificate rejected: %v", err)
 	}
-	if err := pinnedConfig.VerifyPeerCertificate([][]byte{[]byte("other")}, nil); err == nil {
+	if err := pinnedConfig.VerifyPeerCertificate([][]byte{otherCACerts[0].Raw, pinnedCACerts[0].Raw}, nil); err == nil {
+		t.Fatal("pinned certificate verifier accepted an unverified leaf with appended pinned CA")
+	}
+	if err := pinnedConfig.VerifyPeerCertificate([][]byte{otherCACerts[0].Raw}, nil); err == nil {
 		t.Fatal("pinned certificate verifier accepted a different chain")
 	}
 
@@ -466,5 +479,29 @@ func TestEnrollWithAgentCAUsesCallerRootsWhenProvided(t *testing.T) {
 	secondCert, secondKey := filepath.Join(directory, "agent2.crt"), filepath.Join(directory, "agent2.key")
 	if _, err := client.EnrollWithAgentCA(context.Background(), "token", secondCert, secondKey, agentCA.CertPool()); err == nil {
 		t.Fatal("mismatched response agent CA was accepted despite caller roots")
+	}
+}
+
+func TestVerifyPinnedCertificateRejectsUnverifiedChainElement(t *testing.T) {
+	realCA, _, _, _ := createTestCA(t)
+	attackerCA, _, _, _ := createTestCA(t)
+	realCerts, err := parseCertificatePEMCerts(realCA.CertificatePEM())
+	if err != nil || len(realCerts) != 1 {
+		t.Fatalf("parse real cert: %v", err)
+	}
+	attackerCerts, err := parseCertificatePEMCerts(attackerCA.CertificatePEM())
+	if err != nil || len(attackerCerts) != 1 {
+		t.Fatalf("parse attacker cert: %v", err)
+	}
+	realFP := sha256.Sum256(realCerts[0].Raw)
+	verifier := verifyPinnedCertificate(realFP)
+
+	// Leaf signed by attacker with real pinned cert appended as unverified second chain element must fail.
+	if err := verifier([][]byte{attackerCerts[0].Raw, realCerts[0].Raw}, nil); err == nil {
+		t.Fatal("accepted unverified pinned certificate appended behind attacker leaf")
+	}
+	// Exact leaf match must succeed.
+	if err := verifier([][]byte{realCerts[0].Raw}, nil); err != nil {
+		t.Fatalf("rejected exact pinned leaf certificate: %v", err)
 	}
 }

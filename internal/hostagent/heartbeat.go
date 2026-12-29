@@ -46,7 +46,8 @@ func NewHeartbeatClient(controllerURL string, certificate tls.Certificate, roots
 	if err != nil {
 		return nil, err
 	}
-	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: roots}}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: roots}
 	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	baseURL := strings.TrimSuffix(base.String(), "/")
 	return &HeartbeatClient{endpoint: baseURL + "/api/agent/v1/heartbeat", base: baseURL, hostID: hostID, client: client}, nil
@@ -92,15 +93,18 @@ func (c *HeartbeatClient) SendWithResponse(ctx context.Context, version string, 
 		return HeartbeatResponse{}, errors.New("invalid host-agent heartbeat")
 	}
 	body, err := json.Marshal(struct {
-		AgentVersion   string                          `json:"agent_version"`
-		Architecture   string                          `json:"architecture"`
-		CPUs           int                             `json:"cpus"`
-		MemoryBytes    int64                           `json:"memory_bytes"`
-		KVMAvailable   bool                            `json:"kvm_available"`
-		LibvirtVersion string                          `json:"libvirt_version"`
-		StoragePools   []catalog.HostStoragePoolReport `json:"storage_pools,omitempty"`
-		VMMetrics      []catalog.HostVMMetricReport    `json:"vm_metrics,omitempty"`
-	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.KVMAvailable, capabilities.LibvirtVersion, capabilities.StoragePools, capabilities.VMMetrics})
+		AgentVersion    string                          `json:"agent_version"`
+		Architecture    string                          `json:"architecture"`
+		CPUs            int                             `json:"cpus"`
+		MemoryBytes     int64                           `json:"memory_bytes"`
+		CPUPercent      float64                         `json:"cpu_percent,omitempty"`
+		MemoryUsedBytes int64                           `json:"memory_used_bytes,omitempty"`
+		Load1m          float64                         `json:"load_1m,omitempty"`
+		KVMAvailable    bool                            `json:"kvm_available"`
+		LibvirtVersion  string                          `json:"libvirt_version"`
+		StoragePools    []catalog.HostStoragePoolReport `json:"storage_pools,omitempty"`
+		VMMetrics       []catalog.HostVMMetricReport    `json:"vm_metrics,omitempty"`
+	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.CPUPercent, capabilities.MemoryUsedBytes, capabilities.Load1m, capabilities.KVMAvailable, capabilities.LibvirtVersion, capabilities.StoragePools, capabilities.VMMetrics})
 	if err != nil {
 		return HeartbeatResponse{}, err
 	}
