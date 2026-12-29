@@ -113,7 +113,7 @@ func (c *Catalog) ListK3sNodes(ctx context.Context, projectID, clusterID string)
 func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal, spec catalog.K3sClusterCreateSpec) (catalog.K3sCluster, string, error) {
 	name := strings.TrimSpace(spec.Name)
 	if !validIdentity(actor) || !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.NetworkID) ||
-		!catalog.ValidUUID(spec.TemplateID) || !catalog.ValidUUID(spec.ControlPlaneOfferingID) || !catalog.ValidUUID(spec.WorkerOfferingID) ||
+		(spec.TemplateID != "" && !catalog.ValidUUID(spec.TemplateID)) || !catalog.ValidUUID(spec.ControlPlaneOfferingID) || !catalog.ValidUUID(spec.WorkerOfferingID) ||
 		!utf8.ValidString(name) || strings.ContainsRune(name, '\x00') || len([]rune(name)) < 1 || len([]rune(name)) > 128 ||
 		!k3s.ValidK3sVersion(spec.K3sVersion) ||
 		(spec.ControlPlaneCount != 1 && spec.ControlPlaneCount != 3 && spec.ControlPlaneCount != 5) ||
@@ -158,18 +158,43 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 		return catalog.K3sCluster{}, "", catalog.ErrConflict
 	}
 
+	runtime := strings.TrimSpace(spec.Runtime)
+	if runtime != "" && runtime != "firecracker" && runtime != "libvirt" {
+		return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+	}
+	if spec.TemplateID == "" {
+		if runtime == "" {
+			runtime = "firecracker"
+		}
+		if runtime != "firecracker" {
+			return catalog.K3sCluster{}, "", catalog.ErrK3sImageUnavailable
+		}
+		tpl, resolveErr := resolveOfficialK3sTemplateRow(ctx, tx, spec.K3sVersion, "firecracker_ext4")
+		if errors.Is(resolveErr, pgx.ErrNoRows) {
+			return catalog.K3sCluster{}, "", catalog.ErrK3sImageUnavailable
+		}
+		if resolveErr != nil {
+			return catalog.K3sCluster{}, "", resolveErr
+		}
+		spec.TemplateID = tpl.ID
+	}
+
 	var minCPUs int
 	var minMem int64
 	var tplFormat string
-	err = tx.QueryRow(ctx, `SELECT minimum_cpus, minimum_memory_bytes, format FROM latticeve.templates
-		WHERE id = $1 AND state = 'ready' AND (project_id IS NULL OR project_id = $2) FOR SHARE`, spec.TemplateID, spec.ProjectID).Scan(&minCPUs, &minMem, &tplFormat)
+	var tplOfficial bool
+	var tplK3sVersion string
+	err = tx.QueryRow(ctx, `SELECT minimum_cpus, minimum_memory_bytes, format, official_k3s, k3s_version FROM latticeve.templates
+		WHERE id = $1 AND state = 'ready' AND (project_id IS NULL OR project_id = $2) FOR SHARE`, spec.TemplateID, spec.ProjectID).Scan(&minCPUs, &minMem, &tplFormat, &tplOfficial, &tplK3sVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.K3sCluster{}, "", catalog.ErrNotFound
 	}
 	if err != nil {
 		return catalog.K3sCluster{}, "", err
 	}
-	runtime := strings.TrimSpace(spec.Runtime)
+	if tplOfficial && tplK3sVersion != "" && tplK3sVersion != spec.K3sVersion {
+		return catalog.K3sCluster{}, "", catalog.ErrTemplateVersionMismatch
+	}
 	if runtime == "" {
 		if tplFormat == "firecracker_ext4" {
 			runtime = "firecracker"
@@ -299,6 +324,7 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
 	}
 	if spec.ControlPlaneCount == nil && spec.WorkerCount == nil && strings.TrimSpace(spec.K3sVersion) == "" &&
+		strings.TrimSpace(spec.TemplateID) == "" &&
 		spec.AutoscaleEnabled == nil && spec.MinWorkers == nil && spec.MaxWorkers == nil &&
 		spec.ScaleUpCPUPercent == nil && spec.ScaleDownCPUPercent == nil && spec.CooldownSeconds == nil &&
 		spec.AutoUpgradeEnabled == nil && strings.TrimSpace(spec.UpgradeChannel) == "" {
@@ -311,6 +337,9 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
 	}
 	if spec.K3sVersion != "" && !k3s.ValidK3sVersion(spec.K3sVersion) {
+		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+	}
+	if spec.TemplateID != "" && !catalog.ValidUUID(spec.TemplateID) {
 		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
 	}
 	if ch := strings.TrimSpace(spec.UpgradeChannel); ch != "" && !k3s.ValidUpgradeChannel(ch) {
@@ -347,8 +376,12 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 		wCount = *spec.WorkerCount
 	}
 	version := cur.K3sVersion
+	nextTemplateID := cur.TemplateID
 	nextState := cur.State
 	nextGen := cur.DesiredGeneration
+	if spec.TemplateID != "" && (spec.K3sVersion == "" || spec.K3sVersion == cur.K3sVersion) {
+		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+	}
 	if spec.ControlPlaneCount != nil || spec.WorkerCount != nil || (spec.K3sVersion != "" && spec.K3sVersion != cur.K3sVersion) {
 		nextState = "reconciling"
 		nextGen++
@@ -360,7 +393,12 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 		if err := k3s.ValidateK3sUpgrade(cur.K3sVersion, spec.K3sVersion); err != nil {
 			return catalog.K3sCluster{}, fmt.Errorf("%w: %w", catalog.ErrInvalidSpecification, err)
 		}
+		targetTemplate, err := resolveK3sUpgradeTemplateTx(ctx, tx, projectID, clusterID, spec.K3sVersion, strings.TrimSpace(spec.TemplateID))
+		if err != nil {
+			return catalog.K3sCluster{}, err
+		}
 		version = spec.K3sVersion
+		nextTemplateID = targetTemplate.ID
 		nextState = "upgrading"
 	}
 	autoUpgrade := cur.AutoUpgradeEnabled
@@ -405,10 +443,10 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 			autoscale_enabled = $6, min_workers = $7, max_workers = $8,
 			scale_up_cpu_percent = $9, scale_down_cpu_percent = $10, cooldown_seconds = $11,
 			auto_upgrade_enabled = $12, upgrade_channel = $13,
-			state = $14, desired_generation = $15, updated_at = clock_timestamp()
+			state = $14, desired_generation = $15, template_id = $16, updated_at = clock_timestamp()
 		WHERE id = $1 AND project_id = $2
 		RETURNING `+k3sClusterColumns,
-		clusterID, projectID, cpCount, wCount, version, autoEnabled, minW, maxW, upCPU, downCPU, cooldown, autoUpgrade, upgradeChannel, nextState, nextGen))
+		clusterID, projectID, cpCount, wCount, version, autoEnabled, minW, maxW, upCPU, downCPU, cooldown, autoUpgrade, upgradeChannel, nextState, nextGen, nextTemplateID))
 	if err != nil {
 		return catalog.K3sCluster{}, err
 	}
@@ -1279,16 +1317,50 @@ func (c *Catalog) ApplyK3sAutoUpgrade(ctx context.Context, clusterID, expectedVe
 	if err := k3s.ValidateK3sUpgrade(expectedVersion, targetVersion); err != nil {
 		return catalog.ErrInvalidSpecification
 	}
-	var projectID, name string
-	err := c.pool.QueryRow(ctx, `UPDATE latticeve.k3s_clusters
-		SET k3s_version = $2, state = 'upgrading', desired_generation = desired_generation + 1,
-			last_upgraded_at = clock_timestamp(), updated_at = clock_timestamp()
-		WHERE id = $1::uuid AND state = 'ready' AND auto_upgrade_enabled = true AND k3s_version = $3
-		RETURNING project_id::text, name`, clusterID, targetVersion, expectedVersion).Scan(&projectID, &name)
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+
+	var projectID, name, state, currentVersion string
+	var autoEnabled bool
+	err = tx.QueryRow(ctx, `SELECT project_id::text, name, state, k3s_version, auto_upgrade_enabled
+		FROM latticeve.k3s_clusters WHERE id = $1::uuid FOR UPDATE`, clusterID).
+		Scan(&projectID, &name, &state, &currentVersion, &autoEnabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
+		return err
+	}
+	if state != "ready" || !autoEnabled || currentVersion != expectedVersion {
+		return nil
+	}
+
+	targetTemplate, err := resolveK3sUpgradeTemplateTx(ctx, tx, projectID, clusterID, targetVersion, "")
+	if err != nil {
+		if errors.Is(err, catalog.ErrK3sImageUnavailable) ||
+			errors.Is(err, catalog.ErrOfferingUnavailable) ||
+			errors.Is(err, catalog.ErrNotFound) ||
+			errors.Is(err, catalog.ErrTemplateVersionMismatch) {
+			// No compatible published image yet; retry on a later reconcile.
+			return nil
+		}
+		return err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE latticeve.k3s_clusters
+		SET k3s_version = $2, template_id = $4, state = 'upgrading', desired_generation = desired_generation + 1,
+			last_upgraded_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1::uuid AND state = 'ready' AND auto_upgrade_enabled = true AND k3s_version = $3`,
+		clusterID, targetVersion, expectedVersion, targetTemplate.ID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 	if eventID, idErr := newUUID(); idErr == nil {

@@ -232,6 +232,7 @@ func run() error {
 	}
 	var templateStore controller.TemplateContentStore
 	var templateImporter *controller.TemplateImporter
+	var k3sImageSyncer *controller.K3sImageSyncer
 	if templateDir := os.Getenv("LATTICEVE_TEMPLATE_STORE_DIR"); templateDir != "" {
 		opened, err := templates.OpenStore(templateDir)
 		if err != nil {
@@ -240,6 +241,29 @@ func run() error {
 		defer opened.Close()
 		templateStore = opened
 		templateImporter = &controller.TemplateImporter{Store: opened, Catalog: catalogStore, Logf: log.Printf}
+		manifestURL := strings.TrimSpace(os.Getenv("LATTICEVE_K3S_IMAGE_MANIFEST_URL"))
+		if manifestURL == "" {
+			manifestURL = k3s.DefaultImageCatalogURL
+		}
+		switch strings.ToLower(manifestURL) {
+		case "off", "disabled":
+		default:
+			interval := 5 * time.Minute
+			if raw := strings.TrimSpace(os.Getenv("LATTICEVE_K3S_IMAGE_SYNC_INTERVAL")); raw != "" {
+				parsed, parseErr := time.ParseDuration(raw)
+				if parseErr != nil || parsed <= 0 {
+					return errors.New("LATTICEVE_K3S_IMAGE_SYNC_INTERVAL must be a positive duration")
+				}
+				interval = parsed
+			}
+			k3sImageSyncer = &controller.K3sImageSyncer{
+				Store:       catalogStore,
+				ManifestURL: manifestURL,
+				Interval:    interval,
+				Timeout:     30 * time.Second,
+				Logf:        log.Printf,
+			}
+		}
 	}
 	controllerID := controllerHolderID()
 	go func() {
@@ -280,6 +304,17 @@ func run() error {
 						log.Printf("template import loop error: %v", err)
 					}); err != nil && leadCtx.Err() == nil {
 						log.Printf("template importer stopped: %v", err)
+					}
+				}()
+			}
+			if k3sImageSyncer != nil {
+				loops.Add(1)
+				go func() {
+					defer loops.Done()
+					if err := k3sImageSyncer.Run(leadCtx, func(err error) {
+						log.Printf("k3s image catalog sync error: %v", err)
+					}); err != nil && leadCtx.Err() == nil {
+						log.Printf("k3s image catalog syncer stopped: %v", err)
 					}
 				}()
 			}

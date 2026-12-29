@@ -48,6 +48,7 @@ flowchart LR
 ### Managed Kubernetes (`k3s`)
 - **HA Control Planes & Workers:** Provision 1, 3, or 5 control-plane nodes and 0–100 worker nodes on either **Firecracker** or **KVM/libvirt**.
 - **Cilium & Flannel CNI:** Defaults to **Cilium** (with kube-proxy replacement) or **Flannel**, with automated kubeconfig callback registration and TLS SAN configuration.
+- **Official K3s Images:** The controller syncs the published `LatticeVE-k3s-images` catalog, registers global official image templates automatically, resolves the matching image on cluster creation/upgrade, and switches upgrades to the target version's image. Custom templates remain supported as explicit overrides.
 - **Native Worker Autoscaling:** Optional per-cluster `min_workers` / `max_workers` policies that watch unschedulable `Pending` pods and worker CPU utilization to scale worker nodes automatically.
 - **Live Cluster Inspection:** Read-only, controller-proxied `GET .../live-nodes` and `GET .../pods` endpoints (project `View` RBAC) with `metrics-server` CPU/memory usage, graceful degradation when `metrics-server` is absent, and expandable per-node pod views in the console.
 
@@ -191,6 +192,8 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 | `LATTICEVE_LOCAL_ADMIN` | No | Set `true` to allow local login-token sign-in on non-loopback listeners. |
 | `LATTICEVE_AGENT_CA_CERT_FILE` / `LATTICEVE_AGENT_CA_KEY_FILE` | Agents | Dedicated CA certificate and key used to issue/verify host-agent mTLS certs. |
 | `LATTICEVE_TEMPLATE_STORE_DIR` | Images | Directory for staging and streaming verified raw/`ext4` templates. |
+| `LATTICEVE_K3S_IMAGE_MANIFEST_URL` | No | Official K3s image catalog index (`index.json`) to sync into global templates; defaults to `https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json`. Set to `off` to disable sync or an HTTPS mirror URL. |
+| `LATTICEVE_K3S_IMAGE_SYNC_INTERVAL` | No | How often to refresh the official K3s image catalog (default `5m`). |
 | `LATTICEVE_OVN_NB_DB` | SDN | OVN Northbound DB connection string (enables `ovn-nbctl` reconciler). |
 | `LATTICEVE_CONTROLLER_ID` | No | Explicit holder ID for PostgreSQL-backed controller leader election. |
 | `LATTICEVE_HOST_UNREACHABLE_AFTER` | No | Duration (`30s`–`1h`, default `3m`) before silent hosts become `unreachable`. |

@@ -1561,9 +1561,10 @@ func TestAgentCARotationEndpoints(t *testing.T) {
 }
 
 type fakeK3sClusters struct {
-	cluster catalog.K3sCluster
-	nodes   []catalog.K3sNode
-	err     error
+	cluster   catalog.K3sCluster
+	nodes     []catalog.K3sNode
+	err       error
+	scaleSpec catalog.K3sClusterScaleSpec
 }
 
 func (f *fakeK3sClusters) ListK3sClusters(context.Context, string) ([]catalog.K3sCluster, error) {
@@ -1589,6 +1590,7 @@ func (f *fakeK3sClusters) CreateK3sCluster(_ context.Context, _ catalog.Principa
 	return f.cluster, "k3s-join-secret", nil
 }
 func (f *fakeK3sClusters) ScaleOrUpgradeK3sCluster(_ context.Context, _ catalog.Principal, _, _ string, spec catalog.K3sClusterScaleSpec) (catalog.K3sCluster, error) {
+	f.scaleSpec = spec
 	if f.err != nil {
 		return catalog.K3sCluster{}, f.err
 	}
@@ -1645,6 +1647,17 @@ func TestK3sClusterRoutes(t *testing.T) {
 		t.Fatalf("create k3s cluster: %d %s", w.Code, w.Body.String())
 	}
 
+	// template_id is optional; the controller resolves the official image.
+	noTemplateBody := `{"name":"prod-auto","network_id":"00000000-0000-4000-8000-000000000001","k3s_version":"v1.31.4+k3s1","control_plane_offering_id":"00000000-0000-4000-8000-000000000004","worker_offering_id":"00000000-0000-4000-8000-000000000004","control_plane_count":1,"worker_count":1}`
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/k3s-clusters", strings.NewReader(noTemplateBody))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create k3s cluster without template_id: %d %s", w.Code, w.Body.String())
+	}
+
 	// Reject invalid control_plane_count=2 and invalid k3s_version.
 	for _, bad := range []string{
 		`{"name":"bad","network_id":"00000000-0000-4000-8000-000000000001","k3s_version":"v1.31.4+k3s1","template_id":"00000000-0000-4000-8000-000000000002","control_plane_offering_id":"00000000-0000-4000-8000-000000000004","worker_offering_id":"00000000-0000-4000-8000-000000000004","control_plane_count":2}`,
@@ -1669,13 +1682,16 @@ func TestK3sClusterRoutes(t *testing.T) {
 		t.Fatalf("get k3s cluster: %d %s", w.Code, w.Body.String())
 	}
 
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/scale", strings.NewReader(`{"worker_count":5,"k3s_version":"v1.31.5+k3s1"}`))
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/scale", strings.NewReader(`{"worker_count":5,"k3s_version":"v1.31.5+k3s1","template_id":"00000000-0000-4000-8000-000000000009"}`))
 	req.Header.Set("Authorization", "Bearer good")
 	req.Header.Set("Content-Type", "application/json")
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"state":"upgrading"`) {
 		t.Fatalf("scale k3s cluster: %d %s", w.Code, w.Body.String())
+	}
+	if k3sStore.scaleSpec.TemplateID != "00000000-0000-4000-8000-000000000009" {
+		t.Fatalf("scale template_id = %q", k3sStore.scaleSpec.TemplateID)
 	}
 
 	req = httptest.NewRequest(http.MethodPost, "/api/internal/k3s/"+clusterID+"/kubeconfig", strings.NewReader("apiVersion: v1\n"))

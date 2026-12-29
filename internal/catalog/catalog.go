@@ -18,6 +18,8 @@ var ErrUnsupportedFeature = errors.New("requested feature is not supported")
 var ErrSecretKeyMissing = errors.New("LATTICEVE_SECRET_KEY is required to encrypt secrets")
 var ErrRateLimited = errors.New("request rate limited")
 var ErrTemplateTooLarge = errors.New("raw template exceeds size limit")
+var ErrTemplateVersionMismatch = errors.New("template does not match requested k3s version")
+var ErrK3sImageUnavailable = errors.New("no ready official k3s image is available")
 
 type Zone struct {
 	ID          string    `json:"id"`
@@ -219,10 +221,16 @@ type Template struct {
 	RawSHA256          string    `json:"raw_sha256,omitempty"`
 	ImportError        string    `json:"import_error,omitempty"`
 	State              string    `json:"state"`
+	OfficialK3s        bool      `json:"official_k3s,omitempty"`
+	K3sVersion         string    `json:"k3s_version,omitempty"`
+	KernelVersion      string    `json:"kernel_version,omitempty"`
+	CiliumVersion      string    `json:"cilium_version,omitempty"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
 	SourceURL          string    `json:"-"`
 	SourceSHA256       string    `json:"-"`
+	KernelURL          string    `json:"-"`
+	KernelSHA256       string    `json:"-"`
 }
 
 type TemplateSpec struct {
@@ -235,6 +243,22 @@ type TemplateSpec struct {
 	MinimumMemoryBytes int64
 	SourceURL          string
 	SourceSHA256       string
+}
+
+type OfficialK3sTemplateSpec struct {
+	Name               string
+	ImageRef           string
+	OSType             string
+	Format             string
+	MinimumCPUs        int
+	MinimumMemoryBytes int64
+	SourceURL          string
+	SourceSHA256       string
+	K3sVersion         string
+	KernelVersion      string
+	KernelURL          string
+	KernelSHA256       string
+	CiliumVersion      string
 }
 
 type TemplateImport struct {
@@ -653,6 +677,7 @@ type K3sClusterScaleSpec struct {
 	ControlPlaneCount   *int
 	WorkerCount         *int
 	K3sVersion          string
+	TemplateID          string
 	AutoscaleEnabled    *bool
 	MinWorkers          *int
 	MaxWorkers          *int

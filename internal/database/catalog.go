@@ -786,7 +786,7 @@ func decodeStoragePoolBackendConfig(raw []byte) (*catalog.StoragePoolBackendConf
 }
 
 func (c *Catalog) ListTemplates(ctx context.Context) ([]catalog.Template, error) {
-	return c.listTemplatesQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, created_at, updated_at
+	return c.listTemplatesQuery(ctx, `SELECT `+templateColumns+`
 		FROM latticeve.templates WHERE project_id IS NULL ORDER BY name, id`)
 }
 
@@ -794,8 +794,19 @@ func (c *Catalog) ListProjectTemplates(ctx context.Context, projectID string) ([
 	if !catalog.ValidUUID(projectID) {
 		return nil, catalog.ErrInvalidSpecification
 	}
-	return c.listTemplatesQuery(ctx, `SELECT id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, created_at, updated_at
+	return c.listTemplatesQuery(ctx, `SELECT `+templateColumns+`
 		FROM latticeve.templates WHERE project_id IS NULL OR project_id = $1::uuid ORDER BY (project_id IS NULL), name, id`, projectID)
+}
+
+const templateColumns = `id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, official_k3s, k3s_version, kernel_version, cilium_version, created_at, updated_at, source_url, source_sha256, kernel_url, kernel_sha256`
+
+func scanTemplate(row interface{ Scan(...any) error }) (catalog.Template, error) {
+	var item catalog.Template
+	err := row.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format,
+		&item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.ImportError,
+		&item.State, &item.OfficialK3s, &item.K3sVersion, &item.KernelVersion, &item.CiliumVersion,
+		&item.CreatedAt, &item.UpdatedAt, &item.SourceURL, &item.SourceSHA256, &item.KernelURL, &item.KernelSHA256)
+	return item, err
 }
 
 func (c *Catalog) listTemplatesQuery(ctx context.Context, query string, args ...any) ([]catalog.Template, error) {
@@ -806,8 +817,8 @@ func (c *Catalog) listTemplatesQuery(ctx context.Context, query string, args ...
 	defer rows.Close()
 	items := make([]catalog.Template, 0)
 	for rows.Next() {
-		var item catalog.Template
-		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.ImportError, &item.State, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		item, err := scanTemplate(rows)
+		if err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -839,9 +850,7 @@ func (c *Catalog) TemplateOwnedByProject(ctx context.Context, projectID, templat
 }
 
 func scanInsertedTemplate(row pgx.Row) (catalog.Template, error) {
-	var item catalog.Template
-	err := row.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.ImportError, &item.State, &item.CreatedAt, &item.UpdatedAt)
-	return item, err
+	return scanTemplate(row)
 }
 
 func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.TemplateSpec) (catalog.Template, error) {
@@ -864,7 +873,7 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 	}
 	const insertTemplate = `INSERT INTO latticeve.templates (id, project_id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state, source_url, source_sha256)
 		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, 'preparing', $9, $10)
-		RETURNING id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, created_at, updated_at`
+		RETURNING ` + templateColumns
 	if spec.ProjectID != "" {
 		tx, err := c.pool.Begin(ctx)
 		if err != nil {

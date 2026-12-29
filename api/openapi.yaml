@@ -3074,7 +3074,7 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [name, network_id, k3s_version, template_id, control_plane_offering_id, worker_offering_id]
+              required: [name, network_id, k3s_version, control_plane_offering_id, worker_offering_id]
               properties:
                 name: { $ref: '#/components/schemas/ResourceName' }
                 network_id: { type: string, format: uuid }
@@ -3082,7 +3082,7 @@ paths:
                 runtime: { type: string, enum: [libvirt, firecracker], description: "Defaults from template format ('firecracker' for firecracker_ext4, 'libvirt' for raw)." }
                 cni: { type: string, enum: [cilium, flannel], default: cilium }
                 k3s_version: { type: string, minLength: 8, maxLength: 64 }
-                template_id: { type: string, format: uuid }
+                template_id: { type: string, format: uuid, description: "Optional template override. For Firecracker clusters this defaults to the ready official image matching k3s_version." }
                 control_plane_offering_id: { type: string, format: uuid }
                 worker_offering_id: { type: string, format: uuid }
                 control_plane_count: { type: integer, enum: [1, 3, 5], default: 1 }
@@ -3326,6 +3326,7 @@ paths:
                 control_plane_count: { type: integer, enum: [1, 3, 5] }
                 worker_count: { type: integer, minimum: 0, maximum: 100 }
                 k3s_version: { type: string, minLength: 8, maxLength: 64 }
+                template_id: { type: string, format: uuid, description: "Optional template override for a version upgrade. Official clusters otherwise switch to the ready official image for k3s_version." }
                 autoscale_enabled: { type: boolean }
                 min_workers: { type: integer, minimum: 0, maximum: 100 }
                 max_workers: { type: integer, minimum: 0, maximum: 100 }
@@ -5509,6 +5510,10 @@ components:
         raw_sha256: { type: string }
         import_error: { type: string, description: Bounded safe error for a failed URL import; source URLs are never returned. }
         state: { type: string, enum: [preparing, ready, disabled, error] }
+        official_k3s: { type: boolean, description: True for templates managed from the official LatticeVE K3s image catalog. }
+        k3s_version: { type: string, description: K3s version embedded in an official image template. }
+        kernel_version: { type: string, description: Firecracker guest kernel version paired with an official image. }
+        cilium_version: { type: string, description: Cilium version embedded in an official image. }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     CreateVMOfferingInput:

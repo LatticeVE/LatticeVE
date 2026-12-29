@@ -107,7 +107,7 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 		input.Runtime = strings.TrimSpace(input.Runtime)
 		input.CNI = strings.TrimSpace(input.CNI)
 		input.UpgradeChannel = strings.TrimSpace(input.UpgradeChannel)
-		if !ok || !catalog.ValidUUID(input.NetworkID) || !catalog.ValidUUID(input.TemplateID) ||
+		if !ok || !catalog.ValidUUID(input.NetworkID) || (input.TemplateID != "" && !catalog.ValidUUID(input.TemplateID)) ||
 			(input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID)) ||
 			!catalog.ValidUUID(input.ControlPlaneOfferingID) || !catalog.ValidUUID(input.WorkerOfferingID) ||
 			(input.Runtime != "" && input.Runtime != "libvirt" && input.Runtime != "firecracker") ||
@@ -184,6 +184,7 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			ControlPlaneCount   *int   `json:"control_plane_count"`
 			WorkerCount         *int   `json:"worker_count"`
 			K3sVersion          string `json:"k3s_version"`
+			TemplateID          string `json:"template_id"`
 			AutoscaleEnabled    *bool  `json:"autoscale_enabled"`
 			MinWorkers          *int   `json:"min_workers"`
 			MaxWorkers          *int   `json:"max_workers"`
@@ -197,8 +198,9 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			return
 		}
 		input.K3sVersion = strings.TrimSpace(input.K3sVersion)
+		input.TemplateID = strings.TrimSpace(input.TemplateID)
 		input.UpgradeChannel = strings.TrimSpace(input.UpgradeChannel)
-		if input.ControlPlaneCount == nil && input.WorkerCount == nil && input.K3sVersion == "" &&
+		if input.ControlPlaneCount == nil && input.WorkerCount == nil && input.K3sVersion == "" && input.TemplateID == "" &&
 			input.AutoscaleEnabled == nil && input.MinWorkers == nil && input.MaxWorkers == nil &&
 			input.ScaleUpCPUPercent == nil && input.ScaleDownCPUPercent == nil && input.CooldownSeconds == nil &&
 			input.AutoUpgradeEnabled == nil && input.UpgradeChannel == "" {
@@ -217,6 +219,10 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			writeProblem(w, "k3s_version is invalid", http.StatusBadRequest)
 			return
 		}
+		if input.TemplateID != "" && !catalog.ValidUUID(input.TemplateID) {
+			writeProblem(w, "template_id must be a UUID", http.StatusBadRequest)
+			return
+		}
 		if input.UpgradeChannel != "" && !k3s.ValidUpgradeChannel(input.UpgradeChannel) {
 			writeProblem(w, "upgrade_channel must be stable, latest, or patch", http.StatusBadRequest)
 			return
@@ -228,6 +234,7 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 				ControlPlaneCount:   input.ControlPlaneCount,
 				WorkerCount:         input.WorkerCount,
 				K3sVersion:          input.K3sVersion,
+				TemplateID:          input.TemplateID,
 				AutoscaleEnabled:    input.AutoscaleEnabled,
 				MinWorkers:          input.MinWorkers,
 				MaxWorkers:          input.MaxWorkers,
@@ -281,6 +288,10 @@ func mapK3sError(w http.ResponseWriter, err error) bool {
 		writeProblem(w, "forbidden", http.StatusForbidden)
 	case errors.Is(err, catalog.ErrNotFound):
 		writeProblem(w, "k3s cluster, network, template, or offering not found", http.StatusNotFound)
+	case errors.Is(err, catalog.ErrTemplateVersionMismatch):
+		writeProblem(w, "template does not match the requested k3s version", http.StatusConflict)
+	case errors.Is(err, catalog.ErrK3sImageUnavailable):
+		writeProblem(w, "no ready official image is available for the requested k3s version", http.StatusConflict)
 	case errors.Is(err, catalog.ErrInvalidSpecification):
 		writeProblem(w, "invalid k3s cluster specification", http.StatusBadRequest)
 	case errors.Is(err, catalog.ErrOfferingUnavailable):

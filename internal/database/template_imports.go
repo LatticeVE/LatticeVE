@@ -78,20 +78,14 @@ func (c *Catalog) SetTemplateImportSource(ctx context.Context, projectID, templa
 	if projectID != "" {
 		projectArg = projectID
 	}
-	var item catalog.Template
-	err := c.pool.QueryRow(ctx, `UPDATE latticeve.templates
+	item, err := scanTemplate(c.pool.QueryRow(ctx, `UPDATE latticeve.templates
 		SET source_url = $3, source_sha256 = $4, import_error = '',
 			state = 'preparing', raw_size_bytes = NULL, raw_sha256 = NULL, updated_at = clock_timestamp()
 		WHERE id = $1
 			AND (($2::uuid IS NULL AND project_id IS NULL) OR project_id = $2::uuid)
 			AND state IN ('preparing', 'error')
-		RETURNING id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format,
-			minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0),
-			coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, created_at, updated_at`,
-		templateID, projectArg, sourceURL, sourceSHA256).Scan(
-		&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format,
-		&item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256,
-		&item.ImportError, &item.State, &item.CreatedAt, &item.UpdatedAt)
+		RETURNING `+templateColumns,
+		templateID, projectArg, sourceURL, sourceSHA256))
 	if errors.Is(err, pgx.ErrNoRows) {
 		var state string
 		lookupErr := c.pool.QueryRow(ctx, `SELECT state FROM latticeve.templates

@@ -442,8 +442,8 @@ if [[ "$ENABLED_HOSTS" -lt 1 ]]; then
 fi
 echo "Zone $ZONE_ID has $ENABLED_HOSTS enabled host(s)."
 
-TEMPLATE_ID="${LATTICEVE_E2E_TEMPLATE_ID:-$(api_get /api/v1/templates | jq -er '[.templates[] | select(.format=="firecracker_ext4" and .state=="ready") | .id][0]')}"
-OFFERING_ID="${LATTICEVE_E2E_OFFERING_ID:-$(api_get /api/v1/vm-offerings | jq -er '[.offerings[] | select(.state=="enabled" and .cpus>=2 and .memory_bytes>=2147483648) | .id][0]')}"
+TEMPLATE_ID="${LATTICEVE_E2E_TEMPLATE_ID:-$(api_get /api/v1/templates | jq -er --arg ver "$K3S_VERSION" '([.templates[] | select(.official_k3s == true and .format=="firecracker_ext4" and .state=="ready" and .k3s_version == $ver) | .id][0]) // ([.templates[] | select(.format=="firecracker_ext4" and .state=="ready") | .id][0])')}"
+OFFERING_ID="${LATTICEVE_E2E_OFFERING_ID:-$(api_get /api/v1/vm-offerings | jq -er '[.offerings[] | select(.state=="enabled" and .cpus>=2 and .memory_bytes>=2147483648)] | sort_by(.cpus, .memory_bytes, .root_disk_bytes) | .[0].id')}"
 
 echo "==> 2. Creating isolated project, network, and 1-CP+1-worker K3s cluster"
 if [[ -n "$EXISTING_PROJECT_ID" ]]; then

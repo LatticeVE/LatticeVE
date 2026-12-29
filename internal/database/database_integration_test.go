@@ -1551,19 +1551,106 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("RetireAgentCA = %#v err=%v", retired, err)
 	}
 
+	// Verify official K3s image catalog upsert and automatic template resolution.
+	officialSpec := func(version, name, artifact string) catalog.OfficialK3sTemplateSpec {
+		return catalog.OfficialK3sTemplateSpec{
+			Name:               name,
+			ImageRef:           "https://github.com/LatticeVE/LatticeVE-k3s-images/releases/download/k3s-" + strings.ReplaceAll(version, "+", "-") + "/" + artifact,
+			OSType:             "almalinux-10-k3s",
+			Format:             "firecracker_ext4",
+			MinimumCPUs:        2,
+			MinimumMemoryBytes: 1 << 30,
+			SourceURL:          "https://github.com/LatticeVE/LatticeVE-k3s-images/releases/download/k3s-" + strings.ReplaceAll(version, "+", "-") + "/" + artifact,
+			SourceSHA256:       strings.Repeat("a", 64),
+			K3sVersion:         version,
+			KernelVersion:      "6.1.155",
+			KernelURL:          "https://github.com/LatticeVE/LatticeVE-k3s-images/releases/download/kernel-v6.1.155/vmlinux-6.1.155-k8s",
+			KernelSHA256:       strings.Repeat("b", 64),
+			CiliumVersion:      "1.20.6",
+		}
+	}
+	officialRawDigest := sha256.Sum256([]byte("official k3s rootfs fixture"))
+	const officialRawBytes = 16 << 20
+	makeOfficialReady := func(tpl catalog.Template) catalog.Template {
+		t.Helper()
+		if err := catalogStore.RecordVerifiedRawTemplate(ctx, tpl.ID, officialRawBytes, officialRawDigest); err != nil {
+			t.Fatalf("record official template %s ready: %v", tpl.Name, err)
+		}
+		return tpl
+	}
+	official134, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.4+k3s1", "official-k3s-v1.31.4", "almalinux10-k3s-v1.31.4-k3s1-amd64.ext4"))
+	if err != nil || !official134.OfficialK3s || official134.State != "preparing" {
+		t.Fatalf("UpsertOfficialK3sTemplate v1.31.4 = %#v err=%v", official134, err)
+	}
+	official134 = makeOfficialReady(official134)
+	official134Again, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.4+k3s1", "official-k3s-v1.31.4", "almalinux10-k3s-v1.31.4-k3s1-amd64.ext4"))
+	if err != nil || official134Again.State != "ready" || official134Again.RawSizeBytes != officialRawBytes || official134Again.ID != official134.ID {
+		t.Fatalf("idempotent official upsert = %#v err=%v", official134Again, err)
+	}
+	official135, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.5+k3s1", "official-k3s-v1.31.5", "almalinux10-k3s-v1.31.5-k3s1-amd64.ext4"))
+	if err != nil {
+		t.Fatalf("UpsertOfficialK3sTemplate v1.31.5: %v", err)
+	}
+	official135 = makeOfficialReady(official135)
+	official136, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.6+k3s1", "official-k3s-v1.31.6", "almalinux10-k3s-v1.31.6-k3s1-amd64.ext4"))
+	if err != nil {
+		t.Fatalf("UpsertOfficialK3sTemplate v1.31.6: %v", err)
+	}
+	official136 = makeOfficialReady(official136)
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.templates SET state = 'error', import_error = 'download failed' WHERE id = $1`, official136.ID); err != nil {
+		t.Fatal(err)
+	}
+	official136Retry, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.6+k3s1", "official-k3s-v1.31.6", "almalinux10-k3s-v1.31.6-k3s1-amd64.ext4"))
+	if err != nil || official136Retry.State != "preparing" || official136Retry.RawSizeBytes != 0 {
+		t.Fatalf("failed official import retry = %#v err=%v", official136Retry, err)
+	}
+	official136 = makeOfficialReady(official136Retry)
+	official136Spec := officialSpec("v1.31.6+k3s1", "official-k3s-v1.31.6", "almalinux10-k3s-v1.31.6-k3s1-amd64.ext4")
+	official136Spec.SourceURL = "https://github.com/LatticeVE/LatticeVE-k3s-images/releases/download/k3s-v1.31.6-k3s1/almalinux10-k3s-v1.31.6-k3s1-amd64-v2.ext4"
+	official136Spec.ImageRef = official136Spec.SourceURL
+	official136Spec.SourceSHA256 = strings.Repeat("c", 64)
+	official136Updated, err := catalogStore.UpsertOfficialK3sTemplate(ctx, official136Spec)
+	if err != nil || official136Updated.State != "preparing" || official136Updated.RawSizeBytes != 0 || official136Updated.ID != official136.ID {
+		t.Fatalf("updated official Source reset = %#v err=%v", official136Updated, err)
+	}
+	official136 = makeOfficialReady(official136Updated)
+	// Missing official images are rejected on create.
+	if _, _, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
+		ProjectID:              projectID,
+		NetworkID:              networkID,
+		Name:                   "k3s-missing-image",
+		K3sVersion:             "v1.31.9+k3s1",
+		ControlPlaneOfferingID: vmOfferingID,
+		WorkerOfferingID:       vmOfferingID,
+		ControlPlaneCount:      1,
+	}); !errors.Is(err, catalog.ErrK3sImageUnavailable) {
+		t.Fatalf("CreateK3sCluster missing official image err = %v, want ErrK3sImageUnavailable", err)
+	}
+	if _, _, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
+		ProjectID:              projectID,
+		NetworkID:              networkID,
+		Name:                   "k3s-template-mismatch",
+		K3sVersion:             "v1.31.4+k3s1",
+		TemplateID:             official135.ID,
+		ControlPlaneOfferingID: vmOfferingID,
+		WorkerOfferingID:       vmOfferingID,
+		ControlPlaneCount:      1,
+	}); !errors.Is(err, catalog.ErrTemplateVersionMismatch) {
+		t.Fatalf("CreateK3sCluster mismatched official template err = %v, want ErrTemplateVersionMismatch", err)
+	}
+
 	// Verify k3s cluster creation, node provisioning, scaling, and deletion.
 	cluster, joinTok, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
 		ProjectID:              projectID,
 		NetworkID:              networkID,
 		Name:                   "k3s-dev",
 		K3sVersion:             "v1.31.4+k3s1",
-		TemplateID:             vmTemplateID,
 		ControlPlaneOfferingID: vmOfferingID,
 		WorkerOfferingID:       vmOfferingID,
 		ControlPlaneCount:      1,
 		WorkerCount:            1,
 	})
-	if err != nil || joinTok == "" || cluster.State != "creating" {
+	if err != nil || joinTok == "" || cluster.State != "creating" || cluster.TemplateID != official134.ID || cluster.Runtime != "firecracker" {
 		t.Fatalf("CreateK3sCluster = %#v token=%t err=%v", cluster, joinTok != "", err)
 	}
 	sNode, err := catalogStore.ProvisionK3sNode(ctx, cluster.ID, "server", 0)
@@ -1600,8 +1687,9 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if !sawServer || !sawAgent {
 		t.Fatalf("ListVMs missing k3s node VMs: sawServer=%t sawAgent=%t", sawServer, sawAgent)
 	}
-	if _, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, cluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"}); err != nil {
-		t.Fatalf("ScaleOrUpgradeK3sCluster: %v", err)
+	upgraded, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, cluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"})
+	if err != nil || upgraded.TemplateID != official135.ID || upgraded.State != "upgrading" {
+		t.Fatalf("ScaleOrUpgradeK3sCluster = %#v err=%v", upgraded, err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_clusters SET state = 'ready', auto_upgrade_enabled = true WHERE id = $1`, cluster.ID); err != nil {
 		t.Fatal(err)
@@ -1609,24 +1697,89 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := catalogStore.ApplyK3sAutoUpgrade(ctx, cluster.ID, "v1.31.4+k3s1", "v1.31.5+k3s1", "channel patch"); err != nil {
 		t.Fatalf("ApplyK3sAutoUpgrade stale expectedVersion: %v", err)
 	}
-	var autoVer, autoState string
-	if err := pool.QueryRow(ctx, `SELECT k3s_version, state FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState); err != nil {
+	var autoVer, autoState, autoTemplate string
+	if err := pool.QueryRow(ctx, `SELECT k3s_version, state, template_id::text FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState, &autoTemplate); err != nil {
 		t.Fatal(err)
 	}
-	if autoVer != "v1.31.5+k3s1" || autoState != "ready" {
-		t.Fatalf("stale ApplyK3sAutoUpgrade mutated cluster: ver=%s state=%s", autoVer, autoState)
+	if autoVer != "v1.31.5+k3s1" || autoState != "ready" || autoTemplate != official135.ID {
+		t.Fatalf("stale ApplyK3sAutoUpgrade mutated cluster: ver=%s state=%s template=%s", autoVer, autoState, autoTemplate)
+	}
+	if err := catalogStore.ApplyK3sAutoUpgrade(ctx, cluster.ID, "v1.31.5+k3s1", "v1.31.7+k3s1", "channel patch"); err != nil {
+		t.Fatalf("ApplyK3sAutoUpgrade without target image: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT k3s_version, state, template_id::text FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState, &autoTemplate); err != nil {
+		t.Fatal(err)
+	}
+	if autoVer != "v1.31.5+k3s1" || autoState != "ready" || autoTemplate != official135.ID {
+		t.Fatalf("ApplyK3sAutoUpgrade without target image mutated cluster: ver=%s state=%s template=%s", autoVer, autoState, autoTemplate)
 	}
 	if err := catalogStore.ApplyK3sAutoUpgrade(ctx, cluster.ID, "v1.31.5+k3s1", "v1.31.6+k3s1", "channel patch"); err != nil {
 		t.Fatalf("ApplyK3sAutoUpgrade matching expectedVersion: %v", err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT k3s_version, state FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT k3s_version, state, template_id::text FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&autoVer, &autoState, &autoTemplate); err != nil {
 		t.Fatal(err)
 	}
-	if autoVer != "v1.31.6+k3s1" || autoState != "upgrading" {
-		t.Fatalf("ApplyK3sAutoUpgrade = (%s, %s), want (v1.31.6+k3s1, upgrading)", autoVer, autoState)
+	if autoVer != "v1.31.6+k3s1" || autoState != "upgrading" || autoTemplate != official136.ID {
+		t.Fatalf("ApplyK3sAutoUpgrade = (%s, %s, %s), want (v1.31.6+k3s1, upgrading, %s)", autoVer, autoState, autoTemplate, official136.ID)
 	}
 	if _, err := catalogStore.DeleteK3sCluster(ctx, adminIdentity, projectID, cluster.ID); err != nil {
 		t.Fatalf("DeleteK3sCluster: %v", err)
+	}
+
+	// Verify non-official libvirt clusters can upgrade without explicit template_id,
+	// while custom non-official Firecracker clusters require explicit template_id.
+	lvCluster, _, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
+		ProjectID:              projectID,
+		NetworkID:              networkID,
+		Name:                   "k3s-libvirt-upgrade",
+		K3sVersion:             "v1.31.4+k3s1",
+		TemplateID:             vmTemplateID,
+		ControlPlaneOfferingID: vmOfferingID,
+		WorkerOfferingID:       vmOfferingID,
+		ControlPlaneCount:      1,
+	})
+	if err != nil {
+		t.Fatalf("CreateK3sCluster libvirt: %v", err)
+	}
+	lvUpgraded, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, lvCluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"})
+	if err != nil || lvUpgraded.TemplateID != vmTemplateID || lvUpgraded.State != "upgrading" {
+		t.Fatalf("ScaleOrUpgradeK3sCluster libvirt = %#v err=%v", lvUpgraded, err)
+	}
+	if _, err := catalogStore.DeleteK3sCluster(ctx, adminIdentity, projectID, lvCluster.ID); err != nil {
+		t.Fatalf("DeleteK3sCluster libvirt: %v", err)
+	}
+
+	customFCTplID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.templates
+		(id, project_id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state)
+		VALUES ($1, $2, 'k3s-custom-fc-tpl', 'custom-fc-image', 'linux', 'firecracker_ext4', 1, 536870912, 'ready')`,
+		customFCTplID, projectID); err != nil {
+		t.Fatal(err)
+	}
+	customFCCluster, _, err := catalogStore.CreateK3sCluster(ctx, adminIdentity, catalog.K3sClusterCreateSpec{
+		ProjectID:              projectID,
+		NetworkID:              networkID,
+		Name:                   "k3s-custom-fc",
+		K3sVersion:             "v1.31.4+k3s1",
+		TemplateID:             customFCTplID,
+		ControlPlaneOfferingID: vmOfferingID,
+		WorkerOfferingID:       vmOfferingID,
+		ControlPlaneCount:      1,
+	})
+	if err != nil {
+		t.Fatalf("CreateK3sCluster custom fc: %v", err)
+	}
+	if _, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, projectID, customFCCluster.ID, catalog.K3sClusterScaleSpec{K3sVersion: "v1.31.5+k3s1"}); !errors.Is(err, catalog.ErrK3sImageUnavailable) {
+		t.Fatalf("ScaleOrUpgradeK3sCluster custom fc err = %v, want ErrK3sImageUnavailable", err)
+	}
+	if _, err := catalogStore.DeleteK3sCluster(ctx, adminIdentity, projectID, customFCCluster.ID); err != nil {
+		t.Fatalf("DeleteK3sCluster custom fc: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.k3s_clusters WHERE id IN ($1, $2)`, lvCluster.ID, customFCCluster.ID); err != nil {
+		t.Fatal(err)
 	}
 
 	// Verify deleting a running VM and an error VM with observed_generation > 0,
