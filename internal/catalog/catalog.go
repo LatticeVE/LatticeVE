@@ -654,6 +654,7 @@ type K3sNode struct {
 	NodeIP     string    `json:"node_ip,omitempty"`
 	K3sVersion string    `json:"k3s_version"`
 	State      string    `json:"state"`
+	VMState    string    `json:"vm_state,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }

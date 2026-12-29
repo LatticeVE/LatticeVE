@@ -252,6 +252,10 @@ func syncK3sLoadBalancers(clusters catalog.K3sClusters, store catalog.K3sLoadBal
 		}
 		lbNodes := make([]k3s.NodeState, 0, len(nodes))
 		for _, n := range nodes {
+			vmState := n.VMState
+			if vmState == "" && n.State == "ready" {
+				vmState = "running"
+			}
 			lbNodes = append(lbNodes, k3s.NodeState{
 				ID:        n.ID,
 				ClusterID: n.ClusterID,
@@ -259,6 +263,7 @@ func syncK3sLoadBalancers(clusters catalog.K3sClusters, store catalog.K3sLoadBal
 				Ordinal:   n.Ordinal,
 				NodeIP:    n.NodeIP,
 				State:     n.State,
+				VMState:   vmState,
 			})
 		}
 		adapter := k3sClusterLBAdapter{store: store}

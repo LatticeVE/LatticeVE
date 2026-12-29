@@ -156,12 +156,13 @@ func (c *Catalog) ListK3sNodes(ctx context.Context, projectID, clusterID string)
 	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(clusterID) {
 		return nil, catalog.ErrInvalidSpecification
 	}
-	rows, err := c.pool.Query(ctx, `SELECT id::text, cluster_id::text, project_id::text, role, ordinal,
-			coalesce(vm_id::text, ''), coalesce(port_id::text, ''), coalesce(host(node_ip), ''),
-			k3s_version, state, created_at, updated_at
-		FROM latticeve.k3s_nodes
-		WHERE project_id = $1 AND cluster_id = $2 AND state <> 'deleted'
-		ORDER BY role DESC, ordinal ASC`, projectID, clusterID)
+	rows, err := c.pool.Query(ctx, `SELECT n.id::text, n.cluster_id::text, n.project_id::text, n.role, n.ordinal,
+			coalesce(n.vm_id::text, ''), coalesce(n.port_id::text, ''), coalesce(host(n.node_ip), ''),
+			n.k3s_version, n.state, coalesce(vm.state, ''), n.created_at, n.updated_at
+		FROM latticeve.k3s_nodes n
+		LEFT JOIN latticeve.virtual_machines vm ON vm.id = n.vm_id
+		WHERE n.project_id = $1 AND n.cluster_id = $2 AND n.state <> 'deleted'
+		ORDER BY n.role DESC, n.ordinal ASC`, projectID, clusterID)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +171,7 @@ func (c *Catalog) ListK3sNodes(ctx context.Context, projectID, clusterID string)
 	for rows.Next() {
 		var n catalog.K3sNode
 		if err := rows.Scan(&n.ID, &n.ClusterID, &n.ProjectID, &n.Role, &n.Ordinal, &n.VMID, &n.PortID,
-			&n.NodeIP, &n.K3sVersion, &n.State, &n.CreatedAt, &n.UpdatedAt); err != nil {
+			&n.NodeIP, &n.K3sVersion, &n.State, &n.VMState, &n.CreatedAt, &n.UpdatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, n)
