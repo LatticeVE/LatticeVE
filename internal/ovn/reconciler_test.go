@@ -309,6 +309,64 @@ func TestReconcileVPCMultiSubnetPeeringAndLB(t *testing.T) {
 	}
 }
 
+func TestEnsureStandaloneNetworkLoadBalancers(t *testing.T) {
+	runner := &fakeRunner{}
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID := "11111111-1111-4111-8111-111111111111"
+	lbL2 := "22222222-2222-4222-8222-222222222222"
+	lbRouted := "33333333-3333-4333-8333-333333333333"
+
+	if err := client.EnsureLoadBalancer(context.Background(), LoadBalancerDesiredState{
+		ID:         lbL2,
+		VIP:        "192.168.10.50",
+		Protocol:   "tcp",
+		VIPPort:    80,
+		Backends:   []LoadBalancerBackend{{IP: "192.168.10.20", Port: 30080}},
+		SubnetIDs:  []string{netID},
+		State:      "pending",
+		Generation: 1,
+	}); err != nil {
+		t.Fatalf("EnsureLoadBalancer(L2) error = %v", err)
+	}
+	if err := client.EnsureLoadBalancer(context.Background(), LoadBalancerDesiredState{
+		ID:         lbRouted,
+		RouterName: TenantRouterName(netID),
+		VIP:        "10.42.0.50",
+		Protocol:   "udp",
+		VIPPort:    53,
+		Backends:   []LoadBalancerBackend{{IP: "10.42.0.10", Port: 30053}},
+		SubnetIDs:  []string{netID},
+		State:      "pending",
+		Generation: 1,
+	}); err != nil {
+		t.Fatalf("EnsureLoadBalancer(routed) error = %v", err)
+	}
+
+	var sawL2Switch, sawL2Router, sawRoutedSwitch, sawRoutedRouter bool
+	for _, call := range runner.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "ls-lb-add ls-"+netID+" lb-"+lbL2) {
+			sawL2Switch = true
+		}
+		if strings.Contains(joined, "lr-lb-add") && strings.Contains(joined, "lb-"+lbL2) {
+			sawL2Router = true
+		}
+		if strings.Contains(joined, "ls-lb-add ls-"+netID+" lb-"+lbRouted) {
+			sawRoutedSwitch = true
+		}
+		if strings.Contains(joined, "lr-lb-add lr-net-"+netID+" lb-"+lbRouted) {
+			sawRoutedRouter = true
+		}
+	}
+	if !sawL2Switch || sawL2Router || !sawRoutedSwitch || !sawRoutedRouter {
+		t.Fatalf("unexpected standalone LB OVN calls: l2Sw=%v l2Rtr=%v rSw=%v rRtr=%v",
+			sawL2Switch, sawL2Router, sawRoutedSwitch, sawRoutedRouter)
+	}
+}
+
 func TestEnsureVPCRemovesStaleRoutesAndPreservesPeeringRoutes(t *testing.T) {
 	vpcID := "00000000-0000-4000-8000-000000000010"
 	runner := &fakeRunner{

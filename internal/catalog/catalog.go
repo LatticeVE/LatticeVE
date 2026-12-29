@@ -699,6 +699,48 @@ type K3sClusters interface {
 	GetK3sKubeconfig(context.Context, string, string) (string, error)
 }
 
+type K3sEtcdSnapshotMember struct {
+	NodeID       string `json:"node_id"`
+	VMID         string `json:"vm_id"`
+	VMSnapshotID string `json:"vm_snapshot_id"`
+	Ordinal      int    `json:"ordinal"`
+}
+
+type K3sEtcdSnapshot struct {
+	ID                string                  `json:"id"`
+	ClusterID         string                  `json:"cluster_id"`
+	ProjectID         string                  `json:"project_id"`
+	Name              string                  `json:"name"`
+	Description       string                  `json:"description,omitempty"`
+	K3sVersion        string                  `json:"k3s_version"`
+	ControlPlaneCount int                     `json:"control_plane_count"`
+	VMSnapshots       []K3sEtcdSnapshotMember `json:"vm_snapshots"`
+	SizeBytes         int64                   `json:"size_bytes"`
+	State             string                  `json:"state"`
+	LastError         string                  `json:"last_error,omitempty"`
+	CreatedBySubject  string                  `json:"created_by_subject,omitempty"`
+	CreatedAt         time.Time               `json:"created_at"`
+	UpdatedAt         time.Time               `json:"updated_at"`
+}
+
+type K3sEtcdSnapshotCreateSpec struct {
+	Name        string
+	Description string
+}
+
+type K3sEtcdSnapshots interface {
+	ListK3sEtcdSnapshots(ctx context.Context, projectID, clusterID string) ([]K3sEtcdSnapshot, error)
+	CreateK3sEtcdSnapshot(ctx context.Context, actor Principal, projectID, clusterID string, spec K3sEtcdSnapshotCreateSpec) (K3sEtcdSnapshot, error)
+	RestoreK3sEtcdSnapshot(ctx context.Context, actor Principal, projectID, clusterID, snapshotID string) (K3sEtcdSnapshot, error)
+	DeleteK3sEtcdSnapshot(ctx context.Context, actor Principal, projectID, clusterID, snapshotID string) error
+}
+
+type K3sLoadBalancers interface {
+	ListK3sLoadBalancers(ctx context.Context, projectID, clusterID string) ([]LoadBalancer, error)
+	SyncK3sClusterLoadBalancerPort(ctx context.Context, clusterID, serviceNamespace, serviceName, portName, protocol string, vipPort int, backends []LoadBalancerBackend) (LoadBalancer, error)
+	PruneK3sClusterLoadBalancers(ctx context.Context, clusterID string, keepIDs []string) error
+}
+
 type SecurityGroup struct {
 	ID                 string              `json:"id"`
 	ProjectID          string              `json:"project_id"`
@@ -866,20 +908,26 @@ type LoadBalancerBackend struct {
 }
 
 type LoadBalancer struct {
-	ID                 string                `json:"id"`
-	ProjectID          string                `json:"project_id"`
-	ZoneID             string                `json:"zone_id"`
-	VPCID              string                `json:"vpc_id"`
-	Name               string                `json:"name"`
-	VIP                string                `json:"vip"`
-	Protocol           string                `json:"protocol"`
-	VIPPort            int                   `json:"vip_port"`
-	Backends           []LoadBalancerBackend `json:"backends"`
-	State              string                `json:"state"`
-	DesiredGeneration  int64                 `json:"desired_generation"`
-	ObservedGeneration int64                 `json:"observed_generation"`
-	CreatedAt          time.Time             `json:"created_at"`
-	UpdatedAt          time.Time             `json:"updated_at"`
+	ID                  string                `json:"id"`
+	ProjectID           string                `json:"project_id"`
+	ZoneID              string                `json:"zone_id"`
+	VPCID               string                `json:"vpc_id,omitempty"`
+	NetworkID           string                `json:"network_id,omitempty"`
+	K3sClusterID        string                `json:"k3s_cluster_id,omitempty"`
+	K3sServiceNamespace string                `json:"k3s_service_namespace,omitempty"`
+	K3sServiceName      string                `json:"k3s_service_name,omitempty"`
+	K3sPortName         string                `json:"k3s_port_name,omitempty"`
+	Name                string                `json:"name"`
+	VIP                 string                `json:"vip"`
+	Protocol            string                `json:"protocol"`
+	VIPPort             int                   `json:"vip_port"`
+	Backends            []LoadBalancerBackend `json:"backends"`
+	State               string                `json:"state"`
+	OVNError            string                `json:"ovn_error,omitempty"`
+	DesiredGeneration   int64                 `json:"desired_generation"`
+	ObservedGeneration  int64                 `json:"observed_generation"`
+	CreatedAt           time.Time             `json:"created_at"`
+	UpdatedAt           time.Time             `json:"updated_at"`
 }
 
 type LoadBalancerSpec struct {

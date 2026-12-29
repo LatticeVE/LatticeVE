@@ -553,13 +553,21 @@ func (c *Catalog) MarkVPCPeeringError(ctx context.Context, id string, generation
 }
 
 func (c *Catalog) ListLoadBalancersToReconcile(ctx context.Context) ([]ovn.LoadBalancerDesiredState, error) {
-	rows, err := c.pool.Query(ctx, `SELECT lb.id::text, lb.vpc_id::text, host(lb.vip), lb.protocol, lb.vip_port,
-			lb.backends, lb.state, lb.desired_generation,
-			coalesce(array_agg(DISTINCT n.id::text) FILTER (WHERE n.id IS NOT NULL AND n.state <> 'deleting'), '{}')
+	rows, err := c.pool.Query(ctx, `SELECT lb.id::text, coalesce(lb.vpc_id::text, ''), coalesce(lb.network_id::text, ''), lb.zone_id::text,
+			host(lb.vip), lb.protocol, lb.vip_port, lb.backends, lb.state, lb.desired_generation,
+			coalesce(o.topology, ''), coalesce(sn.external_provider_network_id::text, ''), coalesce(host(sn.snat_ip), ''),
+			CASE WHEN lb.vpc_id IS NOT NULL
+				THEN coalesce(array_agg(DISTINCT n.id::text) FILTER (WHERE n.id IS NOT NULL AND n.state <> 'deleting'), '{}')
+				WHEN lb.network_id IS NOT NULL AND sn.id IS NOT NULL AND sn.state <> 'deleting'
+				THEN ARRAY[lb.network_id::text]
+				ELSE '{}'
+			END
 		FROM latticeve.load_balancers lb
-		LEFT JOIN latticeve.networks n ON n.vpc_id = lb.vpc_id
+		LEFT JOIN latticeve.networks n ON lb.vpc_id IS NOT NULL AND n.vpc_id = lb.vpc_id
+		LEFT JOIN latticeve.networks sn ON lb.network_id IS NOT NULL AND sn.id = lb.network_id
+		LEFT JOIN latticeve.network_offerings o ON o.id = sn.offering_id
 		WHERE lb.observed_generation < lb.desired_generation OR lb.state = 'deleting'
-		GROUP BY lb.id
+		GROUP BY lb.id, sn.id, o.topology, sn.external_provider_network_id, sn.snat_ip, sn.state
 		ORDER BY lb.created_at, lb.id`)
 	if err != nil {
 		return nil, err
@@ -568,10 +576,18 @@ func (c *Catalog) ListLoadBalancersToReconcile(ctx context.Context) ([]ovn.LoadB
 	items := make([]ovn.LoadBalancerDesiredState, 0)
 	for rows.Next() {
 		var item ovn.LoadBalancerDesiredState
+		var networkID, zoneID, netTopology, extProviderID, snatIP string
 		var backendsRaw []byte
-		if err := rows.Scan(&item.ID, &item.VPCID, &item.VIP, &item.Protocol, &item.VIPPort,
-			&backendsRaw, &item.State, &item.Generation, &item.SubnetIDs); err != nil {
+		if err := rows.Scan(&item.ID, &item.VPCID, &networkID, &zoneID, &item.VIP, &item.Protocol, &item.VIPPort,
+			&backendsRaw, &item.State, &item.Generation, &netTopology, &extProviderID, &snatIP, &item.SubnetIDs); err != nil {
 			return nil, err
+		}
+		if item.VPCID == "" && networkID != "" && netTopology == "routed" {
+			if extProviderID != "" && snatIP != "" {
+				item.RouterName = ovn.TenantRouterName(networkID)
+			} else if zoneID != "" {
+				item.RouterName = ovn.RouterName(zoneID)
+			}
 		}
 		if len(backendsRaw) > 0 {
 			_ = json.Unmarshal(backendsRaw, &item.Backends)

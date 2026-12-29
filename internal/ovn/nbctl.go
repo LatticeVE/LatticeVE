@@ -153,6 +153,7 @@ type LoadBalancerBackend struct {
 type LoadBalancerDesiredState struct {
 	ID         string
 	VPCID      string
+	RouterName string
 	VIP        string
 	Protocol   string
 	VIPPort    int
@@ -762,7 +763,7 @@ func (c *Client) DeleteVPCPeering(ctx context.Context, p VPCPeeringDesiredState)
 }
 
 func (c *Client) EnsureLoadBalancer(ctx context.Context, lb LoadBalancerDesiredState) error {
-	if !catalog.ValidUUID(lb.ID) || !catalog.ValidUUID(lb.VPCID) || strings.TrimSpace(lb.VIP) == "" {
+	if !catalog.ValidUUID(lb.ID) || (!catalog.ValidUUID(lb.VPCID) && len(lb.SubnetIDs) == 0) || strings.TrimSpace(lb.VIP) == "" {
 		return errors.New("invalid load balancer specification")
 	}
 	name := LoadBalancerName(lb.ID)
@@ -780,8 +781,14 @@ func (c *Client) EnsureLoadBalancer(ctx context.Context, lb LoadBalancerDesiredS
 	if err := c.run(ctx, "lb-add", name, vip, strings.Join(targets, ","), lb.Protocol); err != nil {
 		return err
 	}
-	if err := c.run(ctx, "lr-lb-add", VPCRouterName(lb.VPCID), name); err != nil {
-		return err
+	router := strings.TrimSpace(lb.RouterName)
+	if catalog.ValidUUID(lb.VPCID) {
+		router = VPCRouterName(lb.VPCID)
+	}
+	if router != "" {
+		if err := c.run(ctx, "lr-lb-add", router, name); err != nil {
+			return err
+		}
 	}
 	for _, subnetID := range lb.SubnetIDs {
 		if err := c.run(ctx, "ls-lb-add", SwitchName(subnetID), name); err != nil {

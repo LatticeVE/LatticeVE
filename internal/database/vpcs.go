@@ -487,15 +487,17 @@ func (c *Catalog) DeleteVPCPeering(ctx context.Context, projectID, peeringID str
 	return item, err
 }
 
-const lbColumns = `id::text, project_id::text, zone_id::text, vpc_id::text, name, host(vip),
-	protocol, vip_port, backends, state, desired_generation, observed_generation, created_at, updated_at`
+const lbColumns = `id::text, project_id::text, zone_id::text, coalesce(vpc_id::text, ''), coalesce(network_id::text, ''),
+	coalesce(k3s_cluster_id::text, ''), k3s_service_namespace, k3s_service_name, k3s_port_name,
+	name, host(vip), protocol, vip_port, backends, state, ovn_error, desired_generation, observed_generation, created_at, updated_at`
 
 func scanLoadBalancer(row interface{ Scan(...any) error }) (catalog.LoadBalancer, error) {
 	var item catalog.LoadBalancer
 	var backendsRaw []byte
-	err := row.Scan(&item.ID, &item.ProjectID, &item.ZoneID, &item.VPCID, &item.Name, &item.VIP,
-		&item.Protocol, &item.VIPPort, &backendsRaw, &item.State, &item.DesiredGeneration,
-		&item.ObservedGeneration, &item.CreatedAt, &item.UpdatedAt)
+	err := row.Scan(&item.ID, &item.ProjectID, &item.ZoneID, &item.VPCID, &item.NetworkID,
+		&item.K3sClusterID, &item.K3sServiceNamespace, &item.K3sServiceName, &item.K3sPortName,
+		&item.Name, &item.VIP, &item.Protocol, &item.VIPPort, &backendsRaw, &item.State, &item.OVNError,
+		&item.DesiredGeneration, &item.ObservedGeneration, &item.CreatedAt, &item.UpdatedAt)
 	if err != nil {
 		return item, err
 	}
