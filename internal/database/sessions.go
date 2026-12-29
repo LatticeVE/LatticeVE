@@ -25,6 +25,9 @@ func (c *Catalog) SaveOIDCState(ctx context.Context, stateHash []byte, state aut
 		return err
 	}
 	defer tx.Rollback(context.Background())
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('latticeve.oidc_auth_states'), 0)`); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM latticeve.oidc_auth_states
 		WHERE expires_at < clock_timestamp()
 			OR (consumed_at IS NOT NULL AND consumed_at < clock_timestamp() - interval '1 hour')`); err != nil {
@@ -36,8 +39,33 @@ func (c *Catalog) SaveOIDCState(ctx context.Context, stateHash []byte, state aut
 		WHERE consumed_at IS NULL AND expires_at > clock_timestamp()`, state.ProviderName).Scan(&providerActive, &totalActive); err != nil {
 		return err
 	}
-	if providerActive >= maxOIDCStatesPerProvider || totalActive >= maxOIDCStatesTotal {
-		return catalog.ErrRateLimited
+	// Keep the table bounded by evicting the oldest pending states rather than
+	// letting an unauthenticated flood globally block legitimate login.
+	if providerActive >= maxOIDCStatesPerProvider {
+		evict := providerActive - maxOIDCStatesPerProvider + 1
+		tag, err := tx.Exec(ctx, `DELETE FROM latticeve.oidc_auth_states
+			WHERE state_hash IN (
+				SELECT state_hash FROM latticeve.oidc_auth_states
+				WHERE provider_name = $2 AND consumed_at IS NULL AND expires_at > clock_timestamp()
+				ORDER BY created_at ASC, state_hash ASC
+				LIMIT $1
+			)`, evict, state.ProviderName)
+		if err != nil {
+			return err
+		}
+		totalActive -= int(tag.RowsAffected())
+	}
+	if totalActive >= maxOIDCStatesTotal {
+		evict := totalActive - maxOIDCStatesTotal + 1
+		if _, err := tx.Exec(ctx, `DELETE FROM latticeve.oidc_auth_states
+			WHERE state_hash IN (
+				SELECT state_hash FROM latticeve.oidc_auth_states
+				WHERE consumed_at IS NULL AND expires_at > clock_timestamp()
+				ORDER BY created_at ASC, state_hash ASC
+				LIMIT $1
+			)`, evict); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.oidc_auth_states
 		(state_hash, provider_name, issuer, nonce, code_verifier, redirect_path, expires_at)
@@ -91,9 +119,13 @@ func (c *Catalog) GetBrowserSession(ctx context.Context, tokenHash []byte) (auth
 		return authn.BrowserSession{}, catalog.ErrNotFound
 	}
 	var session authn.BrowserSession
-	err := c.pool.QueryRow(ctx, `SELECT issuer, subject, principal_type, csrf_token, expires_at
-		FROM latticeve.browser_sessions
-		WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > clock_timestamp()`,
+	err := c.pool.QueryRow(ctx, `SELECT bs.issuer, bs.subject, bs.principal_type, bs.csrf_token, bs.expires_at
+		FROM latticeve.browser_sessions bs
+		WHERE bs.token_hash = $1 AND bs.revoked_at IS NULL AND bs.expires_at > clock_timestamp()
+			AND NOT EXISTS (
+				SELECT 1 FROM latticeve.principals p
+				WHERE p.issuer = bs.issuer AND p.subject = bs.subject AND p.state <> 'active'
+			)`,
 		tokenHash).Scan(&session.Issuer, &session.Subject, &session.PrincipalType, &session.CSRFToken, &session.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return authn.BrowserSession{}, catalog.ErrNotFound

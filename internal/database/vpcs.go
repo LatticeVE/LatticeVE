@@ -134,10 +134,13 @@ func (c *Catalog) CreateVPC(ctx context.Context, spec catalog.VPCSpec) (catalog.
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.zones WHERE id = $1 AND state = 'enabled')`, spec.ZoneID).Scan(&zoneOK); err != nil {
 		return catalog.VPC{}, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.projects p JOIN latticeve.accounts a ON a.id = p.account_id
-		WHERE p.id = $1 AND p.state = 'enabled' AND a.state = 'enabled')`, spec.ProjectID).Scan(&projOK); err != nil {
+	var projState, acctState string
+	err = tx.QueryRow(ctx, `SELECT p.state, a.state FROM latticeve.projects p JOIN latticeve.accounts a ON a.id = p.account_id
+		WHERE p.id = $1 FOR UPDATE OF p`, spec.ProjectID).Scan(&projState, &acctState)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return catalog.VPC{}, err
 	}
+	projOK = err == nil && projState == "enabled" && acctState == "enabled"
 	if !zoneOK || !projOK {
 		return catalog.VPC{}, catalog.ErrNotFound
 	}
@@ -192,22 +195,8 @@ func allocateVPCSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, provid
 	if err != nil || !endAddr.Is4() || startAddr.Compare(endAddr) > 0 {
 		return netip.Addr{}, catalog.ErrOfferingUnavailable
 	}
-	var quota int64
-	if err := tx.QueryRow(ctx, `SELECT coalesce(hard_limit, 0) FROM latticeve.project_quotas
-		WHERE project_id = $1 AND resource = 'public_ipv4'`, projectID).Scan(&quota); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	if err := checkProjectPublicIPv4QuotaInTx(ctx, tx, projectID); err != nil {
 		return netip.Addr{}, err
-	}
-	var usedPublic int64
-	if err := tx.QueryRow(ctx, `SELECT
-		(SELECT count(*) FROM latticeve.ip_allocations WHERE project_id = $1 AND allocation_type = 'public') +
-		(SELECT count(*) FROM latticeve.floating_ips WHERE project_id = $1 AND state <> 'deleting') +
-		(SELECT count(*) FROM latticeve.networks WHERE project_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting') +
-		(SELECT count(*) FROM latticeve.vpcs WHERE project_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting')`,
-		projectID).Scan(&usedPublic); err != nil {
-		return netip.Addr{}, err
-	}
-	if quota > 0 && usedPublic >= quota {
-		return netip.Addr{}, catalog.ErrQuotaExceeded
 	}
 	used := make(map[netip.Addr]struct{})
 	for _, q := range []string{
@@ -253,6 +242,15 @@ func (c *Catalog) DeleteVPC(ctx context.Context, projectID, vpcID string) (catal
 		return catalog.VPC{}, err
 	}
 	defer tx.Rollback(context.Background())
+
+	var lockedID string
+	err = tx.QueryRow(ctx, `SELECT id::text FROM latticeve.vpcs WHERE id = $1 AND project_id = $2 AND state <> 'deleting' FOR UPDATE`, vpcID, projectID).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VPC{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.VPC{}, err
+	}
 
 	var inUse bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (

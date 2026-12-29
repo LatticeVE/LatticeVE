@@ -803,6 +803,9 @@ paths:
                 architecture: { type: string, enum: [amd64, arm64] }
                 cpus: { type: integer, minimum: 1 }
                 memory_bytes: { type: integer, format: int64, minimum: 1 }
+                cpu_percent: { type: number, minimum: 0, maximum: 100 }
+                memory_used_bytes: { type: integer, format: int64, minimum: 0 }
+                load_1m: { type: number, minimum: 0 }
                 kvm_available: { type: boolean }
                 libvirt_version: { type: string, maxLength: 128 }
                 storage_pools:
@@ -1405,6 +1408,23 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/templates/{templateID}:
+    parameters:
+      - name: templateID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Infrastructure]
+      operationId: deleteTemplate
+      summary: Delete an unreferenced template
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/templates/{templateID}/import-url:
     parameters:
       - name: templateID
@@ -2652,7 +2672,7 @@ paths:
               required: [direction, priority, action, protocol, remote_cidr]
               properties:
                 direction: { type: string, enum: [ingress, egress] }
-                priority: { type: integer, minimum: 0, maximum: 65535 }
+                priority: { type: integer, minimum: 2, maximum: 32767 }
                 action: { type: string, enum: [allow, deny] }
                 protocol: { type: string, enum: [any, tcp, udp, icmp, icmpv6] }
                 remote_cidr: { type: string }
@@ -2953,6 +2973,24 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/templates/{templateID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: templateID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Projects]
+      operationId: deleteProjectTemplate
+      summary: Delete an unreferenced project template
+      responses:
+        '204': { description: Deleted }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/projects/{projectID}/templates/{templateID}/import:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -6215,6 +6253,9 @@ components:
         state: { type: string, enum: [discovered, enabled, disabled, maintenance, unreachable] }
         cpus: { type: integer, minimum: 0, description: Zero until reported by an authenticated host heartbeat }
         memory_bytes: { type: integer, format: int64, minimum: 0, description: Zero until reported by an authenticated host heartbeat }
+        cpu_percent: { type: number, minimum: 0, maximum: 100, description: Latest reported host CPU utilization percentage }
+        memory_used_bytes: { type: integer, format: int64, minimum: 0, description: Latest reported host memory used in bytes }
+        load_1m: { type: number, minimum: 0, description: Latest reported host 1-minute load average }
         architecture: { type: string, enum: ['', amd64, arm64] }
         kvm_available: { type: boolean }
         libvirt_version: { type: string }

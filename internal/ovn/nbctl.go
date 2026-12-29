@@ -16,10 +16,12 @@ import (
 )
 
 const (
-	defaultDHCPLeaseTime = "3600"
-	defaultDHCPv4DNS     = "{1.1.1.1,8.8.8.8}"
-	defaultDHCPv6DNS     = "{2606:4700:4700::1111,2001:4860:4860::8888}"
-	defaultIPv6RDNSS     = "2606:4700:4700::1111"
+	defaultDHCPLeaseTime             = "3600"
+	defaultDHCPv4DNS                 = "{1.1.1.1,8.8.8.8}"
+	defaultDHCPv6DNS                 = "{2606:4700:4700::1111,2001:4860:4860::8888}"
+	defaultIPv6RDNSS                 = "2606:4700:4700::1111"
+	defaultSecurityGroupDenyPriority       = 0
+	defaultSecurityGroupInfraAllowPriority = 1
 )
 
 type Runner interface {
@@ -195,17 +197,60 @@ func NewClient(runner Runner) (*Client, error) {
 	return &Client{runner: runner}, nil
 }
 
+func validateChassisName(name string) error {
+	if len(name) == 0 || len(name) > 253 {
+		return errors.New("invalid OVN gateway chassis name")
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlnum {
+				return errors.New("invalid OVN gateway chassis name")
+			}
+			continue
+		}
+		if !isAlnum && c != '.' && c != '_' && c != '-' {
+			return errors.New("invalid OVN gateway chassis name")
+		}
+	}
+	return nil
+}
+
+func validatePhysicalNetworkName(name string) error {
+	if len(name) == 0 || len(name) > 128 {
+		return errors.New("invalid physical network name")
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == ':' || c == '-' {
+			continue
+		}
+		return errors.New("invalid physical network name")
+	}
+	return nil
+}
+
 func (c *Client) EnsureNetwork(ctx context.Context, net NetworkDesiredState) error {
 	if !catalog.ValidUUID(net.ID) || !catalog.ValidUUID(net.ZoneID) {
 		return errors.New("invalid network or zone UUID")
+	}
+	if net.ExternalProviderNetworkID != "" && net.SNATIP != "" {
+		if !catalog.ValidUUID(net.ExternalProviderNetworkID) {
+			return errors.New("invalid external provider network configuration")
+		}
+		if err := validatePhysicalNetworkName(net.ExternalPhysicalNetwork); err != nil {
+			return err
+		}
 	}
 	ls := SwitchName(net.ID)
 	if err := c.run(ctx, "--may-exist", "ls-add", ls); err != nil {
 		return err
 	}
 	if net.PhysicalNetwork != "" {
-		if strings.ContainsAny(net.PhysicalNetwork, " \t\r\n\x00=") {
-			return errors.New("invalid physical network name")
+		if err := validatePhysicalNetworkName(net.PhysicalNetwork); err != nil {
+			return err
 		}
 		ln := LocalnetPortName(net.ID)
 		if err := c.run(ctx, "--may-exist", "lsp-add", ls, ln); err != nil {
@@ -323,8 +368,11 @@ func (c *Client) EnsureNetwork(ctx context.Context, net NetworkDesiredState) err
 }
 
 func (c *Client) ensureExternalGateway(ctx context.Context, lr string, net NetworkDesiredState) error {
-	if !catalog.ValidUUID(net.ExternalProviderNetworkID) || strings.TrimSpace(net.ExternalPhysicalNetwork) == "" {
+	if !catalog.ValidUUID(net.ExternalProviderNetworkID) {
 		return errors.New("invalid external provider network configuration")
+	}
+	if err := validatePhysicalNetworkName(net.ExternalPhysicalNetwork); err != nil {
+		return err
 	}
 	extLS := ExternalSwitchName(net.ExternalProviderNetworkID)
 	if err := c.run(ctx, "--may-exist", "ls-add", extLS); err != nil {
@@ -359,6 +407,9 @@ func (c *Client) ensureExternalGateway(ctx context.Context, lr string, net Netwo
 		return err
 	}
 	for i, chassis := range net.GatewayChassis {
+		if err := validateChassisName(chassis); err != nil {
+			return err
+		}
 		prio := len(net.GatewayChassis) - i
 		if prio < 1 {
 			prio = 1
@@ -488,37 +539,83 @@ func (c *Client) EnsureSecurityGroup(ctx context.Context, sg SecurityGroupDesire
 		return errors.New("invalid security group UUID")
 	}
 	pg := PortGroupName(sg.ID)
+	type aclSpec struct {
+		dir      string
+		priority int
+		match    string
+		verdict  string
+	}
+	for _, pid := range sg.PortIDs {
+		if !catalog.ValidUUID(pid) {
+			return errors.New("invalid port UUID in security group")
+		}
+	}
+	// Build every ACL before touching OVN so an invalid rule cannot remove
+	// existing rules or leave the port group without default-deny rules.
+	acls := make([]aclSpec, 0, len(sg.Rules)+8)
+	for _, rule := range sg.Rules {
+		dir, match, verdict, err := BuildACLMatch(pg, rule)
+		if err != nil {
+			return err
+		}
+		prio := rule.Priority
+		if prio < 2 {
+			prio = 2
+		} else if prio > 32767 {
+			prio = 32767
+		}
+		acls = append(acls, aclSpec{dir: dir, priority: prio, match: match, verdict: verdict})
+	}
+	// Allow DHCPv4, DHCPv6, and IPv6 Neighbor Discovery / Router Solicitation
+	// above default-deny so ports remain reachable and can acquire leases.
+	acls = append(acls,
+		aclSpec{dir: "from-lport", priority: defaultSecurityGroupInfraAllowPriority, match: "inport == @" + pg + " && ip4 && udp.src == 68 && udp.dst == 67", verdict: "allow"},
+		aclSpec{dir: "from-lport", priority: defaultSecurityGroupInfraAllowPriority, match: "inport == @" + pg + " && ip6 && udp.src == 546 && udp.dst == 547", verdict: "allow"},
+		aclSpec{dir: "from-lport", priority: defaultSecurityGroupInfraAllowPriority, match: "inport == @" + pg + " && ip6 && (nd_rs || nd_ns || nd_na)", verdict: "allow"},
+		aclSpec{dir: "to-lport", priority: defaultSecurityGroupInfraAllowPriority, match: "outport == @" + pg + " && ip6 && (nd_ra || nd_ns || nd_na)", verdict: "allow"},
+	)
+	// Default-deny IPv4 and IPv6 ingress and egress at the lowest priority.
+	// Explicit rules with higher priorities override these defaults.
+	for _, direction := range []string{"ingress", "egress"} {
+		for _, cidr := range []string{"0.0.0.0/0", "::/0"} {
+			rule := SecurityGroupRule{
+				Direction:  direction,
+				Priority:   defaultSecurityGroupDenyPriority,
+				Action:     "deny",
+				Protocol:   "any",
+				RemoteCIDR: cidr,
+			}
+			dir, match, verdict, err := BuildACLMatch(pg, rule)
+			if err != nil {
+				return err
+			}
+			acls = append(acls, aclSpec{dir: dir, priority: rule.Priority, match: match, verdict: verdict})
+		}
+	}
 	// pg-add has no --may-exist in older OVN; ignore "already exists" errors.
 	if out, err := c.runner.Run(ctx, "pg-add", pg); err != nil {
 		if !strings.Contains(strings.ToLower(string(out)), "already exists") {
 			return fmt.Errorf("ovn-nbctl pg-add: %w (%s)", err, strings.TrimSpace(string(out)))
 		}
 	}
+	// Update ports and replace all ACLs in one ovn-nbctl transaction (commands
+	// separated by "--"). On failure the transaction rolls back, leaving the
+	// previous ports and ACLs intact rather than exposing a default-allow gap.
+	args := make([]string, 0, 4+len(sg.PortIDs)+len(acls)*10)
 	if len(sg.PortIDs) == 0 {
-		if err := c.run(ctx, "clear", "Port_Group", pg, "ports"); err != nil {
-			return err
-		}
+		args = append(args, "clear", "Port_Group", pg, "ports")
 	} else {
-		args := make([]string, 0, 2+len(sg.PortIDs))
 		args = append(args, "pg-set-ports", pg)
 		for _, pid := range sg.PortIDs {
 			args = append(args, PortName(pid))
 		}
-		if err := c.run(ctx, args...); err != nil {
-			return err
-		}
 	}
-	if err := c.run(ctx, "acl-del", pg); err != nil {
+	args = append(args, "--", "--type=port-group", "acl-del", pg)
+	for _, acl := range acls {
+		args = append(args, "--", "--type=port-group", "--may-exist", "acl-add", pg, acl.dir, strconv.Itoa(acl.priority), acl.match, acl.verdict)
+	}
+	if err := c.run(ctx, args...); err != nil {
 		return err
-	}
-	for _, rule := range sg.Rules {
-		dir, match, verdict, err := BuildACLMatch(pg, rule)
-		if err != nil {
-			return err
-		}
-		if err := c.run(ctx, "--type=port-group", "acl-add", pg, dir, strconv.Itoa(rule.Priority), match, verdict); err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -575,14 +672,19 @@ func (c *Client) EnsureVPC(ctx context.Context, vpc VPCDesiredState) error {
 	if !catalog.ValidUUID(vpc.ID) || !catalog.ValidUUID(vpc.ZoneID) {
 		return errors.New("invalid VPC or zone UUID")
 	}
+	if vpc.ExternalProviderNetworkID != "" && vpc.SNATIP != "" {
+		if !catalog.ValidUUID(vpc.ExternalProviderNetworkID) {
+			return errors.New("invalid external provider network configuration")
+		}
+		if err := validatePhysicalNetworkName(vpc.ExternalPhysicalNetwork); err != nil {
+			return err
+		}
+	}
 	lr := VPCRouterName(vpc.ID)
 	if err := c.run(ctx, "--may-exist", "lr-add", lr); err != nil {
 		return err
 	}
 	if vpc.ExternalProviderNetworkID != "" && vpc.SNATIP != "" {
-		if !catalog.ValidUUID(vpc.ExternalProviderNetworkID) || strings.TrimSpace(vpc.ExternalPhysicalNetwork) == "" {
-			return errors.New("invalid external provider network configuration")
-		}
 		extLS := ExternalSwitchName(vpc.ExternalProviderNetworkID)
 		if err := c.run(ctx, "--may-exist", "ls-add", extLS); err != nil {
 			return err
@@ -615,6 +717,9 @@ func (c *Client) EnsureVPC(ctx context.Context, vpc VPCDesiredState) error {
 			return err
 		}
 		for i, chassis := range vpc.GatewayChassis {
+			if err := validateChassisName(chassis); err != nil {
+				return err
+			}
 			prio := len(vpc.GatewayChassis) - i
 			if prio < 1 {
 				prio = 1

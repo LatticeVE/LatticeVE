@@ -384,13 +384,21 @@ func (c *Catalog) CaptureUsageSnapshot(ctx context.Context, projectID string) ([
 	if err != nil {
 		return nil, err
 	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(context.Background())
 	for _, rec := range records {
-		if _, err := c.pool.Exec(ctx, `INSERT INTO latticeve.usage_records
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.usage_records
 			(id, project_id, resource_type, metric, quantity, unit, period_start, period_end, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 			rec.ID, rec.ProjectID, rec.ResourceType, rec.Metric, rec.Quantity, rec.Unit, rec.PeriodStart, rec.PeriodEnd, rec.CreatedAt); err != nil {
 			return nil, err
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 	return records, nil
 }

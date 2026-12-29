@@ -104,18 +104,16 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 	rootPoolID := rootDisk.StoragePoolID
 
 	// Check project quotas (instances, vcpus, memory_bytes, storage_bytes).
-	var usedInstances, usedCPUs, usedMemory, usedDisk int64
-	if err := tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(cpus),0), COALESCE(sum(memory_bytes),0), COALESCE(sum(root_disk_bytes),0)
+	var usedInstances, usedCPUs, usedMemory int64
+	if err := tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(cpus),0), COALESCE(sum(memory_bytes),0)
 		FROM latticeve.virtual_machines WHERE project_id = $1 AND state <> 'deleted'`, spec.ProjectID).
-		Scan(&usedInstances, &usedCPUs, &usedMemory, &usedDisk); err != nil {
+		Scan(&usedInstances, &usedCPUs, &usedMemory); err != nil {
 		return catalog.VM{}, err
 	}
-	var usedVolumesBytes int64
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(size_bytes),0) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'`, spec.ProjectID).
-		Scan(&usedVolumesBytes); err != nil {
+	usedDisk, err := storageUsedBytesTx(ctx, tx, spec.ProjectID)
+	if err != nil {
 		return catalog.VM{}, err
 	}
-	usedDisk += usedVolumesBytes
 	limits := make(map[string]int64)
 	qRows, err := tx.Query(ctx, `SELECT resource, hard_limit FROM latticeve.project_quotas WHERE project_id = $1`, spec.ProjectID)
 	if err != nil {
@@ -171,7 +169,15 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 
 	var userData string
 	if len(spec.SSHAuthorizedKeys) > 0 {
-		userData = injectCloudInitSSHKeys("", spec.SSHAuthorizedKeys)
+		validatedKeys := make([]string, 0, len(spec.SSHAuthorizedKeys))
+		for _, rawKey := range spec.SSHAuthorizedKeys {
+			normKey, _, kErr := validateOpenSSHPublicKey(rawKey)
+			if kErr != nil {
+				return catalog.VM{}, kErr
+			}
+			validatedKeys = append(validatedKeys, normKey)
+		}
+		userData = injectCloudInitSSHKeys("", validatedKeys)
 	}
 	if len(spec.SSHKeyIDs) > 0 {
 		pubKeys, err := resolveProjectSSHKeys(ctx, tx, spec.ProjectID, spec.SSHKeyIDs)
@@ -299,10 +305,14 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 		ORDER BY created_at DESC LIMIT 1`, spec.ProjectID, newVMID).Scan(&cloneJobID); err != nil {
 		return catalog.VM{}, err
 	}
+	var tplIDArg, tplSizeArg, tplSHAArg any
+	if tplRawSize > 0 && len(tplRawSHA) == 32 {
+		tplIDArg, tplSizeArg, tplSHAArg = srcTemplateID, tplRawSize, tplRawSHA
+	}
 	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.vm_root_disk_intents
 		(id, vm_id, create_job_id, vm_generation, host_id, storage_pool_id, size_bytes, template_id, raw_size_bytes, raw_sha256)
 		VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9)`,
-		newRootDiskID, newVMID, cloneJobID, targetHostID, rootPoolID, diskBytes, srcTemplateID, tplRawSize, tplRawSHA); err != nil {
+		newRootDiskID, newVMID, cloneJobID, targetHostID, rootPoolID, diskBytes, tplIDArg, tplSizeArg, tplSHAArg); err != nil {
 		return catalog.VM{}, err
 	}
 

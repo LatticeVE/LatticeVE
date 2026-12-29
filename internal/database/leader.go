@@ -49,6 +49,8 @@ func (c *Catalog) ReleaseLease(ctx context.Context, leaseName, holderID string) 
 	if strings.TrimSpace(leaseName) == "" || strings.TrimSpace(holderID) == "" {
 		return nil
 	}
-	_, err := c.pool.Exec(ctx, `DELETE FROM latticeve.controller_leases WHERE lease_name = $1 AND holder_id = $2`, leaseName, holderID)
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.controller_leases
+		SET lease_until = clock_timestamp() - interval '1 second', updated_at = clock_timestamp()
+		WHERE lease_name = $1 AND holder_id = $2`, leaseName, holderID)
 	return err
 }

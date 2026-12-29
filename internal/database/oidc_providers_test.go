@@ -29,11 +29,35 @@ func TestOIDCSecretEncryptionRoundTrip(t *testing.T) {
 	}
 }
 
+func TestTextSecretEncryptionAndLegacyPlaintext(t *testing.T) {
+	key := sha256.Sum256([]byte("text-secret-key"))
+	enc, err := encryptTextSecret(key, "join-token-value")
+	if err != nil {
+		t.Fatalf("encryptTextSecret: %v", err)
+	}
+	if !isEncryptedTextSecret(enc) || bytes.Contains([]byte(enc), []byte("join-token-value")) {
+		t.Fatalf("encrypted text secret malformed: %q", enc)
+	}
+	got, err := decryptTextSecret(key, enc)
+	if err != nil || got != "join-token-value" {
+		t.Fatalf("decryptTextSecret = %q, err=%v", got, err)
+	}
+	if got, err := decryptTextSecret(key, "legacy-plaintext"); err != nil || got != "legacy-plaintext" {
+		t.Fatalf("legacy plaintext decrypt = %q, err=%v", got, err)
+	}
+	if empty, err := encryptTextSecret(key, ""); err != nil || empty != "" {
+		t.Fatalf("empty encryptTextSecret = %q, err=%v", empty, err)
+	}
+}
+
 func TestSecretKeyRequiresEnvironmentForEncryption(t *testing.T) {
 	t.Setenv("LATTICEVE_SECRET_KEY", "")
 	c := &Catalog{}
 	if _, err := c.oidcSecretKey(context.Background()); !errors.Is(err, catalog.ErrSecretKeyMissing) {
 		t.Fatalf("oidcSecretKey error = %v, want ErrSecretKeyMissing", err)
+	}
+	if _, err := c.oidcDecryptKey(context.Background()); !errors.Is(err, catalog.ErrSecretKeyMissing) {
+		t.Fatalf("oidcDecryptKey error = %v, want ErrSecretKeyMissing", err)
 	}
 	if _, err := c.storageSecretKey(context.Background()); !errors.Is(err, catalog.ErrSecretKeyMissing) {
 		t.Fatalf("storageSecretKey error = %v, want ErrSecretKeyMissing", err)
@@ -41,6 +65,9 @@ func TestSecretKeyRequiresEnvironmentForEncryption(t *testing.T) {
 	t.Setenv("LATTICEVE_SECRET_KEY", "test-key")
 	if key, err := c.oidcSecretKey(context.Background()); err != nil || key != sha256.Sum256([]byte("test-key")) {
 		t.Fatalf("oidcSecretKey with env = %x, %v", key, err)
+	}
+	if key, err := c.oidcDecryptKey(context.Background()); err != nil || key != sha256.Sum256([]byte("test-key")) {
+		t.Fatalf("oidcDecryptKey with env = %x, %v", key, err)
 	}
 }
 

@@ -16,6 +16,16 @@ import (
 )
 
 func (c *Catalog) RecordEvent(ctx context.Context, spec catalog.EventSpec) error {
+	return c.recordEvent(ctx, spec, true)
+}
+
+// RecordAuditEvent persists a controller audit event without re-checking
+// post-mutation principal access (which may have been revoked by the mutation itself).
+func (c *Catalog) RecordAuditEvent(ctx context.Context, spec catalog.EventSpec) error {
+	return c.recordEvent(ctx, spec, false)
+}
+
+func (c *Catalog) recordEvent(ctx context.Context, spec catalog.EventSpec, checkAccess bool) error {
 	if strings.TrimSpace(spec.Action) == "" || strings.TrimSpace(spec.ResourceType) == "" {
 		return catalog.ErrInvalidSpecification
 	}
@@ -36,6 +46,15 @@ func (c *Catalog) RecordEvent(ctx context.Context, spec catalog.EventSpec) error
 		if !catalog.ValidUUID(spec.ProjectID) {
 			return catalog.ErrInvalidSpecification
 		}
+		if checkAccess && strings.TrimSpace(spec.ActorSubject) != "" {
+			authorized, err := c.principalCanAccessProject(ctx, spec.ActorIssuer, spec.ActorSubject, spec.ProjectID)
+			if err != nil {
+				return err
+			}
+			if !authorized {
+				return catalog.ErrForbidden
+			}
+		}
 		p := spec.ProjectID
 		projectID = &p
 	}
@@ -49,6 +68,29 @@ func (c *Catalog) RecordEvent(ctx context.Context, spec catalog.EventSpec) error
 		id, projectID, spec.ActorIssuer, spec.ActorSubject, category, spec.Action,
 		spec.ResourceType, spec.ResourceID, level, spec.Message)
 	return err
+}
+
+func (c *Catalog) principalCanAccessProject(ctx context.Context, issuer, subject, projectID string) (bool, error) {
+	if strings.TrimSpace(issuer) == "" || strings.TrimSpace(subject) == "" {
+		return false, nil
+	}
+	var allowed bool
+	err := c.pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.principals p
+		WHERE p.issuer = $1 AND p.subject = $2 AND p.state = 'active' AND (
+			EXISTS (SELECT 1 FROM latticeve.system_role_bindings b WHERE b.principal_id = p.id)
+			OR EXISTS (
+				SELECT 1 FROM latticeve.account_role_bindings b
+				JOIN latticeve.projects pr ON pr.account_id = b.account_id
+				WHERE b.principal_id = p.id AND pr.id = $3::uuid
+			)
+			OR EXISTS (
+				SELECT 1 FROM latticeve.project_role_bindings b
+				WHERE b.principal_id = p.id AND b.project_id = $3::uuid
+			)
+		)
+	)`, issuer, subject, projectID).Scan(&allowed)
+	return allowed, err
 }
 
 func (c *Catalog) ListEvents(ctx context.Context, projectID string, limit int) ([]catalog.Event, error) {
@@ -101,10 +143,10 @@ func (c *Catalog) ListAlerts(ctx context.Context, state string) ([]catalog.Alert
 			return nil, catalog.ErrInvalidSpecification
 		}
 		rows, err = c.pool.Query(ctx, `SELECT id, COALESCE(zone_id::text, ''), severity, category, title, message, resource_type, resource_id, state, acknowledged_by, created_at, updated_at
-			FROM latticeve.alerts WHERE state = $1 ORDER BY created_at DESC`, state)
+			FROM latticeve.alerts WHERE state = $1 ORDER BY created_at DESC LIMIT 500`, state)
 	} else {
 		rows, err = c.pool.Query(ctx, `SELECT id, COALESCE(zone_id::text, ''), severity, category, title, message, resource_type, resource_id, state, acknowledged_by, created_at, updated_at
-			FROM latticeve.alerts ORDER BY created_at DESC`)
+			FROM latticeve.alerts ORDER BY created_at DESC LIMIT 500`)
 	}
 	if err != nil {
 		return nil, err
@@ -124,31 +166,37 @@ func (c *Catalog) ListAlerts(ctx context.Context, state string) ([]catalog.Alert
 	return out, rows.Err()
 }
 
-func (c *Catalog) CreateAlert(ctx context.Context, spec catalog.AlertSpec) (catalog.Alert, error) {
+func normalizeAlertSpec(spec catalog.AlertSpec) (string, string, *string, error) {
 	title := strings.TrimSpace(spec.Title)
 	category := strings.TrimSpace(spec.Category)
 	if title == "" || category == "" {
-		return catalog.Alert{}, catalog.ErrInvalidSpecification
+		return "", "", nil, catalog.ErrInvalidSpecification
 	}
 	switch spec.Severity {
 	case "info", "warning", "critical":
 	default:
-		return catalog.Alert{}, catalog.ErrInvalidSpecification
+		return "", "", nil, catalog.ErrInvalidSpecification
 	}
 	var zoneID *string
 	if strings.TrimSpace(spec.ZoneID) != "" {
 		if !catalog.ValidUUID(spec.ZoneID) {
-			return catalog.Alert{}, catalog.ErrInvalidSpecification
+			return "", "", nil, catalog.ErrInvalidSpecification
 		}
 		z := spec.ZoneID
 		zoneID = &z
 	}
+	return title, category, zoneID, nil
+}
+
+func insertAlert(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, spec catalog.AlertSpec, title, category string, zoneID *string) (catalog.Alert, error) {
 	id, err := newUUID()
 	if err != nil {
 		return catalog.Alert{}, err
 	}
 	var item catalog.Alert
-	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.alerts
+	err = q.QueryRow(ctx, `INSERT INTO latticeve.alerts
 		(id, zone_id, severity, category, title, message, resource_type, resource_id)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id, COALESCE(zone_id::text, ''), severity, category, title, message, resource_type, resource_id, state, acknowledged_by, created_at, updated_at`,
@@ -161,6 +209,18 @@ func (c *Catalog) CreateAlert(ctx context.Context, spec catalog.AlertSpec) (cata
 		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
 			return catalog.Alert{}, catalog.ErrNotFound
 		}
+		return catalog.Alert{}, err
+	}
+	return item, nil
+}
+
+func (c *Catalog) CreateAlert(ctx context.Context, spec catalog.AlertSpec) (catalog.Alert, error) {
+	title, category, zoneID, err := normalizeAlertSpec(spec)
+	if err != nil {
+		return catalog.Alert{}, err
+	}
+	item, err := insertAlert(ctx, c.pool, spec, title, category, zoneID)
+	if err != nil {
 		return catalog.Alert{}, err
 	}
 	if c.onAlert != nil {
@@ -199,6 +259,13 @@ func (c *Catalog) UpdateAlertState(ctx context.Context, alertID, state, actor st
 }
 
 func (c *Catalog) ListAPIKeys(ctx context.Context, issuer, subject string) ([]catalog.APIKey, error) {
+	active, err := c.PrincipalActive(ctx, issuer, subject)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		return nil, catalog.ErrForbidden
+	}
 	rows, err := c.pool.Query(ctx, `SELECT id, name, key_prefix, issuer, subject, principal_type, state, expires_at, last_used_at, created_at
 		FROM latticeve.api_keys WHERE issuer = $1 AND subject = $2 ORDER BY created_at DESC`,
 		issuer, subject)
@@ -223,6 +290,13 @@ func (c *Catalog) CreateAPIKey(ctx context.Context, principal catalog.Principal,
 	name := strings.TrimSpace(spec.Name)
 	if name == "" || len(name) > 128 || principal.Issuer == "" || principal.Subject == "" {
 		return catalog.APIKey{}, "", catalog.ErrInvalidSpecification
+	}
+	active, err := c.PrincipalActive(ctx, principal.Issuer, principal.Subject)
+	if err != nil {
+		return catalog.APIKey{}, "", err
+	}
+	if !active {
+		return catalog.APIKey{}, "", catalog.ErrForbidden
 	}
 	if spec.ExpiresInDays < 0 || spec.ExpiresInDays > 3650 {
 		return catalog.APIKey{}, "", catalog.ErrInvalidSpecification
@@ -265,6 +339,13 @@ func (c *Catalog) RevokeAPIKey(ctx context.Context, issuer, subject, keyID strin
 	if !catalog.ValidUUID(keyID) {
 		return catalog.ErrInvalidSpecification
 	}
+	active, err := c.PrincipalActive(ctx, issuer, subject)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return catalog.ErrForbidden
+	}
 	tag, err := c.pool.Exec(ctx, `UPDATE latticeve.api_keys SET state = 'revoked'
 		WHERE id = $1 AND issuer = $2 AND subject = $3 AND state = 'active'`,
 		keyID, issuer, subject)
@@ -277,6 +358,15 @@ func (c *Catalog) RevokeAPIKey(ctx context.Context, issuer, subject, keyID strin
 	return nil
 }
 
+func (c *Catalog) PrincipalActive(ctx context.Context, issuer, subject string) (bool, error) {
+	var active bool
+	err := c.pool.QueryRow(ctx, `SELECT NOT EXISTS (
+		SELECT 1 FROM latticeve.principals
+		WHERE issuer = $1 AND subject = $2 AND state <> 'active'
+	)`, issuer, subject).Scan(&active)
+	return active, err
+}
+
 func (c *Catalog) AuthenticateAPIKey(ctx context.Context, rawKey string) (catalog.Principal, error) {
 	if !strings.HasPrefix(rawKey, "lve_ak_") {
 		return catalog.Principal{}, catalog.ErrNotFound
@@ -286,6 +376,10 @@ func (c *Catalog) AuthenticateAPIKey(ctx context.Context, rawKey string) (catalo
 	err := c.pool.QueryRow(ctx, `UPDATE latticeve.api_keys
 		SET last_used_at = now()
 		WHERE secret_hash = $1 AND state = 'active' AND (expires_at IS NULL OR expires_at > now())
+			AND NOT EXISTS (
+				SELECT 1 FROM latticeve.principals p
+				WHERE p.issuer = api_keys.issuer AND p.subject = api_keys.subject AND p.state <> 'active'
+			)
 		RETURNING issuer, subject, principal_type`, sum[:]).
 		Scan(&p.Issuer, &p.Subject, &p.Type)
 	if errors.Is(err, pgx.ErrNoRows) {

@@ -79,6 +79,167 @@ func TestBuildACLMatch(t *testing.T) {
 	}
 }
 
+func aclTransactionCalls(calls [][]string) [][]string {
+	var out [][]string
+	for _, call := range calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "acl-del") || strings.Contains(joined, "acl-add") {
+			out = append(out, call)
+		}
+	}
+	return out
+}
+
+func TestEnsureSecurityGroupDefaultDenyAndAllowOverride(t *testing.T) {
+	runner := &fakeRunner{}
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sgID := "00000000-0000-4000-8000-000000000004"
+	portID := "00000000-0000-4000-8000-000000000003"
+	pg := PortGroupName(sgID)
+	p22 := 22
+	sg := SecurityGroupDesiredState{
+		ID: sgID, PortIDs: []string{portID}, Generation: 1,
+		Rules: []SecurityGroupRule{{Direction: "ingress", Priority: 100, Action: "allow", Protocol: "tcp", RemoteCIDR: "0.0.0.0/0", PortStart: &p22, PortEnd: &p22}},
+	}
+	if err := client.EnsureSecurityGroup(context.Background(), sg); err != nil {
+		t.Fatal(err)
+	}
+	tx := aclTransactionCalls(runner.calls)
+	if len(tx) != 1 {
+		t.Fatalf("ACL replacement must be one atomic transaction, got calls: %v", runner.calls)
+	}
+	joined := strings.Join(tx[0], " ")
+	if !strings.Contains(joined, "-- --type=port-group acl-del "+pg+" --") {
+		t.Fatalf("transaction missing acl-del: %v", tx[0])
+	}
+	for _, want := range []string{
+		"pg-set-ports " + pg + " " + portID,
+		"acl-add " + pg + " to-lport 0 outport == @" + pg + " && ip4.src == 0.0.0.0/0 drop",
+		"acl-add " + pg + " to-lport 0 outport == @" + pg + " && ip6.src == ::/0 drop",
+		"acl-add " + pg + " from-lport 0 inport == @" + pg + " && ip4.dst == 0.0.0.0/0 drop",
+		"acl-add " + pg + " from-lport 0 inport == @" + pg + " && ip6.dst == ::/0 drop",
+		"acl-add " + pg + " from-lport 1 inport == @" + pg + " && ip4 && udp.src == 68 && udp.dst == 67 allow",
+		"acl-add " + pg + " from-lport 1 inport == @" + pg + " && ip6 && udp.src == 546 && udp.dst == 547 allow",
+		"acl-add " + pg + " to-lport 100 outport == @" + pg + " && ip4.src == 0.0.0.0/0 && tcp && tcp.dst == 22 allow-related",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("transaction missing %q: %v", want, tx[0])
+		}
+	}
+}
+
+func TestEnsureSecurityGroupEmptyRulesDefaultDeny(t *testing.T) {
+	runner := &fakeRunner{}
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sgID := "00000000-0000-4000-8000-000000000004"
+	pg := PortGroupName(sgID)
+	if err := client.EnsureSecurityGroup(context.Background(), SecurityGroupDesiredState{ID: sgID, Generation: 1}); err != nil {
+		t.Fatal(err)
+	}
+	tx := aclTransactionCalls(runner.calls)
+	if len(tx) != 1 {
+		t.Fatalf("ACL replacement must be one atomic transaction, got calls: %v", runner.calls)
+	}
+	joined := strings.Join(tx[0], " ")
+	if !strings.Contains(joined, "clear Port_Group "+pg+" ports") {
+		t.Fatalf("empty port set should clear ports atomically: %v", tx[0])
+	}
+	if got := strings.Count(joined, "acl-add"); got != 8 {
+		t.Fatalf("empty security group must install 4 default-deny + 4 infra-allow ACLs, got %d: %v", got, tx[0])
+	}
+	for _, verdict := range []string{
+		"to-lport 0 outport == @" + pg + " && ip4.src == 0.0.0.0/0 drop",
+		"to-lport 0 outport == @" + pg + " && ip6.src == ::/0 drop",
+		"from-lport 0 inport == @" + pg + " && ip4.dst == 0.0.0.0/0 drop",
+		"from-lport 0 inport == @" + pg + " && ip6.dst == ::/0 drop",
+	} {
+		if !strings.Contains(joined, verdict) {
+			t.Fatalf("missing default deny %q: %v", verdict, tx[0])
+		}
+	}
+	if strings.Contains(joined, "allow-related") {
+		t.Fatalf("empty security group should not install allow rules: %v", tx[0])
+	}
+}
+
+func TestEnsureSecurityGroupFailureAndInvalidRulePreserveOldRules(t *testing.T) {
+	sgID := "00000000-0000-4000-8000-000000000004"
+	sg := SecurityGroupDesiredState{
+		ID: sgID, Generation: 1,
+		Rules: []SecurityGroupRule{{Direction: "ingress", Priority: 100, Action: "allow", Protocol: "any", RemoteCIDR: "0.0.0.0/0"}},
+	}
+	runner := &fakeRunner{errOn: "acl-add"}
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.EnsureSecurityGroup(context.Background(), sg); err == nil {
+		t.Fatal("expected OVN transaction error")
+	}
+	tx := aclTransactionCalls(runner.calls)
+	if len(tx) != 1 {
+		t.Fatalf("failed ACL replacement must still be a single transaction, got: %v", runner.calls)
+	}
+	if !strings.Contains(strings.Join(tx[0], " "), "acl-del") || !strings.Contains(strings.Join(tx[0], " "), "acl-add") {
+		t.Fatalf("transaction must contain both delete and adds: %v", tx[0])
+	}
+
+	invalidRunner := &fakeRunner{}
+	invalidClient, err := NewClient(invalidRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invalid := sg
+	invalid.Rules = []SecurityGroupRule{{Direction: "bogus", Priority: 100, Action: "allow", Protocol: "any", RemoteCIDR: "0.0.0.0/0"}}
+	if err := invalidClient.EnsureSecurityGroup(context.Background(), invalid); err == nil {
+		t.Fatal("expected invalid rule error")
+	}
+	if len(invalidRunner.calls) != 0 {
+		t.Fatalf("invalid rule must fail before any OVN mutation, got: %v", invalidRunner.calls)
+	}
+}
+
+func TestExternalProviderNetworkPhysicalNetworkValidation(t *testing.T) {
+	runner := &fakeRunner{}
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID := "00000000-0000-4000-8000-000000000001"
+	zoneID := "00000000-0000-4000-8000-000000000002"
+	extProvID := "00000000-0000-4000-8000-000000000006"
+	err = client.EnsureNetwork(context.Background(), NetworkDesiredState{
+		ID: netID, ZoneID: zoneID, Topology: "routed",
+		IPv4CIDR: "10.20.0.0/16", IPv4Gateway: "10.20.0.1",
+		ExternalProviderNetworkID: extProvID, ExternalPhysicalNetwork: "bad net",
+		ExternalVLANID: 7, ExternalIPv4CIDR: "192.168.1.0/24", ExternalIPv4Gateway: "192.168.1.254", SNATIP: "192.168.1.210",
+	})
+	if err == nil || !strings.Contains(err.Error(), "invalid physical network name") {
+		t.Fatalf("EnsureNetwork external physical network error = %v", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("invalid external physical network must be rejected before OVN mutation: %v", runner.calls)
+	}
+	vpcID := "00000000-0000-4000-8000-000000000010"
+	err = client.EnsureVPC(context.Background(), VPCDesiredState{
+		ID: vpcID, ZoneID: zoneID, CIDR: "10.30.0.0/16",
+		ExternalProviderNetworkID: extProvID, ExternalPhysicalNetwork: "bad=net",
+		ExternalIPv4CIDR: "192.168.1.0/24", ExternalIPv4Gateway: "192.168.1.254", SNATIP: "192.168.1.211",
+	})
+	if err == nil || !strings.Contains(err.Error(), "invalid physical network name") {
+		t.Fatalf("EnsureVPC external physical network error = %v", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("invalid external physical network must be rejected before OVN mutation: %v", runner.calls)
+	}
+}
+
 type fakeOVNStore struct {
 	networks      []NetworkDesiredState
 	ports         []PortDesiredState

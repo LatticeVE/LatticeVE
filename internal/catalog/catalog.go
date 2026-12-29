@@ -113,6 +113,9 @@ type Host struct {
 	State             string     `json:"state"`
 	CPUs              int        `json:"cpus"`
 	MemoryBytes       int64      `json:"memory_bytes"`
+	CPUPercent        float64    `json:"cpu_percent"`
+	MemoryUsedBytes   int64      `json:"memory_used_bytes"`
+	Load1m            float64    `json:"load_1m"`
 	Architecture      string     `json:"architecture"`
 	KVMAvailable      bool       `json:"kvm_available"`
 	LibvirtVersion    string     `json:"libvirt_version"`
@@ -138,14 +141,17 @@ type HostVMMetricReport struct {
 }
 
 type HostHeartbeat struct {
-	AgentVersion   string
-	Architecture   string
-	CPUs           int
-	MemoryBytes    int64
-	KVMAvailable   bool
-	LibvirtVersion string
-	StoragePools   []HostStoragePoolReport
-	VMMetrics      []HostVMMetricReport
+	AgentVersion    string
+	Architecture    string
+	CPUs            int
+	MemoryBytes     int64
+	CPUPercent      float64
+	MemoryUsedBytes int64
+	Load1m          float64
+	KVMAvailable    bool
+	LibvirtVersion  string
+	StoragePools    []HostStoragePoolReport
+	VMMetrics       []HostVMMetricReport
 }
 
 type HostSpec struct {
@@ -1669,6 +1675,9 @@ type HostMetricSample struct {
 	State               string
 	CPUs                int
 	MemoryBytes         int64
+	CPUPercent          float64
+	MemoryUsedBytes     int64
+	Load1m              float64
 	HeartbeatAgeSeconds float64
 }
 

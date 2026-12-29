@@ -180,7 +180,7 @@ const markFailedVM = `
 	UPDATE latticeve.virtual_machines AS vm SET state='error', updated_at=now()
 	FROM finished AS j WHERE j.status='failed' AND vm.id=j.resource_id AND vm.project_id=j.project_id
 		AND vm.desired_generation=j.vm_generation AND vm.observed_generation<j.vm_generation
-		AND vm.state=CASE j.action WHEN 'create' THEN 'queued' WHEN 'delete' THEN 'deleting' ELSE 'provisioning' END
+		AND vm.state=CASE j.action WHEN 'create' THEN 'queued' WHEN 'delete' THEN 'deleting' WHEN 'migrate' THEN 'migrating' ELSE 'provisioning' END
 `
 
 func (s *Store) Claim(ctx context.Context, worker string, lease time.Duration) (Job, bool, error) {
@@ -195,14 +195,14 @@ func (s *Store) Claim(ctx context.Context, worker string, lease time.Duration) (
 	if _, err = tx.Exec(ctx, `WITH finished AS (
 		UPDATE latticeve.jobs SET status = 'failed', lease_owner = NULL,
 		lease_until = NULL, last_error = 'lease expired after maximum attempts', updated_at = now()
-		WHERE status = 'running' AND lease_until <= clock_timestamp() AND attempts >= max_attempts
+		WHERE resource_type = 'vm' AND status = 'running' AND lease_until <= clock_timestamp() AND attempts >= max_attempts
 		RETURNING resource_id, project_id, vm_generation, action, status
 	)`+markFailedVM); err != nil {
 		return Job{}, false, err
 	}
 	job, err := scanJob(tx.QueryRow(ctx, `WITH candidate AS (
 		SELECT id AS candidate_id FROM latticeve.jobs
-		WHERE available_at <= clock_timestamp() AND attempts < max_attempts
+		WHERE resource_type = 'vm' AND available_at <= clock_timestamp() AND attempts < max_attempts
 			AND (status = 'queued' OR (status = 'running' AND lease_until <= clock_timestamp()))
 		ORDER BY available_at, created_at, id
 		FOR UPDATE SKIP LOCKED LIMIT 1

@@ -3,12 +3,12 @@ package database
 import (
 	"context"
 	"errors"
-	"net/url"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/netguard"
 )
 
 const alertWebhookColumns = `id::text, name, url, secret_ciphertext IS NOT NULL, min_severity, categories, enabled,
@@ -26,11 +26,15 @@ func scanAlertWebhook(row interface{ Scan(...any) error }) (catalog.AlertWebhook
 
 func validateWebhookURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
-	if len(raw) < 8 || len(raw) > 2048 || strings.ContainsAny(raw, " \t\r\n\x00") {
+	if len(raw) < 8 || len(raw) > 2048 {
 		return "", catalog.ErrInvalidSpecification
 	}
-	parsed, err := url.Parse(raw)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	opts := netguard.Options{
+		AllowPrivate:   netguard.AllowPrivateWebhooks(),
+		AllowHTTP:      false,
+		AllowRedirects: false,
+	}
+	if _, err := netguard.ValidateURL(raw, opts); err != nil {
 		return "", catalog.ErrInvalidSpecification
 	}
 	return raw, nil
@@ -89,21 +93,16 @@ func (c *Catalog) CreateAlertWebhook(ctx context.Context, spec catalog.AlertWebh
 	}
 	cats := normalizeWebhookCategories(spec.Categories)
 
-	var secretEnc []byte
-	if strings.TrimSpace(spec.Secret) != "" {
-		key, err := c.oidcSecretKey(ctx)
-		if err != nil {
-			return catalog.AlertWebhook{}, err
-		}
-		secretEnc, err = encryptSecret(key, spec.Secret)
-		if err != nil {
-			return catalog.AlertWebhook{}, err
-		}
-	}
-
 	id, err := newUUID()
 	if err != nil {
 		return catalog.AlertWebhook{}, err
+	}
+	var secretEnc []byte
+	if strings.TrimSpace(spec.Secret) != "" {
+		secretEnc, err = encryptScopedBlob("alert_webhook", "alert_webhooks:secret:"+id, spec.Secret)
+		if err != nil {
+			return catalog.AlertWebhook{}, err
+		}
 	}
 	item, err := scanAlertWebhook(c.pool.QueryRow(ctx, `INSERT INTO latticeve.alert_webhooks
 		(id, name, url, secret_ciphertext, min_severity, categories, enabled)
@@ -171,11 +170,7 @@ func (c *Catalog) UpdateAlertWebhook(ctx context.Context, id string, spec catalo
 		if strings.TrimSpace(*spec.Secret) == "" {
 			curSecret = nil
 		} else {
-			key, kErr := c.oidcSecretKey(ctx)
-			if kErr != nil {
-				return catalog.AlertWebhook{}, kErr
-			}
-			curSecret, err = encryptSecret(key, *spec.Secret)
+			curSecret, err = encryptScopedBlob("alert_webhook", "alert_webhooks:secret:"+id, *spec.Secret)
 			if err != nil {
 				return catalog.AlertWebhook{}, err
 			}
@@ -219,8 +214,6 @@ func (c *Catalog) LoadEnabledAlertWebhooks(ctx context.Context) ([]catalog.Alert
 	}
 	defer rows.Close()
 
-	var key [32]byte
-	var keyLoaded bool
 	out := make([]catalog.AlertWebhookDeliveryConfig, 0)
 	for rows.Next() {
 		var cfg catalog.AlertWebhookDeliveryConfig
@@ -234,15 +227,7 @@ func (c *Catalog) LoadEnabledAlertWebhooks(ctx context.Context) ([]catalog.Alert
 		}
 		cfg.HasSecret = len(secretBlob) > 0
 		if len(secretBlob) > 0 {
-			if !keyLoaded {
-				k, kErr := c.oidcDecryptKey(ctx)
-				if kErr != nil {
-					return nil, kErr
-				}
-				key = k
-				keyLoaded = true
-			}
-			plain, dErr := decryptSecret(key, secretBlob)
+			plain, dErr := decryptScopedBlob("alert_webhook", "alert_webhooks:secret:"+cfg.ID, secretBlob)
 			if dErr != nil {
 				return nil, dErr
 			}
@@ -268,15 +253,9 @@ func (c *Catalog) RecordAlertWebhookDelivery(ctx context.Context, id string, sta
 }
 
 func (c *Catalog) EnsureOpenAlert(ctx context.Context, spec catalog.AlertSpec) (catalog.Alert, bool, error) {
-	title := strings.TrimSpace(spec.Title)
-	category := strings.TrimSpace(spec.Category)
-	if title == "" || category == "" {
-		return catalog.Alert{}, false, catalog.ErrInvalidSpecification
-	}
-	switch spec.Severity {
-	case "info", "warning", "critical":
-	default:
-		return catalog.Alert{}, false, catalog.ErrInvalidSpecification
+	title, category, zoneID, err := normalizeAlertSpec(spec)
+	if err != nil {
+		return catalog.Alert{}, false, err
 	}
 
 	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{})
@@ -285,6 +264,12 @@ func (c *Catalog) EnsureOpenAlert(ctx context.Context, spec catalog.AlertSpec) (
 	}
 	defer tx.Rollback(context.Background())
 
+	// Serialize check-and-create for the same alert key so concurrent
+	// evaluators cannot both insert an open alert.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))`,
+		category+"\n"+spec.ResourceType, spec.ResourceID); err != nil {
+		return catalog.Alert{}, false, err
+	}
 	var existing catalog.Alert
 	err = tx.QueryRow(ctx, `SELECT id, COALESCE(zone_id::text, ''), severity, category, title, message,
 			resource_type, resource_id, state, acknowledged_by, created_at, updated_at
@@ -303,13 +288,16 @@ func (c *Catalog) EnsureOpenAlert(ctx context.Context, spec catalog.AlertSpec) (
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Alert{}, false, err
 	}
+
+	created, err := insertAlert(ctx, tx, spec, title, category, zoneID)
+	if err != nil {
+		return catalog.Alert{}, false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Alert{}, false, err
 	}
-
-	created, err := c.CreateAlert(ctx, spec)
-	if err != nil {
-		return catalog.Alert{}, false, err
+	if c.onAlert != nil {
+		c.onAlert(created)
 	}
 	return created, true, nil
 }
@@ -504,6 +492,7 @@ func (c *Catalog) CollectMetricsSnapshot(ctx context.Context) (catalog.MetricsSn
 
 	// Host samples.
 	hRows, err := c.pool.Query(ctx, `SELECT name, zone_id::text, state, cpus, memory_bytes,
+		cpu_percent, memory_used_bytes, load_1m,
 		COALESCE(EXTRACT(EPOCH FROM (clock_timestamp() - last_heartbeat_at)), -1)::double precision
 		FROM latticeve.hosts`)
 	if err != nil {
@@ -511,7 +500,7 @@ func (c *Catalog) CollectMetricsSnapshot(ctx context.Context) (catalog.MetricsSn
 	}
 	for hRows.Next() {
 		var hs catalog.HostMetricSample
-		if err := hRows.Scan(&hs.Name, &hs.ZoneID, &hs.State, &hs.CPUs, &hs.MemoryBytes, &hs.HeartbeatAgeSeconds); err != nil {
+		if err := hRows.Scan(&hs.Name, &hs.ZoneID, &hs.State, &hs.CPUs, &hs.MemoryBytes, &hs.CPUPercent, &hs.MemoryUsedBytes, &hs.Load1m, &hs.HeartbeatAgeSeconds); err != nil {
 			hRows.Close()
 			return snap, err
 		}

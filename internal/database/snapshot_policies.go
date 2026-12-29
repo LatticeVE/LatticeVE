@@ -156,7 +156,9 @@ func (c *Catalog) UpdateSnapshotPolicy(ctx context.Context, projectID, policyID 
 
 	updated, err := scanSnapshotPolicy(tx.QueryRow(ctx, `UPDATE latticeve.snapshot_policies
 		SET name = $3, interval_minutes = $4, retention_count = $5, retention_days = $6,
-			quiesce = $7, enabled = $8, updated_at = clock_timestamp()
+			quiesce = $7, enabled = $8,
+			next_run_at = LEAST(next_run_at, clock_timestamp() + make_interval(mins => $4)),
+			updated_at = clock_timestamp()
 		WHERE id = $1 AND project_id = $2
 		RETURNING `+snapshotPolicyColumns,
 		policyID, projectID, cur.Name, cur.IntervalMinutes, cur.RetentionCount, cur.RetentionDays, cur.Quiesce, cur.Enabled))
@@ -231,12 +233,27 @@ func (c *Catalog) ExecuteSnapshotPolicy(ctx context.Context, policyID string) (c
 	if !catalog.ValidUUID(policyID) {
 		return catalog.SnapshotPolicy{}, catalog.ErrInvalidSpecification
 	}
-	policy, err := scanSnapshotPolicy(c.pool.QueryRow(ctx, `SELECT `+snapshotPolicyColumns+`
-		FROM latticeve.snapshot_policies WHERE id = $1`, policyID))
+	// Atomically advance next_run_at under row lock before executing so concurrent
+	// scheduler ticks or manual runs cannot double-trigger the same policy.
+	claimTx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.SnapshotPolicy{}, err
+	}
+	defer claimTx.Rollback(context.Background())
+	policy, err := scanSnapshotPolicy(claimTx.QueryRow(ctx, `SELECT `+snapshotPolicyColumns+`
+		FROM latticeve.snapshot_policies WHERE id = $1 FOR UPDATE`, policyID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.SnapshotPolicy{}, catalog.ErrNotFound
 	}
 	if err != nil {
+		return catalog.SnapshotPolicy{}, err
+	}
+	if _, err := claimTx.Exec(ctx, `UPDATE latticeve.snapshot_policies
+		SET next_run_at = clock_timestamp() + make_interval(mins => interval_minutes), updated_at = clock_timestamp()
+		WHERE id = $1`, policy.ID); err != nil {
+		return catalog.SnapshotPolicy{}, err
+	}
+	if err := claimTx.Commit(ctx); err != nil {
 		return catalog.SnapshotPolicy{}, err
 	}
 
@@ -277,8 +294,11 @@ func (c *Catalog) ExecuteSnapshotPolicy(ctx context.Context, policyID string) (c
 		return catalog.SnapshotPolicy{}, err
 	}
 
-	// Prune older ready snapshots created by this policy only (manual snapshots are untouched).
-	_ = c.prunePolicySnapshots(ctx, updated)
+	// Only prune older ready snapshots when the current run succeeded, so an
+	// outage cannot delete the last healthy backup.
+	if runErr == nil {
+		_ = c.prunePolicySnapshots(ctx, updated)
+	}
 	return updated, runErr
 }
 
@@ -286,11 +306,11 @@ func (c *Catalog) prunePolicySnapshots(ctx context.Context, policy catalog.Snaps
 	var query string
 	if policy.TargetType == "vm" {
 		query = `SELECT id::text, state, created_at FROM latticeve.vm_snapshots
-			WHERE project_id = $1 AND policy_id = $2 AND state IN ('creating', 'ready')
+			WHERE project_id = $1 AND policy_id = $2 AND state = 'ready'
 			ORDER BY created_at DESC, id`
 	} else {
 		query = `SELECT id::text, state, created_at FROM latticeve.volume_snapshots
-			WHERE project_id = $1 AND policy_id = $2 AND state IN ('creating', 'ready')
+			WHERE project_id = $1 AND policy_id = $2 AND state = 'ready'
 			ORDER BY created_at DESC, id`
 	}
 	rows, err := c.pool.Query(ctx, query, policy.ProjectID, policy.ID)

@@ -189,6 +189,10 @@ func (c *Catalog) ListNetworksToReconcile(ctx context.Context) ([]ovn.NetworkDes
 			}
 			names = append(names, name)
 		}
+		if err := hRows.Err(); err != nil {
+			hRows.Close()
+			return nil, err
+		}
 		hRows.Close()
 		zoneHosts[zoneID] = names
 	}
@@ -463,6 +467,10 @@ func (c *Catalog) ListVPCsToReconcile(ctx context.Context) ([]ovn.VPCDesiredStat
 				return nil, err
 			}
 			names = append(names, name)
+		}
+		if err := hRows.Err(); err != nil {
+			hRows.Close()
+			return nil, err
 		}
 		hRows.Close()
 		zoneHosts[zoneID] = names

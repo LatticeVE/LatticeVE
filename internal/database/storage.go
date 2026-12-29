@@ -13,7 +13,28 @@ import (
 
 const minVolumeSizeBytes int64 = 1024 * 1024 * 1024
 
+func lockProjectQuotaTx(ctx context.Context, tx pgx.Tx, projectID string) error {
+	var id string
+	err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.projects WHERE id = $1 FOR UPDATE`, projectID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	}
+	return err
+}
+
+func storageUsedBytesTx(ctx context.Context, tx pgx.Tx, projectID string) (int64, error) {
+	var used int64
+	err := tx.QueryRow(ctx, `SELECT
+		COALESCE((SELECT sum(root_disk_bytes) FROM latticeve.virtual_machines WHERE project_id = $1 AND state <> 'deleted'), 0)
+		+ COALESCE((SELECT sum(size_bytes) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'), 0)
+		+ COALESCE((SELECT sum(raw_size_bytes) FROM latticeve.templates WHERE project_id = $1 AND raw_size_bytes IS NOT NULL), 0)`, projectID).Scan(&used)
+	return used, err
+}
+
 func (c *Catalog) checkStorageQuotaTx(ctx context.Context, tx pgx.Tx, projectID string, addBytes int64) error {
+	if err := lockProjectQuotaTx(ctx, tx, projectID); err != nil {
+		return err
+	}
 	var hardLimit int64
 	err := tx.QueryRow(ctx, `SELECT hard_limit FROM latticeve.project_quotas WHERE project_id = $1 AND resource = 'storage_bytes'`, projectID).Scan(&hardLimit)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -22,17 +43,11 @@ func (c *Catalog) checkStorageQuotaTx(ctx context.Context, tx pgx.Tx, projectID 
 	if err != nil {
 		return err
 	}
-	var usedVMBytes, usedVolBytes, usedTemplateBytes int64
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(root_disk_bytes), 0) FROM latticeve.virtual_machines WHERE project_id = $1 AND state <> 'deleted'`, projectID).Scan(&usedVMBytes); err != nil {
+	used, err := storageUsedBytesTx(ctx, tx, projectID)
+	if err != nil {
 		return err
 	}
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(size_bytes), 0) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'`, projectID).Scan(&usedVolBytes); err != nil {
-		return err
-	}
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(raw_size_bytes), 0) FROM latticeve.templates WHERE project_id = $1 AND raw_size_bytes IS NOT NULL`, projectID).Scan(&usedTemplateBytes); err != nil {
-		return err
-	}
-	if usedVMBytes+usedVolBytes+usedTemplateBytes+addBytes > hardLimit {
+	if used+addBytes > hardLimit {
 		return catalog.ErrQuotaExceeded
 	}
 	return nil
@@ -75,12 +90,8 @@ func (c *Catalog) CreateVolume(ctx context.Context, spec catalog.VolumeSpec) (ca
 	}
 	defer tx.Rollback(context.Background())
 
-	var projectExists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.projects WHERE id = $1)`, spec.ProjectID).Scan(&projectExists); err != nil {
+	if err := lockProjectQuotaTx(ctx, tx, spec.ProjectID); err != nil {
 		return catalog.Volume{}, err
-	}
-	if !projectExists {
-		return catalog.Volume{}, catalog.ErrNotFound
 	}
 
 	zoneID := strings.TrimSpace(spec.ZoneID)
@@ -242,8 +253,18 @@ func validDataDeviceName(dev string) bool {
 func vmHasActiveJob(ctx context.Context, tx pgx.Tx, projectID, vmID string) (bool, error) {
 	var active bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM latticeve.jobs
-		WHERE project_id = $1 AND resource_id = $2 AND status IN ('queued', 'running')
+		SELECT 1 FROM latticeve.jobs j
+		WHERE j.project_id = $1 AND j.status IN ('queued', 'running')
+			AND (
+				j.resource_id = $2::uuid
+				OR (j.resource_type = 'storage' AND (
+					lower(j.request->>'vm_id') = lower($2::text)
+					OR j.resource_id IN (
+						SELECT id FROM latticeve.volumes
+						WHERE project_id = $1 AND attached_vm_id = $2::uuid
+					)
+				))
+			)
 	)`, projectID, vmID).Scan(&active)
 	return active, err
 }
@@ -310,7 +331,7 @@ func (c *Catalog) AttachVolume(ctx context.Context, projectID, volumeID, vmID, d
 		}
 	}
 
-	rows, err := tx.Query(ctx, `SELECT device_name FROM latticeve.volumes WHERE attached_vm_id = $1 AND state = 'attached'`, vmID)
+	rows, err := tx.Query(ctx, `SELECT device_name FROM latticeve.volumes WHERE attached_vm_id = $1 AND state IN ('attached', 'attaching', 'detaching', 'resizing')`, vmID)
 	if err != nil {
 		return catalog.Volume{}, err
 	}
@@ -500,6 +521,9 @@ func (c *Catalog) ResizeVolume(ctx context.Context, projectID, volumeID string, 
 		return catalog.Volume{}, err
 	}
 	defer tx.Rollback(context.Background())
+	if err := lockProjectQuotaTx(ctx, tx, projectID); err != nil {
+		return catalog.Volume{}, err
+	}
 
 	var currentSize int64
 	var state, attachedVMID, format, poolID, deviceName string
@@ -623,15 +647,18 @@ func (c *Catalog) DeleteVolume(ctx context.Context, projectID, volumeID string) 
 	}
 	defer tx.Rollback(context.Background())
 
-	var state string
-	err = tx.QueryRow(ctx, `SELECT state FROM latticeve.volumes WHERE id = $1 AND project_id = $2 AND state <> 'deleted' FOR UPDATE`, volumeID, projectID).Scan(&state)
+	var state, attachedVMID string
+	err = tx.QueryRow(ctx, `SELECT state, COALESCE(attached_vm_id::text, '') FROM latticeve.volumes WHERE id = $1 AND project_id = $2 AND state <> 'deleted' FOR UPDATE`, volumeID, projectID).Scan(&state, &attachedVMID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	if state != "available" {
+	if state != "available" && state != "error" && state != "creating" {
+		return catalog.ErrConflict
+	}
+	if attachedVMID != "" {
 		return catalog.ErrConflict
 	}
 	active, err := activeStorageJobTx(ctx, tx, projectID, volumeID)
@@ -754,6 +781,13 @@ func (c *Catalog) CreateVolumeSnapshot(ctx context.Context, spec catalog.VolumeS
 		if vmState != "stopped" && vmState != "running" {
 			return catalog.VolumeSnapshot{}, catalog.ErrConflict
 		}
+		vmActive, err := vmHasActiveJob(ctx, tx, spec.ProjectID, vmID)
+		if err != nil {
+			return catalog.VolumeSnapshot{}, err
+		}
+		if vmActive {
+			return catalog.VolumeSnapshot{}, catalog.ErrConflict
+		}
 		if vmState == "running" {
 			pauseVM = true
 		}
@@ -833,6 +867,18 @@ func (c *Catalog) DeleteVolumeSnapshot(ctx context.Context, projectID, snapshotI
 		return err
 	}
 	if state == "creating" || state == "deleting" {
+		return catalog.ErrConflict
+	}
+	var referenced bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.jobs
+		WHERE project_id = $1 AND resource_type = 'storage'
+			AND status IN ('queued', 'running')
+			AND (lower(resource_id::text) = lower($2) OR (action = 'volume_clone' AND lower(request->>'source_snapshot_id') = lower($2)))
+	)`, projectID, snapshotID).Scan(&referenced); err != nil {
+		return err
+	}
+	if referenced {
 		return catalog.ErrConflict
 	}
 	if state == "error" && (!catalog.ValidUUID(hostID) || !catalog.ValidUUID(poolID)) {
@@ -1105,14 +1151,10 @@ func (c *Catalog) RevertVMSnapshot(ctx context.Context, projectID, snapshotID st
 	}
 	expectedVolumes := make(map[string]bool)
 	hostDisks := make([]catalog.HostStorageDisk, 0, len(snapshot.Disks))
-	var rootDiskSize int64
 	for _, disk := range snapshot.Disks {
 		poolPath, err := hostPoolPathTx(ctx, tx, snapshot.HostID, disk.StoragePoolID)
 		if err != nil {
 			return catalog.VMSnapshot{}, err
-		}
-		if disk.Kind == "root" {
-			rootDiskSize = disk.SizeBytes
 		}
 		if disk.Kind == "data" {
 			expectedVolumes[disk.VolumeID] = true
@@ -1150,20 +1192,6 @@ func (c *Catalog) RevertVMSnapshot(ctx context.Context, projectID, snapshotID st
 	}
 	if len(expectedVolumes) != 0 {
 		return catalog.VMSnapshot{}, catalog.ErrConflict
-	}
-	for _, disk := range snapshot.Disks {
-		if disk.Kind == "data" {
-			if _, err := tx.Exec(ctx, `UPDATE latticeve.volumes SET size_bytes = $3, updated_at = now()
-				WHERE id = $1 AND project_id = $2 AND attached_vm_id = $4`, disk.VolumeID, projectID, disk.SizeBytes, snapshot.VMID); err != nil {
-				return catalog.VMSnapshot{}, err
-			}
-		}
-	}
-	if rootDiskSize > 0 {
-		if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET root_disk_bytes = $3 WHERE id = $1 AND project_id = $2`,
-			snapshot.VMID, projectID, rootDiskSize); err != nil {
-			return catalog.VMSnapshot{}, err
-		}
 	}
 	interfaces, err := vmInterfacesTx(ctx, tx, projectID, snapshot.VMID)
 	if err != nil {
@@ -1215,6 +1243,18 @@ func (c *Catalog) DeleteVMSnapshot(ctx context.Context, projectID, snapshotID st
 		return err
 	}
 	if snapshot.State == "creating" || snapshot.State == "reverting" || snapshot.State == "deleting" {
+		return catalog.ErrConflict
+	}
+	var cloneActive bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.jobs
+		WHERE project_id = $1 AND resource_type = 'storage' AND action = 'vm_snapshot_clone'
+			AND status IN ('queued', 'running')
+			AND lower(request->>'source_snapshot_id') = lower($2::text)
+	)`, projectID, snapshotID).Scan(&cloneActive); err != nil {
+		return err
+	}
+	if cloneActive {
 		return catalog.ErrConflict
 	}
 	if !catalog.ValidUUID(snapshot.HostID) || len(snapshot.Disks) == 0 {

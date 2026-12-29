@@ -54,6 +54,13 @@ func (c *Catalog) ListK3sClustersForLoadBalancerSync(ctx context.Context) ([]k3s
 		if err := rows.Scan(&item.ID, &item.ProjectID, &item.NetworkID, &item.Name, &item.KubeconfigYAML); err != nil {
 			return nil, err
 		}
+		if item.KubeconfigYAML != "" {
+			decrypted, err := c.decryptK3sText(ctx, item.KubeconfigYAML)
+			if err != nil {
+				return nil, err
+			}
+			item.KubeconfigYAML = decrypted
+		}
 		byID[item.ID] = len(clusters)
 		clusters = append(clusters, item)
 	}
@@ -64,17 +71,18 @@ func (c *Catalog) ListK3sClustersForLoadBalancerSync(ctx context.Context) ([]k3s
 		return clusters, nil
 	}
 
-	nodeRows, err := c.pool.Query(ctx, `SELECT id::text, cluster_id::text, role, ordinal, coalesce(host(node_ip), ''), state
-		FROM latticeve.k3s_nodes
-		WHERE state <> 'deleted' AND node_ip IS NOT NULL
-		ORDER BY cluster_id, role DESC, ordinal ASC`)
+	nodeRows, err := c.pool.Query(ctx, `SELECT n.id::text, n.cluster_id::text, n.role, n.ordinal, coalesce(host(n.node_ip), ''), n.state, coalesce(vm.state, '')
+		FROM latticeve.k3s_nodes n
+		LEFT JOIN latticeve.virtual_machines vm ON vm.id = n.vm_id
+		WHERE n.state <> 'deleted' AND n.node_ip IS NOT NULL
+		ORDER BY n.cluster_id, n.role DESC, n.ordinal ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer nodeRows.Close()
 	for nodeRows.Next() {
 		var n k3s.NodeState
-		if err := nodeRows.Scan(&n.ID, &n.ClusterID, &n.Role, &n.Ordinal, &n.NodeIP, &n.State); err != nil {
+		if err := nodeRows.Scan(&n.ID, &n.ClusterID, &n.Role, &n.Ordinal, &n.NodeIP, &n.State, &n.VMState); err != nil {
 			return nil, err
 		}
 		if idx, ok := byID[n.ClusterID]; ok {

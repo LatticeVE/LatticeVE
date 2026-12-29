@@ -77,7 +77,9 @@ func allocateAutoPortIPsInTx(ctx context.Context, tx pgx.Tx, projectID, networkI
 				alloc.IPv4GW = gw.String()
 			}
 		}
-		rows, err := tx.Query(ctx, `SELECT host(address) FROM latticeve.ip_allocations WHERE network_id = $1 AND family(address) = 4`, networkID)
+		rows, err := tx.Query(ctx, `SELECT host(address) FROM latticeve.ip_allocations WHERE network_id = $1 AND family(address) = 4
+			UNION
+			SELECT host(vip) FROM latticeve.load_balancers WHERE network_id = $1 AND vip IS NOT NULL AND family(vip) = 4 AND state <> 'deleting'`, networkID)
 		if err != nil {
 			return portAutoAllocation{}, err
 		}

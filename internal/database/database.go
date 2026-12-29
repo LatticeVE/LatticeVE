@@ -9,39 +9,51 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaVersion = 46
+const schemaVersion = 48
 
 // Migrate initializes only LatticeVE's namespace and serializes competing
 // migrations. Existing or unknown schema versions are never overwritten.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
-	tx, err := pool.BeginTx(ctx, pgx.TxOptions{})
+	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(context.Background())
-	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(786193475201)"); err != nil {
+	defer conn.Release()
+	if _, err = conn.Exec(ctx, "SELECT pg_advisory_lock(786193475201)"); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock(786193475201)")
+	}()
+
+	initTx, err := conn.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer initTx.Rollback(context.Background())
+	if _, err = initTx.Exec(ctx, "SET LOCAL lock_timeout = '5s'"); err != nil {
 		return err
 	}
 	var exists bool
-	if err = tx.QueryRow(ctx, "SELECT to_regnamespace('latticeve') IS NOT NULL").Scan(&exists); err != nil {
+	if err = initTx.QueryRow(ctx, "SELECT to_regnamespace('latticeve') IS NOT NULL").Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {
-		if _, err = tx.Exec(ctx, "CREATE SCHEMA latticeve"); err != nil {
+		if _, err = initTx.Exec(ctx, "CREATE SCHEMA latticeve"); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, `CREATE TABLE latticeve.schema_version (
+		if _, err = initTx.Exec(ctx, `CREATE TABLE latticeve.schema_version (
 			singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
 			version integer NOT NULL CHECK (version > 0)
 		)`); err != nil {
 			return err
 		}
-		if _, err = tx.Exec(ctx, "INSERT INTO latticeve.schema_version (singleton, version) VALUES (true, 1)"); err != nil {
+		if _, err = initTx.Exec(ctx, "INSERT INTO latticeve.schema_version (singleton, version) VALUES (true, 1)"); err != nil {
 			return err
 		}
 	}
 	var version int
-	err = tx.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version)
+	err = initTx.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return errors.New("existing LatticeVE schema has no version; refusing adoption")
 	} else if err != nil {
@@ -49,7 +61,19 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	} else if version > schemaVersion {
 		return fmt.Errorf("unsupported LatticeVE schema version %d", version)
 	}
+	if err = initTx.Commit(ctx); err != nil {
+		return err
+	}
 	for version < schemaVersion {
+		if err := func() error {
+			tx, err := conn.BeginTx(ctx, pgx.TxOptions{})
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback(context.Background())
+			if _, err = tx.Exec(ctx, "SET LOCAL lock_timeout = '5s'"); err != nil {
+				return err
+			}
 		switch version {
 		case 1:
 			if _, err = tx.Exec(ctx, infrastructureSchemaV2); err != nil {
@@ -283,14 +307,28 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 				return fmt.Errorf("apply schema version 46: %w", err)
 			}
 			version = 46
+		case 46:
+			if _, err = tx.Exec(ctx, hostMetricsSchemaV47); err != nil {
+				return fmt.Errorf("apply schema version 47: %w", err)
+			}
+			version = 47
+		case 47:
+			if _, err = tx.Exec(ctx, hardeningSchemaV48); err != nil {
+				return fmt.Errorf("apply schema version 48: %w", err)
+			}
+			version = 48
 		default:
 			return fmt.Errorf("no migration path from LatticeVE schema version %d", version)
 		}
 		if _, err = tx.Exec(ctx, "UPDATE latticeve.schema_version SET version = $1 WHERE singleton = true", version); err != nil {
 			return err
 		}
+		return tx.Commit(ctx)
+		}(); err != nil {
+			return err
+		}
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func Ready(ctx context.Context, pool *pgxpool.Pool) error {
