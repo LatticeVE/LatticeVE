@@ -74,6 +74,10 @@ api_post_idem() {
   curl "${CURL_ARGS[@]}" -H "Content-Type: application/json" -H "Idempotency-Key: $3" -d "$2" "${BASE_URL}$1"
 }
 
+api_patch() {
+  curl "${CURL_ARGS[@]}" -X PATCH -H "Content-Type: application/json" -d "$2" "${BASE_URL}$1"
+}
+
 api_delete() {
   curl "${CURL_ARGS[@]}" -X DELETE "${BASE_URL}$1"
 }
@@ -346,6 +350,11 @@ E2E_VOL_ID=""
 E2E_VOL_SNAP_ID=""
 E2E_CLONE_VOL_ID=""
 E2E_VM_SNAP_ID=""
+E2E_CLONE_VM_ID=""
+E2E_ETCD_SNAP_ID=""
+E2E_SSH_KEY_ID=""
+E2E_POLICY_ID=""
+E2E_WEBHOOK_ID=""
 DUAL_NET_ID=""
 DUAL_VM_ID=""
 KUBECONFIG_FILE=""
@@ -382,6 +391,15 @@ cleanup() {
     done
     api_delete "/api/v1/projects/${PROJECT_ID}/networks/${DUAL_NET_ID}" >/dev/null 2>&1 || true
   fi
+  if [[ -n "$E2E_WEBHOOK_ID" ]]; then
+    api_delete "/api/v1/cluster/alert-webhooks/${E2E_WEBHOOK_ID}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$E2E_POLICY_ID" && -n "$PROJECT_ID" ]]; then
+    api_delete "/api/v1/projects/${PROJECT_ID}/snapshot-policies/${E2E_POLICY_ID}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$E2E_CLONE_VM_ID" && -n "$PROJECT_ID" ]]; then
+    delete_vm_and_wait "$E2E_CLONE_VM_ID" || echo "warning: failed deleting cloned VM $E2E_CLONE_VM_ID" >&2
+  fi
   if [[ -n "$E2E_VM_SNAP_ID" && -n "$PROJECT_ID" ]]; then
     api_delete "/api/v1/projects/${PROJECT_ID}/vm-snapshots/${E2E_VM_SNAP_ID}" >/dev/null 2>&1 || true
     wait_vm_snap_deleted "$E2E_VM_SNAP_ID" || echo "warning: failed waiting for VM snapshot $E2E_VM_SNAP_ID deletion" >&2
@@ -406,6 +424,12 @@ cleanup() {
   fi
   if [[ -n "$E2E_VM_ID" && -n "$PROJECT_ID" ]]; then
     delete_vm_and_wait "$E2E_VM_ID" || echo "warning: failed deleting VM $E2E_VM_ID" >&2
+  fi
+  if [[ -n "$E2E_SSH_KEY_ID" && -n "$PROJECT_ID" ]]; then
+    api_delete "/api/v1/projects/${PROJECT_ID}/ssh-keys/${E2E_SSH_KEY_ID}" >/dev/null 2>&1 || true
+  fi
+  if [[ -n "$E2E_ETCD_SNAP_ID" && -n "$PROJECT_ID" && -n "$CLUSTER_ID" ]]; then
+    api_delete "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/etcd-snapshots/${E2E_ETCD_SNAP_ID}" >/dev/null 2>&1 || true
   fi
   if [[ -n "$ASG_ID" && -n "$PROJECT_ID" ]]; then
     asg_vms=$(api_get "/api/v1/projects/${PROJECT_ID}/autoscale-groups" 2>/dev/null | jq -r --arg id "$ASG_ID" '.autoscale_groups[] | select(.id == $id) | .vm_ids[]?' 2>/dev/null || true)
@@ -636,6 +660,49 @@ api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes?re
 
 kubectl delete namespace e2e-verify --wait=false
 
+echo "==> 5c. Exercising K3s Day-2 Operations (upgrade-plan, etcd-snapshots, load-balancers)"
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/upgrade-plan" | jq -e '
+  (.current_version | length > 0) and (.progress.phase | length > 0)
+' >/dev/null
+
+E2E_ETCD_SNAP_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/etcd-snapshots" "$(jq -nc --arg n "e2e-etcd-${SUFFIX}" '{name:$n, description:"e2e backup"}')" | jq -er '.snapshot.id')
+ETCD_READY=0
+for _ in $(seq 1 90); do
+  etcd_json=$(api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/etcd-snapshots" | jq -c --arg id "$E2E_ETCD_SNAP_ID" '[.snapshots[] | select(.id == $id)][0] // empty')
+  est=$(printf '%s' "$etcd_json" | jq -r '.state // ""')
+  if [[ "$est" == "error" ]]; then
+    echo "etcd snapshot $E2E_ETCD_SNAP_ID entered error state: $etcd_json" >&2
+    exit 1
+  fi
+  if [[ "$est" == "ready" ]]; then
+    ETCD_READY=1
+    break
+  fi
+  sleep 2
+done
+if [[ "$ETCD_READY" -ne 1 ]]; then
+  echo "timed out waiting for etcd snapshot $E2E_ETCD_SNAP_ID ready: $etcd_json" >&2
+  exit 1
+fi
+api_delete "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/etcd-snapshots/${E2E_ETCD_SNAP_ID}" >/dev/null
+ETCD_GONE=0
+for _ in $(seq 1 60); do
+  etcd_json=$(api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/etcd-snapshots" | jq -c --arg id "$E2E_ETCD_SNAP_ID" '[.snapshots[] | select(.id == $id)][0] // empty')
+  if [[ -z "$etcd_json" ]] || [[ "$(printf '%s' "$etcd_json" | jq -r '.state // ""')" == "deleted" ]]; then
+    ETCD_GONE=1
+    break
+  fi
+  sleep 2
+done
+if [[ "$ETCD_GONE" -ne 1 ]]; then
+  echo "timed out waiting for etcd snapshot $E2E_ETCD_SNAP_ID deletion: $etcd_json" >&2
+  exit 1
+fi
+E2E_ETCD_SNAP_ID=""
+
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/load-balancers" | jq -e '.load_balancers | type == "array"' >/dev/null
+api_post "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/load-balancers/sync" '{}' | jq -e '.load_balancers | type == "array"' >/dev/null
+
 wait_cluster_workers() {
   local target_workers="$1"
   local info=""
@@ -740,13 +807,19 @@ api_delete "/api/v1/projects/${PROJECT_ID}/autoscale-groups/${ASG_ID}" >/dev/nul
 ASG_ID=""
 
 if [[ "$E2E_VM_STORAGE" == "1" ]]; then
-  echo "==> 8. Exercising Standalone VM, Console Ticket, and Storage/Snapshot Lifecycle"
+  echo "==> 8. Exercising Standalone VM (SSH Key + Cloud-Init), Console Ticket, Storage/Snapshot/Clone, Policies, and Cold Migration"
+  SSH_CREATE_OUT=$(api_post "/api/v1/projects/${PROJECT_ID}/ssh-keys" "$(jq -nc --arg n "e2e-key-${SUFFIX}" '{name:$n}')")
+  printf '%s' "$SSH_CREATE_OUT" | jq -e '(.private_key_pem | startswith("-----BEGIN OPENSSH PRIVATE KEY-----"))' >/dev/null
+  E2E_SSH_KEY_ID=$(printf '%s' "$SSH_CREATE_OUT" | jq -er '.ssh_key.id')
+
   VM_BODY=$(jq -nc \
     --arg name "e2e-vm-${SUFFIX}" \
     --arg tpl "$TEMPLATE_ID" \
     --arg off "$OFFERING_ID" \
     --arg net "$NETWORK_ID" \
-    '{name:$name, template_id:$tpl, offering_id:$off, network_id:$net}')
+    --arg kid "$E2E_SSH_KEY_ID" \
+    --arg ud $'#cloud-config\npackage_update: false\n' \
+    '{name:$name, template_id:$tpl, offering_id:$off, network_id:$net, ssh_key_ids:[$kid], cloud_init_user_data:$ud}')
   E2E_VM_ID=$(api_post_idem "/api/v1/projects/${PROJECT_ID}/vms" "$VM_BODY" "e2e-vm-create-${SUFFIX}" | jq -er '.vm.id')
   wait_vm_state "$E2E_VM_ID" "stopped"
 
@@ -761,6 +834,12 @@ if [[ "$E2E_VM_STORAGE" == "1" ]]; then
   VOL_BODY=$(jq -nc --arg zone "$ZONE_ID" --arg name "e2e-vol-${SUFFIX}" '{zone_id:$zone, name:$name, size_bytes:1073741824, format:"raw"}')
   E2E_VOL_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/volumes" "$VOL_BODY" | jq -er '.volume.id')
   wait_volume_state "$E2E_VOL_ID" "available"
+
+  E2E_POLICY_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/snapshot-policies" "$(jq -nc --arg n "e2e-pol-${SUFFIX}" --arg tid "$E2E_VOL_ID" '{name:$n, target_type:"volume", target_id:$tid, interval_minutes:1440, retention_count:3, enabled:false}')" | jq -er '.policy.id')
+  api_get "/api/v1/projects/${PROJECT_ID}/snapshot-policies" | jq -e --arg id "$E2E_POLICY_ID" '[.policies[] | select(.id == $id and .retention_count == 3)] | length == 1' >/dev/null
+  api_patch "/api/v1/projects/${PROJECT_ID}/snapshot-policies/${E2E_POLICY_ID}" '{"retention_count":5}' | jq -e '.policy.retention_count == 5' >/dev/null
+  api_delete "/api/v1/projects/${PROJECT_ID}/snapshot-policies/${E2E_POLICY_ID}" >/dev/null
+  E2E_POLICY_ID=""
 
   api_post "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}/attach" "$(jq -nc --arg vm "$E2E_VM_ID" '{vm_id:$vm, device_name:"vdb"}')" >/dev/null
   wait_volume_state "$E2E_VOL_ID" "attached"
@@ -786,6 +865,16 @@ if [[ "$E2E_VM_STORAGE" == "1" ]]; then
 
   E2E_VM_SNAP_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/vm-snapshots" "$(jq -nc --arg vm "$E2E_VM_ID" --arg n "e2e-vmsnap-${SUFFIX}" '{vm_id:$vm, name:$n, include_memory:false}')" | jq -er '.snapshot.id')
   wait_vm_snap_state "$E2E_VM_SNAP_ID" "ready"
+
+  E2E_CLONE_VM_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/vm-snapshots/${E2E_VM_SNAP_ID}/clone" "$(jq -nc --arg n "e2e-vmclone-${SUFFIX}" '{name:$n}')" | jq -er '.vm.id')
+  wait_vm_state "$E2E_CLONE_VM_ID" "stopped"
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_CLONE_VM_ID}/actions" '{"action":"start"}' "e2e-vmclone-start-${SUFFIX}" >/dev/null
+  wait_vm_state "$E2E_CLONE_VM_ID" "running"
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_CLONE_VM_ID}/actions" '{"action":"stop"}' "e2e-vmclone-stop-${SUFFIX}" >/dev/null
+  wait_vm_state "$E2E_CLONE_VM_ID" "stopped"
+  delete_vm_and_wait "$E2E_CLONE_VM_ID"
+  E2E_CLONE_VM_ID=""
+
   api_post "/api/v1/projects/${PROJECT_ID}/vm-snapshots/${E2E_VM_SNAP_ID}/revert" '{}' >/dev/null
   wait_vm_snap_state "$E2E_VM_SNAP_ID" "ready"
 
@@ -796,6 +885,22 @@ if [[ "$E2E_VM_STORAGE" == "1" ]]; then
 
   api_post "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}/detach" '{}' >/dev/null
   wait_volume_state "$E2E_VOL_ID" "available"
+
+  CUR_HOST_ID=$(api_get "/api/v1/projects/${PROJECT_ID}/vms" | jq -r --arg id "$E2E_VM_ID" '[.vms[] | select(.id == $id) | .host_id][0] // ""')
+  OTHER_HOST_ID=$(api_get "/api/v1/zones/${ZONE_ID}/hosts" | jq -r --arg cur "$CUR_HOST_ID" '[.hosts[] | select(.state == "enabled" and .id != $cur) | .id][0] // ""')
+  if [[ -n "$OTHER_HOST_ID" ]]; then
+    echo "    - cold migrating VM $E2E_VM_ID from $CUR_HOST_ID to $OTHER_HOST_ID"
+    api_post "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/migrate" "$(jq -nc --arg h "$OTHER_HOST_ID" '{target_host_id:$h, mode:"cold"}')" | jq -e --arg h "$OTHER_HOST_ID" '
+      .migration.state == "completed" and .vm.host_id == $h
+    ' >/dev/null
+    api_get "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/migrations" | jq -e --arg h "$OTHER_HOST_ID" '
+      [.migrations[] | select(.target_host_id == $h and .state == "completed")] | length >= 1
+    ' >/dev/null
+    api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"start"}' "e2e-vm-mig-start-${SUFFIX}" >/dev/null
+    wait_vm_state "$E2E_VM_ID" "running"
+    api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"stop"}' "e2e-vm-mig-stop-${SUFFIX}" >/dev/null
+    wait_vm_state "$E2E_VM_ID" "stopped"
+  fi
 
   api_delete "/api/v1/projects/${PROJECT_ID}/vm-snapshots/${E2E_VM_SNAP_ID}" >/dev/null
   wait_vm_snap_deleted "$E2E_VM_SNAP_ID"
@@ -811,6 +916,8 @@ if [[ "$E2E_VM_STORAGE" == "1" ]]; then
   E2E_VOL_ID=""
   delete_vm_and_wait "$E2E_VM_ID"
   E2E_VM_ID=""
+  api_delete "/api/v1/projects/${PROJECT_ID}/ssh-keys/${E2E_SSH_KEY_ID}" >/dev/null
+  E2E_SSH_KEY_ID=""
 fi
 
 echo "==> 9. Exercising OVN Dual-Stack DHCPv4/DHCPv6/RA Network & VM Port Reconciliation"
@@ -897,6 +1004,19 @@ if [[ "$DUAL_NET_GONE" -ne 1 ]]; then
   exit 1
 fi
 DUAL_NET_ID=""
+
+echo "==> 10. Exercising Observability (/metrics & Alert Webhooks)"
+METRICS_OUT=$(api_get /metrics)
+if [[ "$METRICS_OUT" != *"latticeve_up 1"* || "$METRICS_OUT" != *"latticeve_build_info"* ]]; then
+  echo "/metrics missing expected Prometheus metrics" >&2
+  exit 1
+fi
+
+E2E_WEBHOOK_ID=$(api_post /api/v1/cluster/alert-webhooks "$(jq -nc --arg n "e2e-wh-${SUFFIX}" '{name:$n, url:"https://127.0.0.1:1/e2e-noop", secret:"e2e-hmac-secret", min_severity:"warning", categories:["host"], enabled:false}')" | jq -er '.webhook.id')
+api_get /api/v1/cluster/alert-webhooks | jq -e --arg id "$E2E_WEBHOOK_ID" '[.webhooks[] | select(.id == $id and .has_secret == true)] | length == 1' >/dev/null
+api_patch "/api/v1/cluster/alert-webhooks/${E2E_WEBHOOK_ID}" '{"min_severity":"critical"}' | jq -e '.webhook.min_severity == "critical"' >/dev/null
+api_delete "/api/v1/cluster/alert-webhooks/${E2E_WEBHOOK_ID}" >/dev/null
+E2E_WEBHOOK_ID=""
 
 FAILED=0
 echo "==> Live E2E passed!"
