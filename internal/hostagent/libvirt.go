@@ -344,6 +344,9 @@ func (m *LibvirtManager) StartDomain(ctx context.Context, vmID string) error {
 	if state == "running" {
 		return nil
 	}
+	if state == "paused" {
+		return m.ResumeDomain(ctx, vmID)
+	}
 	if out, err := m.runner.Run(ctx, "start", strings.ToLower(vmID)); err != nil {
 		return fmt.Errorf("virsh start: %w (%s)", err, strings.TrimSpace(string(out)))
 	}

@@ -128,6 +128,17 @@ func TestRenderDomainXML(t *testing.T) {
 	}
 }
 
+func TestLibvirtStartDomainResumesPausedDomain(t *testing.T) {
+	runner := &fakeLibvirtRunner{state: "paused"}
+	mgr := NewLibvirtManager(runner)
+	if err := mgr.StartDomain(context.Background(), "00000000-0000-4000-8000-000000000001"); err != nil {
+		t.Fatalf("StartDomain paused: %v", err)
+	}
+	if len(runner.calls) != 3 || runner.calls[0][0] != "domstate" || runner.calls[1][0] != "domstate" || runner.calls[2][0] != "resume" {
+		t.Fatalf("paused domain start calls = %v, want domstate, domstate, resume", runner.calls)
+	}
+}
+
 func TestLibvirtManagerLifecycle(t *testing.T) {
 	runner := &fakeLibvirtRunner{state: "running"}
 	mgr := NewLibvirtManager(runner)

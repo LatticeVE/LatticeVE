@@ -379,25 +379,8 @@ func (e *VMExecutor) storageVMSnapshotRevert(ctx context.Context, task catalog.H
 	if !catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.SnapshotID) || len(task.Disks) == 0 {
 		return errors.New("invalid VM snapshot revert request")
 	}
-	if task.Runtime == "firecracker" && task.WasRunning {
-		return errors.New("firecracker VM must be stopped before reverting a snapshot")
-	}
-	if task.Runtime != "firecracker" {
-		if e.Libvirt == nil {
-			return errors.New("libvirt runtime is not configured on this host")
-		}
-		state, err := e.Libvirt.DomainState(ctx, task.VMID)
-		if err != nil {
-			return err
-		}
-		if state == "running" || state == "paused" || state == "blocked" {
-			if err := e.Libvirt.StopDomain(ctx, task.VMID, 10*time.Second); err != nil {
-				return err
-			}
-		}
-	}
-	type copyPair struct{ src, dst string }
-	pairs := make([]copyPair, 0, len(task.Disks))
+	pairs := make([]fileCopyPair, 0, len(task.Disks))
+	seenDst := make(map[string]bool, len(task.Disks))
 	for _, disk := range task.Disks {
 		root, poolPath, err := e.storagePool(disk.StoragePoolID, disk.PoolPath)
 		if err != nil {
@@ -426,14 +409,55 @@ func (e *VMExecutor) storageVMSnapshotRevert(ctx context.Context, task catalog.H
 		if err != nil {
 			return err
 		}
-		pairs = append(pairs, copyPair{src: src, dst: dst})
+		cleanDst := filepath.Clean(dst)
+		if seenDst[cleanDst] {
+			return fmt.Errorf("duplicate snapshot revert destination %s", cleanDst)
+		}
+		seenDst[cleanDst] = true
+		pairs = append(pairs, fileCopyPair{src: src, dst: cleanDst})
 	}
-	for _, pair := range pairs {
-		if err := copyFileAtomic(ctx, pair.src, pair.dst); err != nil {
+	staged, cleanupTemps, err := stageFileReplacements(ctx, pairs)
+	if err != nil {
+		return err
+	}
+
+	restartLibvirt := false
+	if task.Runtime == "firecracker" {
+		if e.Firecracker == nil {
+			cleanupTemps()
+			return errors.New("firecracker runtime is not configured on this host")
+		}
+		inactive, err := e.Firecracker.unitInactive(ctx, FirecrackerUnitName(task.VMID))
+		if err != nil {
+			cleanupTemps()
+			return fmt.Errorf("check firecracker VM state before snapshot revert: %w", err)
+		}
+		if !inactive {
+			cleanupTemps()
+			return errors.New("firecracker VM must be stopped before reverting a snapshot")
+		}
+	} else {
+		if e.Libvirt == nil {
+			cleanupTemps()
+			return errors.New("libvirt runtime is not configured on this host")
+		}
+		state, err := e.Libvirt.DomainState(ctx, task.VMID)
+		if err != nil {
+			cleanupTemps()
 			return err
 		}
+		if state != "shut off" && state != "missing" {
+			if err := e.Libvirt.StopDomain(ctx, task.VMID, 10*time.Second); err != nil {
+				cleanupTemps()
+				return err
+			}
+			restartLibvirt = state == "running" || state == "paused" || state == "blocked" || state == "idle" || state == "in shutdown" || state == "pmsuspended"
+		}
 	}
-	if task.Runtime != "firecracker" && task.WasRunning {
+	if err := finalizeStagedFileReplacements(staged, cleanupTemps); err != nil {
+		return err
+	}
+	if restartLibvirt {
 		return e.Libvirt.StartDomain(ctx, task.VMID)
 	}
 	return nil
@@ -626,43 +650,58 @@ func (e *VMExecutor) withQuiescedVM(ctx context.Context, task catalog.HostStorag
 	return nil
 }
 
-func copyFileAtomic(ctx context.Context, src, dst string) error {
+type fileCopyPair struct {
+	src, dst string
+}
+
+type stagedFileReplacement struct {
+	dst    string
+	tmp    string
+	backup string
+}
+
+func stageFileCopy(ctx context.Context, src, dst string) (string, error) {
 	info, err := os.Stat(src)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !info.Mode().IsRegular() {
-		return errors.New("source artifact is not a regular file")
+		return "", errors.New("source artifact is not a regular file")
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o711); err != nil {
-		return err
+		return "", err
 	}
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer in.Close()
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".latticeve-copy-*")
 	if err != nil {
-		return err
+		return "", err
 	}
 	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmpName)
+		}
+	}()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", err
 	}
 	buf := make([]byte, 256*1024)
 	for {
 		if err := ctx.Err(); err != nil {
 			_ = tmp.Close()
-			return err
+			return "", err
 		}
 		n, readErr := in.Read(buf)
 		if n > 0 {
 			if _, err := tmp.Write(buf[:n]); err != nil {
 				_ = tmp.Close()
-				return err
+				return "", err
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -670,20 +709,145 @@ func copyFileAtomic(ctx context.Context, src, dst string) error {
 		}
 		if readErr != nil {
 			_ = tmp.Close()
-			return readErr
+			return "", readErr
 		}
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return "", err
 	}
 	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	keep = true
+	return tmpName, nil
+}
+
+func copyFileAtomic(ctx context.Context, src, dst string) error {
+	tmpName, err := stageFileCopy(ctx, src, dst)
+	if err != nil {
 		return err
 	}
+	defer os.Remove(tmpName)
 	if err := os.Rename(tmpName, dst); err != nil {
 		return err
 	}
 	return syncDirPath(filepath.Dir(dst))
+}
+
+func stageFileReplacements(ctx context.Context, pairs []fileCopyPair) ([]stagedFileReplacement, func(), error) {
+	staged := make([]stagedFileReplacement, 0, len(pairs))
+	seenDst := make(map[string]bool, len(pairs))
+	cleanupTemps := func() {
+		for _, s := range staged {
+			if s.tmp != "" {
+				_ = os.Remove(s.tmp)
+			}
+		}
+	}
+	for _, pair := range pairs {
+		cleanDst := filepath.Clean(pair.dst)
+		if seenDst[cleanDst] {
+			cleanupTemps()
+			return nil, nil, fmt.Errorf("duplicate replacement destination %s", cleanDst)
+		}
+		seenDst[cleanDst] = true
+		tmpName, err := stageFileCopy(ctx, pair.src, cleanDst)
+		if err != nil {
+			cleanupTemps()
+			return nil, nil, err
+		}
+		staged = append(staged, stagedFileReplacement{dst: cleanDst, tmp: tmpName})
+	}
+	return staged, cleanupTemps, nil
+}
+
+func finalizeStagedFileReplacements(staged []stagedFileReplacement, cleanupTemps func()) error {
+	if err := commitStagedFileReplacements(staged); err != nil {
+		cleanupTemps()
+		return err
+	}
+	dirs := make(map[string]struct{}, len(staged))
+	var cleanupErr error
+	for i := range staged {
+		dirs[filepath.Dir(staged[i].dst)] = struct{}{}
+		if staged[i].backup != "" {
+			if err := os.Remove(staged[i].backup); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove snapshot revert backup %s: %w", staged[i].backup, err))
+			} else {
+				staged[i].backup = ""
+			}
+		}
+	}
+	for dir := range dirs {
+		if err := syncDirPath(dir); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
+		}
+	}
+	return cleanupErr
+}
+
+func replaceFilesAtomically(ctx context.Context, pairs []fileCopyPair) error {
+	staged, cleanupTemps, err := stageFileReplacements(ctx, pairs)
+	if err != nil {
+		return err
+	}
+	return finalizeStagedFileReplacements(staged, cleanupTemps)
+}
+
+func commitStagedFileReplacements(staged []stagedFileReplacement) error {
+	for i := range staged {
+		if _, err := os.Lstat(staged[i].dst); err == nil {
+			backup := staged[i].tmp + ".bak"
+			if err := os.Link(staged[i].dst, backup); err != nil {
+				return errors.Join(fmt.Errorf("backup %s before replace: %w", staged[i].dst, err), rollbackStagedFileReplacements(staged))
+			}
+			staged[i].backup = backup
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return errors.Join(fmt.Errorf("inspect %s before replace: %w", staged[i].dst, err), rollbackStagedFileReplacements(staged))
+		}
+	}
+	for i := range staged {
+		if err := os.Rename(staged[i].tmp, staged[i].dst); err != nil {
+			return errors.Join(fmt.Errorf("replace %s: %w", staged[i].dst, err), rollbackStagedFileReplacements(staged))
+		}
+		staged[i].tmp = ""
+	}
+	return nil
+}
+
+func rollbackStagedFileReplacements(staged []stagedFileReplacement) error {
+	var errs []error
+	dirs := make(map[string]struct{}, len(staged))
+	for i := len(staged) - 1; i >= 0; i-- {
+		s := &staged[i]
+		dirs[filepath.Dir(s.dst)] = struct{}{}
+		if s.tmp != "" {
+			if s.backup != "" {
+				if err := os.Remove(s.backup); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("remove backup %s: %w", s.backup, err))
+				} else {
+					s.backup = ""
+				}
+			}
+			continue
+		}
+		if s.backup != "" {
+			if err := os.Rename(s.backup, s.dst); err != nil {
+				errs = append(errs, fmt.Errorf("restore %s from backup %s: %w", s.dst, s.backup, err))
+				continue
+			}
+			s.backup = ""
+		} else if err := os.Remove(s.dst); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove new file %s during rollback: %w", s.dst, err))
+		}
+	}
+	for dir := range dirs {
+		if err := syncDirPath(dir); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func resizeVolumeArtifact(ctx context.Context, runner CmdRunner, path, format string, sizeBytes int64) error {

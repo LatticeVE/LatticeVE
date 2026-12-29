@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -153,6 +154,257 @@ func TestStageInspectAndExecuteFirecracker(t *testing.T) {
 	}
 	_ = time.Second
 	_ = io.Discard
+}
+
+type fcLifecycleRunner struct {
+	active          bool
+	stopErr         error
+	stopStaysActive bool
+	calls           [][]string
+}
+
+func (r *fcLifecycleRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string{name}, args...))
+	if name == "systemctl" && len(args) > 0 {
+		switch args[0] {
+		case "stop":
+			if r.stopErr != nil {
+				return []byte(r.stopErr.Error()), r.stopErr
+			}
+			if !r.stopStaysActive {
+				r.active = false
+			}
+			return nil, nil
+		case "is-active":
+			if r.active {
+				return nil, nil
+			}
+			return nil, errors.New("inactive")
+		case "show":
+			if r.active {
+				return []byte("active\n"), nil
+			}
+			return []byte("inactive\n"), nil
+		}
+	}
+	return nil, nil
+}
+
+func (r *fcLifecycleRunner) hasCall(prefix string) bool {
+	for _, call := range r.calls {
+		if strings.HasPrefix(strings.Join(call, " "), prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestStopMicroVMRequiresConfirmedStop(t *testing.T) {
+	vmID := "00000000-0000-4000-8000-0000000000bb"
+	iface := DomainInterface{Bridge: "br-int", MACAddress: "02:11:22:33:44:55", OVNPort: "00000000-0000-4000-8000-000000000099"}
+	runDir := t.TempDir()
+	runner := &fcLifecycleRunner{active: true, stopErr: errors.New("systemctl stop failed")}
+	mgr := &FirecrackerManager{BinaryPath: "/usr/bin/firecracker", KernelPath: "/vmlinux", RunDir: runDir, Runner: runner}
+	sockPath := mgr.SocketPath(vmID)
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sockPath, []byte("socket"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.saveInterfaceState(vmID, []DomainInterface{iface}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := mgr.StopMicroVM(context.Background(), vmID, nil); err == nil || !strings.Contains(err.Error(), "stop firecracker unit") {
+		t.Fatalf("StopMicroVM with stop failure error = %v", err)
+	}
+	if _, err := os.Stat(sockPath); err != nil {
+		t.Fatalf("socket removed despite failed stop: %v", err)
+	}
+	if _, err := os.Stat(mgr.interfaceStatePath(vmID)); err != nil {
+		t.Fatalf("interface state removed despite failed stop: %v", err)
+	}
+	if runner.hasCall("ip link del") {
+		t.Fatalf("TAP cleaned up despite failed stop: %v", runner.calls)
+	}
+
+	runner.stopErr = nil
+	runner.stopStaysActive = true
+	if err := mgr.StopMicroVM(context.Background(), vmID, nil); err == nil || !strings.Contains(err.Error(), "still active") {
+		t.Fatalf("StopMicroVM with unit still active error = %v", err)
+	}
+	if _, err := os.Stat(sockPath); err != nil {
+		t.Fatalf("socket removed despite still-active unit: %v", err)
+	}
+
+	runner.stopStaysActive = false
+	runner.active = false
+	runner.stopErr = errors.New("unit not loaded")
+	if err := mgr.StopMicroVM(context.Background(), vmID, nil); err != nil {
+		t.Fatalf("StopMicroVM for confirmed inactive unit: %v", err)
+	}
+	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("socket still present after confirmed stop: %v", err)
+	}
+	if _, err := os.Stat(mgr.interfaceStatePath(vmID)); !os.IsNotExist(err) {
+		t.Fatalf("interface state still present after confirmed stop: %v", err)
+	}
+	if !runner.hasCall("ovs-vsctl --if-exists del-port br-int tap000000000000") || !runner.hasCall("ip link del tap000000000000") {
+		t.Fatalf("persisted TAP was not cleaned up: %v", runner.calls)
+	}
+}
+
+type fcConfigRoundTripper struct {
+	config        []byte
+	status        int
+	instanceState string
+	puts          []string
+}
+
+func (rt *fcConfigRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodGet && req.URL.Path == "/" {
+		state := rt.instanceState
+		if state == "" {
+			state = "Running"
+		}
+		body := fmt.Sprintf(`{"state":%q}`, state)
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}
+	if req.Method == http.MethodGet && req.URL.Path == "/vm/config" {
+		status := rt.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(rt.config))}, nil
+	}
+	rt.puts = append(rt.puts, req.Method+" "+req.URL.Path)
+	return &http.Response{StatusCode: http.StatusNoContent, Status: "204 No Content", Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
+}
+
+func TestStartMicroVMRestartsActiveUnitWithIncompleteConfig(t *testing.T) {
+	vmID := "00000000-0000-4000-8000-0000000000cc"
+	runDir := t.TempDir()
+	spec := FirecrackerSpec{
+		VMID:        vmID,
+		CPUs:        2,
+		MemoryBytes: 512 << 20,
+		RootfsPath:  "/pool/rootfs.ext4",
+	}
+	validConfig := []byte(`{"boot-source":{"kernel_image_path":"/var/lib/latticeve/firecracker/vmlinux"},"machine-config":{"vcpu_count":2,"mem_size_mib":512},"drives":[{"drive_id":"rootfs","path_on_host":"/pool/rootfs.ext4","is_root_device":true,"is_read_only":false}],"network-interfaces":[]}`)
+
+	newManager := func(runner CmdRunner, rt *fcConfigRoundTripper) *FirecrackerManager {
+		mgr := &FirecrackerManager{
+			BinaryPath:    "/usr/bin/firecracker",
+			KernelPath:    "/var/lib/latticeve/firecracker/vmlinux",
+			RunDir:        runDir,
+			Runner:        runner,
+			WaitForSocket: func(context.Context, string) error { return nil },
+			HTTPClientFactory: func(string) *http.Client {
+				return &http.Client{Transport: rt}
+			},
+		}
+		sock := mgr.SocketPath(vmID)
+		if err := os.MkdirAll(filepath.Dir(sock), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(sock, []byte("socket"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return mgr
+	}
+
+	runner := &fcLifecycleRunner{active: true}
+	rt := &fcConfigRoundTripper{config: validConfig}
+	mgr := newManager(runner, rt)
+	if err := mgr.StartMicroVM(context.Background(), spec); err != nil {
+		t.Fatalf("StartMicroVM with matching active unit: %v", err)
+	}
+	if runner.hasCall("systemd-run") || len(rt.puts) != 0 {
+		t.Fatalf("matching active unit was restarted: calls=%v puts=%v", runner.calls, rt.puts)
+	}
+
+	runner = &fcLifecycleRunner{active: true}
+	rt = &fcConfigRoundTripper{config: []byte(`{"boot-source":{"kernel_image_path":"/old/vmlinux"},"machine-config":{"vcpu_count":1,"mem_size_mib":128},"drives":[],"network-interfaces":[]}`)}
+	mgr = newManager(runner, rt)
+	if err := mgr.StartMicroVM(context.Background(), spec); err != nil {
+		t.Fatalf("StartMicroVM with incomplete active unit: %v", err)
+	}
+	if !runner.hasCall("systemctl stop latticeve-fc-" + vmID) {
+		t.Fatalf("incomplete active unit was not stopped: %v", runner.calls)
+	}
+	if !runner.hasCall("systemd-run") {
+		t.Fatalf("incomplete active unit was not restarted: %v", runner.calls)
+	}
+	if len(rt.puts) == 0 || rt.puts[len(rt.puts)-1] != "PUT /actions" {
+		t.Fatalf("API boot sequence incomplete: puts=%v", rt.puts)
+	}
+}
+
+type fcCtxRunner struct {
+	calls    [][]string
+	canceled []bool
+}
+
+func (r *fcCtxRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string{name}, args...))
+	r.canceled = append(r.canceled, ctx.Err() != nil)
+	if name == "systemctl" && len(args) > 0 && args[0] == "is-active" {
+		return nil, errors.New("inactive")
+	}
+	if name == "ip" && len(args) > 1 && args[0] == "link" && args[1] == "show" {
+		return nil, errors.New("link does not exist")
+	}
+	return nil, nil
+}
+
+func TestStartMicroVMCleanupUsesFreshContext(t *testing.T) {
+	vmID := "00000000-0000-4000-8000-0000000000dd"
+	runner := &fcCtxRunner{}
+	mgr := &FirecrackerManager{
+		BinaryPath: "/usr/bin/firecracker",
+		KernelPath: "/vmlinux",
+		RunDir:     t.TempDir(),
+		Runner:     runner,
+		PrepareJail: func(context.Context, FirecrackerSpec, int, int) error {
+			return errors.New("jail setup failed")
+		},
+		JailerPath: "/usr/bin/jailer",
+		CleanupJail: func(context.Context, string) error {
+			return nil
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := mgr.StartMicroVM(ctx, FirecrackerSpec{
+		VMID:        vmID,
+		CPUs:        1,
+		MemoryBytes: 256 << 20,
+		RootfsPath:  "/pool/rootfs.ext4",
+		Interfaces:  []DomainInterface{{Bridge: "br-int", MACAddress: "02:11:22:33:44:55", OVNPort: "00000000-0000-4000-8000-000000000099"}},
+	})
+	if err == nil || !strings.Contains(err.Error(), "jail setup failed") {
+		t.Fatalf("StartMicroVM error = %v", err)
+	}
+	foundStop, foundTapDelete := false, false
+	for i, call := range runner.calls {
+		joined := strings.Join(call, " ")
+		if strings.HasPrefix(joined, "systemctl stop ") {
+			foundStop = true
+			if runner.canceled[i] {
+				t.Fatalf("systemctl stop cleanup used canceled context: %v", call)
+			}
+		}
+		if strings.HasPrefix(joined, "ip link del ") {
+			foundTapDelete = true
+			if runner.canceled[i] {
+				t.Fatalf("TAP cleanup used canceled context: %v", call)
+			}
+		}
+	}
+	if !foundStop || !foundTapDelete {
+		t.Fatalf("expected stop and TAP cleanup calls, got %v", runner.calls)
+	}
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -301,5 +553,52 @@ func TestDeterministicJailUIDAndJailedLifecycle(t *testing.T) {
 	}
 	if !delPort || !delLink {
 		t.Fatalf("expected TAP cleanup on PrepareJail failure, delPort=%v delLink=%v calls=%v", delPort, delLink, failRunner.calls)
+	}
+}
+
+type ovsOutRunner struct{ out []byte }
+
+func (r ovsOutRunner) Run(_ context.Context, _ string, _ ...string) ([]byte, error) {
+	return r.out, nil
+}
+
+func TestDiscoverVMInterfacesOVSDBTable(t *testing.T) {
+	vmID := "11111111-1111-4111-8111-111111111111"
+	portID := "00000000-0000-4000-8000-000000000003"
+	ovsJSON := `{"headings":["name","external_ids"],"data":[["tap000000000000",["map",[["attached-mac","02:00:00:00:00:03"],["iface-id","00000000-0000-4000-8000-000000000003"],["latticeve-bridge","br-int"],["latticeve-vm-id","11111111-1111-4111-8111-111111111111"]]]],["tap999999999999",["map",[["latticeve-vm-id","22222222-2222-4222-8222-222222222222"]]]]]}`
+	mgr := &FirecrackerManager{
+		Runner: ovsOutRunner{out: []byte(ovsJSON)},
+	}
+	ifaces := mgr.discoverVMInterfaces(context.Background(), vmID)
+	if len(ifaces) != 1 || ifaces[0].OVNPort != portID || ifaces[0].Bridge != "br-int" || ifaces[0].MACAddress != "02:00:00:00:00:03" {
+		t.Fatalf("discoverVMInterfaces = %#v", ifaces)
+	}
+}
+
+func TestVerifyRunningConfigRejectsNotStartedAndExtraDrive(t *testing.T) {
+	vmID := "11111111-1111-4111-8111-111111111111"
+	runDir := t.TempDir()
+	sockPath := filepath.Join(runDir, strings.ToLower(vmID)+".sock")
+	if err := os.WriteFile(sockPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgJSON := `{"boot-source":{"kernel_image_path":"/vmlinux"},"machine-config":{"vcpu_count":2,"mem_size_mib":512},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":false}],"network-interfaces":[]}`
+	rt := &fcConfigRoundTripper{config: []byte(cfgJSON), instanceState: "Not started"}
+	mgr := &FirecrackerManager{
+		RunDir:     runDir,
+		KernelPath: "/vmlinux",
+		HTTPClientFactory: func(string) *http.Client {
+			return &http.Client{Transport: rt}
+		},
+	}
+	spec := FirecrackerSpec{VMID: vmID, CPUs: 2, MemoryBytes: 512 << 20, RootfsPath: "/rootfs.ext4"}
+	if err := mgr.verifyRunningConfig(context.Background(), spec); err == nil {
+		t.Fatal("expected Not started instance state to fail verifyRunningConfig")
+	}
+
+	rt.instanceState = "Running"
+	rt.config = []byte(`{"boot-source":{"kernel_image_path":"/vmlinux"},"machine-config":{"vcpu_count":2,"mem_size_mib":512},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":false},{"drive_id":"vdb","path_on_host":"/extra.raw","is_root_device":false,"is_read_only":false}],"network-interfaces":[]}`)
+	if err := mgr.verifyRunningConfig(context.Background(), spec); err == nil {
+		t.Fatal("expected extra drive to fail verifyRunningConfig")
 	}
 }

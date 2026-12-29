@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"io"
 	"net/http"
@@ -230,5 +231,140 @@ func TestVMExecutorPerProjectStorageAndLegacyFallback(t *testing.T) {
 	}
 	if len(startedRootfs) != 1 || !strings.Contains(startedRootfs[0], filepath.Join(poolDir, legacyDiskID, "rootfs.ext4")) {
 		t.Fatalf("expected legacy rootfs path in start, got %v", startedRootfs)
+	}
+}
+
+func TestStageExt4RootDiskReplacesTruncatedRootfs(t *testing.T) {
+	poolDir := t.TempDir()
+	root, err := os.OpenRoot(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	identity := DiskIdentity{
+		DiskID:       "00000000-0000-4000-8000-000000000001",
+		VMID:         "00000000-0000-4000-8000-000000000002",
+		HostID:       "00000000-0000-4000-8000-000000000003",
+		PoolID:       "00000000-0000-4000-8000-000000000004",
+		VMGeneration: 1,
+		SizeBytes:    8192,
+	}
+	if state, err := InitializeRootDisk(root, identity); err != nil || state != DiskPartial {
+		t.Fatalf("InitializeRootDisk = (%q, %v), want (partial, nil)", state, err)
+	}
+	rootfsPath := filepath.Join(poolDir, identity.DiskID, "rootfs.ext4")
+	if err := os.WriteFile(rootfsPath, bytes.Repeat([]byte("X"), 128), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := InspectExt4RootDisk(root, identity); err != nil || state != DiskPartial {
+		t.Fatalf("InspectExt4RootDisk truncated = (%q, %v), want (partial, nil)", state, err)
+	}
+	data := bytes.Repeat([]byte("N"), 4096)
+	digest := sha256.Sum256(data)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	if err := StageExt4RootDisk(ctx, root, identity, bytes.NewReader(data), int64(len(data)), digest); err != nil {
+		t.Fatalf("StageExt4RootDisk over truncated rootfs: %v", err)
+	}
+	info, err := os.Stat(rootfsPath)
+	if err != nil || info.Size() != identity.SizeBytes {
+		t.Fatalf("rootfs stat = %v err=%v, want size %d", info, err, identity.SizeBytes)
+	}
+	got, err := os.ReadFile(rootfsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got[:len(data)], data) || !bytes.Equal(got[len(data):], make([]byte, len(got)-len(data))) {
+		t.Fatalf("rootfs contents were not replaced with staged template")
+	}
+	if state, err := InspectExt4RootDisk(root, identity); err != nil || state != DiskPresent {
+		t.Fatalf("InspectExt4RootDisk after restage = (%q, %v), want (present, nil)", state, err)
+	}
+	other := bytes.Repeat([]byte("O"), 4096)
+	otherDigest := sha256.Sum256(other)
+	if err := StageExt4RootDisk(ctx, root, identity, bytes.NewReader(other), int64(len(other)), otherDigest); err != nil {
+		t.Fatalf("StageExt4RootDisk over present rootfs: %v", err)
+	}
+	got, err = os.ReadFile(rootfsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got[:len(data)], data) {
+		t.Fatalf("present rootfs was overwritten by staging")
+	}
+}
+
+func writeTestQCOW2(t *testing.T, path string, virtualBytes int64) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	header := make([]byte, 512)
+	copy(header, "QFI\xfb")
+	binary.BigEndian.PutUint32(header[4:8], 2)
+	binary.BigEndian.PutUint32(header[20:24], 9)
+	binary.BigEndian.PutUint64(header[24:32], uint64(virtualBytes))
+	if err := os.WriteFile(path, header, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVMExecutorStartPausedDomainResumesWithoutRedefine(t *testing.T) {
+	poolDir := t.TempDir()
+	root, err := os.OpenRoot(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	hostID := "00000000-0000-4000-8000-000000000003"
+	poolID := "00000000-0000-4000-8000-000000000004"
+	vmID := "00000000-0000-4000-8000-000000000002"
+	diskID := "00000000-0000-4000-8000-000000000001"
+	identity := DiskIdentity{
+		DiskID: diskID, VMID: vmID, HostID: hostID, PoolID: poolID, VMGeneration: 1, SizeBytes: 4096,
+	}
+	if _, err := InitializeRootDisk(root, identity); err != nil {
+		t.Fatal(err)
+	}
+	writeTestQCOW2(t, filepath.Join(poolDir, diskID, "root.qcow2"), identity.SizeBytes)
+
+	runner := &fakeLibvirtRunner{state: "paused"}
+	exec := &VMExecutor{
+		HostID:    hostID,
+		Pools:     map[string]*os.Root{poolID: root},
+		PoolPaths: map[string]string{poolID: poolDir},
+		Libvirt:   NewLibvirtManager(runner),
+	}
+	task := catalog.HostVMTask{
+		Action:         "start",
+		VMID:           vmID,
+		Runtime:        "libvirt",
+		VMName:         "vm-1",
+		Architecture:   "amd64",
+		CPUs:           1,
+		MemoryBytes:    1 << 30,
+		RootDiskBytes:  4096,
+		DiskID:         diskID,
+		StoragePoolID:  poolID,
+		PoolPath:       poolDir,
+		VMGeneration:   1,
+		DiskGeneration: 1,
+	}
+	if err := exec.Execute(context.Background(), task); err != nil {
+		t.Fatalf("start paused domain: %v", err)
+	}
+	var resumed, redefined, started bool
+	for _, call := range runner.calls {
+		switch call[0] {
+		case "define":
+			redefined = true
+		case "start":
+			started = true
+		case "resume":
+			resumed = true
+		}
+	}
+	if !resumed || redefined || started {
+		t.Fatalf("paused start calls = %v, want resume without define/start", runner.calls)
 	}
 }

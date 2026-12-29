@@ -488,3 +488,163 @@ func TestStorageExecutorVMSnapshotClone(t *testing.T) {
 		t.Fatalf("cloned data volume = %q, want cloned-data-volume", got)
 	}
 }
+
+func TestStorageExecutorVMSnapshotRevertUsesActualRuntimeState(t *testing.T) {
+	executor, runner, poolPath := newStorageTestExecutor(t, "running")
+	rootPath, err := executor.resolveRootArtifactPath(executor.Pools[strings.ToLower(testPoolID)], poolPath, testProjectID, testRootDisk, "libvirt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataPath, err := volumeArtifactPath(poolPath, testProjectID, testVolumeID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootKey, _ := storageDiskKey(catalog.HostStorageDisk{Kind: "root", DiskID: testRootDisk})
+	dataKey, _ := storageDiskKey(catalog.HostStorageDisk{Kind: "data", VolumeID: testVolumeID})
+	rootSnap, err := vmSnapshotArtifactPath(poolPath, testProjectID, testSnapshot, rootKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataSnap, err := vmSnapshotArtifactPath(poolPath, testProjectID, testSnapshot, dataKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, rootSnap, "snap-root")
+	writeTestFile(t, dataSnap, "snap-data")
+	writeTestFile(t, rootPath, "current-root")
+	writeTestFile(t, dataPath, "current-data")
+	disks := []catalog.HostStorageDisk{
+		{Kind: "root", DiskID: testRootDisk, Format: "qcow2", SizeBytes: 1024, StoragePoolID: testPoolID, PoolPath: poolPath},
+		{Kind: "data", VolumeID: testVolumeID, DeviceName: "vdb", Format: "raw", SizeBytes: 1024, StoragePoolID: testPoolID, PoolPath: poolPath},
+	}
+	revert := catalog.HostStorageTask{
+		Kind:       "vm_snapshot_revert",
+		ProjectID:  testProjectID,
+		VMID:       testVMID,
+		Runtime:    "libvirt",
+		SnapshotID: testSnapshot,
+		WasRunning: false,
+		Disks:      disks,
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &revert}); err != nil {
+		t.Fatalf("revert with actual running VM: %v", err)
+	}
+	if got := readTestFile(t, rootPath); got != "snap-root" {
+		t.Fatalf("root after revert = %q, want snap-root", got)
+	}
+	if got := readTestFile(t, dataPath); got != "snap-data" {
+		t.Fatalf("data after revert = %q, want snap-data", got)
+	}
+	if !runner.hasCall("shutdown") || !runner.hasCall("start") || runner.state != "running" {
+		t.Fatalf("running VM was not restarted based on actual state: state=%q calls=%v", runner.state, runner.calls)
+	}
+
+	writer, err := executor.resolveRootArtifactPath(executor.Pools[strings.ToLower(testPoolID)], poolPath, testProjectID, testRootDisk, "firecracker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, writer, "current-fc-root")
+	fcRunner := &fcLifecycleRunner{active: true}
+	executor.Firecracker = &FirecrackerManager{RunDir: t.TempDir(), Runner: fcRunner}
+	fcRevert := catalog.HostStorageTask{
+		Kind:       "vm_snapshot_revert",
+		ProjectID:  testProjectID,
+		VMID:       testVMID,
+		Runtime:    "firecracker",
+		SnapshotID: testSnapshot,
+		WasRunning: false,
+		Disks:      disks[:1],
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &fcRevert}); err == nil || !strings.Contains(err.Error(), "must be stopped") {
+		t.Fatalf("firecracker running revert error = %v", err)
+	}
+	if got := readTestFile(t, writer); got != "current-fc-root" {
+		t.Fatalf("running firecracker rootfs overwritten: %q", got)
+	}
+	fcRunner.active = false
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &fcRevert}); err != nil {
+		t.Fatalf("stopped firecracker revert: %v", err)
+	}
+	if got := readTestFile(t, writer); got != "snap-root" {
+		t.Fatalf("stopped firecracker rootfs after revert = %q, want snap-root", got)
+	}
+
+	runner.calls = nil
+	runner.state = "shut off"
+	writeTestFile(t, rootPath, "current-root-2")
+	writeTestFile(t, dataPath, "current-data-2")
+	revert.WasRunning = true
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &revert}); err != nil {
+		t.Fatalf("revert stopped VM with stale WasRunning: %v", err)
+	}
+	if got := readTestFile(t, rootPath); got != "snap-root" {
+		t.Fatalf("root after stale WasRunning revert = %q", got)
+	}
+	if runner.hasCall("start") || runner.state != "shut off" {
+		t.Fatalf("shut off VM was started based on stale WasRunning: state=%q calls=%v", runner.state, runner.calls)
+	}
+}
+
+func TestStorageExecutorVMSnapshotRevertAtomicOnStageFailure(t *testing.T) {
+	executor, _, poolPath := newStorageTestExecutor(t, "shut off")
+	rootPath, err := executor.resolveRootArtifactPath(executor.Pools[strings.ToLower(testPoolID)], poolPath, testProjectID, testRootDisk, "libvirt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, rootPath, "current-root")
+	rootSnap, _ := vmSnapshotArtifactPath(poolPath, testProjectID, testSnapshot, "root")
+	writeTestFile(t, rootSnap, "snap-root")
+	dataSnap, _ := vmSnapshotArtifactPath(poolPath, testProjectID, testSnapshot, "volume-"+testVolume2ID)
+	writeTestFile(t, dataSnap, "snap-data")
+	blockedParent := filepath.Join(poolPath, "projects", testProjectID, "volumes", testVolume2ID)
+	writeTestFile(t, blockedParent, "not-a-directory")
+
+	revert := catalog.HostStorageTask{
+		Kind:       "vm_snapshot_revert",
+		ProjectID:  testProjectID,
+		VMID:       testVMID,
+		Runtime:    "libvirt",
+		SnapshotID: testSnapshot,
+		Disks: []catalog.HostStorageDisk{
+			{Kind: "root", DiskID: testRootDisk, Format: "qcow2", SizeBytes: 1024, StoragePoolID: testPoolID, PoolPath: poolPath},
+			{Kind: "data", VolumeID: testVolume2ID, DeviceName: "vdb", Format: "raw", SizeBytes: 1024, StoragePoolID: testPoolID, PoolPath: poolPath},
+		},
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &revert}); err == nil {
+		t.Fatal("expected revert staging failure")
+	}
+	if got := readTestFile(t, rootPath); got != "current-root" {
+		t.Fatalf("root disk changed despite staging failure: %q", got)
+	}
+	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(rootPath), ".latticeve-copy-*"))
+	if err != nil || len(leftovers) != 0 {
+		t.Fatalf("staging temp files left behind: %v err=%v", leftovers, err)
+	}
+}
+
+func TestCommitStagedFileReplacementsRollsBackRenameFailure(t *testing.T) {
+	dir := t.TempDir()
+	src1 := filepath.Join(dir, "src1")
+	dst1 := filepath.Join(dir, "dst1")
+	writeTestFile(t, src1, "new-root")
+	writeTestFile(t, dst1, "old-root")
+	tmp1, err := stageFileCopy(context.Background(), src1, dst1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staged := []stagedFileReplacement{
+		{dst: dst1, tmp: tmp1},
+		{dst: filepath.Join(dir, "dst2"), tmp: filepath.Join(dir, "missing-tmp")},
+	}
+	err = commitStagedFileReplacements(staged)
+	if err == nil || !strings.Contains(err.Error(), "replace") {
+		t.Fatalf("commit error = %v, want rename failure", err)
+	}
+	if got := readTestFile(t, dst1); got != "old-root" {
+		t.Fatalf("dst1 after rollback = %q, want old-root", got)
+	}
+	backups, err := filepath.Glob(filepath.Join(dir, "*.bak"))
+	if err != nil || len(backups) != 0 {
+		t.Fatalf("backup files left behind after rollback: %v err=%v", backups, err)
+	}
+}

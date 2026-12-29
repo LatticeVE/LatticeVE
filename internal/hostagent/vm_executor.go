@@ -124,7 +124,7 @@ func (e *VMExecutor) Execute(ctx context.Context, task catalog.HostVMTask) error
 		if err != nil {
 			return err
 		}
-		if domState != "running" {
+		if domState != "running" && domState != "paused" {
 			spec, err := e.buildDomainSpec(ctx, diskPath, execPath, task)
 			if err != nil {
 				return err

@@ -143,6 +143,15 @@ func DeterministicJailUID(vmID string) (int, int) {
 	return uid, uid
 }
 
+const firecrackerCleanupTimeout = 10 * time.Second
+
+func (m *FirecrackerManager) cmdRunner() CmdRunner {
+	if m != nil && m.Runner != nil {
+		return m.Runner
+	}
+	return SystemCmdRunner{}
+}
+
 func (m *FirecrackerManager) UseJailer() bool {
 	return m != nil && strings.TrimSpace(m.JailerPath) != ""
 }
@@ -175,6 +184,161 @@ func (m *FirecrackerManager) SocketPath(vmID string) string {
 
 func (m *FirecrackerManager) VMLockPath(rootfsPath string) string {
 	return filepath.Join(filepath.Dir(rootfsPath), "vm.lock")
+}
+
+func (m *FirecrackerManager) interfaceStatePath(vmID string) string {
+	return filepath.Join(m.RunDir, strings.ToLower(vmID)+".interfaces.json")
+}
+
+func (m *FirecrackerManager) saveInterfaceState(vmID string, interfaces []DomainInterface) error {
+	if m == nil || !validUUID(vmID) {
+		return errors.New("invalid firecracker VM ID")
+	}
+	if strings.TrimSpace(m.RunDir) == "" {
+		return errors.New("firecracker run directory is not configured")
+	}
+	if err := os.MkdirAll(m.RunDir, 0o755); err != nil {
+		return err
+	}
+	data, err := json.Marshal(interfaces)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(m.RunDir, "."+strings.ToLower(vmID)+".interfaces-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, m.interfaceStatePath(vmID)); err != nil {
+		return err
+	}
+	return syncDirPath(m.RunDir)
+}
+
+func (m *FirecrackerManager) loadInterfaceState(vmID string) ([]DomainInterface, error) {
+	if m == nil || strings.TrimSpace(m.RunDir) == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(m.interfaceStatePath(vmID))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var interfaces []DomainInterface
+	if err := json.Unmarshal(data, &interfaces); err != nil {
+		return nil, err
+	}
+	return interfaces, nil
+}
+
+func (m *FirecrackerManager) removeInterfaceState(vmID string) {
+	if m != nil && strings.TrimSpace(m.RunDir) != "" {
+		_ = os.Remove(m.interfaceStatePath(vmID))
+	}
+}
+
+func (m *FirecrackerManager) markOVSTAPOwner(ctx context.Context, vmID string, iface DomainInterface) error {
+	tap := TAPName(iface.OVNPort)
+	args := []string{"set", "Interface", tap, "external_ids:latticeve-vm-id=" + strings.ToLower(vmID)}
+	if strings.TrimSpace(iface.Bridge) != "" {
+		args = append(args, "external_ids:latticeve-bridge="+iface.Bridge)
+	}
+	if out, err := m.cmdRunner().Run(ctx, "ovs-vsctl", args...); err != nil {
+		return fmt.Errorf("mark tap %s ownership: %w (%s)", tap, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func parseOVSExternalIDs(raw any) map[string]string {
+	values := make(map[string]string)
+	outer, ok := raw.([]any)
+	if !ok || len(outer) != 2 {
+		return values
+	}
+	if kind, _ := outer[0].(string); kind != "map" {
+		return values
+	}
+	entries, ok := outer[1].([]any)
+	if !ok {
+		return values
+	}
+	for _, entry := range entries {
+		pair, ok := entry.([]any)
+		if !ok || len(pair) != 2 {
+			continue
+		}
+		key, _ := pair[0].(string)
+		value, _ := pair[1].(string)
+		if key != "" {
+			values[key] = value
+		}
+	}
+	return values
+}
+
+func (m *FirecrackerManager) discoverVMInterfaces(ctx context.Context, vmID string) []DomainInterface {
+	out, err := m.cmdRunner().Run(ctx, "ovs-vsctl", "--format=json", "--columns=name,external_ids", "list", "Interface")
+	if err != nil {
+		return nil
+	}
+	var table struct {
+		Headings []string `json:"headings"`
+		Data     [][]any  `json:"data"`
+	}
+	if err := json.Unmarshal(out, &table); err != nil {
+		return nil
+	}
+	nameIdx, extIdx := -1, -1
+	for i, h := range table.Headings {
+		switch h {
+		case "name":
+			nameIdx = i
+		case "external_ids":
+			extIdx = i
+		}
+	}
+	if nameIdx < 0 || extIdx < 0 {
+		return nil
+	}
+	var interfaces []DomainInterface
+	for _, row := range table.Data {
+		if len(row) <= nameIdx || len(row) <= extIdx {
+			continue
+		}
+		rowName, _ := row[nameIdx].(string)
+		ids := parseOVSExternalIDs(row[extIdx])
+		if !strings.EqualFold(ids["latticeve-vm-id"], vmID) {
+			continue
+		}
+		iface := DomainInterface{
+			Bridge:     ids["latticeve-bridge"],
+			MACAddress: ids["attached-mac"],
+			OVNPort:    ids["iface-id"],
+		}
+		if strings.TrimSpace(iface.OVNPort) == "" || TAPName(iface.OVNPort) != rowName {
+			continue
+		}
+		interfaces = append(interfaces, iface)
+	}
+	return interfaces
 }
 
 func (m *FirecrackerManager) HasRunningUnit(ctx context.Context, vmID string) bool {
@@ -245,8 +409,13 @@ func (m *FirecrackerManager) EnsureOVSTAPForUID(ctx context.Context, iface Domai
 
 func (m *FirecrackerManager) DeleteOVSTAP(ctx context.Context, iface DomainInterface) error {
 	tap := TAPName(iface.OVNPort)
-	_, _ = m.Runner.Run(ctx, "ovs-vsctl", "--if-exists", "del-port", iface.Bridge, tap)
-	_, _ = m.Runner.Run(ctx, "ip", "link", "del", tap)
+	args := []string{"--if-exists", "del-port"}
+	if strings.TrimSpace(iface.Bridge) != "" {
+		args = append(args, iface.Bridge)
+	}
+	args = append(args, tap)
+	_, _ = m.cmdRunner().Run(ctx, "ovs-vsctl", args...)
+	_, _ = m.cmdRunner().Run(ctx, "ip", "link", "del", tap)
 	return nil
 }
 
@@ -265,26 +434,43 @@ func (m *FirecrackerManager) cleanupJail(ctx context.Context, vmID string) error
 }
 
 func (m *FirecrackerManager) defaultPrepareJail(ctx context.Context, spec FirecrackerSpec, uid, gid int) error {
-	_ = m.cleanupJail(ctx, spec.VMID)
+	if err := m.cleanupJail(ctx, spec.VMID); err != nil {
+		return fmt.Errorf("clean previous firecracker jail: %w", err)
+	}
+	jailDir := m.JailDir(spec.VMID)
+	if _, err := os.Lstat(jailDir); err == nil {
+		return fmt.Errorf("firecracker jail directory %s still exists after cleanup", jailDir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	jailRoot := m.JailRoot(spec.VMID)
 	if err := os.MkdirAll(jailRoot, 0o755); err != nil {
 		return err
 	}
-	kernelDst := filepath.Join(jailRoot, "vmlinux")
+	root, err := os.OpenRoot(jailRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
 	src, err := os.Open(m.KernelPath)
 	if err != nil {
 		return err
 	}
-	dst, err := os.OpenFile(kernelDst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o444)
+	dst, err := root.OpenFile("vmlinux", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444)
 	if err != nil {
 		_ = src.Close()
 		return err
 	}
 	_, copyErr := io.Copy(dst, src)
+	chownErr := dst.Chown(uid, gid)
 	closeSrcErr := src.Close()
 	closeDstErr := dst.Close()
 	if copyErr != nil {
 		return copyErr
+	}
+	if chownErr != nil {
+		return chownErr
 	}
 	if closeSrcErr != nil {
 		return closeSrcErr
@@ -292,54 +478,77 @@ func (m *FirecrackerManager) defaultPrepareJail(ctx context.Context, spec Firecr
 	if closeDstErr != nil {
 		return closeDstErr
 	}
-	if err := os.Chown(kernelDst, uid, gid); err != nil {
-		return err
-	}
 	if err := os.Chown(spec.RootfsPath, uid, gid); err != nil {
 		return err
 	}
-	rootfsMount := filepath.Join(jailRoot, "rootfs.ext4")
-	mf, err := os.OpenFile(rootfsMount, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	mf, err := root.OpenFile("rootfs.ext4", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	if err := mf.Close(); err != nil {
-		return err
+	mfChownErr := mf.Chown(uid, gid)
+	mfCloseErr := mf.Close()
+	if mfChownErr != nil {
+		return mfChownErr
 	}
-	if err := os.Chown(rootfsMount, uid, gid); err != nil {
-		return err
+	if mfCloseErr != nil {
+		return mfCloseErr
 	}
-	if out, err := m.Runner.Run(ctx, "mount", "--bind", spec.RootfsPath, rootfsMount); err != nil {
+	rootfsMount := filepath.Join(jailRoot, "rootfs.ext4")
+	if out, err := m.cmdRunner().Run(ctx, "mount", "--bind", spec.RootfsPath, rootfsMount); err != nil {
 		return fmt.Errorf("bind mount rootfs into jail: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	for _, d := range spec.DataDrives {
+		if !validDataDeviceName(d.DriveID) || !filepath.IsAbs(d.HostPath) {
+			return fmt.Errorf("invalid firecracker data drive %q", d.DriveID)
+		}
 		if err := os.Chown(d.HostPath, uid, gid); err != nil {
 			return err
 		}
-		driveMount := filepath.Join(jailRoot, "drive-"+d.DriveID+".raw")
-		df, err := os.OpenFile(driveMount, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		driveName := "drive-" + d.DriveID + ".raw"
+		df, err := root.OpenFile(driveName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if err != nil {
 			return err
 		}
-		if err := df.Close(); err != nil {
-			return err
+		dfChownErr := df.Chown(uid, gid)
+		dfCloseErr := df.Close()
+		if dfChownErr != nil {
+			return dfChownErr
 		}
-		if err := os.Chown(driveMount, uid, gid); err != nil {
-			return err
+		if dfCloseErr != nil {
+			return dfCloseErr
 		}
-		if out, err := m.Runner.Run(ctx, "mount", "--bind", d.HostPath, driveMount); err != nil {
+		driveMount := filepath.Join(jailRoot, driveName)
+		if out, err := m.cmdRunner().Run(ctx, "mount", "--bind", d.HostPath, driveMount); err != nil {
 			return fmt.Errorf("bind mount data drive %s into jail: %w (%s)", d.DriveID, err, strings.TrimSpace(string(out)))
 		}
 	}
 	return nil
 }
 
+func isUmountIgnorableError(out []byte, err error) bool {
+	if err == nil {
+		return true
+	}
+	lower := strings.ToLower(string(out) + " " + err.Error())
+	return strings.Contains(lower, "not mounted") ||
+		strings.Contains(lower, "no mount point specified") ||
+		strings.Contains(lower, "no such file or directory") ||
+		strings.Contains(lower, "does not exist")
+}
+
 func (m *FirecrackerManager) defaultCleanupJail(ctx context.Context, vmID string) error {
 	jailRoot := m.JailRoot(vmID)
-	_, _ = m.Runner.Run(ctx, "umount", filepath.Join(jailRoot, "rootfs.ext4"))
+	rootfsMount := filepath.Join(jailRoot, "rootfs.ext4")
+	if _, statErr := os.Lstat(rootfsMount); statErr == nil {
+		if out, err := m.cmdRunner().Run(ctx, "umount", rootfsMount); !isUmountIgnorableError(out, err) {
+			return fmt.Errorf("umount %s: %w (%s)", rootfsMount, err, strings.TrimSpace(string(out)))
+		}
+	}
 	if matches, err := filepath.Glob(filepath.Join(jailRoot, "drive-*.raw")); err == nil {
 		for _, p := range matches {
-			_, _ = m.Runner.Run(ctx, "umount", p)
+			if out, err := m.cmdRunner().Run(ctx, "umount", p); !isUmountIgnorableError(out, err) {
+				return fmt.Errorf("umount %s: %w (%s)", p, err, strings.TrimSpace(string(out)))
+			}
 		}
 	}
 	return os.RemoveAll(m.JailDir(vmID))
@@ -350,9 +559,22 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 		!filepath.IsAbs(spec.RootfsPath) || strings.TrimSpace(m.KernelPath) == "" {
 		return errors.New("invalid firecracker microVM specification")
 	}
+	for _, d := range spec.DataDrives {
+		if !validDataDeviceName(d.DriveID) || !filepath.IsAbs(d.HostPath) {
+			return fmt.Errorf("invalid firecracker data drive %q", d.DriveID)
+		}
+	}
 	unit := FirecrackerUnitName(spec.VMID)
-	if _, err := m.Runner.Run(ctx, "systemctl", "is-active", "--quiet", unit); err == nil {
-		return nil
+	if _, err := m.cmdRunner().Run(ctx, "systemctl", "is-active", "--quiet", unit); err == nil {
+		if err := m.verifyRunningConfig(ctx, spec); err == nil {
+			return nil
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), firecrackerCleanupTimeout)
+		stopErr := m.stopMicroVM(cleanupCtx, spec.VMID, nil)
+		cancel()
+		if stopErr != nil {
+			return fmt.Errorf("firecracker unit %s is active with incomplete or mismatched configuration and could not be stopped: %w", unit, stopErr)
+		}
 	}
 
 	lockPath := m.VMLockPath(spec.RootfsPath)
@@ -377,49 +599,58 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 	if jailed {
 		uid, gid = DeterministicJailUID(spec.VMID)
 	}
-	if !jailed || strings.TrimSpace(m.ConsoleWrapperPath) != "" {
-		if err := os.MkdirAll(m.RunDir, 0755); err != nil {
-			return err
-		}
+	if err := os.MkdirAll(m.RunDir, 0o755); err != nil {
+		return err
 	}
 	sockPath := m.SocketPath(spec.VMID)
 	_ = os.Remove(sockPath)
 	_ = os.Remove(m.ConsoleSocketPath(spec.VMID))
 
+	rollbackTAPs := func(ifaces []DomainInterface) {
+		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), firecrackerCleanupTimeout)
+		defer rbCancel()
+		for _, prev := range ifaces {
+			_ = m.DeleteOVSTAP(rbCtx, prev)
+		}
+	}
 	tapNames := make([]string, 0, len(spec.Interfaces))
 	createdIfaces := make([]DomainInterface, 0, len(spec.Interfaces))
 	for _, iface := range spec.Interfaces {
 		tap, err := m.EnsureOVSTAPForUID(ctx, iface, uid, gid)
 		if err != nil {
-			for _, prev := range createdIfaces {
-				_ = m.DeleteOVSTAP(ctx, prev)
-			}
+			rollbackTAPs(createdIfaces)
+			return err
+		}
+		if err := m.markOVSTAPOwner(ctx, spec.VMID, iface); err != nil {
+			rollbackTAPs(append(createdIfaces, iface))
 			return err
 		}
 		tapNames = append(tapNames, tap)
 		createdIfaces = append(createdIfaces, iface)
 	}
-
-	cleanupOnErr := func() {
-		_, _ = m.Runner.Run(ctx, "systemctl", "stop", unit)
-		for _, iface := range createdIfaces {
-			_ = m.DeleteOVSTAP(ctx, iface)
-		}
+	if err := m.saveInterfaceState(spec.VMID, createdIfaces); err != nil {
+		rollbackTAPs(createdIfaces)
 		if jailed {
-			_ = m.cleanupJail(ctx, spec.VMID)
+			rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), firecrackerCleanupTimeout)
+			_ = m.cleanupJail(rbCtx, spec.VMID)
+			rbCancel()
 		}
+		return fmt.Errorf("persist firecracker interface state: %w", err)
 	}
 
-	kernelImagePath := m.KernelPath
-	drivePath := spec.RootfsPath
+	cleanupOnErr := func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		_ = m.stopMicroVM(cleanupCtx, spec.VMID, createdIfaces)
+	}
+
+	kernelImagePath, drivePath := m.vmImagePaths(spec)
 	var childCmd []string
 	if jailed {
 		if err := m.prepareJail(ctx, spec, uid, gid); err != nil {
 			cleanupOnErr()
 			return err
 		}
-		kernelImagePath = "/vmlinux"
-		drivePath = "/rootfs.ext4"
 		childCmd = []string{
 			m.JailerPath,
 			"--id", strings.ToLower(spec.VMID),
@@ -441,10 +672,8 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 		"--collect",
 		"--property=KillMode=control-group",
 	}, childCmd...)
-	if out, err := m.Runner.Run(ctx, "systemd-run", runArgs...); err != nil {
-		if jailed {
-			_ = m.cleanupJail(ctx, spec.VMID)
-		}
+	if out, err := m.cmdRunner().Run(ctx, "systemd-run", runArgs...); err != nil {
+		cleanupOnErr()
 		return fmt.Errorf("start firecracker unit %s: %w (%s)", unit, err, strings.TrimSpace(string(out)))
 	}
 
@@ -543,19 +772,84 @@ func (m *FirecrackerManager) StopMicroVM(ctx context.Context, vmID string, inter
 	if m == nil || !validUUID(vmID) {
 		return errors.New("invalid firecracker VM ID")
 	}
-	sockPath := m.SocketPath(vmID)
-	legacySockPath := filepath.Join(m.RunDir, strings.ToLower(vmID)+".sock")
-	if _, err := os.Stat(sockPath); err == nil && m.HTTPClientFactory != nil {
-		client := m.HTTPClientFactory(sockPath)
-		_ = fcPutJSON(ctx, client, "/actions", map[string]any{"action_type": "SendCtrlAltDel"})
-	} else if m.UseJailer() {
-		if _, err := os.Stat(legacySockPath); err == nil && m.HTTPClientFactory != nil {
-			client := m.HTTPClientFactory(legacySockPath)
-			_ = fcPutJSON(ctx, client, "/actions", map[string]any{"action_type": "SendCtrlAltDel"})
+	timeout := 30 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem > timeout {
+			timeout = rem
 		}
 	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	return m.stopMicroVM(cleanupCtx, vmID, interfaces)
+}
+
+func (m *FirecrackerManager) unitInactive(ctx context.Context, unit string) (bool, error) {
+	runner := m.cmdRunner()
+	if _, err := runner.Run(ctx, "systemctl", "is-active", "--quiet", unit); err == nil {
+		return false, nil
+	}
+	out, err := runner.Run(ctx, "systemctl", "show", "--property=ActiveState", "--value", unit)
+	if err != nil {
+		return false, fmt.Errorf("systemctl show %s: %w (%s)", unit, err, strings.TrimSpace(string(out)))
+	}
+	switch strings.ToLower(strings.TrimSpace(string(out))) {
+	case "", "inactive", "failed", "unknown":
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func (m *FirecrackerManager) stopMicroVM(ctx context.Context, vmID string, interfaces []DomainInterface) error {
+	runner := m.cmdRunner()
+	sockPath := m.SocketPath(vmID)
+	legacySockPath := filepath.Join(m.RunDir, strings.ToLower(vmID)+".sock")
+	if m.HTTPClientFactory != nil {
+		cadCtx, cadCancel := context.WithTimeout(ctx, 2*time.Second)
+		if _, err := os.Stat(sockPath); err == nil {
+			client := m.HTTPClientFactory(sockPath)
+			_ = fcPutJSON(cadCtx, client, "/actions", map[string]any{"action_type": "SendCtrlAltDel"})
+		} else if m.UseJailer() {
+			if _, err := os.Stat(legacySockPath); err == nil {
+				client := m.HTTPClientFactory(legacySockPath)
+				_ = fcPutJSON(cadCtx, client, "/actions", map[string]any{"action_type": "SendCtrlAltDel"})
+			}
+		}
+		cadCancel()
+	}
+	if persisted, err := m.loadInterfaceState(vmID); err == nil && len(persisted) > 0 {
+		seen := make(map[string]bool, len(interfaces)+len(persisted))
+		merged := make([]DomainInterface, 0, len(interfaces)+len(persisted))
+		for _, iface := range interfaces {
+			tap := TAPName(iface.OVNPort)
+			if !seen[tap] {
+				seen[tap] = true
+				merged = append(merged, iface)
+			}
+		}
+		for _, iface := range persisted {
+			tap := TAPName(iface.OVNPort)
+			if !seen[tap] {
+				seen[tap] = true
+				merged = append(merged, iface)
+			}
+		}
+		interfaces = merged
+	} else if len(interfaces) == 0 {
+		interfaces = m.discoverVMInterfaces(ctx, vmID)
+	}
 	unit := FirecrackerUnitName(vmID)
-	_, _ = m.Runner.Run(ctx, "systemctl", "stop", unit)
+	out, stopErr := runner.Run(ctx, "systemctl", "stop", unit)
+	inactive, verifyErr := m.unitInactive(ctx, unit)
+	if !inactive {
+		if stopErr != nil {
+			return fmt.Errorf("stop firecracker unit %s: %w (%s)", unit, stopErr, strings.TrimSpace(string(out)))
+		}
+		if verifyErr != nil {
+			return fmt.Errorf("verify firecracker unit %s stopped: %w", unit, verifyErr)
+		}
+		return fmt.Errorf("firecracker unit %s is still active after stop", unit)
+	}
 	_ = os.Remove(sockPath)
 	_ = os.Remove(m.ConsoleSocketPath(vmID))
 	if m.UseJailer() {
@@ -567,7 +861,160 @@ func (m *FirecrackerManager) StopMicroVM(ctx context.Context, vmID string, inter
 	if m.UseJailer() {
 		_ = m.cleanupJail(ctx, vmID)
 	}
+	m.removeInterfaceState(vmID)
 	return nil
+}
+
+func (m *FirecrackerManager) verifyRunningConfig(ctx context.Context, spec FirecrackerSpec) error {
+	if m.HTTPClientFactory == nil {
+		return errors.New("firecracker API client is not configured")
+	}
+	sockPath := m.SocketPath(spec.VMID)
+	if _, err := os.Stat(sockPath); err != nil {
+		return fmt.Errorf("firecracker socket %s is not available: %w", sockPath, err)
+	}
+	client := m.HTTPClientFactory(sockPath)
+	infoReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/", nil)
+	if err != nil {
+		return err
+	}
+	infoResp, err := client.Do(infoReq)
+	if err != nil {
+		return err
+	}
+	infoBody, infoReadErr := io.ReadAll(io.LimitReader(infoResp.Body, 64*1024))
+	_ = infoResp.Body.Close()
+	if infoResp.StatusCode < 200 || infoResp.StatusCode >= 300 {
+		return fmt.Errorf("firecracker GET / returned %s: %s", infoResp.Status, strings.TrimSpace(string(infoBody)))
+	}
+	if infoReadErr != nil {
+		return infoReadErr
+	}
+	var instInfo struct {
+		State string `json:"state"`
+	}
+	if err := json.Unmarshal(infoBody, &instInfo); err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://localhost/vm/config", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("firecracker GET /vm/config returned %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > 1<<20 {
+		return errors.New("firecracker vm config response too large")
+	}
+	var cfg struct {
+		BootSource *struct {
+			KernelImagePath string `json:"kernel_image_path"`
+			BootArgs        string `json:"boot_args"`
+		} `json:"boot-source"`
+		MachineConfig *struct {
+			VCPUCount  int `json:"vcpu_count"`
+			MemSizeMib int `json:"mem_size_mib"`
+		} `json:"machine-config"`
+		Drives []struct {
+			DriveID      string `json:"drive_id"`
+			PathOnHost   string `json:"path_on_host"`
+			IsRootDevice bool   `json:"is_root_device"`
+			IsReadOnly   bool   `json:"is_read_only"`
+		} `json:"drives"`
+		NetworkInterfaces []struct {
+			IfaceID     string `json:"iface_id"`
+			HostDevName string `json:"host_dev_name"`
+			GuestMAC    string `json:"guest_mac"`
+		} `json:"network-interfaces"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return err
+	}
+	kernelImagePath, drivePath := m.vmImagePaths(spec)
+	memMiB := spec.MemoryBytes >> 20
+	if memMiB < 128 {
+		memMiB = 128
+	}
+	expectedBootArgs := strings.TrimSpace(spec.BootArgs)
+	if expectedBootArgs == "" {
+		expectedBootArgs = "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init root=/dev/vda rw"
+	}
+	if cfg.BootSource == nil || cfg.BootSource.KernelImagePath != kernelImagePath {
+		return errors.New("firecracker boot source does not match requested configuration")
+	}
+	if cfg.BootSource.BootArgs != "" && cfg.BootSource.BootArgs != expectedBootArgs {
+		return errors.New("firecracker boot_args do not match requested configuration")
+	}
+	if cfg.MachineConfig == nil || cfg.MachineConfig.VCPUCount != spec.CPUs || int64(cfg.MachineConfig.MemSizeMib) != memMiB {
+		return errors.New("firecracker machine configuration does not match requested configuration")
+	}
+	if len(cfg.Drives) != 1+len(spec.DataDrives) {
+		return errors.New("firecracker drive count does not match requested configuration")
+	}
+	rootFound := false
+	for _, d := range cfg.Drives {
+		if d.DriveID == "rootfs" {
+			if !d.IsRootDevice || d.PathOnHost != drivePath || d.IsReadOnly {
+				return errors.New("firecracker root drive does not match requested configuration")
+			}
+			rootFound = true
+		}
+	}
+	if !rootFound {
+		return errors.New("firecracker root drive is not configured")
+	}
+	for _, expected := range spec.DataDrives {
+		found := false
+		expectedPath := expected.HostPath
+		if m.UseJailer() {
+			expectedPath = "/drive-" + expected.DriveID + ".raw"
+		}
+		for _, d := range cfg.Drives {
+			if d.DriveID == expected.DriveID {
+				found = d.PathOnHost == expectedPath && d.IsReadOnly == expected.ReadOnly && !d.IsRootDevice
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("firecracker data drive %s does not match requested configuration", expected.DriveID)
+		}
+	}
+	if len(cfg.NetworkInterfaces) != len(spec.Interfaces) {
+		return errors.New("firecracker network interfaces do not match requested configuration")
+	}
+	for i, iface := range spec.Interfaces {
+		expected := cfg.NetworkInterfaces[i]
+		if expected.IfaceID != fmt.Sprintf("eth%d", i) || expected.HostDevName != TAPName(iface.OVNPort) ||
+			!strings.EqualFold(expected.GuestMAC, iface.MACAddress) {
+			return fmt.Errorf("firecracker network interface %d does not match requested configuration", i)
+		}
+	}
+	switch instInfo.State {
+	case "Running":
+		return nil
+	case "Paused":
+		return fcRequestJSON(ctx, client, http.MethodPatch, "/vm", map[string]any{"state": "Resumed"})
+	default:
+		return fmt.Errorf("firecracker instance state is %q, want Running", instInfo.State)
+	}
+}
+
+func (m *FirecrackerManager) vmImagePaths(spec FirecrackerSpec) (kernelImagePath, drivePath string) {
+	if m.UseJailer() {
+		return "/vmlinux", "/rootfs.ext4"
+	}
+	return m.KernelPath, spec.RootfsPath
 }
 
 func (m *FirecrackerManager) PauseMicroVM(ctx context.Context, vmID string) error {
@@ -706,12 +1153,12 @@ func StageExt4RootDisk(ctx context.Context, pool *os.Root, identity DiskIdentity
 		return errors.New("invalid ext4 root disk staging request")
 	}
 	return WithLocalDiskLock(pool, identity.DiskID, func() error {
-		state, err := initializeRootDiskLocked(pool, identity)
-		if err != nil {
+		if _, err := initializeRootDiskLocked(pool, identity); err != nil {
 			return err
 		}
-		if state != DiskPartial && state != DiskMissing {
-			return fmt.Errorf("unexpected root disk state %s", state)
+		ext4State, err := InspectExt4RootDisk(pool, identity)
+		if err != nil {
+			return err
 		}
 		name := strings.ToLower(identity.DiskID)
 		dir, err := pool.OpenRoot(name)
@@ -719,10 +1166,19 @@ func StageExt4RootDisk(ctx context.Context, pool *os.Root, identity DiskIdentity
 			return err
 		}
 		defer dir.Close()
-		if _, err := dir.Lstat("rootfs.ext4"); err == nil {
+		switch ext4State {
+		case DiskPresent:
 			return nil
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return err
+		case DiskPartial:
+			if err := dir.Remove("rootfs.ext4"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			if err := syncDiskDirectory(dir); err != nil {
+				return err
+			}
+		case DiskMissing:
+		default:
+			return fmt.Errorf("cannot stage ext4 root disk %s in state %s", identity.DiskID, ext4State)
 		}
 
 		tmpName := ".ext4-tmp-" + rand.Text()
