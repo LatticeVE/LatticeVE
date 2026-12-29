@@ -95,18 +95,17 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
-      - name: Verify Go modules and run tests
-        run: |
-          mkdir -p ui/build
-          : > ui/build/.gitkeep
-          go mod verify
-          go vet ./...
-          go test -race ./...
-
-      - name: Check UI
+      - name: Check and build UI
         run: |
           npm --prefix ui ci
           npm --prefix ui run check
+          npm --prefix ui run build
+
+      - name: Verify Go modules and run tests
+        run: |
+          go mod verify
+          go vet ./...
+          go test -race ./...
 
   build-ui:
     needs: [prepare, verify]

@@ -15,9 +15,15 @@ permissions:
 
 jobs:
   go-test:
+    needs: ui
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4
+        with:
+          name: ui-build
+          path: ui/build
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
@@ -25,11 +31,6 @@ jobs:
 
       - name: Verify Go modules
         run: go mod verify
-
-      - name: Create placeholder UI build directory for Go embed
-        run: |
-          mkdir -p ui/build
-          : > ui/build/.gitkeep
 
       - name: Run go vet
         run: go vet ./...
@@ -94,29 +95,34 @@ jobs:
       - name: Build UI bundle
         run: npm --prefix ui run build
 
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v4
+        with:
+          name: ui-build
+          path: ui/build
+          if-no-files-found: error
+          retention-days: 1
+
   packaging-lint:
+    needs: ui
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4
+        with:
+          name: ui-build
+          path: ui/build
+
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        with:
-          node-version: "26"
-          cache: npm
-          cache-dependency-path: ui/package-lock.json
 
       - name: Shell syntax and shellcheck
         run: |
           bash -n scripts/*.sh packaging/install.sh packaging/scripts/*.sh
           shellcheck -S warning packaging/install.sh scripts/test-postgres-integration.sh
 
-      - name: Smoke-build UI and cross-compile Linux binaries (amd64 & arm64)
+      - name: Smoke cross-compile Linux binaries (amd64 & arm64)
         run: |
-          npm --prefix ui ci
-          npm --prefix ui run build
           make SKIP_UI=1 VERSION=0.0.0-ci ARCH=amd64 build
           make SKIP_UI=1 VERSION=0.0.0-ci ARCH=arm64 build

@@ -1628,7 +1628,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	for attempt := 0; attempt < 5; attempt++ {
 		failedTask := claimStorageTask("volume_attach")
-		if err := storageCatalog.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], failedTask.JobID, failedTask.FencingToken, errors.New("simulated attach failure"), time.Millisecond); err != nil {
+		if err := storageCatalog.FailHostVMTask(ctx, host.ID, renewedFingerprint[:], failedTask.JobID, failedTask.FencingToken, errors.New("simulated attach failure"), 0); err != nil {
 			t.Fatalf("fail attach attempt %d: %v", attempt, err)
 		}
 	}
