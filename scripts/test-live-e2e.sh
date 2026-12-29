@@ -497,7 +497,7 @@ if [[ "$ENABLED_HOSTS" -lt 1 ]]; then
 fi
 echo "Zone $ZONE_ID has $ENABLED_HOSTS enabled host(s)."
 
-TEMPLATE_ID="${LATTICEVE_E2E_TEMPLATE_ID:-$(api_get /api/v1/templates | jq -er --arg ver "$K3S_VERSION" '([.templates[] | select(.official_k3s == true and .format=="firecracker_ext4" and .state=="ready" and .k3s_version == $ver) | .id][0]) // ([.templates[] | select(.format=="firecracker_ext4" and .state=="ready") | .id][0])')}"
+TEMPLATE_ID="${LATTICEVE_E2E_TEMPLATE_ID:-$(api_get /api/v1/templates | jq -er --arg ver "$K3S_VERSION" '([.templates[] | select(.official_k3s == true and .format=="firecracker_ext4" and .state=="ready" and .k3s_version == $ver) | .id][0]) // ([.templates[] | select(.format=="firecracker_ext4" and .state=="ready" and (.name | test("cilium"; "i"))) | .id][-1]) // ([.templates[] | select(.format=="firecracker_ext4" and .state=="ready") | .id][0])')}"
 OFFERING_ID="${LATTICEVE_E2E_OFFERING_ID:-$(api_get /api/v1/vm-offerings | jq -er '[.offerings[] | select(.state=="enabled" and .cpus>=2 and .memory_bytes>=2147483648)] | sort_by(.cpus, .memory_bytes, .root_disk_bytes) | .[0].id')}"
 
 echo "==> 2. Creating isolated project, network, and 1-CP+1-worker K3s cluster"
@@ -863,6 +863,21 @@ if [[ "$E2E_VM_STORAGE" == "1" ]]; then
   E2E_VOL_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/volumes" "$VOL_BODY" | jq -er '.volume.id')
   wait_volume_state "$E2E_VOL_ID" "available"
 
+  api_post "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}/attach" "$(jq -nc --arg vm "$E2E_VM_ID" '{vm_id:$vm, device_name:"vdb"}')" >/dev/null
+  wait_volume_state "$E2E_VOL_ID" "attached"
+
+  api_post "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}/resize" '{"size_bytes":2147483648}' >/dev/null
+  wait_volume_state "$E2E_VOL_ID" "attached"
+  api_get "/api/v1/projects/${PROJECT_ID}/volumes" | jq -e --arg id "$E2E_VOL_ID" '[.volumes[] | select(.id == $id and .size_bytes == 2147483648)] | length == 1' >/dev/null
+
+  # Volume artifacts are materialized when the VM starts (or on online attach);
+  # start/stop once so the attached and resized volume exists on the host before
+  # snapshotting it (both via snapshot policy and direct snapshot).
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"start"}' "e2e-vm-start-materialize-${SUFFIX}" >/dev/null
+  wait_vm_state "$E2E_VM_ID" "running"
+  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"stop"}' "e2e-vm-stop-materialize-${SUFFIX}" >/dev/null
+  wait_vm_state "$E2E_VM_ID" "stopped"
+
   E2E_POLICY_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/snapshot-policies" "$(jq -nc --arg n "e2e-pol-${SUFFIX}" --arg tid "$E2E_VOL_ID" '{name:$n, target_type:"volume", target_id:$tid, interval_minutes:1440, retention_count:3, enabled:false}')" | jq -er '.policy.id')
   api_get "/api/v1/projects/${PROJECT_ID}/snapshot-policies" | jq -e --arg id "$E2E_POLICY_ID" '[.policies[] | select(.id == $id and .retention_count == 3)] | length == 1' >/dev/null
   api_patch "/api/v1/projects/${PROJECT_ID}/snapshot-policies/${E2E_POLICY_ID}" '{"retention_count":5}' | jq -e '.policy.retention_count == 5' >/dev/null
@@ -883,21 +898,6 @@ if [[ "$E2E_VM_STORAGE" == "1" ]]; then
   E2E_POLICY_SNAP_ID=""
   api_delete "/api/v1/projects/${PROJECT_ID}/snapshot-policies/${E2E_POLICY_ID}" >/dev/null
   E2E_POLICY_ID=""
-
-  api_post "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}/attach" "$(jq -nc --arg vm "$E2E_VM_ID" '{vm_id:$vm, device_name:"vdb"}')" >/dev/null
-  wait_volume_state "$E2E_VOL_ID" "attached"
-
-  api_post "/api/v1/projects/${PROJECT_ID}/volumes/${E2E_VOL_ID}/resize" '{"size_bytes":2147483648}' >/dev/null
-  wait_volume_state "$E2E_VOL_ID" "attached"
-  api_get "/api/v1/projects/${PROJECT_ID}/volumes" | jq -e --arg id "$E2E_VOL_ID" '[.volumes[] | select(.id == $id and .size_bytes == 2147483648)] | length == 1' >/dev/null
-
-  # Volume artifacts are materialized when the VM starts (or on online attach);
-  # start/stop once so the attached and resized volume exists on the host before
-  # snapshotting it.
-  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"start"}' "e2e-vm-start-materialize-${SUFFIX}" >/dev/null
-  wait_vm_state "$E2E_VM_ID" "running"
-  api_post_idem "/api/v1/projects/${PROJECT_ID}/vms/${E2E_VM_ID}/actions" '{"action":"stop"}' "e2e-vm-stop-materialize-${SUFFIX}" >/dev/null
-  wait_vm_state "$E2E_VM_ID" "stopped"
 
   E2E_VOL_SNAP_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/volume-snapshots" "$(jq -nc --arg v "$E2E_VOL_ID" --arg n "e2e-vsnap-${SUFFIX}" '{volume_id:$v, name:$n}')" | jq -er '.snapshot.id')
   wait_vol_snap_state "$E2E_VOL_SNAP_ID" "ready"

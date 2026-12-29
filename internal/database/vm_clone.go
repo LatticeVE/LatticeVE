@@ -40,7 +40,7 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 		return catalog.VM{}, err
 	}
 
-	snap, err := scanVMSnapshot(tx.QueryRow(ctx, `SELECT id::text, project_id::text, vm_id::text, name, description, include_memory, quiesce, size_bytes,
+	snap, err := scanVMSnapshot(tx.QueryRow(ctx, `SELECT id::text, project_id::text, vm_id::text, coalesce(policy_id::text, ''), name, description, include_memory, quiesce, size_bytes,
 			coalesce(host_id::text, ''), disks, error, state, created_at
 		FROM latticeve.vm_snapshots WHERE id = $1 AND project_id = $2 AND state <> 'deleted' FOR SHARE`, spec.SnapshotID, spec.ProjectID))
 	if errors.Is(err, pgx.ErrNoRows) {
