@@ -542,7 +542,11 @@ func (m *LibvirtManager) MigrateDomain(ctx context.Context, vmID, targetAddress 
 	if live {
 		args = append(args, "--live")
 	}
-	args = append(args, "--persistent", "--undefinesource", "--unsafe", strings.ToLower(vmID), destURI)
+	migrateHost := targetAddress
+	if strings.Contains(migrateHost, ":") && !strings.HasPrefix(migrateHost, "[") {
+		migrateHost = "[" + migrateHost + "]"
+	}
+	args = append(args, "--persistent", "--undefinesource", "--unsafe", "--migrateuri", "tcp://"+migrateHost, strings.ToLower(vmID), destURI)
 	if out, err := m.runner.Run(ctx, args...); err != nil {
 		return fmt.Errorf("virsh migrate: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
