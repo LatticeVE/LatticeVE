@@ -117,11 +117,18 @@ func (h *ConsoleHub) Close() {
 		pairs = append(pairs, closingPair{browser: s.browser, agent: s.agent})
 	}
 	h.mu.Unlock()
+	var closeWG sync.WaitGroup
 	for _, conn := range idle {
-		go func(c *websocket.Conn) { _ = c.Close(websocket.StatusGoingAway, "controller shutting down") }(conn)
+		closeWG.Add(1)
+		go func(c *websocket.Conn) {
+			defer closeWG.Done()
+			_ = c.Close(websocket.StatusGoingAway, "controller shutting down")
+		}(conn)
 	}
 	for _, pair := range pairs {
+		closeWG.Add(1)
 		go func(p closingPair) {
+			defer closeWG.Done()
 			if p.agent != nil {
 				_ = p.agent.Close(websocket.StatusGoingAway, "controller shutting down")
 			}
@@ -129,6 +136,15 @@ func (h *ConsoleHub) Close() {
 				_ = p.browser.Close(websocket.StatusGoingAway, "controller shutting down")
 			}
 		}(pair)
+	}
+	done := make(chan struct{})
+	go func() {
+		closeWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
 	}
 }
 
@@ -312,16 +328,22 @@ func (h *ConsoleHub) openAgentSession(hostID, vmID string) (*websocket.Conn, web
 	if wait <= 0 {
 		wait = consoleAgentWait
 	}
-	deadline := time.NewTimer(wait)
-	defer deadline.Stop()
+	deadline := time.Now().Add(wait)
+	waitTimer := time.NewTimer(wait)
+	defer waitTimer.Stop()
 	for {
 		select {
 		case <-h.done:
 			return nil, websocket.StatusGoingAway, errConsoleHubClosed
 		default:
 		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, websocket.StatusInternalError, errConsoleNoAgent
+		}
 		if conn := h.popIdle(hostID); conn != nil {
-			if err := consoleWriteMessage(conn, websocket.MessageText, []byte(vmID), consoleAssignTimeout); err != nil {
+			assignTimeout := min(consoleAssignTimeout, remaining)
+			if err := consoleWriteMessage(conn, websocket.MessageText, []byte(vmID), assignTimeout); err != nil {
 				_ = conn.CloseNow()
 				continue
 			}
@@ -333,7 +355,13 @@ func (h *ConsoleHub) openAgentSession(hostID, vmID string) (*websocket.Conn, web
 				case <-stopWatch:
 				}
 			}()
-			typ, data, err := consoleReadMessage(conn, consoleReadyTimeout)
+			remaining = time.Until(deadline)
+			if remaining <= 0 {
+				close(stopWatch)
+				_ = conn.CloseNow()
+				return nil, websocket.StatusInternalError, errConsoleNoAgent
+			}
+			typ, data, err := consoleReadMessage(conn, min(consoleReadyTimeout, remaining))
 			close(stopWatch)
 			if err == nil && typ == websocket.MessageText && string(data) == "ready" {
 				return conn, 0, nil
@@ -351,32 +379,71 @@ func (h *ConsoleHub) openAgentSession(hostID, vmID string) (*websocket.Conn, web
 		case <-h.notify:
 		case <-h.done:
 			return nil, websocket.StatusGoingAway, errConsoleHubClosed
-		case <-deadline.C:
+		case <-waitTimer.C:
 			return nil, websocket.StatusInternalError, errConsoleNoAgent
 		}
 	}
 }
 
-// consoleWriteMessage and consoleReadMessage bound a single handshake
-// operation without cancelling a context passed to the connection: cancelling
-// a WebSocket operation context closes the whole connection, which would drop
-// a channel that just became ready.
-func consoleWriteMessage(conn *websocket.Conn, typ websocket.MessageType, data []byte, timeout time.Duration) error {
-	timer := time.AfterFunc(timeout, func() { _ = conn.CloseNow() })
-	err := conn.Write(context.Background(), typ, data)
-	if !timer.Stop() {
+// consoleRunIO bounds a single handshake operation without cancelling a
+// context passed to the connection (cancelling a WebSocket operation context
+// closes the whole connection). A completion flag ensures a timer that fires
+// just as the operation succeeds cannot close an otherwise healthy channel.
+func consoleRunIO(conn *websocket.Conn, timeout time.Duration, fn func() error) error {
+	if timeout <= 0 {
 		return context.DeadlineExceeded
+	}
+	var (
+		mu            sync.Mutex
+		done          bool
+		closedByTimer bool
+		timerDone     = make(chan struct{})
+	)
+	timer := time.AfterFunc(timeout, func() {
+		defer close(timerDone)
+		mu.Lock()
+		if !done {
+			closedByTimer = true
+			_ = conn.CloseNow()
+		}
+		mu.Unlock()
+	})
+	err := fn()
+	mu.Lock()
+	done = true
+	mu.Unlock()
+	if !timer.Stop() {
+		<-timerDone
+		mu.Lock()
+		closed := closedByTimer
+		mu.Unlock()
+		if closed {
+			return context.DeadlineExceeded
+		}
 	}
 	return err
 }
 
+func consoleWriteMessage(conn *websocket.Conn, typ websocket.MessageType, data []byte, timeout time.Duration) error {
+	return consoleRunIO(conn, timeout, func() error {
+		return conn.Write(context.Background(), typ, data)
+	})
+}
+
 func consoleReadMessage(conn *websocket.Conn, timeout time.Duration) (websocket.MessageType, []byte, error) {
-	timer := time.AfterFunc(timeout, func() { _ = conn.CloseNow() })
-	typ, data, err := conn.Read(context.Background())
-	if !timer.Stop() {
-		return 0, nil, context.DeadlineExceeded
+	var (
+		typ  websocket.MessageType
+		data []byte
+	)
+	err := consoleRunIO(conn, timeout, func() error {
+		var readErr error
+		typ, data, readErr = conn.Read(context.Background())
+		return readErr
+	})
+	if err != nil {
+		return 0, nil, err
 	}
-	return typ, data, err
+	return typ, data, nil
 }
 
 func findVM(ctx context.Context, projects catalog.Projects, projectID, vmID string) (catalog.VM, error) {
@@ -456,7 +523,7 @@ func issueConsoleTicket(projects catalog.Projects, hub *ConsoleHub) func(http.Re
 func consoleWebSocket(projects catalog.Projects, authorizer AccountAuthorizer, hub *ConsoleHub) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		if projects == nil || hub == nil {
+		if projects == nil || hub == nil || authorizer == nil {
 			writeProblem(w, "VM console is not configured", http.StatusServiceUnavailable)
 			return
 		}
@@ -476,9 +543,9 @@ func consoleWebSocket(projects catalog.Projects, authorizer AccountAuthorizer, h
 			writeProblem(w, "console ticket is invalid or expired", http.StatusUnauthorized)
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		vm, err := findVM(ctx, projects, projectID, vmID)
-		if err == nil && authorizer != nil {
+		if err == nil {
 			var allowed bool
 			allowed, err = authorizer.ProjectAccess(ctx, ticket.issuer, ticket.subject, projectID, authz.Operate)
 			if err == nil && !allowed {

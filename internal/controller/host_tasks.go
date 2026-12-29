@@ -37,6 +37,7 @@ type HandlerOptions struct {
 	Accounts           catalog.Accounts
 	Memberships        catalog.Memberships
 	Authenticator      TokenAuthenticator
+	PrincipalStates    PrincipalStateChecker
 	Authorizer         SystemAuthorizer
 	AccountAuthorizer  AccountAuthorizer
 	Enrollment         HostEnrollment

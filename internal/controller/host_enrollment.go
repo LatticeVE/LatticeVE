@@ -34,12 +34,36 @@ type HostEnrollment interface {
 	Heartbeat(context.Context, string, []byte, catalog.HostHeartbeat) (catalog.Host, error)
 }
 
+type HostEnrollmentCA interface {
+	IssueContext(context.Context, string, []byte) (hostagent.IssuedCertificate, error)
+	CertificatePEM(context.Context) []byte
+}
+
+type staticHostEnrollmentCA struct {
+	ca *hostagent.CertificateAuthority
+}
+
+func (s staticHostEnrollmentCA) IssueContext(_ context.Context, hostID string, csr []byte) (hostagent.IssuedCertificate, error) {
+	return s.ca.Issue(hostID, csr)
+}
+
+func (s staticHostEnrollmentCA) CertificatePEM(context.Context) []byte {
+	return s.ca.CertificatePEM()
+}
+
 type HostEnrollmentService struct {
 	repository HostEnrollmentRepository
-	ca         *hostagent.CertificateAuthority
+	ca         HostEnrollmentCA
 }
 
 func NewHostEnrollmentService(repository HostEnrollmentRepository, ca *hostagent.CertificateAuthority) (*HostEnrollmentService, error) {
+	if repository == nil || ca == nil {
+		return nil, errors.New("host enrollment requires repository and certificate authority")
+	}
+	return NewHostEnrollmentServiceWithCA(repository, staticHostEnrollmentCA{ca: ca})
+}
+
+func NewHostEnrollmentServiceWithCA(repository HostEnrollmentRepository, ca HostEnrollmentCA) (*HostEnrollmentService, error) {
 	if repository == nil || ca == nil {
 		return nil, errors.New("host enrollment requires repository and certificate authority")
 	}
@@ -55,8 +79,11 @@ func (s *HostEnrollmentService) Register(ctx context.Context, spec catalog.HostS
 }
 
 func (s *HostEnrollmentService) Renew(ctx context.Context, hostID string, fingerprint, csr []byte) ([]byte, error) {
-	issued, err := s.ca.Issue(hostID, csr)
+	issued, err := s.ca.IssueContext(ctx, hostID, csr)
 	if err != nil {
+		if errors.Is(err, catalog.ErrInvalidState) {
+			return nil, err
+		}
 		return nil, catalog.ErrInvalidSpecification
 	}
 	if err := s.repository.RegisterRenewedHostCertificate(ctx, hostID, fingerprint, issued.Fingerprint[:], issued.Serial, issued.NotAfter); err != nil {
@@ -70,8 +97,11 @@ func (s *HostEnrollmentService) Redeem(ctx context.Context, token string, csr []
 	if err != nil {
 		return nil, err
 	}
-	issued, err := s.ca.Issue(hostID, csr)
+	issued, err := s.ca.IssueContext(ctx, hostID, csr)
 	if err != nil {
+		if errors.Is(err, catalog.ErrInvalidState) {
+			return nil, err
+		}
 		return nil, catalog.ErrInvalidSpecification
 	}
 	if err := s.repository.ConsumeHostEnrollment(ctx, token, hostID, issued.Fingerprint[:], issued.Serial, issued.NotAfter); err != nil {
@@ -88,7 +118,16 @@ func (s *HostEnrollmentService) AgentCAPEM() string {
 	if s == nil || s.ca == nil {
 		return ""
 	}
-	return string(s.ca.CertificatePEM())
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return string(s.ca.CertificatePEM(ctx))
+}
+
+func (s *HostEnrollmentService) AgentCAPEMContext(ctx context.Context) string {
+	if s == nil || s.ca == nil {
+		return ""
+	}
+	return string(s.ca.CertificatePEM(ctx))
 }
 
 func (s *HostEnrollmentService) ListHostAssignedVMIDs(ctx context.Context, hostID string) ([]string, error) {

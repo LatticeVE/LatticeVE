@@ -297,6 +297,10 @@ func mapK3sError(w http.ResponseWriter, err error) bool {
 		writeProblem(w, "invalid k3s cluster specification", http.StatusBadRequest)
 	case errors.Is(err, catalog.ErrOfferingUnavailable):
 		writeProblem(w, "VM offering does not meet template requirements", http.StatusUnprocessableEntity)
+	case errors.Is(err, catalog.ErrQuotaExceeded):
+		writeProblem(w, "project quota would be exceeded", http.StatusConflict)
+	case errors.Is(err, catalog.ErrSecretKeyMissing):
+		writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
 	case errors.Is(err, catalog.ErrInvalidState), errors.Is(err, catalog.ErrConflict):
 		writeProblem(w, "k3s cluster name or state conflicts with existing state", http.StatusConflict)
 	default:
@@ -323,6 +327,10 @@ func getK3sKubeconfig(clusters catalog.K3sClusters) http.HandlerFunc {
 		}
 		if errors.Is(err, catalog.ErrInvalidState) {
 			writeProblem(w, "k3s kubeconfig is not ready yet", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
 			return
 		}
 		if err != nil {
@@ -358,16 +366,16 @@ func postK3sKubeconfigCallback(clusters catalog.K3sClusters) http.HandlerFunc {
 			return
 		}
 		err = clusters.RecordK3sKubeconfig(r.Context(), clusterID, token, string(body))
-		if errors.Is(err, catalog.ErrForbidden) {
-			writeProblem(w, "invalid cluster callback token", http.StatusUnauthorized)
-			return
-		}
-		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "k3s cluster not found", http.StatusNotFound)
+		if errors.Is(err, catalog.ErrForbidden) || errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "invalid cluster callback credentials", http.StatusUnauthorized)
 			return
 		}
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
 			writeProblem(w, "invalid kubeconfig callback request", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
 			return
 		}
 		if err != nil {
@@ -408,6 +416,10 @@ func listK3sClusterPods(clusters catalog.K3sClusters, inspector k3s.ClusterInspe
 		}
 		if errors.Is(err, catalog.ErrInvalidState) {
 			writeProblem(w, "k3s kubeconfig is not ready yet", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
 			return
 		}
 		if err != nil {
@@ -454,6 +466,10 @@ func listK3sClusterLiveNodes(clusters catalog.K3sClusters, inspector k3s.Cluster
 		}
 		if errors.Is(err, catalog.ErrInvalidState) {
 			writeProblem(w, "k3s kubeconfig is not ready yet", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
 			return
 		}
 		if err != nil {

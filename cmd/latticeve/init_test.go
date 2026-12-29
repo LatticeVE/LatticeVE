@@ -65,6 +65,7 @@ func TestWriteStarterEnvFilePermissionsAndNoOverwrite(t *testing.T) {
 		"LATTICEVE_DATABASE_URL=" + opts.databaseURL,
 		"LATTICEVE_LISTEN=127.0.0.1:8080",
 		"LATTICEVE_SECRET_KEY=",
+		"LATTICEVE_LOCAL_ADMIN=true",
 		"LATTICEVE_PUBLIC_URL=https://latticeve.example.com",
 		"LATTICEVE_AGENT_CA_CERT_FILE=/var/lib/latticeve/agent-ca/host-agent-ca.crt",
 		"LATTICEVE_AGENT_CA_KEY_FILE=/var/lib/latticeve/agent-ca/host-agent-ca.key",
@@ -209,6 +210,7 @@ func TestInitializeControllerTLSAndUncommentedStarterEnv(t *testing.T) {
 	for _, want := range []string{
 		"\nLATTICEVE_TLS_CERT_FILE=" + filepath.Join(tlsDir, "server.crt") + "\n",
 		"\nLATTICEVE_TLS_KEY_FILE=" + filepath.Join(tlsDir, "server.key") + "\n",
+		"\nLATTICEVE_LOCAL_ADMIN=true\n",
 		"\nLATTICEVE_AGENT_CA_CERT_FILE=" + filepath.Join(tlsDir, "agent-ca", "host-agent-ca.crt") + "\n",
 		"\nLATTICEVE_AGENT_CA_KEY_FILE=" + filepath.Join(tlsDir, "agent-ca", "host-agent-ca.key") + "\n",
 		"\nLATTICEVE_TEMPLATE_STORE_DIR=/var/lib/latticeve/templates\n",
@@ -217,5 +219,37 @@ func TestInitializeControllerTLSAndUncommentedStarterEnv(t *testing.T) {
 		if !strings.Contains(envText, want) {
 			t.Fatalf("expected %q in env:\n%s", want, envText)
 		}
+	}
+}
+
+func TestStarterEnvLocalAdminBootstrapOptions(t *testing.T) {
+	opts, err := parseInitOptions([]string{
+		"--database-url", "postgres://u:p@127.0.0.1:5432/latticeve",
+		"--tls-dir", "/etc/latticeve/pki",
+		"--listen", "0.0.0.0:8443",
+		"--env-file", "/etc/latticeve/controller.env",
+	})
+	if err != nil || opts.localAdmin != "auto" {
+		t.Fatalf("parseInitOptions local-admin = %q err=%v", opts.localAdmin, err)
+	}
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, "controller.env")
+	if err := writeStarterEnvFile(envPath, opts); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(envPath)
+	if err != nil || !strings.Contains(string(raw), "\nLATTICEVE_LOCAL_ADMIN=true\n") {
+		t.Fatalf("TLS starter env missing local admin bootstrap: %s err=%v", raw, err)
+	}
+
+	if err := writeStarterEnvFile(envPath, initOptions{databaseURL: opts.databaseURL, listen: "0.0.0.0:8443", tlsDir: "/etc/latticeve/pki", localAdmin: "false", force: true}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err = os.ReadFile(envPath)
+	if err != nil || !strings.Contains(string(raw), "\nLATTICEVE_LOCAL_ADMIN=false\n") {
+		t.Fatalf("explicit local-admin false not written: %s err=%v", raw, err)
+	}
+	if _, err := parseInitOptions([]string{"--local-admin", "maybe"}); err == nil {
+		t.Fatal("expected invalid --local-admin to fail")
 	}
 }

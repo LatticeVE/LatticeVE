@@ -180,6 +180,50 @@ func TestTemplateImporterProcessedPendingImport(t *testing.T) {
 	}
 }
 
+func TestTemplateImporterReplacesExistingRawArtifact(t *testing.T) {
+	templateID := "00000000-0000-4000-8000-000000000904"
+	oldPayload := bytes.Repeat([]byte("old-raw-template"), 64)
+	newPayload := bytes.Repeat([]byte("new-raw-template"), 64)
+	newDigest := sha256.Sum256(newPayload)
+	store, err := templates.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, _, _, err := store.ImportRaw(context.Background(), templateID, bytes.NewReader(oldPayload), int64(len(oldPayload))); err != nil {
+		t.Fatalf("seed raw artifact: %v", err)
+	}
+	cat := newFakeImportCatalog(catalog.TemplateImport{
+		TemplateID:   templateID,
+		SourceURL:    "https://objects.example.com/base.raw",
+		SourceSHA256: hex.EncodeToString(newDigest[:]),
+	})
+	cat.limit = 4096
+	importer := &TemplateImporter{
+		Store:    store,
+		Catalog:  cat,
+		MaxBytes: 4096,
+		Downloader: &templates.Downloader{Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return okDownloadResponse(string(newPayload)), nil
+		})}},
+	}
+	if err := importer.ProcessPending(context.Background()); err != nil {
+		t.Fatalf("ProcessPending: %v", err)
+	}
+	if cat.verified[templateID] != newDigest {
+		t.Fatalf("verified digest=%x, want %x", cat.verified[templateID], newDigest)
+	}
+	file, size, err := store.OpenRaw(templateID)
+	if err != nil {
+		t.Fatalf("OpenRaw: %v", err)
+	}
+	got, err := io.ReadAll(file)
+	_ = file.Close()
+	if err != nil || size != int64(len(newPayload)) || !bytes.Equal(got, newPayload) {
+		t.Fatalf("replaced raw content size=%d err=%v got=%q", size, err, got)
+	}
+}
+
 func TestTemplateImporterRecordsBoundedErrorsAndDeletesArtifacts(t *testing.T) {
 	payload := []byte("verified-raw-template")
 	templateID := "00000000-0000-4000-8000-000000000902"
@@ -362,4 +406,37 @@ type projectTemplateSourceCatalog struct {
 
 func (p *projectTemplateSourceCatalog) TemplateOwnedByProject(context.Context, string, string) (bool, error) {
 	return p.owned, nil
+}
+
+func TestImportRawDoesNotDeleteReadyTemplateOnConflict(t *testing.T) {
+	templateID := "00000000-0000-4000-8000-000000000999"
+	existing := bytes.Repeat([]byte("A"), 512)
+	incoming := bytes.Repeat([]byte("B"), 512)
+	store, err := templates.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, _, _, err := store.ImportRaw(context.Background(), templateID, bytes.NewReader(existing), int64(len(existing))); err != nil {
+		t.Fatalf("seed raw artifact: %v", err)
+	}
+	recStore := newFakeImportCatalog(catalog.TemplateImport{})
+	handler := importRawTemplate(store, recStore, 1024)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/templates/"+templateID+"/import", bytes.NewReader(incoming))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.SetPathValue("templateID", templateID)
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("conflicting import status = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	f, _, err := store.OpenRaw(templateID)
+	if err != nil {
+		t.Fatalf("existing ready template artifact was deleted: %v", err)
+	}
+	got, _ := io.ReadAll(f)
+	_ = f.Close()
+	if !bytes.Equal(got, existing) {
+		t.Fatalf("existing ready template artifact was overwritten")
+	}
 }

@@ -16,6 +16,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -44,6 +45,7 @@ type initOptions struct {
 	envFile          string
 	listen           string
 	publicURL        string
+	localAdmin       string
 	force            bool
 	skipToken        bool
 }
@@ -53,7 +55,7 @@ func parseInitOptions(args []string) (initOptions, error) {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&opts.databaseURL, "database-url", os.Getenv("LATTICEVE_DATABASE_URL"), "PostgreSQL connection string")
-	fs.StringVar(&opts.adminDatabaseURL, "admin-database-url", "", "Optional PostgreSQL admin/superuser DSN to create the target role and database")
+	fs.StringVar(&opts.adminDatabaseURL, "admin-database-url", os.Getenv("LATTICEVE_ADMIN_DATABASE_URL"), "Optional PostgreSQL admin/superuser DSN to create the target role and database")
 	fs.StringVar(&opts.agentCADir, "agent-ca-dir", "", "Directory to initialize the agent mTLS CA if absent")
 	fs.StringVar(&opts.tlsDir, "tls-dir", "", "Optional directory to initialize controller TLS CA and server cert/key if absent")
 	fs.StringVar(&opts.tlsSANs, "tls-san", "", "Comma-separated DNS names or IPs added to generated controller TLS SANs")
@@ -62,10 +64,11 @@ func parseInitOptions(args []string) (initOptions, error) {
 	fs.StringVar(&opts.envFile, "env-file", "", "Optional path to write a starter controller env file (mode 0600)")
 	fs.StringVar(&opts.listen, "listen", "127.0.0.1:8080", "Controller HTTP listen address for starter env and instructions")
 	fs.StringVar(&opts.publicURL, "public-url", os.Getenv("LATTICEVE_PUBLIC_URL"), "External controller base URL written to the starter env file")
+	fs.StringVar(&opts.localAdmin, "local-admin", "auto", "Local administrator bootstrap in starter env: auto, true, or false")
 	fs.BoolVar(&opts.force, "force", false, "Overwrite --env-file if it already exists")
 	fs.BoolVar(&opts.skipToken, "skip-token", false, "Skip issuing a one-time setup token")
 	if err := fs.Parse(args); err != nil {
-		return initOptions{}, fmt.Errorf("usage: latticeve init [--database-url DSN] [--admin-database-url DSN] [--agent-ca-dir DIR] [--tls-dir DIR] [--tls-san SANS] [--template-store-dir DIR] [--ovn-nb-db ADDR] [--env-file PATH] [--listen ADDR] [--public-url URL] [--force] [--skip-token]: %w", err)
+		return initOptions{}, fmt.Errorf("usage: latticeve init [--database-url DSN] [--admin-database-url DSN] [--agent-ca-dir DIR] [--tls-dir DIR] [--tls-san SANS] [--template-store-dir DIR] [--ovn-nb-db ADDR] [--env-file PATH] [--listen ADDR] [--public-url URL] [--local-admin auto|true|false] [--force] [--skip-token]: %w", err)
 	}
 	if fs.NArg() > 0 {
 		return initOptions{}, fmt.Errorf("unexpected positional argument %q", fs.Arg(0))
@@ -73,6 +76,13 @@ func parseInitOptions(args []string) (initOptions, error) {
 	opts.publicURL = strings.TrimSpace(opts.publicURL)
 	if opts.publicURL != "" && !strings.HasPrefix(opts.publicURL, "https://") && !strings.HasPrefix(opts.publicURL, "http://") {
 		return initOptions{}, errors.New("--public-url must start with http:// or https://")
+	}
+	opts.localAdmin = strings.ToLower(strings.TrimSpace(opts.localAdmin))
+	if opts.localAdmin == "" {
+		opts.localAdmin = "auto"
+	}
+	if opts.localAdmin != "auto" && opts.localAdmin != "true" && opts.localAdmin != "false" {
+		return initOptions{}, errors.New("--local-admin must be auto, true, or false")
 	}
 	opts.ovnNBDB = strings.TrimSpace(opts.ovnNBDB)
 	if opts.ovnNBDB != "" {
@@ -193,6 +203,23 @@ func writeStarterEnvFile(path string, opts initOptions) error {
 	if opts.ovnNBDB != "" {
 		fmt.Fprintf(&b, "LATTICEVE_OVN_NB_DB=%s\n", opts.ovnNBDB)
 	}
+	localAdmin := opts.localAdmin
+	if localAdmin == "" || localAdmin == "auto" {
+		// A TLS bootstrap listener defaults local admin off, but the documented
+		// setup-token flow needs it enabled until OIDC is configured.
+		localAdmin = "false"
+		if opts.tlsDir != "" {
+			localAdmin = "true"
+		} else if host, _, err := net.SplitHostPort(opts.listen); err == nil {
+			host = strings.Trim(host, "[]")
+			if strings.EqualFold(host, "localhost") {
+				localAdmin = "true"
+			} else if addr, parseErr := netip.ParseAddr(host); parseErr == nil && addr.Unmap().IsLoopback() {
+				localAdmin = "true"
+			}
+		}
+	}
+	fmt.Fprintf(&b, "LATTICEVE_LOCAL_ADMIN=%s\n", localAdmin)
 	if opts.tlsDir != "" {
 		fmt.Fprintf(&b, "LATTICEVE_TLS_CERT_FILE=%s\n", filepath.Join(opts.tlsDir, "server.crt"))
 		fmt.Fprintf(&b, "LATTICEVE_TLS_KEY_FILE=%s\n", filepath.Join(opts.tlsDir, "server.key"))
@@ -205,10 +232,45 @@ func writeStarterEnvFile(path string, opts initOptions) error {
 		fmt.Fprintf(&b, "# LATTICEVE_AGENT_CA_CERT_FILE=%s\n", filepath.Join(opts.agentCADir, "host-agent-ca.crt"))
 		fmt.Fprintf(&b, "# LATTICEVE_AGENT_CA_KEY_FILE=%s\n", filepath.Join(opts.agentCADir, "host-agent-ca.key"))
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(b.String()), 0o600)
+	return writeFileAtomic(path, []byte(b.String()), 0o600)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".latticeve-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func validPGIdentifier(name string) bool {
@@ -354,10 +416,10 @@ func initializeControllerTLS(dir, publicURL, rawSANs string) (sha256Hex string, 
 			return "", false, err
 		}
 		caKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: caKeyDER})
-		if err := os.WriteFile(caCertPath, caCertPEM, 0o644); err != nil {
+		if err := writeFileAtomic(caCertPath, caCertPEM, 0o644); err != nil {
 			return "", false, err
 		}
-		if err := os.WriteFile(caKeyPath, caKeyPEM, 0o600); err != nil {
+		if err := writeFileAtomic(caKeyPath, caKeyPEM, 0o600); err != nil {
 			return "", false, err
 		}
 	}
@@ -401,10 +463,10 @@ func initializeControllerTLS(dir, publicURL, rawSANs string) (sha256Hex string, 
 	fullChain := append(leafPEM, caCertPEM...)
 	leafKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: leafKeyDER})
 
-	if err := os.WriteFile(serverCertPath, fullChain, 0o644); err != nil {
+	if err := writeFileAtomic(serverCertPath, fullChain, 0o644); err != nil {
 		return "", false, err
 	}
-	if err := os.WriteFile(serverKeyPath, leafKeyPEM, 0o600); err != nil {
+	if err := writeFileAtomic(serverKeyPath, leafKeyPEM, 0o600); err != nil {
 		return "", false, err
 	}
 	sum := sha256.Sum256(leafDER)

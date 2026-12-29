@@ -990,14 +990,14 @@ func (z *deadlineCheckZones) ListZones(ctx context.Context) ([]catalog.Zone, err
 	return nil, nil
 }
 
-func TestRequireSystemPropagatesTimeoutContext(t *testing.T) {
+func TestRequireSystemDoesNotLeakAuthTimeoutContext(t *testing.T) {
 	zones := &deadlineCheckZones{}
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/zones", nil)
 	req.Header.Set("Authorization", "Bearer good")
 	w := httptest.NewRecorder()
 	authorizedHandler(zones, nil, true).ServeHTTP(w, req)
-	if w.Code != http.StatusOK || !zones.hasDeadline {
-		t.Fatalf("expected downstream handler to receive deadline context: status=%d hasDeadline=%t", w.Code, zones.hasDeadline)
+	if w.Code != http.StatusOK || zones.hasDeadline {
+		t.Fatalf("expected downstream handler to keep the request context: status=%d hasDeadline=%t", w.Code, zones.hasDeadline)
 	}
 }
 

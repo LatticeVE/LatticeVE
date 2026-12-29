@@ -42,9 +42,14 @@ func (s *SnapshotScheduler) Run(ctx context.Context, interval time.Duration, onE
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
-	if err := s.ReconcileOnce(ctx); err != nil && onError != nil {
-		onError(err)
+	runTick := func() {
+		tickCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := s.ReconcileOnce(tickCtx); err != nil && onError != nil {
+			onError(err)
+		}
 	}
+	runTick()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -52,9 +57,7 @@ func (s *SnapshotScheduler) Run(ctx context.Context, interval time.Duration, onE
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			if err := s.ReconcileOnce(ctx); err != nil && onError != nil {
-				onError(err)
-			}
+			runTick()
 		}
 	}
 }

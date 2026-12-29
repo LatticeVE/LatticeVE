@@ -289,6 +289,10 @@ func acceptInvite(extras catalog.PlatformExtras) func(http.ResponseWriter, *http
 			writeProblem(w, "invite is already accepted, revoked, or expired", http.StatusConflict)
 			return
 		}
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "principal is disabled", http.StatusForbidden)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "invite could not be accepted", http.StatusInternalServerError)
 			return

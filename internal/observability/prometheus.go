@@ -67,6 +67,24 @@ func RenderPrometheus(snap catalog.MetricsSnapshot, version, commit string) stri
 			fmt.Fprintf(&b, "latticeve_host_memory_bytes_total{host=\"%s\",zone=\"%s\",state=\"%s\"} %d\n",
 				escapeLabel(h.Name), escapeLabel(h.ZoneID), escapeLabel(h.State), h.MemoryBytes)
 		}
+		b.WriteString("# HELP latticeve_host_cpu_percent Reported host CPU utilization percentage.\n")
+		b.WriteString("# TYPE latticeve_host_cpu_percent gauge\n")
+		for _, h := range snap.HostSamples {
+			fmt.Fprintf(&b, "latticeve_host_cpu_percent{host=\"%s\",zone=\"%s\",state=\"%s\"} %.2f\n",
+				escapeLabel(h.Name), escapeLabel(h.ZoneID), escapeLabel(h.State), h.CPUPercent)
+		}
+		b.WriteString("# HELP latticeve_host_memory_used_bytes Reported host memory used in bytes.\n")
+		b.WriteString("# TYPE latticeve_host_memory_used_bytes gauge\n")
+		for _, h := range snap.HostSamples {
+			fmt.Fprintf(&b, "latticeve_host_memory_used_bytes{host=\"%s\",zone=\"%s\",state=\"%s\"} %d\n",
+				escapeLabel(h.Name), escapeLabel(h.ZoneID), escapeLabel(h.State), h.MemoryUsedBytes)
+		}
+		b.WriteString("# HELP latticeve_host_load1 Reported 1-minute load average per compute host.\n")
+		b.WriteString("# TYPE latticeve_host_load1 gauge\n")
+		for _, h := range snap.HostSamples {
+			fmt.Fprintf(&b, "latticeve_host_load1{host=\"%s\",zone=\"%s\",state=\"%s\"} %.2f\n",
+				escapeLabel(h.Name), escapeLabel(h.ZoneID), escapeLabel(h.State), h.Load1m)
+		}
 		b.WriteString("# HELP latticeve_host_heartbeat_age_seconds Seconds since last host heartbeat (-1 if never).\n")
 		b.WriteString("# TYPE latticeve_host_heartbeat_age_seconds gauge\n")
 		for _, h := range snap.HostSamples {

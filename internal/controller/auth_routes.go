@@ -151,6 +151,10 @@ func completeOIDCCallback(oidc OIDCAuthenticator, sessions SessionStore, session
 			CSRFToken:     csrfToken,
 			ExpiresAt:     expiresAt,
 		})
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "principal is disabled", http.StatusForbidden)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "session could not be persisted", http.StatusInternalServerError)
 			return
@@ -292,7 +296,7 @@ func logoutSession(sessions SessionStore) http.HandlerFunc {
 			writeProblem(w, "session store unavailable", http.StatusServiceUnavailable)
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(session.CSRFToken)) != 1 {
+		if session.CSRFToken == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(session.CSRFToken)) != 1 {
 			writeProblem(w, "missing or invalid CSRF token", http.StatusForbidden)
 			return
 		}
@@ -345,7 +349,7 @@ func authenticateHTTPRequest(w http.ResponseWriter, r *http.Request, authenticat
 				return authn.Principal{}, nil, false
 			}
 			if isMutatingMethod(r.Method) {
-				if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(session.CSRFToken)) != 1 {
+				if session.CSRFToken == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(session.CSRFToken)) != 1 {
 					writeProblem(w, "missing or invalid CSRF token", http.StatusForbidden)
 					return authn.Principal{}, nil, false
 				}

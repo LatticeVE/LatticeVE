@@ -28,6 +28,16 @@ func (s federatedSessions) GetBrowserSession(ctx context.Context, tokenHash []by
 	return session, err
 }
 
+type federatedAuthenticator struct{ base TokenAuthenticator }
+
+func (a federatedAuthenticator) Authenticate(ctx context.Context, token string) (authn.Principal, error) {
+	principal, err := a.base.Authenticate(ctx, token)
+	if err == nil && principal.Issuer == authn.LocalAdminIssuer {
+		return authn.Principal{}, authn.ErrUnauthenticated
+	}
+	return principal, err
+}
+
 func localAccessStatus(store LocalAccessStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")

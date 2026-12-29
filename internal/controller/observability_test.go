@@ -117,12 +117,8 @@ func TestObservabilityMetricsAndWebhooks(t *testing.T) {
 	}
 
 	isAdmin = true
-	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer sink.Close()
-
-	req = httptest.NewRequest(http.MethodPost, "/api/v1/cluster/alert-webhooks", strings.NewReader(`{"name":"ops","url":"`+sink.URL+`","secret":"s1","min_severity":"warning"}`))
+	sinkURL := "https://127.0.0.1:9/hook"
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cluster/alert-webhooks", strings.NewReader(`{"name":"ops","url":"`+sinkURL+`","secret":"s1","min_severity":"warning"}`))
 	req.Header.Set("Authorization", "Bearer good")
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
@@ -135,8 +131,8 @@ func TestObservabilityMetricsAndWebhooks(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer good")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("POST alert-webhooks/test = %d, body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), sinkURL) || strings.Contains(rec.Body.String(), "127.0.0.1") {
+		t.Fatalf("POST alert-webhooks/test unsafe target = %d, body=%s", rec.Code, rec.Body.String())
 	}
 
 	req = httptest.NewRequest(http.MethodDelete, "/api/v1/cluster/alert-webhooks/99999999-9999-4999-8999-999999999999", nil)

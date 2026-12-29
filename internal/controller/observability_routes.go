@@ -3,6 +3,7 @@ package controller
 import (
 	"crypto/subtle"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -154,6 +155,10 @@ func updateAlertWebhook(store catalog.ObservabilityStore) http.HandlerFunc {
 			writeProblem(w, "alert webhook name already exists", http.StatusConflict)
 			return
 		}
+		if errors.Is(err, catalog.ErrSecretKeyMissing) {
+			writeProblem(w, "LATTICEVE_SECRET_KEY is required to encrypt webhook secrets", http.StatusServiceUnavailable)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "failed to update alert webhook", http.StatusInternalServerError)
 			return
@@ -227,6 +232,9 @@ func testAlertWebhook(store catalog.ObservabilityStore) http.HandlerFunc {
 			return
 		}
 		disp := observability.NewWebhookDispatcher(store)
+		if disp.Client != nil {
+			defer disp.Client.CloseIdleConnections()
+		}
 		testAlert := catalog.Alert{
 			ID:           "00000000-0000-4000-8000-000000000000",
 			Severity:     "info",
@@ -240,7 +248,8 @@ func testAlertWebhook(store catalog.ObservabilityStore) http.HandlerFunc {
 			UpdatedAt:    time.Now().UTC(),
 		}
 		if err := disp.DeliverOne(r.Context(), *target, "alert.test", testAlert); err != nil {
-			writeProblem(w, "webhook test delivery failed: "+err.Error(), http.StatusBadGateway)
+			log.Printf("alert webhook test delivery failed: %v", err)
+			writeProblem(w, "webhook test delivery failed", http.StatusBadGateway)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "delivered"})

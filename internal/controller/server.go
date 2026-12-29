@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"mime"
 	"net/http"
 	"net/netip"
@@ -72,8 +73,21 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	sessions := opts.Sessions
 	if opts.LocalAccess != nil {
 		sessions = opts.LocalAccess
-	} else if sessions != nil {
-		sessions = federatedSessions{sessions}
+	} else {
+		if sessions != nil {
+			sessions = federatedSessions{sessions}
+		}
+		if authenticator != nil {
+			authenticator = federatedAuthenticator{base: authenticator}
+		}
+	}
+	if opts.PrincipalStates != nil {
+		if authenticator != nil {
+			authenticator = principalStateAuthenticator{base: authenticator, states: opts.PrincipalStates}
+		}
+		if sessions != nil {
+			sessions = principalStateSessions{base: sessions, states: opts.PrincipalStates}
+		}
 	}
 	consoleHub := opts.Console
 	if consoleHub == nil {
@@ -141,6 +155,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("POST /api/v1/zones/{zoneID}/provider-networks/{providerNetworkID}/state", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, setProviderNetworkState(zones)))
 		mux.Handle("GET /api/v1/templates", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listTemplates(zones)))
 		mux.Handle("POST /api/v1/templates", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createTemplate(zones, opts.TemplateStore != nil)))
+		mux.Handle("DELETE /api/v1/templates/{templateID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteTemplate(zones, opts.TemplateStore, false)))
 		mux.Handle("POST /api/v1/templates/{templateID}/import", requireSystemStreamingWithSessions(authenticator, sessions, authorizer, authz.Admin, importRawTemplate(opts.TemplateStore, opts.TemplateRecorder, opts.MaxTemplateBytes)))
 		mux.Handle("POST /api/v1/templates/{templateID}/import-url", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, setTemplateImportSource(opts.TemplateStore, nil, opts.TemplateImports, false)))
 		mux.Handle("GET /api/v1/vm-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listVMOfferings(zones)))
@@ -282,6 +297,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			listProjectTemplates(opts.ProjectCatalog)(w, r)
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/templates", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createProjectTemplate(opts.ProjectCatalog, opts.TemplateStore != nil)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/templates/{templateID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteProjectTemplate(opts.ProjectCatalog, opts.TemplateStore)))
 		mux.Handle("POST /api/v1/projects/{projectID}/templates/{templateID}/import", requireProjectStreamingWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, importProjectTemplate(opts.ProjectCatalog, opts.TemplateStore, opts.TemplateRecorder, opts.MaxTemplateBytes)))
 		mux.Handle("POST /api/v1/projects/{projectID}/templates/{templateID}/import-url", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, setProjectTemplateImportSource(opts.TemplateStore, opts.ProjectCatalog, opts.TemplateImports)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vm-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
@@ -357,7 +373,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/complete", completeHostVMTask(opts.HostTasks))
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/fail", failHostVMTask(opts.HostTasks))
 	mux.HandleFunc("GET /api/agent/v1/console/ws", consoleAgentWebSocket(opts.HostTasks, consoleHub))
-	mux.HandleFunc("POST /api/internal/k3s/{clusterID}/kubeconfig", postK3sKubeconfigCallback(opts.K3sClusters))
+	mux.HandleFunc("POST /api/internal/k3s/{clusterID}/kubeconfig", authLimiter.wrap(postK3sKubeconfigCallback(opts.K3sClusters)))
 	if opts.Ops != nil {
 		mux.Handle("GET /api/v1/events", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listEvents(opts.Ops, false)))
 		mux.Handle("GET /api/v1/alerts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listAlerts(opts.Ops)))
@@ -394,7 +410,8 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("PATCH /api/v1/cluster/alert-webhooks/{webhookID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateAlertWebhook(obsStore)))
 		mux.Handle("DELETE /api/v1/cluster/alert-webhooks/{webhookID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteAlertWebhook(obsStore)))
 		mux.Handle("POST /api/v1/cluster/alert-webhooks/{webhookID}/test", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, testAlertWebhook(obsStore)))
-		mux.Handle("GET /metrics", metricsHandler(obsStore, opts.MetricsToken, authenticator, sessions, authorizer))
+		metricsLimiter := newIPRateLimiter(120, time.Minute)
+		mux.Handle("GET /metrics", metricsLimiter.wrapHandler(metricsHandler(obsStore, opts.MetricsToken, authenticator, sessions, authorizer)))
 	}
 	if opts.Storage != nil && accountAuthorizer != nil {
 		mux.Handle("GET /api/v1/projects/{projectID}/volumes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
@@ -487,7 +504,20 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if opts.UI != nil {
 		mux.Handle("/", uiHandler(opts.UI))
 	}
-	return auditMiddleware(opts.Ops, mux)
+	return securityHeadersMiddleware(auditMiddleware(opts.Ops, mux))
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		if r.TLS != nil {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func renewHostAgentCertificate(enrollment HostEnrollment) http.HandlerFunc {
@@ -560,27 +590,33 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 			return
 		}
 		var input struct {
-			AgentVersion   string                          `json:"agent_version"`
-			Architecture   string                          `json:"architecture"`
-			CPUs           int                             `json:"cpus"`
-			MemoryBytes    int64                           `json:"memory_bytes"`
-			KVMAvailable   bool                            `json:"kvm_available"`
-			LibvirtVersion string                          `json:"libvirt_version"`
-			StoragePools   []catalog.HostStoragePoolReport `json:"storage_pools"`
-			VMMetrics      []catalog.HostVMMetricReport    `json:"vm_metrics"`
+			AgentVersion    string                          `json:"agent_version"`
+			Architecture    string                          `json:"architecture"`
+			CPUs            int                             `json:"cpus"`
+			MemoryBytes     int64                           `json:"memory_bytes"`
+			CPUPercent      float64                         `json:"cpu_percent"`
+			MemoryUsedBytes int64                           `json:"memory_used_bytes"`
+			Load1m          float64                         `json:"load_1m"`
+			KVMAvailable    bool                            `json:"kvm_available"`
+			LibvirtVersion  string                          `json:"libvirt_version"`
+			StoragePools    []catalog.HostStoragePoolReport `json:"storage_pools"`
+			VMMetrics       []catalog.HostVMMetricReport    `json:"vm_metrics"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
 		}
 		if !utf8.ValidString(input.AgentVersion) || strings.TrimSpace(input.AgentVersion) == "" || strings.ContainsRune(input.AgentVersion, '\x00') || len([]rune(input.AgentVersion)) > 128 ||
 			(input.Architecture != "amd64" && input.Architecture != "arm64") || input.CPUs < 1 || input.CPUs > 65536 || input.MemoryBytes < 1 ||
+			math.IsNaN(input.CPUPercent) || math.IsInf(input.CPUPercent, 0) || input.CPUPercent < 0 || input.CPUPercent > 100 ||
+			input.MemoryUsedBytes < 0 || input.MemoryUsedBytes > input.MemoryBytes ||
+			math.IsNaN(input.Load1m) || math.IsInf(input.Load1m, 0) || input.Load1m < 0 || input.Load1m > 10000 ||
 			!utf8.ValidString(input.LibvirtVersion) || strings.ContainsRune(input.LibvirtVersion, '\x00') || len([]rune(input.LibvirtVersion)) > 128 ||
 			!validStoragePoolReports(input.StoragePools) || !validVMMetricReports(input.VMMetrics) {
 			writeProblem(w, "heartbeat requires valid host capabilities and agent version", http.StatusBadRequest)
 			return
 		}
 		fingerprint := sha256.Sum256(certificate.Raw)
-		heartbeat := catalog.HostHeartbeat{AgentVersion: input.AgentVersion, Architecture: input.Architecture, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, KVMAvailable: input.KVMAvailable, LibvirtVersion: input.LibvirtVersion, StoragePools: input.StoragePools, VMMetrics: input.VMMetrics}
+		heartbeat := catalog.HostHeartbeat{AgentVersion: input.AgentVersion, Architecture: input.Architecture, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, CPUPercent: input.CPUPercent, MemoryUsedBytes: input.MemoryUsedBytes, Load1m: input.Load1m, KVMAvailable: input.KVMAvailable, LibvirtVersion: input.LibvirtVersion, StoragePools: input.StoragePools, VMMetrics: input.VMMetrics}
 		host, err := enrollment.Heartbeat(r.Context(), hostID, fingerprint[:], heartbeat)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
@@ -655,12 +691,21 @@ type AgentCAPEMProvider interface {
 	AgentCAPEM() string
 }
 
-func resolveAgentCAPEM(enrollment HostEnrollment, configured string) string {
-	if strings.TrimSpace(configured) != "" {
-		return configured
+type AgentCAPEMContextProvider interface {
+	AgentCAPEMContext(context.Context) string
+}
+
+func resolveAgentCAPEM(ctx context.Context, enrollment HostEnrollment, configured string) string {
+	if provider, ok := enrollment.(AgentCAPEMContextProvider); ok {
+		return provider.AgentCAPEMContext(ctx)
 	}
 	if provider, ok := enrollment.(AgentCAPEMProvider); ok {
-		return provider.AgentCAPEM()
+		if pem := provider.AgentCAPEM(); strings.TrimSpace(pem) != "" {
+			return pem
+		}
+	}
+	if strings.TrimSpace(configured) != "" {
+		return configured
 	}
 	return ""
 }
@@ -675,7 +720,7 @@ func getEnrollmentCA(enrollment HostEnrollment, controllerCAPEM, controllerCASHA
 			writeProblem(w, "host enrollment is not configured", http.StatusServiceUnavailable)
 			return
 		}
-		agentPEM := resolveAgentCAPEM(enrollment, agentCAPEM)
+		agentPEM := resolveAgentCAPEM(r.Context(), enrollment, agentCAPEM)
 		if strings.TrimSpace(controllerCAPEM) == "" || strings.TrimSpace(controllerCASHA256) == "" || strings.TrimSpace(agentPEM) == "" {
 			writeProblem(w, "host enrollment CA material is not configured", http.StatusServiceUnavailable)
 			return
@@ -730,9 +775,9 @@ func redeemHostEnrollment(enrollment HostEnrollment, configuredAgentCAPEM ...str
 		}
 		agentCAPEM := ""
 		if len(configuredAgentCAPEM) > 0 {
-			agentCAPEM = resolveAgentCAPEM(enrollment, configuredAgentCAPEM[0])
+			agentCAPEM = resolveAgentCAPEM(r.Context(), enrollment, configuredAgentCAPEM[0])
 		} else {
-			agentCAPEM = resolveAgentCAPEM(enrollment, "")
+			agentCAPEM = resolveAgentCAPEM(r.Context(), enrollment, "")
 		}
 		response := struct {
 			Certificate string `json:"certificate_pem"`
@@ -1304,7 +1349,7 @@ func createHost(inventory catalog.Hosts) http.HandlerFunc {
 		}
 		input.Name = strings.TrimSpace(input.Name)
 		address, parseErr := netip.ParseAddr(input.ManagementAddress)
-		if !validText(input.Name, 253, true) || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
+		if !validHostName(input.Name) || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
 			writeProblem(w, "name and unicast management_address are required", http.StatusBadRequest)
 			return
 		}
@@ -1349,7 +1394,7 @@ func joinHost(enrollment HostEnrollment, controllerCASHA256 ...string) http.Hand
 		}
 		input.Name = strings.TrimSpace(input.Name)
 		address, parseErr := netip.ParseAddr(input.ManagementAddress)
-		if !validText(input.Name, 253, true) || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
+		if !validHostName(input.Name) || parseErr != nil || address.Zone() != "" || address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() {
 			writeProblem(w, "name and unicast management_address are required", http.StatusBadRequest)
 			return
 		}
@@ -1528,7 +1573,7 @@ func requireAccountWithSessions(authenticator TokenAuthenticator, sessions Sessi
 			writeProblem(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		next(w, r.WithContext(ctx), principal)
+		next(w, r, principal)
 	})
 }
 
@@ -1559,7 +1604,8 @@ func requireProjectWithSessions(authenticator TokenAuthenticator, sessions Sessi
 			writeProblem(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		next(w, r.WithContext(ctx), principal)
+		setAuditProject(r.Context(), projectID)
+		next(w, r, principal)
 	})
 }
 
@@ -1732,9 +1778,37 @@ func createProject(projects catalog.Projects) http.HandlerFunc {
 	}
 }
 
+func validHostName(value string) bool {
+	if len(value) == 0 || len(value) > 253 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		isAlnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if i == 0 {
+			if !isAlnum {
+				return false
+			}
+			continue
+		}
+		if !isAlnum && c != '.' && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func validName(value string) (string, bool) {
 	value = strings.TrimSpace(value)
-	return value, validText(value, 128, true)
+	if !validText(value, 128, true) {
+		return value, false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f {
+			return value, false
+		}
+	}
+	return value, true
 }
 
 func validText(value string, maxRunes int, required bool) bool {
@@ -1777,7 +1851,7 @@ func requireAuthenticationWithSessions(authenticator TokenAuthenticator, session
 		if !ok {
 			return
 		}
-		next(w, r.WithContext(ctx), principal)
+		next(w, r, principal)
 	})
 }
 
@@ -1803,7 +1877,7 @@ func requireSystemWithSessions(authenticator TokenAuthenticator, sessions Sessio
 			writeProblem(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(ctx))
+		next.ServeHTTP(w, r)
 	})
 }
 
@@ -1863,8 +1937,68 @@ func requireProjectStreamingWithSessions(authenticator TokenAuthenticator, sessi
 			writeProblem(w, "forbidden", http.StatusForbidden)
 			return
 		}
+		setAuditProject(r.Context(), projectID)
 		next(w, r, principal)
 	})
+}
+
+type PrincipalStateChecker interface {
+	PrincipalActive(ctx context.Context, issuer, subject string) (bool, error)
+}
+
+type principalStateAuthenticator struct {
+	base   TokenAuthenticator
+	states PrincipalStateChecker
+}
+
+func (a principalStateAuthenticator) Authenticate(ctx context.Context, authorization string) (authn.Principal, error) {
+	principal, err := a.base.Authenticate(ctx, authorization)
+	if err != nil {
+		return authn.Principal{}, err
+	}
+	active, err := a.states.PrincipalActive(ctx, principal.Issuer, principal.Subject)
+	if err != nil {
+		return authn.Principal{}, err
+	}
+	if !active {
+		return authn.Principal{}, authn.ErrUnauthenticated
+	}
+	return principal, nil
+}
+
+type principalStateSessions struct {
+	base   SessionStore
+	states PrincipalStateChecker
+}
+
+func (s principalStateSessions) CreateBrowserSession(ctx context.Context, tokenHash []byte, session authn.BrowserSession) error {
+	active, err := s.states.PrincipalActive(ctx, session.Issuer, session.Subject)
+	if err != nil {
+		return err
+	}
+	if !active {
+		return catalog.ErrForbidden
+	}
+	return s.base.CreateBrowserSession(ctx, tokenHash, session)
+}
+
+func (s principalStateSessions) GetBrowserSession(ctx context.Context, tokenHash []byte) (authn.BrowserSession, error) {
+	session, err := s.base.GetBrowserSession(ctx, tokenHash)
+	if err != nil {
+		return authn.BrowserSession{}, err
+	}
+	active, err := s.states.PrincipalActive(ctx, session.Issuer, session.Subject)
+	if err != nil {
+		return authn.BrowserSession{}, err
+	}
+	if !active {
+		return authn.BrowserSession{}, catalog.ErrNotFound
+	}
+	return session, nil
+}
+
+func (s principalStateSessions) RevokeBrowserSession(ctx context.Context, tokenHash []byte) error {
+	return s.base.RevokeBrowserSession(ctx, tokenHash)
 }
 
 func authenticateRequest(w http.ResponseWriter, r *http.Request, authenticator TokenAuthenticator) (authn.Principal, bool) {

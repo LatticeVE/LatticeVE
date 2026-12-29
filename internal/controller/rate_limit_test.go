@@ -38,3 +38,53 @@ func TestIPRateLimiterBoundsAuthRequests(t *testing.T) {
 		t.Fatalf("post-window request status = %d", w.Code)
 	}
 }
+
+func TestIPRateLimiterSaturationDoesNotRejectNewClients(t *testing.T) {
+	limiter := newIPRateLimiter(1, time.Minute)
+	limiter.maxEntries = 2
+	now := time.Unix(1_700_000_000, 0)
+	limiter.now = func() time.Time { return now }
+	handler := limiter.wrap(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	request := func(remoteAddr string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/auth/login", nil)
+		req.RemoteAddr = remoteAddr
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+	if w := request("192.0.2.20:1000"); w.Code != http.StatusNoContent {
+		t.Fatalf("client A first request status = %d", w.Code)
+	}
+	if w := request("192.0.2.21:1000"); w.Code != http.StatusNoContent {
+		t.Fatalf("client B first request status = %d", w.Code)
+	}
+	// Table is now saturated; a new client must still get its own window.
+	if w := request("192.0.2.22:1000"); w.Code != http.StatusNoContent {
+		t.Fatalf("new client denied at saturation: status = %d", w.Code)
+	}
+	if len(limiter.entries) > limiter.maxEntries {
+		t.Fatalf("rate limiter grew beyond bound: %d", len(limiter.entries))
+	}
+}
+
+func TestIPRateLimiterPurgesExpiredEntries(t *testing.T) {
+	limiter := newIPRateLimiter(1, time.Minute)
+	limiter.maxEntries = 2
+	now := time.Unix(1_700_000_000, 0)
+	limiter.now = func() time.Time { return now }
+	if allowed, _ := limiter.allow("192.0.2.30"); !allowed {
+		t.Fatal("client A denied")
+	}
+	if allowed, _ := limiter.allow("192.0.2.31"); !allowed {
+		t.Fatal("client B denied")
+	}
+	now = now.Add(2 * time.Minute)
+	if allowed, _ := limiter.allow("192.0.2.32"); !allowed {
+		t.Fatal("new client denied after expiry")
+	}
+	if len(limiter.entries) != 1 {
+		t.Fatalf("expired entries not purged: %d", len(limiter.entries))
+	}
+}

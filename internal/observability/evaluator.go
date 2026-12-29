@@ -141,9 +141,14 @@ func (e *AlertEvaluator) Run(ctx context.Context, interval time.Duration, onErro
 	if interval <= 0 {
 		interval = time.Minute
 	}
-	if err := e.EvaluateOnce(ctx); err != nil && onError != nil {
-		onError(err)
+	runTick := func() {
+		tickCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := e.EvaluateOnce(tickCtx); err != nil && onError != nil {
+			onError(err)
+		}
 	}
+	runTick()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -151,9 +156,7 @@ func (e *AlertEvaluator) Run(ctx context.Context, interval time.Duration, onErro
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			if err := e.EvaluateOnce(ctx); err != nil && onError != nil {
-				onError(err)
-			}
+			runTick()
 		}
 	}
 }
