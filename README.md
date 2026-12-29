@@ -149,7 +149,9 @@ Generate the dedicated mTLS Certificate Authority once on the controller and dis
 go run ./cmd/latticeve agent-ca init /etc/latticeve/pki
 ```
 
-Zero-downtime CA rotation is supported in-place via `latticeve agent-ca stage|promote|retire` (or `/api/v1/cluster/agent-ca/*`); enrolled agents automatically fetch `/api/agent/v1/ca-bundle` and renew onto the promoted CA.
+Zero-downtime CA rotation is supported in-place via `latticeve agent-ca stage|promote|retire` (or `/api/v1/cluster/agent-ca/*`); enrolled agents automatically fetch `/api/agent/v1/ca-bundle` and renew onto the promoted CA. Stage the new CA first and wait for agents to refresh their trust bundle, then deploy the matching new `host-agent-ca.crt`/`host-agent-ca.key` files to the controller hosts (key mode `0600`) right before calling `promote`; wait for agents to renew onto the promoted CA before calling `retire`. Running controllers reload the CA files when the active fingerprint changes, and refuse to sign if the files do not match the active CA.
+
+For homelab or private-LAN deployments that host OIDC providers, alert webhooks, or K3s image mirrors on RFC1918/CGNAT/internal addresses, set `LATTICEVE_ALLOW_PRIVATE_URLS=true` (or per-feature `LATTICEVE_ALLOW_PRIVATE_OIDC`, `LATTICEVE_ALLOW_PRIVATE_WEBHOOKS`, `LATTICEVE_ALLOW_PRIVATE_K3S_MANIFEST`). Loopback and cloud metadata addresses remain blocked.
 
 ### 2. Enroll and Run `latticeve-agent`
 

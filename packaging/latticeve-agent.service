@@ -20,6 +20,14 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=latticeve-agent
 LimitNOFILE=65536
+UMask=0027
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+LockPersonality=true
+RestrictRealtime=true
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target

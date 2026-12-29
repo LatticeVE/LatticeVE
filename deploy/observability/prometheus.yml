@@ -14,7 +14,7 @@ scrape_configs:
       # ca_file: /etc/latticeve/pki/ca.crt
     authorization:
       type: Bearer
-      # Set LATTICEVE_METRICS_TOKEN on the controller and place the matching token here:
-      credentials: "REPLACE_WITH_LATTICEVE_METRICS_TOKEN"
+      # Set LATTICEVE_METRICS_TOKEN on the controller and place the matching token in this 0600 file:
+      credentials_file: /etc/prometheus/secrets/latticeve_metrics_token
     static_configs:
       - targets: ["controller.example.com:8443"]

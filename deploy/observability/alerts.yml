@@ -38,10 +38,10 @@ groups:
           description: "{{ $value }} K3s cluster(s) are in degraded or error state."
 
       - alert: LatticeVEOVNReconciliationErrors
-        expr: (latticeve_ovn_networks_total{state="error"} + latticeve_ovn_load_balancers_total{state="error"} + latticeve_ovn_security_groups_total{state="error"}) > 0
+        expr: ((latticeve_ovn_networks_total{state="error"} or vector(0)) + (latticeve_ovn_ports_total{state="error"} or vector(0)) + (latticeve_ovn_load_balancers_total{state="error"} or vector(0)) + (latticeve_ovn_security_groups_total{state="error"} or vector(0))) > 0
         for: 2m
         labels:
           severity: warning
         annotations:
           summary: "OVN SDN reconciliation errors detected"
-          description: "One or more OVN networks, load balancers, or security groups are in error state."
+          description: "One or more OVN networks, ports, load balancers, or security groups are in error state."

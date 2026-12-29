@@ -90,6 +90,23 @@
       "title": "VM Memory Usage (Bytes)",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
       "targets": [{ "expr": "latticeve_vm_memory_used_bytes", "legendFormat": "{{vm_name}}", "refId": "A" }]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Host CPU Utilization (%)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "targets": [{ "expr": "latticeve_host_cpu_percent", "legendFormat": "{{host}}", "refId": "A" }]
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Host Memory Used vs Total (Bytes)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "targets": [
+        { "expr": "latticeve_host_memory_used_bytes", "legendFormat": "{{host}} used", "refId": "A" },
+        { "expr": "latticeve_host_memory_bytes_total", "legendFormat": "{{host}} total", "refId": "B" }
+      ]
     }
   ],
   "refresh": "30s",

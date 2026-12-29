@@ -8,6 +8,9 @@ SKIP_UI ?= 0
 FIRECRACKER_VERSION ?= 1.19.0
 FIRECRACKER_ARCH = $(if $(filter amd64,$(ARCH)),x86_64,$(if $(filter arm64,$(ARCH)),aarch64,$(ARCH)))
 FIRECRACKER_BASE_URL ?= https://github.com/firecracker-microvm/firecracker/releases/download/v$(FIRECRACKER_VERSION)
+FIRECRACKER_SHA256_x86_64 ?= 400ed33374acad0ab938d0462bfcc4b86a972ea0ae36c8caaab2cf9dc9df5d4a
+FIRECRACKER_SHA256_aarch64 ?= 73ff6d342a3a318c8c233325dbcbc422ee40713ea174d53c190bf76cd2f6d19d
+FIRECRACKER_PINNED_SHA256 = $(if $(filter 1.19.0,$(FIRECRACKER_VERSION)),$(FIRECRACKER_SHA256_$(FIRECRACKER_ARCH)),$(FIRECRACKER_SHA256))
 NFPM_VERSION ?= v2.45.0
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo "go run github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION)")
 LDFLAGS = -s -w -X github.com/latticeve/latticeve/internal/version.Version=$(VERSION) -X github.com/latticeve/latticeve/internal/version.Commit=$(COMMIT) -X github.com/latticeve/latticeve/internal/version.BuildDate=$(BUILD_DATE)
@@ -77,20 +80,25 @@ fetch-firecracker:
 	mkdir -p dist/cache dist/bin/firecracker-$(FIRECRACKER_VERSION)-linux-$(ARCH)
 	@tgz="firecracker-v$(FIRECRACKER_VERSION)-$(FIRECRACKER_ARCH).tgz"; \
 	sha="$${tgz}.sha256.txt"; \
+	pinned="$(FIRECRACKER_PINNED_SHA256)"; \
+	if [ -z "$$pinned" ]; then \
+		echo "FIRECRACKER_SHA256 must be set when overriding FIRECRACKER_VERSION=$(FIRECRACKER_VERSION)" >&2; \
+		exit 1; \
+	fi; \
 	if [ ! -f "dist/cache/$$tgz" ]; then \
 		curl -fL -o "dist/cache/$$tgz" "$(FIRECRACKER_BASE_URL)/$$tgz"; \
 	fi; \
 	if [ ! -f "dist/cache/$$sha" ]; then \
 		curl -fL -o "dist/cache/$$sha" "$(FIRECRACKER_BASE_URL)/$$sha"; \
 	fi; \
-	expected=$$(awk 'NR==1 {print $$1}' "dist/cache/$$sha"); \
+	upstream=$$(awk 'NR==1 {print $$1}' "dist/cache/$$sha"); \
 	if command -v sha256sum >/dev/null 2>&1; then \
 		actual=$$(sha256sum "dist/cache/$$tgz" | awk '{print $$1}'); \
 	else \
 		actual=$$(shasum -a 256 "dist/cache/$$tgz" | awk '{print $$1}'); \
 	fi; \
-	if [ "$$expected" != "$$actual" ]; then \
-		echo "SHA-256 mismatch for $$tgz: expected $$expected, got $$actual" >&2; \
+	if [ "$$pinned" != "$$actual" ] || [ "$$upstream" != "$$actual" ]; then \
+		echo "SHA-256 mismatch for $$tgz: pinned=$$pinned upstream=$$upstream actual=$$actual" >&2; \
 		exit 1; \
 	fi; \
 	tmpdir=$$(mktemp -d); \

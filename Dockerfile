@@ -48,7 +48,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd --system --gid 10001 latticeve \
     && useradd --system --uid 10001 --gid latticeve --home-dir /var/lib/latticeve --shell /usr/sbin/nologin latticeve \
-    && install -d -o latticeve -g latticeve -m 0750 /var/lib/latticeve /var/lib/latticeve/templates /etc/latticeve /etc/latticeve/pki
+    && install -d -o latticeve -g latticeve -m 0750 /var/lib/latticeve /var/lib/latticeve/templates /etc/latticeve \
+    && install -d -o latticeve -g latticeve -m 0700 /etc/latticeve/pki
 COPY --from=go-builder /out/latticeve /usr/local/bin/latticeve
 
 USER latticeve:latticeve

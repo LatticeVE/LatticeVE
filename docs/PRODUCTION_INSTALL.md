@@ -145,7 +145,13 @@ Run two or more controller nodes with identical configuration and the same Postg
    ```
 
 4. **OVN Central HA:** for production SDN HA, run a 3-node OVN Central RAFT cluster (`ovn-nb` and `ovn-sb`) with TLS (`ssl:...`) listeners, and point `LATTICEVE_OVN_NB_DB` at the comma-separated RAFT endpoints (`ssl:10.0.10.11:6641,ssl:10.0.10.12:6641,ssl:10.0.10.13:6641`).
-5. **Host-agent CA rotation:** rotate the agent mTLS CA without downtime using `latticeve agent-ca stage <new-ca.crt>` -> wait for agents to refresh their trust bundle -> `latticeve agent-ca promote <sha256>` -> `latticeve agent-ca retire <old-sha256>`.
+5. **Host-agent CA rotation:** rotate the agent mTLS CA without downtime:
+   - `latticeve agent-ca stage <new-ca.crt>`
+   - Wait for enrolled agents to refresh their trust bundle (`/api/agent/v1/ca-bundle`).
+   - Deploy the matching new `host-agent-ca.crt` and `host-agent-ca.key` files to every controller (same paths as `LATTICEVE_AGENT_CA_*`, key mode `0600`).
+   - Immediately promote: `latticeve agent-ca promote <sha256>` (running controllers reload the CA files when the active fingerprint changes).
+   - Wait for enrolled agents to renew their client certificates onto the promoted CA, then retire the old CA: `latticeve agent-ca retire <old-sha256>`.
+   - For homelab/private-LAN deployments hosting OIDC IdPs, alert webhooks, or K3s image mirrors on RFC1918/ULA/CGNAT/internal addresses, set `LATTICEVE_ALLOW_PRIVATE_URLS=true` (or per-feature `LATTICEVE_ALLOW_PRIVATE_OIDC`, `LATTICEVE_ALLOW_PRIVATE_WEBHOOKS`, `LATTICEVE_ALLOW_PRIVATE_K3S_MANIFEST`). Loopback and cloud metadata addresses remain blocked.
 6. **PostgreSQL HA and Backup/Restore:** PostgreSQL itself must be HA (managed service, synchronous/async replica with automated failover, or Patroni-style cluster). Back up:
    - PostgreSQL database (`pg_dump -Fc latticeve > latticeve.dump`),
    - `LATTICEVE_TEMPLATE_STORE_DIR`,
@@ -169,6 +175,7 @@ export LATTICEVE_PUBLIC_URL="https://latticeve.example.com:8443"
 mkdir -p config pki
 install -m 0644 /path/to/server.crt config/server.crt
 install -m 0600 /path/to/server.key config/server.key
+chown 10001:10001 config/server.key
 docker compose -f packaging/compose.yaml run --rm controller init \
   --agent-ca-dir /var/lib/latticeve/pki/agent-ca
 docker compose -f packaging/compose.yaml up -d

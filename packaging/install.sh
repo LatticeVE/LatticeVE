@@ -13,7 +13,8 @@ Options:
   --repo <owner/repo>          GitHub repository. Default: LatticeVE/LatticeVE
   --with-firecracker           Also install latticeve-firecracker (agent mode only)
   --firecracker-version <ver>  Specific Firecracker package version to select
-  --verify-cosign              Verify SHA256SUMS using cosign + SHA256SUMS.sigstore.json
+  --verify-cosign              Verify SHA256SUMS using cosign + SHA256SUMS.sigstore.json (default)
+  --skip-cosign                Skip Cosign signature verification (rely on SHA-256 over HTTPS only)
   --dry-run                    Download and verify packages without installing
   -h, --help                   Show this help message
 EOF
@@ -44,7 +45,7 @@ VERSION="latest"
 REPO="LatticeVE/LatticeVE"
 WITH_FIRECRACKER=false
 FIRECRACKER_VERSION=""
-VERIFY_COSIGN=false
+VERIFY_COSIGN=true
 DRY_RUN=false
 
 while [[ $# -gt 0 ]]; do
@@ -69,6 +70,10 @@ while [[ $# -gt 0 ]]; do
 			VERIFY_COSIGN=true
 			shift
 			;;
+		--skip-cosign)
+			VERIFY_COSIGN=false
+			shift
+			;;
 		--dry-run)
 			DRY_RUN=true
 			shift
@@ -87,6 +92,21 @@ done
 
 if [[ -z "$VERSION" || -z "$REPO" ]]; then
 	echo "error: --version and --repo must be non-empty" >&2
+	exit 2
+fi
+
+if ! [[ "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+	echo "error: invalid --repo format (expected owner/repo): $REPO" >&2
+	exit 2
+fi
+
+if [[ "$VERSION" != "latest" ]] && ! [[ "$VERSION" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+	echo "error: invalid --version format: $VERSION" >&2
+	exit 2
+fi
+
+if [[ -n "$FIRECRACKER_VERSION" ]] && ! [[ "$FIRECRACKER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+	echo "error: invalid --firecracker-version format: $FIRECRACKER_VERSION" >&2
 	exit 2
 fi
 
@@ -135,8 +155,8 @@ fi
 if [[ "$VERSION" == "latest" ]]; then
 	LATEST_URL="https://api.github.com/repos/${REPO}/releases/latest"
 	TAG="$(curl -fsSL "$LATEST_URL" | awk -F'"' '/"tag_name":/ { print $4; exit }')"
-	if [[ -z "$TAG" ]]; then
-		echo "error: failed to resolve latest release tag from $LATEST_URL" >&2
+	if [[ -z "$TAG" ]] || ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+		echo "error: failed to resolve valid latest release tag from $LATEST_URL" >&2
 		exit 1
 	fi
 else
@@ -156,14 +176,14 @@ curl -fsSL -o "$WORKDIR/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
 
 if [[ "$VERIFY_COSIGN" == true ]]; then
 	if ! command -v cosign >/dev/null 2>&1; then
-		echo "error: --verify-cosign requested but 'cosign' is not installed" >&2
+		echo "error: cosign is required for signature verification (install cosign or pass --skip-cosign)" >&2
 		exit 1
 	fi
 	echo "Verifying SHA256SUMS with Cosign..."
 	curl -fsSL -o "$WORKDIR/SHA256SUMS.sigstore.json" "${BASE_URL}/SHA256SUMS.sigstore.json"
 	cosign verify-blob \
 		--bundle "$WORKDIR/SHA256SUMS.sigstore.json" \
-		--certificate-identity-regexp "^https://github\\.com/${REPO}/" \
+		--certificate-identity-regexp "^https://github\\.com/${REPO}/\\.github/workflows/release\\.yml@refs/tags/" \
 		--certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
 		"$WORKDIR/SHA256SUMS"
 fi
@@ -182,15 +202,15 @@ select_pkg() {
 	local pattern
 	if [[ "$PKG_FMT" == "rpm" ]]; then
 		if [[ -n "$ver_filter" ]]; then
-			pattern="^${pkg_prefix}-${ver_filter}-.*\\.${RPM_ARCH}\\.rpm$"
+			pattern="^${pkg_prefix}-${ver_filter}-[^/]*\\.${RPM_ARCH}\\.rpm$"
 		else
-			pattern="^${pkg_prefix}-[0-9].*\\.${RPM_ARCH}\\.rpm$"
+			pattern="^${pkg_prefix}-[0-9][^/]*\\.${RPM_ARCH}\\.rpm$"
 		fi
 	else
 		if [[ -n "$ver_filter" ]]; then
-			pattern="^${pkg_prefix}_${ver_filter}_.*${DEB_ARCH}\\.deb$"
+			pattern="^${pkg_prefix}_${ver_filter}_[^/]*${DEB_ARCH}\\.deb$"
 		else
-			pattern="^${pkg_prefix}_[0-9].*_${DEB_ARCH}\\.deb$"
+			pattern="^${pkg_prefix}_[0-9][^/]*_${DEB_ARCH}\\.deb$"
 		fi
 	fi
 	awk '{print $2}' "$WORKDIR/SHA256SUMS" | grep -E "$pattern" | head -n1 || true
@@ -220,6 +240,10 @@ fi
 
 LOCAL_PATHS=()
 for pkg in "${PACKAGES[@]}"; do
+	if [[ "$pkg" == */* || "$pkg" == *".."* ]]; then
+		echo "error: unsafe package filename in SHA256SUMS: ${pkg}" >&2
+		exit 1
+	fi
 	echo "Downloading ${pkg}..."
 	curl -fsSL -o "$WORKDIR/$pkg" "${BASE_URL}/${pkg}"
 	expected="$(awk -v f="$pkg" '$2 == f {print $1; exit}' "$WORKDIR/SHA256SUMS")"

@@ -3,6 +3,7 @@ Description=LatticeVE Control Plane
 Documentation=https://github.com/LatticeVE/LatticeVE
 After=network-online.target postgresql.service ovn-northd.service
 Wants=network-online.target
+ConditionFileNotEmpty=/etc/latticeve/controller.env
 
 [Service]
 Type=simple
