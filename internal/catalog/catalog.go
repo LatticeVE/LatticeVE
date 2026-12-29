@@ -1625,6 +1625,96 @@ type VMStorageMaturityStore interface {
 	RunSnapshotPolicyNow(ctx context.Context, projectID, policyID string) (SnapshotPolicy, error)
 }
 
+type AlertWebhook struct {
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	URL             string     `json:"url"`
+	HasSecret       bool       `json:"has_secret"`
+	MinSeverity     string     `json:"min_severity"`
+	Categories      []string   `json:"categories"`
+	Enabled         bool       `json:"enabled"`
+	LastStatusCode  *int       `json:"last_status_code,omitempty"`
+	LastError       string     `json:"last_error,omitempty"`
+	LastDeliveredAt *time.Time `json:"last_delivered_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+type AlertWebhookSpec struct {
+	Name        string
+	URL         string
+	Secret      string
+	MinSeverity string
+	Categories  []string
+	Enabled     *bool
+}
+
+type AlertWebhookUpdateSpec struct {
+	Name        *string
+	URL         *string
+	Secret      *string
+	MinSeverity *string
+	Categories  []string
+	Enabled     *bool
+}
+
+type AlertWebhookDeliveryConfig struct {
+	AlertWebhook
+	Secret string
+}
+
+type HostMetricSample struct {
+	Name                string
+	ZoneID              string
+	State               string
+	CPUs                int
+	MemoryBytes         int64
+	HeartbeatAgeSeconds float64
+}
+
+type StoragePoolMetricSample struct {
+	Name          string
+	ZoneID        string
+	State         string
+	CapacityBytes int64
+	ReservedBytes int64
+}
+
+type VMMetricSample struct {
+	ID              string
+	Name            string
+	ProjectID       string
+	CPUPercent      float64
+	MemoryUsedBytes int64
+}
+
+type MetricsSnapshot struct {
+	JobsByStatus       map[string]int
+	AlertsOpenBySev    map[string]int
+	HostsByState       map[string]int
+	HostSamples        []HostMetricSample
+	StoragePools       []StoragePoolMetricSample
+	OVNNetworksByState map[string]int
+	OVNLBsByState      map[string]int
+	OVNSGsByState      map[string]int
+	OVNPortsByState    map[string]int
+	VMsByRuntimeState  map[string]int // key: runtime + "\x00" + state
+	VMSamples          []VMMetricSample
+	K3sByState         map[string]int
+}
+
+type ObservabilityStore interface {
+	CollectMetricsSnapshot(ctx context.Context) (MetricsSnapshot, error)
+	ListAlertWebhooks(ctx context.Context) ([]AlertWebhook, error)
+	CreateAlertWebhook(ctx context.Context, spec AlertWebhookSpec) (AlertWebhook, error)
+	UpdateAlertWebhook(ctx context.Context, id string, spec AlertWebhookUpdateSpec) (AlertWebhook, error)
+	DeleteAlertWebhook(ctx context.Context, id string) error
+	LoadEnabledAlertWebhooks(ctx context.Context) ([]AlertWebhookDeliveryConfig, error)
+	RecordAlertWebhookDelivery(ctx context.Context, id string, statusCode int, errMsg string) error
+	EnsureOpenAlert(ctx context.Context, spec AlertSpec) (Alert, bool, error)
+	ResolveAlertsByKey(ctx context.Context, category, resourceType, resourceID string) error
+}
+
 // ValidUUID reports whether value is a canonical 36-character hexadecimal UUID string.
 func ValidUUID(value string) bool {
 	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {

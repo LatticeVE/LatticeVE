@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 67 {
-		t.Fatalf("LatticeVE schema table count = %d, want 67: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 68 {
+		t.Fatalf("LatticeVE schema table count = %d, want 68: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -2301,6 +2301,49 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if err := catalogStore.ReportK3sClusterHealth(ctx, cluster.ID, true, ""); err != nil {
 		t.Fatalf("ReportK3sClusterHealth healthy: %v", err)
+	}
+
+	// Track 4 Observability & Alerting: MetricsSnapshot, AlertWebhooks, and EnsureOpenAlert deduplication.
+	metricsSnap, err := catalogStore.CollectMetricsSnapshot(ctx)
+	if err != nil || len(metricsSnap.HostsByState) == 0 {
+		t.Fatalf("CollectMetricsSnapshot: %#v err=%v", metricsSnap, err)
+	}
+	wh, err := catalogStore.CreateAlertWebhook(ctx, catalog.AlertWebhookSpec{
+		Name:        "it-webhook",
+		URL:         "https://hooks.example.test/latticeve",
+		Secret:      "wh-secret-123",
+		MinSeverity: "warning",
+		Categories:  []string{"host", "quota", "k3s"},
+	})
+	if err != nil || !wh.HasSecret {
+		t.Fatalf("CreateAlertWebhook: %#v err=%v", wh, err)
+	}
+	enabledWH, err := catalogStore.LoadEnabledAlertWebhooks(ctx)
+	if err != nil || len(enabledWH) != 1 || enabledWH[0].Secret != "wh-secret-123" {
+		t.Fatalf("LoadEnabledAlertWebhooks: %#v err=%v", enabledWH, err)
+	}
+	if err := catalogStore.RecordAlertWebhookDelivery(ctx, wh.ID, 202, ""); err != nil {
+		t.Fatalf("RecordAlertWebhookDelivery: %v", err)
+	}
+	if err := catalogStore.DeleteAlertWebhook(ctx, wh.ID); err != nil {
+		t.Fatalf("DeleteAlertWebhook: %v", err)
+	}
+	_, created1, err := catalogStore.EnsureOpenAlert(ctx, catalog.AlertSpec{
+		Severity: "warning", Category: "quota", Title: "Quota high", Message: "88%",
+		ResourceType: "project_quota", ResourceID: "p1:vcpus",
+	})
+	if err != nil || !created1 {
+		t.Fatalf("EnsureOpenAlert #1: created=%t err=%v", created1, err)
+	}
+	_, created2, err := catalogStore.EnsureOpenAlert(ctx, catalog.AlertSpec{
+		Severity: "warning", Category: "quota", Title: "Quota high", Message: "88%",
+		ResourceType: "project_quota", ResourceID: "p1:vcpus",
+	})
+	if err != nil || created2 {
+		t.Fatalf("EnsureOpenAlert #2 deduplication failed: created=%t err=%v", created2, err)
+	}
+	if err := catalogStore.ResolveAlertsByKey(ctx, "quota", "project_quota", "p1:vcpus"); err != nil {
+		t.Fatalf("ResolveAlertsByKey: %v", err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.k3s_clusters WHERE id = $1`, cluster.ID).Scan(&degradedState); err != nil || degradedState != "ready" {
 		t.Fatalf("cluster state after recovery = %q err=%v", degradedState, err)

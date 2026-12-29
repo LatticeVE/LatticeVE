@@ -163,6 +163,9 @@ func (c *Catalog) CreateAlert(ctx context.Context, spec catalog.AlertSpec) (cata
 		}
 		return catalog.Alert{}, err
 	}
+	if c.onAlert != nil {
+		c.onAlert(item)
+	}
 	return item, nil
 }
 
