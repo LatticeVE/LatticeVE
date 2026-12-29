@@ -412,7 +412,7 @@ func (f *dhcpFakeRunner) Run(_ context.Context, args ...string) ([]byte, error) 
 			}
 		}
 		f.rows[uuid] = meta
-		return []byte(uuid + "\n"), nil
+		return nil, nil
 	}
 	if args[0] == "dhcp-options-del" && len(args) >= 2 {
 		delete(f.rows, args[1])

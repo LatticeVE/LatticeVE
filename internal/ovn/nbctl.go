@@ -994,27 +994,24 @@ func (c *Client) ensureDHCPOptions(ctx context.Context, networkID, family, cidr 
 	}
 	var uuid string
 	if len(uuids) == 0 {
-		out, err := c.runner.Run(ctx,
+		if err := c.run(ctx,
 			"dhcp-options-create", cidr,
 			"latticeve_network_id="+strings.ToLower(networkID),
 			"latticeve_ip_family="+family,
-		)
+		); err != nil {
+			return "", err
+		}
+		uuids, err = c.findDHCPOptions(ctx, networkID, family)
 		if err != nil {
-			return "", fmt.Errorf("ovn-nbctl dhcp-options-create: %w (%s)", err, strings.TrimSpace(string(out)))
+			return "", err
 		}
-		for _, line := range strings.Split(string(out), "\n") {
-			line = strings.TrimSpace(line)
-			if line != "" {
-				uuid = line
-				break
-			}
+		if len(uuids) == 0 {
+			return "", errors.New("ovn-nbctl dhcp-options-create did not create a DHCP_Options row")
 		}
-		if uuid == "" {
-			return "", errors.New("ovn-nbctl dhcp-options-create returned empty UUID")
-		}
+		uuid = uuids[0]
 	} else {
 		uuid = uuids[0]
-		if err := c.run(ctx, "set", "DHCP_Options", uuid, "cidr="+cidr); err != nil {
+		if err := c.run(ctx, "set", "DHCP_Options", uuid, fmt.Sprintf("cidr=%q", cidr)); err != nil {
 			return "", err
 		}
 		for _, dup := range uuids[1:] {

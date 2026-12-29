@@ -346,6 +346,8 @@ E2E_VOL_ID=""
 E2E_VOL_SNAP_ID=""
 E2E_CLONE_VOL_ID=""
 E2E_VM_SNAP_ID=""
+DUAL_NET_ID=""
+DUAL_VM_ID=""
 KUBECONFIG_FILE=""
 FAILED=1
 OWN_NETWORK=0
@@ -368,6 +370,17 @@ cleanup() {
   if [[ "$FAILED" -eq 1 && "$KEEP_ON_FAIL" == "1" ]]; then
     echo "Keeping E2E resources for debugging (LATTICEVE_E2E_KEEP_ON_FAIL=1): project=$PROJECT_ID cluster=$CLUSTER_ID" >&2
     return
+  fi
+  if [[ -n "$DUAL_VM_ID" && -n "$PROJECT_ID" ]]; then
+    delete_vm_and_wait "$DUAL_VM_ID" || echo "warning: failed deleting dual-stack VM $DUAL_VM_ID" >&2
+  fi
+  if [[ -n "$DUAL_NET_ID" && -n "$PROJECT_ID" ]]; then
+    for _ in $(seq 1 30); do
+      pcount=$(api_get "/api/v1/projects/${PROJECT_ID}/networks/${DUAL_NET_ID}/ports" 2>/dev/null | jq -r '.ports | length' 2>/dev/null || echo "")
+      [[ "$pcount" == "0" ]] && break
+      sleep 2
+    done
+    api_delete "/api/v1/projects/${PROJECT_ID}/networks/${DUAL_NET_ID}" >/dev/null 2>&1 || true
   fi
   if [[ -n "$E2E_VM_SNAP_ID" && -n "$PROJECT_ID" ]]; then
     api_delete "/api/v1/projects/${PROJECT_ID}/vm-snapshots/${E2E_VM_SNAP_ID}" >/dev/null 2>&1 || true
@@ -411,7 +424,7 @@ cleanup() {
     echo "==> Deleting E2E cluster $CLUSTER_ID"
     api_delete "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}" >/dev/null 2>&1 || true
     for _ in $(seq 1 90); do
-      code=$(curl -s -o /dev/null -w '%{http_code}' "${CURL_ARGS[@]}" "${BASE_URL}/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}")
+      code=$(curl -s -o /dev/null -w '%{http_code}' "${CURL_ARGS[@]}" "${BASE_URL}/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}" 2>/dev/null || true)
       [[ "$code" == "404" ]] && break
       state=$(api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}" 2>/dev/null | jq -r '.cluster.state // ""' || true)
       [[ "$state" == "deleted" || -z "$state" ]] && break
@@ -574,6 +587,53 @@ if [[ "$METRICS_READY" -ne 1 ]]; then
 fi
 api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes?refresh=true" | jq -e '.metrics_available == true'
 api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/pods?namespace=kube-system&refresh=true" | jq -e '.metrics_available == true'
+
+echo "==> 5b. Exercising K3s Console Phase 2 (workloads, events, logs, scale/restart/delete, cordon/drain/uncordon)"
+echo "    - workloads & events"
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/workloads?namespace=e2e-verify&kind=Deployment&refresh=true" | jq -e '
+  [.workloads[] | select(.name == "web" and .desired == 2 and .ready == 2)] | length == 1
+' >/dev/null
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/events?namespace=e2e-verify&refresh=true" | jq -e '(.events | type == "array") and (.events | length > 0)' >/dev/null
+
+echo "    - pod logs"
+WEB_POD_NAME=$(api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/pods?namespace=e2e-verify&refresh=true" | jq -er '
+  ([.pods[] | select((.containers | length > 0))][0].name)
+')
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/pods/e2e-verify/${WEB_POD_NAME}/logs?tail_lines=50" | jq -e --arg p "$WEB_POD_NAME" '
+  .pod == $p and (.logs | type == "string")
+' >/dev/null
+
+echo "    - workload scale (2 -> 3)"
+api_post "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/workloads/deployment/e2e-verify/web/scale" '{"replicas":3}' | jq -e '.replicas == 3' >/dev/null
+kubectl -n e2e-verify rollout status deployment/web --timeout=120s
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/workloads?namespace=e2e-verify&kind=Deployment&refresh=true" | jq -e '
+  [.workloads[] | select(.name == "web" and .ready == 3)] | length == 1
+' >/dev/null
+
+echo "    - workload restart"
+api_post "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/workloads/deployment/e2e-verify/web/restart" '{}' | jq -e '.restarted_at | length > 0' >/dev/null
+kubectl -n e2e-verify rollout status deployment/web --timeout=120s
+
+echo "    - pod delete"
+WEB_POD_NAME=$(api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/pods?namespace=e2e-verify&refresh=true" | jq -er '.pods[0].name')
+api_delete "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/pods/e2e-verify/${WEB_POD_NAME}" >/dev/null
+kubectl -n e2e-verify rollout status deployment/web --timeout=120s
+
+echo "    - node cordon / drain / uncordon"
+
+WORKER_NODE_NAME=$(api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes?refresh=true" | jq -er '
+  ([.nodes[] | select((.roles | index("control-plane")) == null) | .name][0]) // .nodes[0].name
+')
+api_post "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes/${WORKER_NODE_NAME}/action" '{"action":"cordon"}' | jq -e '.unschedulable == true' >/dev/null
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes?refresh=true" | jq -e --arg n "$WORKER_NODE_NAME" '
+  [.nodes[] | select(.name == $n and .unschedulable == true)] | length == 1
+' >/dev/null
+api_post "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes/${WORKER_NODE_NAME}/action" '{"action":"drain"}' | jq -e '.action == "drain" and .unschedulable == true' >/dev/null
+api_post "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes/${WORKER_NODE_NAME}/action" '{"action":"uncordon"}' | jq -e '.unschedulable == false' >/dev/null
+api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes?refresh=true" | jq -e --arg n "$WORKER_NODE_NAME" '
+  [.nodes[] | select(.name == $n and .unschedulable == false)] | length == 1
+' >/dev/null
+
 kubectl delete namespace e2e-verify --wait=false
 
 wait_cluster_workers() {
@@ -752,6 +812,91 @@ if [[ "$E2E_VM_STORAGE" == "1" ]]; then
   delete_vm_and_wait "$E2E_VM_ID"
   E2E_VM_ID=""
 fi
+
+echo "==> 9. Exercising OVN Dual-Stack DHCPv4/DHCPv6/RA Network & VM Port Reconciliation"
+DUAL_OFFER_ID=$(api_get /api/v1/network-offerings | jq -r '([.offerings[] | select(.name == "e2e-dual-dhcp-ra") | .id][0]) // ""')
+if [[ -z "$DUAL_OFFER_ID" ]]; then
+  DUAL_OFFER_ID=$(api_post /api/v1/network-offerings '{"name":"e2e-dual-dhcp-ra","topology":"routed","ipv4_enabled":true,"ipv6_enabled":true,"dhcp4_enabled":true,"dhcp6_enabled":true,"ra_enabled":true}' | jq -er '.offering.id')
+fi
+DUAL_NET_BODY=$(jq -nc \
+  --arg zone "$ZONE_ID" \
+  --arg off "$DUAL_OFFER_ID" \
+  --arg name "e2e-dual-net-${SUFFIX}" \
+  '{zone_id:$zone, offering_id:$off, name:$name, ipv4_cidr:"10.223.0.0/24", ipv4_gateway:"10.223.0.1", ipv6_prefix:"fd00:223::/64", ipv6_gateway:"fd00:223::1"}')
+DUAL_NET_ID=$(api_post "/api/v1/projects/${PROJECT_ID}/networks" "$DUAL_NET_BODY" | jq -er '.network.id')
+
+DUAL_NET_READY=0
+for _ in $(seq 1 30); do
+  net_json=$(api_get "/api/v1/projects/${PROJECT_ID}/networks" | jq -c --arg id "$DUAL_NET_ID" '[.networks[] | select(.id == $id)][0] // empty')
+  nst=$(printf '%s' "$net_json" | jq -r '.state // ""')
+  if [[ "$nst" == "error" ]]; then
+    echo "dual-stack network $DUAL_NET_ID entered error state: $net_json" >&2
+    exit 1
+  fi
+  if [[ "$nst" == "ready" ]]; then
+    DUAL_NET_READY=1
+    break
+  fi
+  sleep 2
+done
+if [[ "$DUAL_NET_READY" -ne 1 ]]; then
+  echo "timed out waiting for dual-stack network $DUAL_NET_ID ready: $net_json" >&2
+  exit 1
+fi
+
+DUAL_VM_BODY=$(jq -nc \
+  --arg name "e2e-dual-vm-${SUFFIX}" \
+  --arg tpl "$TEMPLATE_ID" \
+  --arg off "$OFFERING_ID" \
+  --arg net "$DUAL_NET_ID" \
+  '{name:$name, template_id:$tpl, offering_id:$off, network_id:$net}')
+DUAL_VM_ID=$(api_post_idem "/api/v1/projects/${PROJECT_ID}/vms" "$DUAL_VM_BODY" "e2e-dual-vm-${SUFFIX}" | jq -er '.vm.id')
+wait_vm_state "$DUAL_VM_ID" "stopped"
+
+DUAL_PORT_READY=0
+for _ in $(seq 1 30); do
+  port_json=$(api_get "/api/v1/projects/${PROJECT_ID}/networks/${DUAL_NET_ID}/ports" | jq -c --arg vm "$DUAL_VM_ID" '[.ports[] | select(.owner_id == $vm)][0] // empty')
+  pst=$(printf '%s' "$port_json" | jq -r '.state // ""')
+  if [[ "$pst" == "error" ]]; then
+    echo "dual-stack port for VM $DUAL_VM_ID entered error state: $port_json" >&2
+    exit 1
+  fi
+  if [[ "$pst" == "ready" ]] && printf '%s' "$port_json" | jq -e '
+    (.ip_addresses | length) == 2
+    and any(.ip_addresses[]; startswith("10.223.0."))
+    and any(.ip_addresses[]; startswith("fd00:223::"))
+  ' >/dev/null; then
+    DUAL_PORT_READY=1
+    break
+  fi
+  sleep 2
+done
+if [[ "$DUAL_PORT_READY" -ne 1 ]]; then
+  echo "timed out waiting for dual-stack port ready: $port_json" >&2
+  exit 1
+fi
+
+delete_vm_and_wait "$DUAL_VM_ID"
+DUAL_VM_ID=""
+for _ in $(seq 1 30); do
+  pcount=$(api_get "/api/v1/projects/${PROJECT_ID}/networks/${DUAL_NET_ID}/ports" | jq -r '.ports | length')
+  [[ "$pcount" == "0" ]] && break
+  sleep 2
+done
+api_delete "/api/v1/projects/${PROJECT_ID}/networks/${DUAL_NET_ID}" >/dev/null
+DUAL_NET_GONE=0
+for _ in $(seq 1 30); do
+  if api_get "/api/v1/projects/${PROJECT_ID}/networks" | jq -e --arg id "$DUAL_NET_ID" '[.networks[] | select(.id == $id)] | length == 0' >/dev/null; then
+    DUAL_NET_GONE=1
+    break
+  fi
+  sleep 2
+done
+if [[ "$DUAL_NET_GONE" -ne 1 ]]; then
+  echo "timed out waiting for dual-stack network $DUAL_NET_ID deletion" >&2
+  exit 1
+fi
+DUAL_NET_ID=""
 
 FAILED=0
 echo "==> Live E2E passed!"
