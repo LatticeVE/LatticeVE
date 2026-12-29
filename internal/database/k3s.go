@@ -490,6 +490,11 @@ func (c *Catalog) DeleteK3sCluster(ctx context.Context, actor catalog.Principal,
 	if err != nil {
 		return catalog.K3sCluster{}, err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.load_balancers
+		SET state = 'deleting', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE k3s_cluster_id = $1 AND state <> 'deleting'`, clusterID); err != nil {
+		return catalog.K3sCluster{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.K3sCluster{}, err
 	}

@@ -48,6 +48,8 @@ type Reconciler struct {
 	autoscaleStore         AutoscaleStore
 	autoUpgradeStore       AutoUpgradeStore
 	healthStore            HealthStore
+	loadBalancerStore      LoadBalancerStore
+	loadBalancerClient     LoadBalancerClient
 	healthFailureThreshold int
 	healthFailures         map[string]int
 	upgradeClient          UpgradeClient
@@ -66,6 +68,7 @@ func NewReconciler(store Store) (*Reconciler, error) {
 		healthFailureThreshold: 3,
 		healthFailures:         make(map[string]int),
 		upgradeClient:          HTTPUpgradeClient{},
+		loadBalancerClient:     HTTPLoadBalancerClient{},
 		pendingPodsFn:          CountUnschedulablePendingPods,
 		channelsFn:             feed.FetchChannels,
 		now:                    time.Now,
@@ -78,6 +81,9 @@ func NewReconciler(store Store) (*Reconciler, error) {
 	}
 	if hs, ok := store.(HealthStore); ok {
 		r.healthStore = hs
+	}
+	if lbs, ok := store.(LoadBalancerStore); ok {
+		r.loadBalancerStore = lbs
 	}
 	return r, nil
 }
@@ -92,6 +98,14 @@ func (r *Reconciler) SetAutoUpgradeStore(au AutoUpgradeStore) {
 
 func (r *Reconciler) SetHealthStore(hs HealthStore) {
 	r.healthStore = hs
+}
+
+func (r *Reconciler) SetLoadBalancerStore(lbs LoadBalancerStore) {
+	r.loadBalancerStore = lbs
+}
+
+func (r *Reconciler) SetLoadBalancerClient(client LoadBalancerClient) {
+	r.loadBalancerClient = client
 }
 
 func (r *Reconciler) SetHealthFailureThreshold(n int) {
@@ -128,6 +142,28 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	if r.healthStore != nil {
 		if err := r.reconcileHealth(ctx); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	if r.loadBalancerStore != nil {
+		if err := r.reconcileLoadBalancers(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *Reconciler) reconcileLoadBalancers(ctx context.Context) error {
+	if r.loadBalancerStore == nil || r.loadBalancerClient == nil {
+		return nil
+	}
+	clusters, err := r.loadBalancerStore.ListK3sClustersForLoadBalancerSync(ctx)
+	if err != nil || len(clusters) == 0 {
+		return err
+	}
+	var errs []error
+	for _, c := range clusters {
+		if err := SyncClusterLoadBalancers(ctx, r.loadBalancerStore, r.loadBalancerClient, c); err != nil {
+			errs = append(errs, fmt.Errorf("k3s lb sync %s: %w", c.ID, err))
 		}
 	}
 	return errors.Join(errs...)

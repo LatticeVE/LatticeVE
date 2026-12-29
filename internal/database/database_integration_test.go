@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 64 {
-		t.Fatalf("LatticeVE schema table count = %d, want 64: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 65 {
+		t.Fatalf("LatticeVE schema table count = %d, want 65: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -1846,6 +1846,61 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if autoVer != "v1.31.6+k3s1" || autoState != "upgrading" || autoTemplate != official136.ID {
 		t.Fatalf("ApplyK3sAutoUpgrade = (%s, %s, %s), want (v1.31.6+k3s1, upgrading, %s)", autoVer, autoState, autoTemplate, official136.ID)
 	}
+
+	// Verify K3s Day-2 OVN LoadBalancer sync (shared VIP across ports + standalone network reconciliation + prune)
+	// and etcd snapshot lifecycle.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_clusters SET state = 'ready' WHERE id = $1`, cluster.ID); err != nil {
+		t.Fatal(err)
+	}
+	lbHTTP, err := catalogStore.SyncK3sClusterLoadBalancerPort(ctx, cluster.ID, "default", "web", "http", "tcp", 80, []catalog.LoadBalancerBackend{{IP: "10.0.0.20", Port: 30080}})
+	if err != nil {
+		t.Fatalf("SyncK3sClusterLoadBalancerPort http: %v", err)
+	}
+	lbHTTPS, err := catalogStore.SyncK3sClusterLoadBalancerPort(ctx, cluster.ID, "default", "web", "https", "tcp", 443, []catalog.LoadBalancerBackend{{IP: "10.0.0.20", Port: 30443}})
+	if err != nil {
+		t.Fatalf("SyncK3sClusterLoadBalancerPort https: %v", err)
+	}
+	if lbHTTP.VIP == "" || lbHTTP.VIP != lbHTTPS.VIP {
+		t.Fatalf("multi-port K3s LB VIP mismatch: http=%q https=%q", lbHTTP.VIP, lbHTTPS.VIP)
+	}
+	lbUpdated, err := catalogStore.SyncK3sClusterLoadBalancerPort(ctx, cluster.ID, "default", "web", "http", "tcp", 80, []catalog.LoadBalancerBackend{{IP: "10.0.0.21", Port: 30080}})
+	if err != nil || lbUpdated.DesiredGeneration != lbHTTP.DesiredGeneration+1 {
+		t.Fatalf("SyncK3sClusterLoadBalancerPort backend update: gen=%d want %d err=%v", lbUpdated.DesiredGeneration, lbHTTP.DesiredGeneration+1, err)
+	}
+	ovnLBs, err := catalogStore.ListLoadBalancersToReconcile(ctx)
+	if err != nil || len(ovnLBs) == 0 {
+		t.Fatalf("ListLoadBalancersToReconcile: len=%d err=%v", len(ovnLBs), err)
+	}
+	if err := catalogStore.PruneK3sClusterLoadBalancers(ctx, cluster.ID, []string{lbHTTP.ID}); err != nil {
+		t.Fatalf("PruneK3sClusterLoadBalancers: %v", err)
+	}
+	remainingLBs, err := catalogStore.ListK3sLoadBalancers(ctx, projectID, cluster.ID)
+	if err != nil || len(remainingLBs) != 1 || remainingLBs[0].ID != lbHTTP.ID {
+		t.Fatalf("ListK3sLoadBalancers after prune = %#v, err=%v", remainingLBs, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'stopped', host_id = $2, storage_pool_id = $3, root_disk_id = coalesce(root_disk_id, gen_random_uuid()) WHERE id = $1`, sNode.VMID, host.ID, execPool.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded' WHERE status IN ('queued','running')`); err != nil {
+		t.Fatal(err)
+	}
+	etcdSnap, err := catalogStore.CreateK3sEtcdSnapshot(ctx, adminIdentity, projectID, cluster.ID, catalog.K3sEtcdSnapshotCreateSpec{
+		Name:        "pre-day2",
+		Description: "integration test snapshot",
+	})
+	if err != nil {
+		t.Fatalf("CreateK3sEtcdSnapshot: %v", err)
+	}
+	completeStorageTask("vm_snapshot_create")
+	etcdList, err := catalogStore.ListK3sEtcdSnapshots(ctx, projectID, cluster.ID)
+	if err != nil || len(etcdList) != 1 || etcdList[0].ID != etcdSnap.ID || etcdList[0].State != "ready" {
+		t.Fatalf("ListK3sEtcdSnapshots = %#v, err=%v", etcdList, err)
+	}
+	if err := catalogStore.DeleteK3sEtcdSnapshot(ctx, adminIdentity, projectID, cluster.ID, etcdSnap.ID); err != nil {
+		t.Fatalf("DeleteK3sEtcdSnapshot: %v", err)
+	}
+	completeStorageTask("vm_snapshot_delete")
+
 	if _, err := catalogStore.DeleteK3sCluster(ctx, adminIdentity, projectID, cluster.ID); err != nil {
 		t.Fatalf("DeleteK3sCluster: %v", err)
 	}
