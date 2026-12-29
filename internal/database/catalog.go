@@ -587,8 +587,11 @@ func (c *Catalog) ListHostAssignedVMIDs(ctx context.Context, hostID string) ([]s
 		return nil, catalog.ErrInvalidSpecification
 	}
 	rows, err := c.pool.Query(ctx, `SELECT id::text FROM latticeve.virtual_machines
-		WHERE host_id = $1 AND state IN ('queued', 'provisioning', 'running', 'stopped', 'deleting', 'error')
-		ORDER BY id`, hostID)
+		WHERE host_id = $1 AND state IN ('queued', 'provisioning', 'running', 'stopped', 'migrating', 'deleting', 'error')
+		UNION
+		SELECT vm_id::text FROM latticeve.vm_migrations
+		WHERE target_host_id = $1 AND state IN ('queued', 'running')
+		ORDER BY 1`, hostID)
 	if err != nil {
 		return nil, err
 	}
