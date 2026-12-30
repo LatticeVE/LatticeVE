@@ -267,13 +267,13 @@ func (c *Catalog) UpdateOIDCProvider(ctx context.Context, providerID string, spe
 	if strings.TrimSpace(merged.RedirectURL) == "" {
 		merged.RedirectURL = curRedirect
 	}
-	if merged.AuthURL == "" && spec.AuthURL == "" && spec.Issuer == "" {
+	if !spec.AuthURLSet && spec.AuthURL == "" {
 		merged.AuthURL = curAuth
 	}
-	if merged.TokenURL == "" && spec.TokenURL == "" && spec.Issuer == "" {
+	if !spec.TokenURLSet && spec.TokenURL == "" {
 		merged.TokenURL = curToken
 	}
-	if merged.JWKSURL == "" && spec.JWKSURL == "" && spec.Issuer == "" {
+	if !spec.JWKSURLSet && spec.JWKSURL == "" {
 		merged.JWKSURL = curJWKS
 	}
 	if len(merged.Scopes) == 0 {

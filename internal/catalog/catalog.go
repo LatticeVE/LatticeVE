@@ -1482,8 +1482,11 @@ type OIDCProviderSpec struct {
 	ClientSecret string
 	RedirectURL  string
 	AuthURL      string
+	AuthURLSet   bool
 	TokenURL     string
+	TokenURLSet  bool
 	JWKSURL      string
+	JWKSURLSet   bool
 	Scopes       []string
 	Enabled      *bool
 }

@@ -4374,4 +4374,31 @@ func testRemainingFeaturesPostgres(
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.volume_snapshots WHERE policy_id = $1`, w3Pol.ID).Scan(&w3SnapCount); err != nil || w3SnapCount != 0 {
 		t.Fatalf("non-due ExecuteSnapshotPolicy should not create snapshot, count=%d err=%v", w3SnapCount, err)
 	}
+
+	// #15: Updating OIDC issuer without override fields preserves overrides; explicit empty clears them.
+	oidcP, err := catalogStore.CreateOIDCProvider(ctx, catalog.OIDCProviderSpec{
+		Name: "w4-oidc", DisplayName: "W4 OIDC", Preset: "oidc",
+		Issuer: "https://idp-a.example.com", ClientID: "cid", ClientSecret: "csecret",
+		RedirectURL: "https://ctrl.example.com/auth/callback",
+		AuthURL:     "https://idp-a.example.com/auth", AuthURLSet: true,
+		TokenURL:    "https://idp-a.example.com/token", TokenURLSet: true,
+		JWKSURL:     "https://idp-a.example.com/jwks", JWKSURLSet: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateOIDCProvider w4: %v", err)
+	}
+	oidcP2, err := catalogStore.UpdateOIDCProvider(ctx, oidcP.ID, catalog.OIDCProviderSpec{
+		Issuer: "https://idp-b.example.com",
+	})
+	if err != nil || oidcP2.AuthURL != "https://idp-a.example.com/auth" || oidcP2.TokenURL != "https://idp-a.example.com/token" || oidcP2.JWKSURL != "https://idp-a.example.com/jwks" {
+		t.Fatalf("issuer-only PATCH cleared overrides: %#v err=%v", oidcP2, err)
+	}
+	oidcP3, err := catalogStore.UpdateOIDCProvider(ctx, oidcP.ID, catalog.OIDCProviderSpec{
+		AuthURL: "", AuthURLSet: true,
+		TokenURL: "", TokenURLSet: true,
+		JWKSURL: "", JWKSURLSet: true,
+	})
+	if err != nil || oidcP3.AuthURL != "" || oidcP3.TokenURL != "" || oidcP3.JWKSURL != "" {
+		t.Fatalf("explicit clear OIDC overrides failed: %#v err=%v", oidcP3, err)
+	}
 }
