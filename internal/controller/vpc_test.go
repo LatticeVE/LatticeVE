@@ -53,6 +53,22 @@ func (f *fakeVPCStore) CreateVPC(_ context.Context, spec catalog.VPCSpec) (catal
 	return v, nil
 }
 
+func (f *fakeVPCStore) UpdateVPC(_ context.Context, projectID, vpcID, name string) (catalog.VPC, error) {
+	v, ok := f.vpcs[vpcID]
+	if !ok || v.ProjectID != projectID {
+		return catalog.VPC{}, catalog.ErrNotFound
+	}
+	for id, other := range f.vpcs {
+		if id != vpcID && other.ProjectID == projectID && other.Name == name {
+			return catalog.VPC{}, catalog.ErrConflict
+		}
+	}
+	v.Name = name
+	v.UpdatedAt = time.Now()
+	f.vpcs[vpcID] = v
+	return v, nil
+}
+
 func (f *fakeVPCStore) DeleteVPC(_ context.Context, projectID, vpcID string) (catalog.VPC, error) {
 	v, ok := f.vpcs[vpcID]
 	if !ok || v.ProjectID != projectID {
@@ -226,6 +242,21 @@ func TestVPCRoutesPeeringAndLoadBalancers(t *testing.T) {
 	}
 	if w := req(http.MethodDelete, "/api/v1/projects/"+projID+"/load-balancers/00000000-0000-4000-8000-000000000404", nil); w.Code != http.StatusAccepted {
 		t.Fatalf("delete LB status = %d: %s", w.Code, w.Body.String())
+	}
+	if w := req(http.MethodPatch, "/api/v1/projects/"+projID+"/vpcs/"+vpcID, map[string]any{
+		"name": "renamed-vpc",
+	}); w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"name":"renamed-vpc"`)) {
+		t.Fatalf("rename VPC status = %d: %s", w.Code, w.Body.String())
+	}
+	if w := req(http.MethodPatch, "/api/v1/projects/"+projID+"/vpcs/"+vpcID, map[string]any{
+		"name": "   ",
+	}); w.Code != http.StatusBadRequest {
+		t.Fatalf("blank rename VPC status = %d: %s", w.Code, w.Body.String())
+	}
+	if w := req(http.MethodPatch, "/api/v1/projects/"+projID+"/vpcs/00000000-0000-4000-8000-000000000999", map[string]any{
+		"name": "missing",
+	}); w.Code != http.StatusNotFound {
+		t.Fatalf("missing rename VPC status = %d: %s", w.Code, w.Body.String())
 	}
 	if w := req(http.MethodDelete, "/api/v1/projects/"+projID+"/vpcs/"+vpcID, nil); w.Code != http.StatusAccepted {
 		t.Fatalf("delete VPC status = %d: %s", w.Code, w.Body.String())

@@ -225,6 +225,56 @@ paths:
           $ref: '#/components/responses/ServiceUnavailable'
         '500':
           $ref: '#/components/responses/InternalError'
+  /api/v1/projects/{projectID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    patch:
+      tags: [Tenancy]
+      operationId: updateProject
+      summary: Rename a project
+      description: Requires project or account admin.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { $ref: '#/components/schemas/ResourceName' }
+      responses:
+        '200':
+          description: Project updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [project]
+                properties:
+                  project: { $ref: '#/components/schemas/Project' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteProject
+      summary: Delete an empty project
+      description: Requires project or account admin. Fails with 409 Conflict if any active resources or in-flight jobs exist.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204':
+          description: Project deleted.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/accounts:
     get:
       tags: [Tenancy]
@@ -490,6 +540,60 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/zones/{zoneID}:
+    parameters:
+      - name: zoneID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Infrastructure]
+      operationId: updateZone
+      summary: Rename or update a zone description
+      description: Requires system_admin.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { $ref: '#/components/schemas/ResourceName' }
+                description: { type: string, maxLength: 1024, default: '' }
+      responses:
+        '200':
+          description: Zone updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [zone]
+                properties:
+                  zone: { $ref: '#/components/schemas/Zone' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Infrastructure]
+      operationId: deleteZone
+      summary: Delete an empty zone
+      description: Requires system_admin. Fails with 409 Conflict if any active hosts, storage pools, provider networks, VPCs, networks, or volumes exist in the zone.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204':
+          description: Zone deleted.
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/zones/{zoneID}/provider-networks/{providerNetworkID}/state:
     parameters:
@@ -2152,6 +2256,37 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [Tenancy]
+      operationId: updateVPC
+      summary: Rename a VPC
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { $ref: '#/components/schemas/ResourceName' }
+      responses:
+        '200':
+          description: VPC updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vpc]
+                properties:
+                  vpc: { $ref: '#/components/schemas/VPC' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
     delete:
       tags: [Tenancy]

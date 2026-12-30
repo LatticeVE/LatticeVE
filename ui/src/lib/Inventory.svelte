@@ -497,8 +497,12 @@
                       <button class="icon" type="button" title="Add rule" aria-label={`Add rule to ${row.name}`} onclick={() => request('add-rule', [row])}><Plus size={14}/></button>
                       <button class="icon danger-icon" type="button" title="Delete security group" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
                     {:else if kind === 'vpcs' && row.state !== 'deleting'}
+                      <button class="icon" type="button" title="Rename VPC" aria-label={`Rename ${row.name}`} onclick={() => request('edit', [row])}><Pencil size={14}/></button>
                       <button class="icon" type="button" title="Add route" aria-label={`Add route to ${row.name}`} onclick={() => request('add-route', [row])}><Plus size={14}/></button>
                       <button class="icon danger-icon" type="button" title="Delete VPC" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
+                    {:else if kind === 'zones' || kind === 'projects'}
+                      <button class="icon" type="button" title={`Rename ${kind === 'zones' ? 'zone' : 'project'}`} aria-label={`Rename ${row.name}`} onclick={() => request('edit', [row])}><Pencil size={14}/></button>
+                      <button class="icon danger-icon" type="button" title={`Delete ${kind === 'zones' ? 'zone' : 'project'}`} aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
                     {:else if kind === 'load-balancers' && row.state !== 'deleting'}
                       <button class="icon" type="button" title="Update backends" aria-label={`Update backends for ${row.name}`} onclick={() => request('update-backends', [row])}><Pencil size={14}/></button>
                       <button class="icon danger-icon" type="button" title="Delete load balancer" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>

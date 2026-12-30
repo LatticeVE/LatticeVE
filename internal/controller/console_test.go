@@ -47,6 +47,12 @@ func (s *vmStore) ListForPrincipal(context.Context, string, string) ([]catalog.P
 func (s *vmStore) CreateProject(context.Context, string, string, map[string]int64) (catalog.Project, error) {
 	return catalog.Project{}, s.err
 }
+func (s *vmStore) UpdateProject(context.Context, string, string) (catalog.Project, error) {
+	return catalog.Project{}, s.err
+}
+func (s *vmStore) DeleteProject(context.Context, string) error {
+	return s.err
+}
 func (s *vmStore) CreateVM(context.Context, catalog.Principal, string, catalog.VMCreateSpec) (catalog.VM, string, error) {
 	return catalog.VM{}, "", s.err
 }

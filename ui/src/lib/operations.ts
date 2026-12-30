@@ -68,6 +68,26 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       const { account } = await unwrap(client.POST('/api/v1/accounts', { body: body('createAccount', values) }));
       return { title: 'Account created', description: 'Save this ID for project creation and membership. Accounts cannot be listed separately.', fields: { Account: account.name, 'Account ID': account.id } };
     }
+    case 'edit': {
+      if (kind === 'zones') {
+        await unwrap(client.PATCH('/api/v1/zones/{zoneID}', { params: { path: { zoneID: row.id } }, body: body('updateZone', values) }));
+        return 'Zone updated';
+      }
+      if (kind === 'projects') {
+        await unwrap(client.PATCH('/api/v1/projects/{projectID}', { params: { path: { projectID: row.id } }, body: body('updateProject', values) }));
+        return 'Project updated';
+      }
+      if (kind === 'vpcs') {
+        await unwrap(client.PATCH('/api/v1/projects/{projectID}/vpcs/{vpcID}', { params: { path: { projectID: row.project_id ?? projectID, vpcID: row.id } }, body: body('updateVPC', values) }));
+        return 'VPC renamed';
+      }
+      if (scope.memberScope === 'account') {
+        await unwrap(client.POST('/api/v1/accounts/{accountID}/members', { params: { path: { accountID } }, body: body('setAccountMember', values) }));
+      } else {
+        await unwrap(client.POST('/api/v1/projects/{projectID}/members', { params: project, body: body('setProjectMember', values) }));
+      }
+      return 'Member role saved';
+    }
     case 'revoke':
       if (scope.memberScope === 'account') {
         await unwrap(client.DELETE('/api/v1/accounts/{accountID}/members/{memberID}', { params: { path: { accountID, memberID: row.id } } }));
@@ -251,6 +271,14 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       if (kind === 'vpcs' && action === 'delete') {
         await unwrap(client.DELETE('/api/v1/projects/{projectID}/vpcs/{vpcID}', { params: { path: { projectID, vpcID: row.id } } }));
         return 'VPC marked for deletion';
+      }
+      if (kind === 'zones' && action === 'delete') {
+        await unwrap(client.DELETE('/api/v1/zones/{zoneID}', { params: { path: { zoneID: row.id } } }));
+        return 'Zone deleted';
+      }
+      if (kind === 'projects' && action === 'delete') {
+        await unwrap(client.DELETE('/api/v1/projects/{projectID}', { params: { path: { projectID: row.id } } }));
+        return 'Project deleted';
       }
       if (kind === 'vpc-peerings' && action === 'delete') {
         await unwrap(client.DELETE('/api/v1/projects/{projectID}/vpc-peerings/{peeringID}', { params: { path: { projectID, peeringID: row.id } } }));

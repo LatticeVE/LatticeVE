@@ -1,7 +1,7 @@
 <script lang="ts">
   import { afterNavigate, goto } from '$app/navigation';
   import { untrack } from 'svelte';
-  import { ArrowLeft, ChevronRight, Home, List, LoaderCircle, Plus, RefreshCw, Trash2, Waypoints, X } from '@lucide/svelte';
+  import { ArrowLeft, ChevronRight, Home, List, LoaderCircle, Pencil, Plus, RefreshCw, Trash2, Waypoints, X } from '@lucide/svelte';
   import type { Client, Principal } from './api';
   import type { ConsoleClient } from './consoleClient';
   import type { Catalog } from './catalog.svelte';
@@ -184,6 +184,14 @@
   }
 
   function handleOperationRefresh() {
+    if (operation?.action === 'delete') {
+      if (operation.kind === 'zones' && operation.rows.some(r => keyOf(r) === catalog.scope.zoneID)) {
+        void catalog.selectScope({ zoneID: '' });
+      }
+      if (operation.kind === 'projects' && operation.rows.some(r => keyOf(r) === catalog.scope.projectID)) {
+        void catalog.selectScope({ projectID: '', networkID: '' });
+      }
+    }
     void catalog.refresh();
     detailTick++;
     if (
@@ -337,6 +345,7 @@
                 onclick={() => requestKind('networks', 'create', [], { zone_id: activeVPC.zone_id, vpc_id: activeVPC.id })}
               ><Plus size={16}/>Create network</button>
               {#if activeVPC.state !== 'deleting'}
+                <button class="btn" type="button" onclick={() => request('edit', [activeVPC])}><Pencil size={14}/>Rename</button>
                 <button class="btn danger-outline" type="button" onclick={() => request('delete', [activeVPC])}><Trash2 size={14}/>Delete</button>
               {/if}
             {:else}

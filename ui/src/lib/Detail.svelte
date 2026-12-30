@@ -981,6 +981,7 @@
             {/each}
           </select>
         {/if}
+        <button class="btn" type="button" onclick={() => request('edit', [row])}><Pencil size={14}/>Rename</button>
         <button class="btn" type="button" onclick={() => request('add-route', [row])}><Plus size={14}/>Add route</button>
         {#if createResource}
           <button class="btn primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('networks', { zone_id: row.zone_id, vpc_id: row.id })}><Plus size={14}/>Create network</button>
@@ -1041,8 +1042,12 @@
         {#if createResource}<button class="btn primary" type="button" onclick={() => createResource('projects', { account_id: row.id })}><Plus size={14}/>Create project</button>{/if}
       {:else if kind === 'projects'}
         <a class="btn primary" href={scopedHref('/', { ...catalog.scope, projectID: row.id, networkID: '' })}>Select project</a>
+        <button class="btn" type="button" onclick={() => request('edit', [row])}><Pencil size={14}/>Rename</button>
+        <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'zones'}
         <a class="btn primary" href={scopedHref('/', { ...catalog.scope, zoneID: row.id })}>Select zone</a>
+        <button class="btn" type="button" onclick={() => request('edit', [row])}><Pencil size={14}/>Rename</button>
+        <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {/if}
     </div>
   </div>

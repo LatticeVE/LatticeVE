@@ -325,6 +325,92 @@ func (c *Catalog) CreateZone(ctx context.Context, name, description string) (cat
 	return zone, nil
 }
 
+func (c *Catalog) UpdateZone(ctx context.Context, zoneID, name, description string) (catalog.Zone, error) {
+	if !catalog.ValidUUID(zoneID) {
+		return catalog.Zone{}, catalog.ErrNotFound
+	}
+	name = strings.TrimSpace(name)
+	description = strings.TrimSpace(description)
+	var zone catalog.Zone
+	err := c.pool.QueryRow(ctx, `UPDATE latticeve.zones
+		SET name = $2, description = $3
+		WHERE id = $1::uuid
+		RETURNING id::text, name, description, state, created_at`,
+		zoneID, name, description).Scan(&zone.ID, &zone.Name, &zone.Description, &zone.State, &zone.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.Zone{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.Zone{}, mapConflict(err)
+	}
+	return zone, nil
+}
+
+func (c *Catalog) DeleteZone(ctx context.Context, zoneID string) error {
+	if !catalog.ValidUUID(zoneID) {
+		return catalog.ErrNotFound
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+
+	var lockedID string
+	err = tx.QueryRow(ctx, `SELECT id::text FROM latticeve.zones WHERE id = $1::uuid FOR UPDATE`, zoneID).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	var inUse bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.hosts WHERE zone_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.storage_pools WHERE zone_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.provider_networks WHERE zone_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.networks WHERE zone_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.vpcs WHERE zone_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.vpc_peerings WHERE zone_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.load_balancers WHERE zone_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.floating_ips WHERE zone_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.volumes WHERE zone_id = $1::uuid AND state <> 'deleted'
+		UNION ALL
+		SELECT 1 FROM latticeve.volume_snapshots WHERE volume_id IN (
+			SELECT id FROM latticeve.volumes WHERE zone_id = $1::uuid
+		) AND state <> 'deleted'
+	)`, zoneID).Scan(&inUse); err != nil {
+		return err
+	}
+	if inUse {
+		return catalog.ErrConflict
+	}
+
+	for _, stmt := range []string{
+		`DELETE FROM latticeve.volume_snapshots WHERE volume_id IN (SELECT id FROM latticeve.volumes WHERE zone_id = $1::uuid AND state = 'deleted') AND state = 'deleted'`,
+		`DELETE FROM latticeve.volumes WHERE zone_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.zones WHERE id = $1::uuid`,
+	} {
+		if _, err := tx.Exec(ctx, stmt, zoneID); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+				return catalog.ErrConflict
+			}
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
 func (c *Catalog) ListHosts(ctx context.Context, zoneID string) ([]catalog.Host, error) {
 	if !catalog.ValidUUID(zoneID) {
 		return nil, catalog.ErrNotFound
@@ -1370,6 +1456,123 @@ func (c *Catalog) CreateProject(ctx context.Context, accountID, name string, quo
 		return catalog.Project{}, err
 	}
 	return project, nil
+}
+
+func (c *Catalog) UpdateProject(ctx context.Context, projectID, name string) (catalog.Project, error) {
+	if !catalog.ValidUUID(projectID) {
+		return catalog.Project{}, catalog.ErrNotFound
+	}
+	name = strings.TrimSpace(name)
+	var project catalog.Project
+	err := c.pool.QueryRow(ctx, `UPDATE latticeve.projects
+		SET name = $2
+		WHERE id = $1::uuid
+		RETURNING id::text, account_id::text, name, state, created_at`,
+		projectID, name).Scan(&project.ID, &project.AccountID, &project.Name, &project.State, &project.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.Project{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.Project{}, mapConflict(err)
+	}
+	return project, nil
+}
+
+func (c *Catalog) DeleteProject(ctx context.Context, projectID string) error {
+	if !catalog.ValidUUID(projectID) {
+		return catalog.ErrNotFound
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+
+	var lockedID string
+	err = tx.QueryRow(ctx, `SELECT id::text FROM latticeve.projects WHERE id = $1::uuid FOR UPDATE`, projectID).Scan(&lockedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+
+	var inUse bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.virtual_machines WHERE project_id = $1::uuid AND state <> 'deleted'
+		UNION ALL
+		SELECT 1 FROM latticeve.k3s_clusters WHERE project_id = $1::uuid AND state <> 'deleted'
+		UNION ALL
+		SELECT 1 FROM latticeve.networks WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.network_ports WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.vpcs WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.vpc_peerings WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.load_balancers WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.floating_ips WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.security_groups WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.volumes WHERE project_id = $1::uuid AND state <> 'deleted'
+		UNION ALL
+		SELECT 1 FROM latticeve.volume_snapshots WHERE project_id = $1::uuid AND state <> 'deleted'
+		UNION ALL
+		SELECT 1 FROM latticeve.vm_snapshots WHERE project_id = $1::uuid AND state <> 'deleted'
+		UNION ALL
+		SELECT 1 FROM latticeve.autoscale_groups WHERE project_id = $1::uuid AND state <> 'deleted'
+		UNION ALL
+		SELECT 1 FROM latticeve.instance_groups WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.affinity_groups WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.isos WHERE project_id = $1::uuid AND state <> 'deleted'
+		UNION ALL
+		SELECT 1 FROM latticeve.port_forwarding_rules WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.vpn_tunnels WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.bgp_peers WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.templates WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.vm_offerings WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.network_offerings WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.jobs WHERE project_id = $1::uuid AND status IN ('queued', 'running')
+	)`, projectID).Scan(&inUse); err != nil {
+		return err
+	}
+	if inUse {
+		return catalog.ErrConflict
+	}
+
+	for _, stmt := range []string{
+		`DELETE FROM latticeve.k3s_nodes WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.k3s_clusters WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.vm_snapshots WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.volume_snapshots WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.volumes WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.vm_root_disk_intents WHERE vm_id IN (SELECT id FROM latticeve.virtual_machines WHERE project_id = $1::uuid AND state = 'deleted')`,
+		`DELETE FROM latticeve.jobs WHERE project_id = $1::uuid`,
+		`DELETE FROM latticeve.virtual_machines WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.autoscale_groups WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.isos WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.projects WHERE id = $1::uuid`,
+	} {
+		if _, err := tx.Exec(ctx, stmt, projectID); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+				return catalog.ErrConflict
+			}
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func mapConflict(err error) error {

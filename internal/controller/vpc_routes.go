@@ -104,6 +104,51 @@ func createVPC(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Request, authn
 	}
 }
 
+func updateVPC(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		if vpcs == nil {
+			writeProblem(w, "VPCs are not configured", http.StatusServiceUnavailable)
+			return
+		}
+		vpcID := r.PathValue("vpcID")
+		if !catalog.ValidUUID(vpcID) {
+			writeProblem(w, "vpcID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			Name string `json:"name"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		name, ok := validName(input.Name)
+		if !ok {
+			writeProblem(w, "valid name is required", http.StatusBadRequest)
+			return
+		}
+		item, err := vpcs.UpdateVPC(r.Context(), r.PathValue("projectID"), vpcID, name)
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "valid name is required", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "VPC not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "VPC name already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "VPC could not be updated", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			VPC catalog.VPC `json:"vpc"`
+		}{item})
+	}
+}
+
 func deleteVPC(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 		if vpcs == nil {

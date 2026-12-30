@@ -32,6 +32,8 @@ type Zone struct {
 type Zones interface {
 	ListZones(context.Context) ([]Zone, error)
 	CreateZone(context.Context, string, string) (Zone, error)
+	UpdateZone(ctx context.Context, zoneID, name, description string) (Zone, error)
+	DeleteZone(ctx context.Context, zoneID string) error
 }
 
 type Infrastructure interface {
@@ -345,6 +347,8 @@ type Projects interface {
 	NetworkCatalog
 	ListForPrincipal(context.Context, string, string) ([]Project, error)
 	CreateProject(context.Context, string, string, map[string]int64) (Project, error)
+	UpdateProject(ctx context.Context, projectID, name string) (Project, error)
+	DeleteProject(ctx context.Context, projectID string) error
 	CreateVM(context.Context, Principal, string, VMCreateSpec) (VM, string, error)
 	QueueVMAction(context.Context, Principal, string, string, string, string) (VM, string, error)
 	ListVMs(context.Context, string) ([]VM, error)
@@ -963,6 +967,7 @@ type VPCs interface {
 	ListVPCs(context.Context, string) ([]VPC, error)
 	GetVPC(context.Context, string, string) (VPCDetail, error)
 	CreateVPC(context.Context, VPCSpec) (VPC, error)
+	UpdateVPC(ctx context.Context, projectID, vpcID, name string) (VPC, error)
 	DeleteVPC(context.Context, string, string) (VPC, error)
 	AddVPCRoute(context.Context, VPCRouteSpec) (VPCRoute, error)
 	DeleteVPCRoute(context.Context, string, string, string) error
