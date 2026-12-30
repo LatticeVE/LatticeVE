@@ -10,6 +10,7 @@
   import { scopedHref } from './scopeLinks';
   import Field from './Field.svelte';
   import Copy from './Copy.svelte';
+  import { addressPlan } from './vpcAddressing';
   import Badge from './Badge.svelte';
 
   let { kind, action, rows, prefill, data, scope, client, upload, issuer, close, refresh, track, notify }: {
@@ -28,10 +29,19 @@
     notify: (message: string) => void;
   } = $props();
 
-  const plan = $derived(workflow(kind, action, rows, scope));
+  const plan = $derived(workflow(kind, action, rows, scope, prefill));
   const Icon = $derived(views[kind][1]);
   const values = $state(untrack(() => {
     const init = { ...initialValues(plan, action, scope, rows[0], issuer), ...prefill };
+    if (kind === 'networks' && action === 'create' && prefill?.vpc_id) {
+      const vpc = data.vpcs.find(v => v.id === init.vpc_id);
+      const offerings = data['network-offerings'].filter(o => o.topology === 'routed' && o.ipv4_enabled && o.state === 'enabled');
+      if (!init.offering_id && offerings.length === 1) init.offering_id = offerings[0].id;
+      if (vpc && !init.ipv4_cidr) {
+        const subnets = data.networks.filter(s => s.vpc_id === vpc.id);
+        init.ipv4_cidr = addressPlan(vpc.cidr, subnets).suggestion ?? '';
+      }
+    }
     if (kind === 'storage-pools' && action === 'create' && !init.shared) {
       const backend = init.backend || 'directory';
       init.shared = (backend === 'nfs' || backend === 'ceph') ? 'true' : 'false';
@@ -63,7 +73,7 @@
       return `Account · ${data.accounts.find(row => row.id === scope.accountID)?.name ?? scope.accountID}`;
     }
     if (zoneKinds.includes(kind)) return `Zone · ${data.zones.find(row => row.id === scope.zoneID)?.name ?? scope.zoneID}`;
-    if (kind === 'ports' && action === 'create') return `Network · ${data.networks.find(row => row.id === scope.networkID)?.name ?? scope.networkID}`;
+    if (kind === 'ports' && action === 'create') return `Network · ${data.networks.find(row => row.id === (values.network_id || scope.networkID))?.name ?? (values.network_id || scope.networkID)}`;
     if ((projectKinds.includes(kind) || (['templates', 'vm-offerings', 'network-offerings'].includes(kind) && scope.projectID && action === 'create')) && scope.projectID) {
       return `Project · ${data.projects.find(row => row.id === scope.projectID)?.name ?? scope.projectID}`;
     }
@@ -71,6 +81,9 @@
   });
 
   function fieldVisible(field: { key: string }) {
+    if (kind === 'networks' && prefill?.vpc_id && field.key.startsWith('ipv6_')) {
+      return data['network-offerings'].find(o => o.id === values.offering_id)?.ipv6_enabled !== false;
+    }
     if (kind === 'storage-pools' && action === 'create') {
       return storagePoolFieldVisible(field.key, values.backend || 'directory');
     }
@@ -318,7 +331,7 @@
                     <button type="button" class="link" disabled={busy} aria-label={`Edit ${section.name}`} onclick={() => go(index)}>Edit</button>
                   </div>
                   <dl>
-                    {#each section.fields as field}
+                    {#each section.fields.filter(fieldVisible) as field}
                       <div>
                         <dt class="muted">{field.label}</dt>
                         <dd>{preview(field, kind, data, values)}</dd>

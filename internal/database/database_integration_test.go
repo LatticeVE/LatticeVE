@@ -3504,6 +3504,44 @@ func testRemainingFeaturesPostgres(
 		t.Fatalf("concurrent public_ipv4 quota: successes=%d exceeded=%d", quotaSuccesses, quotaExceeded)
 	}
 
+	providerPool, err := catalogStore.CreateProviderNetwork(ctx, catalog.ProviderNetworkSpec{
+		ZoneID: zoneID, Name: "pool-edit-uplink", PhysicalNetwork: "uplink-pool-edit", VLANID: 45, MTU: 1450,
+		IPv4CIDR: "198.19.0.0/24", IPv4Gateway: "198.19.0.1", IPv4AllocationStart: "198.19.0.10", IPv4AllocationEnd: "198.19.0.50",
+	})
+	if err != nil {
+		t.Fatalf("create provider network for pool edit: %v", err)
+	}
+	if _, err := catalogStore.SetProviderNetworkState(ctx, zoneID, providerPool.ID, "enabled"); err != nil {
+		t.Fatalf("enable provider network for pool edit: %v", err)
+	}
+	poolFIP, err := catalogStore.CreateFloatingIP(ctx, catalog.FloatingIPCreateSpec{
+		ProjectID: projID, ZoneID: zoneID, ProviderNetworkID: providerPool.ID,
+	})
+	if err != nil || poolFIP.Address != "198.19.0.10" {
+		t.Fatalf("CreateFloatingIP for pool edit = %#v err=%v", poolFIP, err)
+	}
+	if updated, err := catalogStore.UpdateProviderNetworkAllocationRange(ctx, zoneID, providerPool.ID, "198.19.0.5", "198.19.0.200"); err != nil || updated.IPv4AllocationStart != "198.19.0.5" || updated.IPv4AllocationEnd != "198.19.0.200" {
+		t.Fatalf("expand allocation range = %#v err=%v", updated, err)
+	}
+	if _, err := catalogStore.UpdateProviderNetworkAllocationRange(ctx, zoneID, providerPool.ID, "198.19.0.1", "198.19.0.50"); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("gateway inside range err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, err := catalogStore.UpdateProviderNetworkAllocationRange(ctx, zoneID, providerPool.ID, "198.20.0.10", "198.20.0.50"); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("outside CIDR err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, err := catalogStore.UpdateProviderNetworkAllocationRange(ctx, zoneID, providerPool.ID, "198.19.0.20", "198.19.0.200"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("exclude active FIP err = %v, want ErrConflict", err)
+	}
+	if updated, err := catalogStore.UpdateProviderNetworkAllocationRange(ctx, zoneID, providerPool.ID, "198.19.0.10", "198.19.0.15"); err != nil || updated.IPv4AllocationStart != "198.19.0.10" || updated.IPv4AllocationEnd != "198.19.0.15" {
+		t.Fatalf("shrink keeping active FIP = %#v err=%v", updated, err)
+	}
+	if _, err := catalogStore.DeleteFloatingIP(ctx, projID, poolFIP.ID); err != nil {
+		t.Fatalf("DeleteFloatingIP for pool edit: %v", err)
+	}
+	if updated, err := catalogStore.UpdateProviderNetworkAllocationRange(ctx, zoneID, providerPool.ID, "198.19.0.100", "198.19.0.150"); err != nil || updated.IPv4AllocationStart != "198.19.0.100" || updated.IPv4AllocationEnd != "198.19.0.150" {
+		t.Fatalf("move range after deleting FIP = %#v err=%v", updated, err)
+	}
+
 	vpn, err := catalogStore.CreateVPNTunnel(ctx, catalog.VPNTunnelSpec{
 		ProjectID: projID, VPCID: vpcA.ID, Name: "branch-vpn", Protocol: "ipsec", PeerGatewayIP: "198.51.100.1", PeerCIDR: "10.240.0.0/16", PreSharedKey: "super-secret-psk",
 	})

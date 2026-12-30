@@ -1099,6 +1099,20 @@ func (c *Catalog) DeleteK3sNode(ctx context.Context, nodeID string) error {
 	return tx.Commit(ctx)
 }
 
+func (c *Catalog) RecordK3sReconcileError(ctx context.Context, clusterID, message string) error {
+	if !catalog.ValidUUID(clusterID) {
+		return catalog.ErrInvalidSpecification
+	}
+	msg := strings.TrimSpace(message)
+	if runes := []rune(msg); len(runes) > 1024 {
+		msg = string(runes[:1024])
+	}
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.k3s_clusters
+		SET last_error = $2, updated_at = clock_timestamp()
+		WHERE id = $1::uuid AND state <> 'deleted' AND last_error IS DISTINCT FROM $2`, clusterID, msg)
+	return err
+}
+
 func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) error {
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
@@ -1242,7 +1256,9 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 		if state != nextReadyState || apiEndpoint != currentEndpoint || updatedKubeconfig != storedKubeconfig || observedGen != desiredGen {
 			if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_clusters
 				SET state = $5, api_endpoint = $2, kubeconfig_yaml = CASE WHEN $4 <> '' THEN $4 ELSE kubeconfig_yaml END,
-					observed_generation = $3, updated_at = clock_timestamp()
+					observed_generation = $3,
+					last_error = CASE WHEN $5 = 'ready' THEN '' ELSE last_error END,
+					updated_at = clock_timestamp()
 				WHERE id = $1`, clusterID, apiEndpoint, desiredGen, updatedKubeconfig, nextReadyState); err != nil {
 				return err
 			}

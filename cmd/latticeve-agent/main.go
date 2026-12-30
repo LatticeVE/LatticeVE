@@ -131,6 +131,11 @@ func run() error {
 		}
 		interval = parsed
 	}
+	libvirtProbeTimeout, err := hostagent.ParseLibvirtProbeTimeout(os.Getenv("LATTICEVE_AGENT_LIBVIRT_PROBE_TIMEOUT"))
+	if err != nil {
+		return err
+	}
+	hostagent.SetLibvirtProbeTimeout(libvirtProbeTimeout)
 	certificate, err := tls.LoadX509KeyPair(certificateFile, keyFile)
 	if err != nil {
 		return fmt.Errorf("load host-agent certificate: %w", err)
@@ -255,7 +260,7 @@ func run() error {
 		if renewErr != nil && ctx.Err() == nil {
 			log.Printf("host certificate renewal failed: %v", renewErr)
 		}
-		probeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+		probeCtx, stop := context.WithTimeout(ctx, libvirtProbeTimeout+3*time.Second)
 		capabilities, probeErr := hostagent.ProbeCapabilities(probeCtx)
 		stop()
 		if probeErr == nil {

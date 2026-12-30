@@ -7,9 +7,78 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/latticeve/latticeve/internal/catalog"
 )
+
+const (
+	DefaultLibvirtProbeTimeout   = 5 * time.Second
+	MinLibvirtProbeTimeout       = 1 * time.Second
+	MaxLibvirtProbeTimeout       = 30 * time.Second
+	libvirtProbeFailureThreshold = 3
+)
+
+var (
+	libvirtProbeTimeoutMu sync.RWMutex
+	libvirtProbeTimeout   = DefaultLibvirtProbeTimeout
+)
+
+func ParseLibvirtProbeTimeout(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DefaultLibvirtProbeTimeout, nil
+	}
+	parsed, err := time.ParseDuration(trimmed)
+	if err != nil || parsed < MinLibvirtProbeTimeout || parsed > MaxLibvirtProbeTimeout {
+		return 0, errors.New("LATTICEVE_AGENT_LIBVIRT_PROBE_TIMEOUT must be between 1s and 30s")
+	}
+	return parsed, nil
+}
+
+func SetLibvirtProbeTimeout(d time.Duration) {
+	libvirtProbeTimeoutMu.Lock()
+	defer libvirtProbeTimeoutMu.Unlock()
+	if d < MinLibvirtProbeTimeout || d > MaxLibvirtProbeTimeout {
+		libvirtProbeTimeout = DefaultLibvirtProbeTimeout
+		return
+	}
+	libvirtProbeTimeout = d
+}
+
+func getLibvirtProbeTimeout() time.Duration {
+	libvirtProbeTimeoutMu.RLock()
+	defer libvirtProbeTimeoutMu.RUnlock()
+	if libvirtProbeTimeout < MinLibvirtProbeTimeout || libvirtProbeTimeout > MaxLibvirtProbeTimeout {
+		return DefaultLibvirtProbeTimeout
+	}
+	return libvirtProbeTimeout
+}
+
+type libvirtVersionCache struct {
+	mu       sync.Mutex
+	last     string
+	failures int
+}
+
+func (c *libvirtVersionCache) record(output string, err error) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err == nil {
+		if v := libvirtVersion(output); v != "" {
+			c.last = v
+			c.failures = 0
+			return v
+		}
+	}
+	c.failures++
+	if c.failures < libvirtProbeFailureThreshold && c.last != "" {
+		return c.last
+	}
+	c.last = ""
+	return ""
+}
 
 type Capabilities struct {
 	Architecture    string

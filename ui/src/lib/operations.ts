@@ -81,6 +81,13 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
         await unwrap(client.PATCH('/api/v1/projects/{projectID}/vpcs/{vpcID}', { params: { path: { projectID: row.project_id ?? projectID, vpcID: row.id } }, body: body('updateVPC', values) }));
         return 'VPC renamed';
       }
+      if (kind === 'provider-networks') {
+        await unwrap(client.PATCH('/api/v1/zones/{zoneID}/provider-networks/{providerNetworkID}', {
+          params: { path: { zoneID: row.zone_id ?? zoneID, providerNetworkID: row.id } },
+          body: body('updateProviderNetwork', values)
+        }));
+        return 'Provider network pool updated';
+      }
       if (scope.memberScope === 'account') {
         await unwrap(client.POST('/api/v1/accounts/{accountID}/members', { params: { path: { accountID } }, body: body('setAccountMember', values) }));
       } else {
@@ -436,9 +443,15 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
     case 'networks':
       await unwrap(client.POST('/api/v1/projects/{projectID}/networks', { params: project, body: body('createProjectNetwork', values) }));
       return 'Network requested';
-    case 'vpcs':
-      await unwrap(client.POST('/api/v1/projects/{projectID}/vpcs', { params: project, body: body('createVPC', values) }));
-      return 'VPC created';
+    case 'vpcs': {
+      const { vpc } = await unwrap(client.POST('/api/v1/projects/{projectID}/vpcs', { params: project, body: body('createVPC', values) }));
+      return {
+        title: 'VPC created',
+        description: 'Open the topology to add the first routed subnet.',
+        fields: { VPC: vpc.name, 'IPv4 CIDR': vpc.cidr },
+        link: { label: 'Open VPC', href: scopedHref(`/vpcs/${vpc.id}`, { ...scope, zoneID: vpc.zone_id }) }
+      };
+    }
     case 'vpc-peerings':
       await unwrap(client.POST('/api/v1/projects/{projectID}/vpc-peerings', { params: project, body: body('createVPCPeering', values) }));
       return 'VPC peering created';
@@ -452,11 +465,13 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
         }
       }));
       return 'Load balancer created';
-    case 'ports':
+    case 'ports': {
+      const targetNetworkID = values.network_id || networkID;
       await unwrap(client.POST('/api/v1/projects/{projectID}/networks/{networkID}/ports', {
-        params: { path: { projectID, networkID } }, body: body('createNetworkPort', values)
+        params: { path: { projectID, networkID: targetNetworkID } }, body: body('createNetworkPort', values)
       }));
       return 'Port created';
+    }
     case 'clusters': {
       const clusterBody = body('createK3sCluster', values);
       if (values.ssh_key_id) clusterBody.ssh_key_ids = [values.ssh_key_id];

@@ -106,7 +106,7 @@
       {#if key === 'public_key'}
         <input bind:this={pubFileInput} type="file" accept=".pub,.txt,text/plain" class="hidden" onchange={loadPublicKeyFile}/>
         <button type="button" onclick={() => pubFileInput?.click()}>Load .pub file</button>
-      {:else if reference}
+      {:else if reference && !field.locked}
         <button type="button" onclick={toggleReference}>{select ? 'Enter ID' : 'Choose from list'}</button>
       {/if}
     </div>

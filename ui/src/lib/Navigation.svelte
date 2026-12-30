@@ -5,8 +5,7 @@
   } from '@lucide/svelte';
   import { Dialog, DropdownMenu } from 'bits-ui';
   import { untrack } from 'svelte';
-  import { shortKey } from './columns';
-  import { sections, sectionIcons, sectionOf, systemOnlyKinds, teamAccessKinds, type Kind, type Scope } from './model';
+  import { nestedNetworkKinds, networkParentKind, sections, sectionIcons, sectionOf, systemOnlyKinds, teamAccessKinds, type Kind, type Scope } from './model';
   import { scopedHref } from './scopeLinks';
   import ActivityDrawer from './ActivityDrawer.svelte';
   import type { Catalog } from './catalog.svelte';
@@ -28,9 +27,14 @@
   const activityCount = $derived(catalog.active + (canViewSystem ? openAlerts : 0));
   const visible = (route: string) => !systemOnlyKinds.has(route as Kind) || canViewSystem;
   function navEntries(group: string, items: Record<string, readonly [string, typeof Activity, string]>) {
-    const raw = Object.entries(items).filter(([route]) => visible(route));
+    const raw = Object.entries(items).filter(([route]) => visible(route) && (group !== 'Network' || !nestedNetworkKinds.has(route as Kind)));
     if (group !== 'Accounts') {
-      return raw.map(([route, [name, Icon]]) => ({ route, name, Icon, active: route === current }));
+      return raw.map(([route, [name, Icon]]) => ({
+        route,
+        name,
+        Icon,
+        active: route === current || (!!current && networkParentKind[current] === route)
+      }));
     }
     const out: { route: string; name: string; Icon: typeof Activity; active: boolean }[] = [];
     let addedTeam = false;
@@ -193,7 +197,6 @@
           <DropdownMenu.Item class="option" onSelect={()=>{const next = project ? { projectID: item.id } : { zoneID: item.id }; if (onSelectScope) onSelectScope(next); else void catalog.selectScope(next);}}>
             <span class="scope-item">
               <span>{item.name}</span>
-              <span class="mono text-xs muted">{shortKey(item.id)}</span>
             </span>
             {#if selected?.id===item.id}<Check size={14} color="var(--accent)"/><span class="sr-only">Current selection</span>{/if}
           </DropdownMenu.Item>

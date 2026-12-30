@@ -90,6 +90,14 @@ export const sectionIcons: Record<keyof typeof sections, typeof Monitor> = {
 };
 export const systemOnlyKinds = new Set<Kind>(['hosts', 'zones', 'storage-pools', 'provider-networks', 'agent-ca', 'accounts', 'oidc-providers', 'smtp', 'alerts']);
 export const teamAccessKinds: Kind[] = ['members', 'invites', 'roles'];
+export const nestedNetworkKinds = new Set<Kind>(['ports', 'port-forwarding', 'vpn-tunnels', 'bgp-peers', 'vpc-peerings']);
+export const networkParentKind: Partial<Record<Kind, Kind>> = {
+  ports: 'networks',
+  'port-forwarding': 'floating-ips',
+  'vpc-peerings': 'vpcs',
+  'vpn-tunnels': 'vpcs',
+  'bgp-peers': 'vpcs'
+};
 export function sectionOf(kind?: Kind): keyof typeof sections | undefined {
   if (!kind) return undefined;
   for (const [group, items] of Object.entries(sections) as [keyof typeof sections, Record<string, unknown>][]) {

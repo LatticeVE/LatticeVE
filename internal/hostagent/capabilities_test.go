@@ -1,9 +1,11 @@
 package hostagent
 
 import (
+	"errors"
 	"math"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseMeminfoBytes(t *testing.T) {
@@ -57,5 +59,60 @@ func TestParseLoadAvg1m(t *testing.T) {
 	}
 	if math.Abs(v-1.42) > 0.001 {
 		t.Fatalf("load1m = %v, want 1.42", v)
+	}
+}
+
+func TestLibvirtVersionCacheHysteresis(t *testing.T) {
+	var cache libvirtVersionCache
+	timeoutErr := errors.New("context deadline exceeded")
+
+	// Initial failure with no cached value returns empty.
+	if got := cache.record("", timeoutErr); got != "" {
+		t.Fatalf("initial failure = %q, want empty", got)
+	}
+
+	// Success populates cache.
+	if got := cache.record("Compiled against library: libvirt 12.5.0\n", nil); got != "Compiled against library: libvirt 12.5.0" {
+		t.Fatalf("initial success = %q", got)
+	}
+
+	// 1st and 2nd consecutive failures preserve cached value.
+	if got := cache.record("", timeoutErr); got != "Compiled against library: libvirt 12.5.0" {
+		t.Fatalf("failure 1 = %q, want cached", got)
+	}
+	if got := cache.record("", timeoutErr); got != "Compiled against library: libvirt 12.5.0" {
+		t.Fatalf("failure 2 = %q, want cached", got)
+	}
+
+	// Recovery resets the failure counter.
+	if got := cache.record("libvirt 12.5.0", nil); got != "libvirt 12.5.0" {
+		t.Fatalf("recovery = %q, want libvirt 12.5.0", got)
+	}
+	if got := cache.record("", timeoutErr); got != "libvirt 12.5.0" {
+		t.Fatalf("failure 1 after recovery = %q, want cached", got)
+	}
+	if got := cache.record("", nil); got != "libvirt 12.5.0" {
+		t.Fatalf("empty output failure 2 = %q, want cached", got)
+	}
+
+	// 3rd consecutive failure clears cache to surface real outage.
+	if got := cache.record("", timeoutErr); got != "" {
+		t.Fatalf("failure 3 = %q, want empty", got)
+	}
+}
+
+func TestParseLibvirtProbeTimeout(t *testing.T) {
+	got, err := ParseLibvirtProbeTimeout("")
+	if err != nil || got != 5*time.Second {
+		t.Fatalf("empty = (%v, %v), want (5s, nil)", got, err)
+	}
+	got, err = ParseLibvirtProbeTimeout("10s")
+	if err != nil || got != 10*time.Second {
+		t.Fatalf("10s = (%v, %v), want (10s, nil)", got, err)
+	}
+	for _, bad := range []string{"500ms", "60s", "bad"} {
+		if _, err := ParseLibvirtProbeTimeout(bad); err == nil {
+			t.Fatalf("ParseLibvirtProbeTimeout(%q) succeeded, want error", bad)
+		}
 	}
 }

@@ -376,51 +376,6 @@
                 {/each}
               </div>
             {/if}
-
-            {#if storagePools.length}
-              <label class="grid gap-1.5 max-w-md pt-2">
-                <span class="label">Storage pool (optional)</span>
-                <select class="input" bind:value={storagePoolID}>
-                  <option value="">Auto (most free space)</option>
-                  {#each storagePools as sp (sp.id)}
-                    <option value={sp.id}>{sp.name} · {sp.backend} ({bytes(sp.available_bytes)} free)</option>
-                  {/each}
-                </select>
-              </label>
-            {/if}
-
-            <div class="grid gap-3 pt-2 border-t border-border">
-              <label class="row gap-2 text-sm font-medium">
-                <input type="checkbox" bind:checked={autoscaleEnabled}/>
-                <span>Enable worker autoscaling (Pending pods &amp; worker CPU)</span>
-              </label>
-              {#if autoscaleEnabled}
-                <div class="grid sm:grid-cols-3 gap-3">
-                  <label class="grid gap-1"><span class="label">Min workers</span><input class="input mono" type="number" min="0" max="100" bind:value={minWorkers}/></label>
-                  <label class="grid gap-1"><span class="label">Max workers</span><input class="input mono" type="number" min={minWorkers} max="100" bind:value={maxWorkers}/></label>
-                  <label class="grid gap-1"><span class="label">Cooldown (s)</span><input class="input mono" type="number" min="0" bind:value={cooldownSeconds}/></label>
-                  <label class="grid gap-1"><span class="label">Scale up CPU %</span><input class="input mono" type="number" min="1" max="100" bind:value={scaleUpCPU}/></label>
-                  <label class="grid gap-1"><span class="label">Scale down CPU %</span><input class="input mono" type="number" min="0" max="99" bind:value={scaleDownCPU}/></label>
-                </div>
-              {/if}
-            </div>
-
-            <div class="grid gap-3 pt-2 border-t border-border">
-              <label class="row gap-2 text-sm font-medium">
-                <input type="checkbox" bind:checked={autoUpgradeEnabled}/>
-                <span>Enable automatic K3s upgrades (GKE-style release channel)</span>
-              </label>
-              {#if autoUpgradeEnabled}
-                <label class="grid gap-1.5 max-w-md">
-                  <span class="label">Release channel</span>
-                  <select class="input" bind:value={upgradeChannel}>
-                    <option value="stable">stable — Recommended (steps +1 minor at a time)</option>
-                    <option value="patch">patch — Patch &amp; security fixes within current minor</option>
-                    <option value="latest">latest — Rapid (newest minor release, +1 minor per rollout)</option>
-                  </select>
-                </label>
-              {/if}
-            </div>
           </div>
         </section>
 
@@ -491,7 +446,7 @@
             <div class="grid gap-3 pt-2 border-t border-border">
               <label class="row gap-2 text-sm font-medium">
                 <input type="checkbox" bind:checked={autoscaleEnabled}/>
-                <span>Enable worker autoscaling (Pending pods &amp; worker CPU)</span>
+                <span>Enable worker autoscaling</span>
               </label>
               {#if autoscaleEnabled}
                 <div class="grid sm:grid-cols-3 gap-3">
@@ -507,7 +462,7 @@
             <div class="grid gap-3 pt-2 border-t border-border">
               <label class="row gap-2 text-sm font-medium">
                 <input type="checkbox" bind:checked={autoUpgradeEnabled}/>
-                <span>Enable automatic K3s upgrades (GKE-style release channel)</span>
+                <span>Enable automatic K3s upgrades</span>
               </label>
               {#if autoUpgradeEnabled}
                 <label class="grid gap-1.5 max-w-md">

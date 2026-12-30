@@ -74,6 +74,7 @@ type ProviderNetworks interface {
 	ListProviderNetworks(context.Context, string) ([]ProviderNetwork, error)
 	CreateProviderNetwork(context.Context, ProviderNetworkSpec) (ProviderNetwork, error)
 	SetProviderNetworkState(context.Context, string, string, string) (ProviderNetwork, error)
+	UpdateProviderNetworkAllocationRange(context.Context, string, string, string, string) (ProviderNetwork, error)
 }
 
 type NetworkOffering struct {

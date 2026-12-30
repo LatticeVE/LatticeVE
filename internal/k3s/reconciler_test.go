@@ -75,15 +75,27 @@ type fakeK3sStore struct {
 	started     []string
 	deleted     []string
 	synced      []string
+	provisionFn func(clusterID, role string, ordinal int) (NodeState, error)
+	recordedErr map[string]string
 }
 
 func (f *fakeK3sStore) ListK3sClustersToReconcile(context.Context) ([]ClusterState, error) {
 	return f.clusters, nil
 }
 func (f *fakeK3sStore) ProvisionK3sNode(_ context.Context, clusterID, role string, ordinal int) (NodeState, error) {
+	if f.provisionFn != nil {
+		return f.provisionFn(clusterID, role, ordinal)
+	}
 	id := fmt.Sprintf("%s-%s-%d", clusterID, role, ordinal)
 	f.provisioned = append(f.provisioned, id)
 	return NodeState{ID: id, ClusterID: clusterID, Role: role, Ordinal: ordinal, VMState: "queued", State: "provisioning"}, nil
+}
+func (f *fakeK3sStore) RecordK3sReconcileError(_ context.Context, clusterID, message string) error {
+	if f.recordedErr == nil {
+		f.recordedErr = make(map[string]string)
+	}
+	f.recordedErr[clusterID] = message
+	return nil
 }
 func (f *fakeK3sStore) StartK3sNodeVM(_ context.Context, nodeID string) error {
 	f.started = append(f.started, nodeID)
@@ -204,5 +216,36 @@ func TestScaleDownWaitsForDrainAndDeletesOneNodePerTick(t *testing.T) {
 	}
 	if len(store.deleted) != 1 || store.deleted[0] != "a1" {
 		t.Fatalf("deleted = %v, want [a1]", store.deleted)
+	}
+}
+
+func TestReconcileRecordsAndClearsError(t *testing.T) {
+	store := &fakeK3sStore{
+		clusters: []ClusterState{{
+			ID: "c-quota", ControlPlaneCount: 1, WorkerCount: 1, State: "reconciling",
+			Nodes: []NodeState{{ID: "s0", Role: "server", Ordinal: 0, VMState: "running", State: "ready"}},
+		}},
+		provisionFn: func(_, _ string, _ int) (NodeState, error) {
+			return NodeState{}, fmt.Errorf("project quota exceeded")
+		},
+	}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.ReconcileOnce(context.Background()); err == nil {
+		t.Fatal("expected reconcile error when provisioning fails")
+	}
+	if got := store.recordedErr["c-quota"]; got != "project quota exceeded" {
+		t.Fatalf("recordedErr = %q, want %q", got, "project quota exceeded")
+	}
+
+	// Next tick succeeds and clears last_error.
+	store.provisionFn = nil
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("unexpected reconcile error after recovery: %v", err)
+	}
+	if got, ok := store.recordedErr["c-quota"]; !ok || got != "" {
+		t.Fatalf("recordedErr after recovery = (%q, %v), want empty string", got, ok)
 	}
 }

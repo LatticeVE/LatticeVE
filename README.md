@@ -215,6 +215,7 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 | `LATTICEVE_AGENT_VERSION` | Run | Reported agent version string. |
 | `LATTICEVE_AGENT_STORAGE_POOLS` | Compute | Comma-separated `<pool-uuid>=<abs-path>` storage pool mounts. |
 | `LATTICEVE_AGENT_HEARTBEAT_INTERVAL` | No | Heartbeat interval (`5s`–`1m`, default `30s`). |
+| `LATTICEVE_AGENT_LIBVIRT_PROBE_TIMEOUT` | No | Timeout for the `virsh version` heartbeat probe (`1s`–`30s`, default `5s`). Transient failures preserve the last-known version for 2 consecutive heartbeats. |
 | `LATTICEVE_FIRECRACKER_KERNEL` | No | Path to Firecracker `vmlinux` kernel (enables Firecracker runtime on host). |
 | `LATTICEVE_FIRECRACKER_BIN` | No | Path to `firecracker` binary (defaults to `firecracker` in `PATH`). |
 | `LATTICEVE_FIRECRACKER_JAILER_BIN` | No | Path to `jailer` binary (enables per-microVM chroot/UID/GID isolation). |

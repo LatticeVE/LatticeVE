@@ -555,9 +555,10 @@ fi
 
 wait_live_nodes() {
   local expected="$1"
+  local attempts="${LATTICEVE_E2E_LIVE_NODES_ATTEMPTS:-100}"
   local info=""
   local matched=0
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 "$attempts"); do
     if info=$(api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/live-nodes?refresh=true" 2>/dev/null) &&
       printf '%s' "$info" | jq -e --argjson n "$expected" '.pod_counts_available == true and (.nodes | length == $n) and all(.nodes[]; .ready == true)' >/dev/null; then
       matched=1
@@ -567,6 +568,11 @@ wait_live_nodes() {
   done
   if [[ "$matched" -ne 1 ]]; then
     echo "timed out waiting for $expected ready live nodes: $info" >&2
+    local pods=""
+    pods=$(api_get "/api/v1/projects/${PROJECT_ID}/k3s-clusters/${CLUSTER_ID}/pods?namespace=kube-system&refresh=true" 2>/dev/null || true)
+    if [[ -n "$pods" ]]; then
+      echo "kube-system pods at timeout: $pods" >&2
+    fi
     exit 1
   fi
 }

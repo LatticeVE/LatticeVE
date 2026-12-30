@@ -313,6 +313,74 @@ func (s *zoneStore) SetProviderNetworkState(_ context.Context, zoneID, providerI
 	}
 	return catalog.ProviderNetwork{ID: providerID, ZoneID: zoneID, Name: "uplink", State: state}, nil
 }
+func (s *zoneStore) UpdateProviderNetworkAllocationRange(_ context.Context, zoneID, providerID, start, end string) (catalog.ProviderNetwork, error) {
+	if s.err != nil {
+		return catalog.ProviderNetwork{}, s.err
+	}
+	if start == "198.51.100.1" {
+		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
+	}
+	if start == "198.51.100.220" {
+		return catalog.ProviderNetwork{}, fmt.Errorf("%w: allocated IP 198.51.100.210 falls outside %s-%s", catalog.ErrConflict, start, end)
+	}
+	s.providerNetwork.ID = providerID
+	s.providerNetwork.ZoneID = zoneID
+	s.providerNetwork.IPv4AllocationStart = start
+	s.providerNetwork.IPv4AllocationEnd = end
+	return s.providerNetwork, nil
+}
+
+func TestUpdateProviderNetworkAllocationRange(t *testing.T) {
+	zoneID := "00000000-0000-4000-8000-000000000001"
+	providerID := "00000000-0000-4000-8000-000000000002"
+	path := "/api/v1/zones/" + zoneID + "/provider-networks/" + providerID
+	store := &zoneStore{providerNetwork: catalog.ProviderNetwork{ID: providerID, ZoneID: zoneID, Name: "uplink", IPv4CIDR: "198.51.100.0/24", State: "enabled"}}
+
+	req := httptest.NewRequest(http.MethodPatch, path, strings.NewReader(`{"ipv4_allocation_start":"198.51.100.180","ipv4_allocation_end":"198.51.100.250"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"ipv4_allocation_start":"198.51.100.180"`) {
+		t.Fatalf("update ok: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPatch, path, strings.NewReader(`{"ipv4_allocation_start":"198.51.100.1","ipv4_allocation_end":"198.51.100.200"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid range: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPatch, path, strings.NewReader(`{"ipv4_allocation_start":"198.51.100.220","ipv4_allocation_end":"198.51.100.250"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, req)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "198.51.100.210") {
+		t.Fatalf("conflict: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPatch, path, strings.NewReader(`{"ipv4_allocation_start":"198.51.100.180","ipv4_allocation_end":"198.51.100.250"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	authorizedHandler(&zoneStore{err: catalog.ErrNotFound}, nil, true).ServeHTTP(w, req)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("not found: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPatch, path, strings.NewReader(`{"ipv4_allocation_start":"198.51.100.180","ipv4_allocation_end":"198.51.100.250"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	authorizedHandler(store, nil, false).ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("non-admin: status=%d body=%s", w.Code, w.Body.String())
+	}
+}
 
 func TestProviderNetworkRegistrationDefaultsDisabled(t *testing.T) {
 	store := &zoneStore{}

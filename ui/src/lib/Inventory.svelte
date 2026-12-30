@@ -26,7 +26,7 @@
   } from '@tanstack/svelte-table';
   import Badge from './Badge.svelte';
   import Copy from './Copy.svelte';
-  import { columns, display, referencedName, references, shortKey, type Field } from './columns';
+  import { columns, display, referencedName, references, type Field } from './columns';
   import { consoleUnavailable } from './consoleAvailability';
   import { keyOf, nameOf, title, views, type Data, type Kind, type RequestAction, type Row } from './model';
   import { roleLabel } from './roles';
@@ -427,9 +427,6 @@
                         </button>
                         {#if field.format === 'id' || field.format === 'address'}<Copy {value} />{/if}
                       </div>
-                      {#if field.format !== 'id'}
-                        <div class="inline-value identifier mono muted">{shortKey(item.id)}<Copy value={item.id} /></div>
-                      {/if}
                     {:else if field.format === 'state'}
                       <div class="inline-value">
                         <Badge {value} />
@@ -446,7 +443,7 @@
                     {:else if field.format === 'address' || field.format === 'id'}
                       <div class="inline-value">
                         <span class={['clip', {mono:!reference}]} title={value}>{reference ?? display(field, row)}</span>
-                        <Copy {value} />
+                        {#if field.format === 'address' || !reference}<Copy {value} />{/if}
                       </div>
                     {:else}
                       <span class={['clip', {mono:numeric(field) || field.format === 'mono' || field.format === 'date',
@@ -503,6 +500,10 @@
                     {:else if kind === 'zones' || kind === 'projects'}
                       <button class="icon" type="button" title={`Rename ${kind === 'zones' ? 'zone' : 'project'}`} aria-label={`Rename ${row.name}`} onclick={() => request('edit', [row])}><Pencil size={14}/></button>
                       <button class="icon danger-icon" type="button" title={`Delete ${kind === 'zones' ? 'zone' : 'project'}`} aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
+                    {:else if kind === 'provider-networks'}
+                      {#if row.ipv4_cidr}
+                        <button class="icon" type="button" title="Edit IPv4 pool range" aria-label={`Edit pool range for ${row.name}`} onclick={() => request('edit', [row])}><Pencil size={14}/></button>
+                      {/if}
                     {:else if kind === 'load-balancers' && row.state !== 'deleting'}
                       <button class="icon" type="button" title="Update backends" aria-label={`Update backends for ${row.name}`} onclick={() => request('update-backends', [row])}><Pencil size={14}/></button>
                       <button class="icon danger-icon" type="button" title="Delete load balancer" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
@@ -684,7 +685,6 @@
   td .mono { font: 12px/18px var(--mono); font-variant-numeric: tabular-nums; }
   .inspect { min-height: 24px; color: var(--fg); font-weight: 550; text-align: left; }
   .inspect:hover { text-decoration: underline; }
-  .identifier { gap: 3px; }
   td :global(.icon.copy) { width: 24px; height: 24px; color: var(--muted); }
   td :global(.copy:hover) { color: var(--fg); }
   .pending { color: var(--warning); }
