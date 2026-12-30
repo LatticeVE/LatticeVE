@@ -53,9 +53,9 @@ flowchart LR
 - **Live Cluster Inspection:** Read-only, controller-proxied `GET .../live-nodes` and `GET .../pods` endpoints (project `View` RBAC) with `metrics-server` CPU/memory usage, graceful degradation when `metrics-server` is absent, and expandable per-node pod views in the console.
 
 ### Software-Defined Networking (OVN)
-- **Tenant VPCs & Subnets:** Isolated OVN logical routers, dual-stack IPv4/IPv6 tenant networks, **SNAT** gateways, **Floating IPs** (1:1 NAT), and **VPC peering**.
-- **Edge & Security Services:** OVN **L4 Load Balancers**, **Port Forwarding**, **Site-to-Site VPN** (IPsec / WireGuard), **BGP Peers**, and ordered **Security Group** ACLs.
-- **Provider Networks:** Explicit VLAN / flat `localnet` physical bridge mappings with transactional `public_ipv4` quota enforcement.
+- **Tenant VPCs & Subnets:** Isolated OVN logical routers (including per-network routers for non-VPC routed networks), dual-stack IPv4/IPv6 tenant networks, **SNAT** gateways, **Floating IPs** (1:1 NAT), and **VPC peering**.
+- **Edge & Security Services:** OVN **L4 Load Balancers**, **Port Forwarding**, and default-deny **Security Group** ACLs (automatic project `default` group with reserved egress priorities `2–3` and user rules `4–32767`). Site-to-Site VPN and BGP peer dataplanes are currently feature-gated (`501 Not Implemented`).
+- **Provider Networks:** Explicit VLAN / flat `localnet` physical bridge mappings with single-project L2 isolation, unified provider IPAM reservations, and transactional `public_ipv4` quota enforcement.
 
 ### Storage & Images
 - **Storage Pools & Placement:** Real filesystem capacity reporting from host agents for **NFSv4 shared** and **local** pools. Supports explicit pool selection or automatic most-free-space placement, with per-project on-disk isolation.
@@ -64,7 +64,7 @@ flowchart LR
 
 ### Multi-Tenancy, Security & Operations
 - **Tenancy & RBAC:** Accounts, Projects, transactional resource quotas (`instances`, `vcpus`, `memory_bytes`, `storage_bytes`, `public_ipv4`), project/account invites, and scoped role bindings.
-- **SSO & Authentication:** Dynamic **OIDC / SSO** providers (Authorization Code + PKCE `S256` with PostgreSQL sessions and CSRF protection, live-reloaded via UI/API), local JWT/JWKS validation, RFC 7662 introspection, and `lve_ak_` **API keys**.
+- **SSO & Authentication:** Dynamic **OIDC / SSO** providers (Authorization Code + PKCE `S256` with PostgreSQL sessions and CSRF protection, live-reloaded via UI/API), **local username/password accounts** (Argon2id with unique salts, 5-attempt lockout, server-side `must_change_password` enforcement, and automatic session/API-key revocation), local JWT/JWKS validation, RFC 7662 introspection, and principal-scoped `lve_ak_` **API keys**.
 - **CA Rotation & Observability:** Zero-downtime in-place host-agent CA rotation (`stage` / `promote` / `retire`), automatic audit **Events**, **Alerts**, **Usage metering** snapshots, and an embedded **SvelteKit 5** web console.
 
 ---
@@ -112,7 +112,7 @@ If you skipped `init`, generate a one-time 10-minute setup code:
 go run ./cmd/latticeve setup-token
 ```
 
-Open `http://127.0.0.1:8080/`, paste the token into **Set up LatticeVE** to bootstrap the initial local administrator, and then open `http://127.0.0.1:8080/#/setup` (or click **Open Setup Wizard** on the Overview) to walk through workspace creation, host enrollment, storage pools, networking, and your first boot image. For subsequent local sign-ins on loopback (or when `LATTICEVE_LOCAL_ADMIN=true`), run:
+Open `http://127.0.0.1:8080/`, paste the token into **Set up LatticeVE** to bootstrap the initial local administrator (optionally creating a local username/password account during setup), and then open `http://127.0.0.1:8080/#/setup` (or click **Open Setup Wizard** on the Overview) to walk through workspace creation, host enrollment, storage pools, networking, and your first boot image. For break-glass CLI sign-ins on loopback (or when `LATTICEVE_LOCAL_ADMIN=true`), run:
 
 ```sh
 go run ./cmd/latticeve login-token
@@ -191,7 +191,7 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 | `LATTICEVE_LISTEN` | No | Listen address (`host:port`), defaults to loopback. |
 | `LATTICEVE_TLS_CERT_FILE` / `LATTICEVE_TLS_KEY_FILE` | Remote | TLS 1.3 certificate and key pair (required for non-loopback listeners). |
 | `LATTICEVE_PUBLIC_URL` | No | External base URL advertised to k3s nodes for kubeconfig callbacks. |
-| `LATTICEVE_LOCAL_ADMIN` | No | Set `true` to allow local login-token sign-in on non-loopback listeners. |
+| `LATTICEVE_LOCAL_ADMIN` | No | Set `true` to allow break-glass CLI login-token sign-in on non-loopback listeners. |
 | `LATTICEVE_AGENT_CA_CERT_FILE` / `LATTICEVE_AGENT_CA_KEY_FILE` | Agents | Dedicated CA certificate and key used to issue/verify host-agent mTLS certs. |
 | `LATTICEVE_TEMPLATE_STORE_DIR` | Images | Directory for staging and streaming verified raw/`ext4` templates. |
 | `LATTICEVE_K3S_IMAGE_MANIFEST_URL` | No | Official K3s image catalog index (`index.json`) to sync into global templates; defaults to `https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json`. Set to `off` to disable sync or an HTTPS mirror URL. |
@@ -201,7 +201,7 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 | `LATTICEVE_HOST_UNREACHABLE_AFTER` | No | Duration (`30s`–`1h`, default `3m`) before silent hosts become `unreachable`. |
 | `LATTICEVE_AUTH_PROVIDERS_FILE` | No | JSON file defining static multi-issuer JWT/JWKS/OIDC auth providers. |
 | `LATTICEVE_OAUTH2_*` | No | Legacy single-issuer introspection (`INTROSPECTION_URL`, `CLIENT_ID`, `CLIENT_SECRET`, `ISSUER`, `AUDIENCE`). |
-| `LATTICEVE_SECRET_KEY` | Secrets | Required to encrypt stored OIDC client secrets, SMTP passwords, and Ceph storage-pool secrets. Generate with `openssl rand -hex 32` or `latticeve init`. |
+| `LATTICEVE_SECRET_KEY` | Secrets | Required to encrypt stored VM cloud-init user data, K3s bootstrap data, OIDC client secrets, SMTP passwords, and Ceph storage-pool secrets at rest. Generate with `openssl rand -hex 32` or `latticeve init`. |
 
 ### Host Agent (`latticeve-agent`)
 

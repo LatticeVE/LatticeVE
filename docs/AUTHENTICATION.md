@@ -11,10 +11,11 @@ The API accepts OAuth2 bearer access tokens via:
 - **Local JWT/JWKS validation** (`jwt` provider, supporting `RS256`/`RS384`/`RS512`, `ES256`/`ES384`/`ES512`, and `EdDSA`, with bounded JWKS caching, key rotation refresh, last-known-good key fallback, and strict rejection of `id+jwt` / `nonce`-bearing ID tokens), and
 - **Multi-issuer routing** (`LATTICEVE_AUTH_PROVIDERS_FILE` JSON array), routing JWTs by `iss` claim and opaque tokens to configured introspection providers while failing closed for unknown issuers.
 
-For browser clients, **OIDC Authorization Code + PKCE (`S256`)** is implemented via `/auth/providers`, `/auth/login`, `/auth/callback`, `/auth/me`, and `/auth/logout`:
+For browser clients, **OIDC Authorization Code + PKCE (`S256`)** is implemented via `/auth/providers`, `/auth/login`, `/auth/callback`, `/auth/me`, and `/auth/logout`, alongside **local username/password authentication** via `/auth/password-login`, `/auth/change-password`, and `/api/v1/local-users`:
 - Single-use OIDC `state`, `nonce`, and `code_verifier` are persisted in PostgreSQL (`latticeve.oidc_auth_states`) and bound to an `HttpOnly`, `SameSite=Lax` state cookie.
 - ID tokens are verified against the provider's JWKS for signature, `iss`, `aud`, `azp`, `exp`, `nbf`, and `nonce`.
-- Verified logins create a revocable PostgreSQL session (`latticeve.browser_sessions`) delivered via an `HttpOnly`, `SameSite=Lax` `latticeve_session` cookie. Mutating requests authenticated by session cookie require a matching `X-CSRF-Token` header.
+- Verified logins (OIDC, local password, or break-glass login token) create a revocable PostgreSQL session (`latticeve.browser_sessions`) delivered via an `HttpOnly`, `SameSite=Lax` `latticeve_session` cookie. Mutating requests authenticated by session cookie require a matching `X-CSRF-Token` header.
+- Personal **API keys** (`lve_ak_*`) require an existing active local principal (`latticeve.principals`), are capped per principal, and are rate-limited on creation.
 
 `GET /api/v1/projects` filters projects inside PostgreSQL using the principal's
 active project, account, and system role bindings. The zones endpoints require
@@ -34,24 +35,36 @@ PKCE, or introspection providers) or the legacy
 `LATTICEVE_OAUTH2_AUDIENCE` environment variables to enable federated sign-in.
 The controller does not accept unverified JWTs as API bearer tokens.
 
-## Initial setup and local sign-in
+## Initial setup, local password accounts, and break-glass sign-in
 
 1. Run `latticeve migrate` and `latticeve serve` with the installation's database configuration.
 2. On the controller shell, run `latticeve setup-token` with the same `LATTICEVE_DATABASE_URL`.
-3. Open the dashboard and paste the code into **Set up LatticeVE**. This creates the first local system administrator and signs you in.
+3. Open the dashboard and paste the code into **Set up LatticeVE**. You can optionally supply an initial local administrator **username** and **password** (12–128 characters) during setup; otherwise only the break-glass `installation-admin` principal is created.
 4. Create the first account, project, and zone from the overview checklist.
 
-For subsequent sessions, use `latticeve login-token` and the dashboard's local
+### Local username/password accounts
+
+System administrators can create, update, disable, unlock, reset passwords for, and delete local password accounts via **Settings → Local Users** or `/api/v1/local-users`:
+- **Password hashing:** Passwords are hashed with **Argon2id** (`m=64 MiB`, `t=3`, `p=1`, 32-byte key) using a unique 16-byte `crypto/rand` salt per password stored in PHC format (`$argon2id$v=19$...`). Verification is constant-time and runs a dummy Argon2id check for unknown or locked usernames to prevent user-enumeration timing leaks.
+- **Lockout & unlock:** Five consecutive failed sign-ins lock the account for 15 minutes (`429 Too Many Requests`). A system administrator can unlock the account early via `PATCH /api/v1/local-users/{userID}` with `{"unlock": true}`.
+- **Mandatory password change (`must_change_password`):** Enforced server-side across browser sessions, Bearer tokens, and API keys. Until the user completes `POST /auth/change-password`, all API requests other than `/auth/me`, `/auth/change-password`, and `/auth/logout` are rejected with `403 Forbidden`.
+- **Credential revocation:** Admin password resets, self-service password changes, disabling a user, and deleting a user revoke active browser sessions (self-service change keeps only the caller's current session) and permanently revoke active `lve_ak_*` API keys for that user.
+- **Last-admin & OIDC lockout guards:** The controller prevents disabling, demoting, or deleting the last active `system_admin`. `GET /auth/setup` exposes both `local_password_enabled` (any active local user, used to show the sign-in form) and `local_admin_password_enabled` (an active, unlocked `system_admin` local user, used by the OIDC UI to guard against disabling the last sign-in recovery path).
+
+### Break-glass CLI login tokens
+
+For break-glass sessions, use `latticeve login-token` and the dashboard's break-glass
 sign-in form. Codes expire after 10 minutes, are single-use, and replace any
 previous unused code when issued. Treat them as credentials. There is no default
 password and the browser cannot generate a code. An installation with an existing
 system administrator cannot be claimed through setup; deleting a local role
 does not reopen it.
 
-Local administrator access defaults to enabled on loopback. To enable it on a
+Break-glass CLI sign-in defaults to enabled on loopback. To enable it on a
 remotely reachable TLS listener, explicitly set `LATTICEVE_LOCAL_ADMIN=true`.
-Set `LATTICEVE_LOCAL_ADMIN=false` to disable local sign-in and reject existing
-local sessions while the setting is off. Configured OAuth2/OIDC sign-in is separate.
+Set `LATTICEVE_LOCAL_ADMIN=false` to disable break-glass `installation-admin` sign-in
+and reject existing break-glass sessions while the setting is off. Local password
+accounts and configured OAuth2/OIDC sign-in are managed separately.
 
 ### Federated administrator bootstrap
 

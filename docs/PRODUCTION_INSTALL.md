@@ -52,9 +52,9 @@ LatticeVE ships as a controller binary/package (`latticeve`), a pull-based host 
    latticeve setup-token   # one-time local administrator setup code
    ```
 
-5. Open `https://latticeve.example.com:8443/` (or the loopback URL), complete local administrator setup or configure OIDC, and open **Setup Wizard**. The wizard calls `GET /api/v1/setup/readiness` and blocks launch until required checks pass (database, `LATTICEVE_SECRET_KEY`, HTTPS listener, host-agent CA). OVN and template store are reported as warnings when absent.
+5. Open `https://latticeve.example.com:8443/` (or the loopback URL), complete local administrator setup (optionally setting a local admin username and password hashed with Argon2id) or configure OIDC, and open **Setup Wizard**. The wizard calls `GET /api/v1/setup/readiness` and blocks launch until required checks pass (database, `LATTICEVE_SECRET_KEY`, HTTPS listener, host-agent CA). OVN and template store are reported as warnings when absent.
 
-6. Authentication: use OIDC (`LATTICEVE_AUTH_PROVIDERS_FILE` or dynamic OIDC providers) for team access. `LATTICEVE_LOCAL_ADMIN=true` is intended for break-glass/initial setup only on protected networks. See [AUTHENTICATION.md](AUTHENTICATION.md).
+6. Authentication: use OIDC (`LATTICEVE_AUTH_PROVIDERS_FILE` or dynamic OIDC providers) or managed local password accounts (**Settings → Local Users**, Argon2id with per-password unique salts, lockout, and server-side mandatory password change) for team access. `LATTICEVE_LOCAL_ADMIN=true` is intended for break-glass CLI login tokens on protected networks. See [AUTHENTICATION.md](AUTHENTICATION.md).
 
 ### TLS / Reverse Proxy Notes
 
