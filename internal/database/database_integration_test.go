@@ -5036,4 +5036,50 @@ func testRemainingFeaturesPostgres(
 		WHERE psg.port_id = $1`, bfPortID).Scan(&bfSGName); err != nil || bfSGName != "default" {
 		t.Fatalf("expected v55 backfill to attach 'default' SG to legacy port, got %q err=%v", bfSGName, err)
 	}
+
+	// Managed K3s security group & its generated rules cannot be deleted while the cluster is active.
+	k3sSGClusterID, _ := newUUID()
+	k3sTokHash := sha256.Sum256([]byte("sg-guard-k3s-join-token"))
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_clusters
+		(id, project_id, network_id, template_id, control_plane_offering_id, worker_offering_id, name, k3s_version, join_token_hash, state)
+		VALUES ($1, $2, $3,
+			(SELECT id FROM latticeve.templates LIMIT 1),
+			(SELECT id FROM latticeve.vm_offerings LIMIT 1),
+			(SELECT id FROM latticeve.vm_offerings LIMIT 1),
+			'sg-guard-k3s', 'v1.32.2+k3s1', $4, 'ready')`,
+		k3sSGClusterID, bfProj.ID, bfNet.ID, k3sTokHash[:]); err != nil {
+		t.Fatalf("insert k3s cluster fixture: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.schema_version SET version = 54 WHERE singleton = true`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate(54 -> 55) for k3s cluster: %v", err)
+	}
+	managedSGName := k3sManagedSecurityGroupName(k3sSGClusterID)
+	var managedSGID, managedRuleID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM latticeve.security_groups WHERE project_id = $1 AND name = $2`, bfProj.ID, managedSGName).Scan(&managedSGID); err != nil {
+		t.Fatalf("expected v55 to create managed K3s SG %q: %v", managedSGName, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM latticeve.security_group_rules WHERE security_group_id = $1 AND direction = 'ingress' AND priority = 10`, managedSGID).Scan(&managedRuleID); err != nil {
+		t.Fatalf("expected managed K3s TCP 6443 rule: %v", err)
+	}
+	if _, err := catalogStore.DeleteSecurityGroup(ctx, bfProj.ID, managedSGID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteSecurityGroup on active K3s managed SG err = %v, want ErrConflict", err)
+	}
+	if err := catalogStore.DeleteSecurityGroupRule(ctx, bfProj.ID, managedSGID, managedRuleID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteSecurityGroupRule on active K3s managed rule err = %v, want ErrConflict", err)
+	}
+	// User-added rule on the same managed K3s SG can still be added and deleted.
+	k3sP80 := 80
+	userK3sRule, err := catalogStore.AddSecurityGroupRule(ctx, catalog.SecurityGroupRuleSpec{
+		ProjectID: bfProj.ID, SecurityGroupID: managedSGID, Direction: "ingress",
+		Priority: 50, Action: "allow", Protocol: "tcp", RemoteCIDR: "0.0.0.0/0", PortStart: &k3sP80, PortEnd: &k3sP80,
+	})
+	if err != nil {
+		t.Fatalf("AddSecurityGroupRule user rule on K3s SG: %v", err)
+	}
+	if err := catalogStore.DeleteSecurityGroupRule(ctx, bfProj.ID, managedSGID, userK3sRule.ID); err != nil {
+		t.Fatalf("DeleteSecurityGroupRule user rule on K3s SG: %v", err)
+	}
 }

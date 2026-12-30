@@ -220,7 +220,7 @@ func currentPrincipal(authenticator TokenAuthenticator, sessions SessionStore, a
 	}
 }
 
-func createTokenSession(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer, sessionTTL time.Duration) http.HandlerFunc {
+func createTokenSession(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer, localUsers catalog.LocalUsers, sessionTTL time.Duration) http.HandlerFunc {
 	if sessionTTL <= 0 {
 		sessionTTL = defaultSessionTTL
 	}
@@ -264,7 +264,7 @@ func createTokenSession(authenticator TokenAuthenticator, sessions SessionStore,
 			return
 		}
 		setBrowserSessionCookie(w, r, sessionToken, sessionTTL)
-		writePrincipalResponse(w, ctx, principal, &session, authorizer)
+		writePrincipalResponse(w, ctx, principal, &session, authorizer, localUsers)
 	}
 }
 

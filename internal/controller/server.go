@@ -74,11 +74,12 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if opts.LocalAccess != nil {
 		sessions = opts.LocalAccess
 	} else {
+		allowLocalUsers := opts.LocalUsers != nil
 		if sessions != nil {
-			sessions = federatedSessions{sessions}
+			sessions = federatedSessions{SessionStore: sessions, allowLocalUsers: allowLocalUsers}
 		}
 		if authenticator != nil {
-			authenticator = federatedAuthenticator{base: authenticator}
+			authenticator = federatedAuthenticator{base: authenticator, allowLocalUsers: allowLocalUsers}
 		}
 	}
 	if opts.PrincipalStates != nil {
@@ -379,7 +380,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	}
 	authLimiter := newIPRateLimiter(authRateLimitPerMinute, time.Minute)
 	mux.HandleFunc("GET /auth/providers", listAuthProviders(opts.OIDC))
-	mux.HandleFunc("GET /auth/setup", localAccessStatus(opts.LocalAccess))
+	mux.HandleFunc("GET /auth/setup", localAccessStatus(opts.LocalAccess, localUsers))
 	mux.HandleFunc("POST /auth/setup", authLimiter.wrap(redeemLocalAccess(opts.LocalAccess, authn.LocalAccessSetup, opts.SessionTTL)))
 	mux.HandleFunc("POST /auth/local-login", authLimiter.wrap(redeemLocalAccess(opts.LocalAccess, authn.LocalAccessLogin, opts.SessionTTL)))
 	mux.HandleFunc("POST /auth/password-login", authLimiter.wrap(localPasswordLogin(localPasswordLoginStore, opts.SessionTTL)))
@@ -387,7 +388,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	mux.HandleFunc("GET /auth/login", authLimiter.wrap(beginOIDCLogin(opts.OIDC)))
 	mux.HandleFunc("GET /auth/callback", authLimiter.wrap(completeOIDCCallback(opts.OIDC, sessions, opts.SessionTTL)))
 	mux.HandleFunc("GET /auth/me", currentPrincipal(authenticator, sessions, authorizer, localUsers))
-	mux.HandleFunc("POST /auth/session", authLimiter.wrap(createTokenSession(authenticator, sessions, authorizer, opts.SessionTTL)))
+	mux.HandleFunc("POST /auth/session", authLimiter.wrap(createTokenSession(authenticator, sessions, authorizer, localUsers, opts.SessionTTL)))
 	mux.HandleFunc("POST /auth/logout", logoutSession(sessions))
 	if localUsers != nil {
 		mux.Handle("GET /api/v1/local-users", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listLocalUsers(localUsers)))

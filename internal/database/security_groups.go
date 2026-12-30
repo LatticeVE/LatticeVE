@@ -141,6 +141,11 @@ func (c *Catalog) DeleteSecurityGroup(ctx context.Context, projectID, sgID strin
 	if name == "default" {
 		return catalog.SecurityGroup{}, fmt.Errorf("%w: project default security group cannot be deleted", catalog.ErrConflict)
 	}
+	if managedK3s, err := isActiveK3sManagedSecurityGroupTx(ctx, tx, projectID, name); err != nil {
+		return catalog.SecurityGroup{}, err
+	} else if managedK3s {
+		return catalog.SecurityGroup{}, fmt.Errorf("%w: controller-managed K3s security group cannot be deleted while cluster is active", catalog.ErrConflict)
+	}
 	var item catalog.SecurityGroup
 	err = tx.QueryRow(ctx, `UPDATE latticeve.security_groups
 		SET state = 'deleting', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
@@ -257,6 +262,30 @@ func (c *Catalog) DeleteSecurityGroupRule(ctx context.Context, projectID, sgID, 
 		return err
 	}
 	defer tx.Rollback(context.Background())
+
+	var sgName, sgState string
+	if err := tx.QueryRow(ctx, `SELECT name, state FROM latticeve.security_groups
+		WHERE project_id = $1 AND id = $2 FOR UPDATE`, projectID, sgID).Scan(&sgName, &sgState); errors.Is(err, pgx.ErrNoRows) || (err == nil && sgState == "deleting") {
+		return catalog.ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	var direction string
+	var priority int
+	if err := tx.QueryRow(ctx, `SELECT direction, priority FROM latticeve.security_group_rules
+		WHERE project_id = $1 AND security_group_id = $2 AND id = $3`, projectID, sgID, ruleID).Scan(&direction, &priority); errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	if sgName == "default" && direction == "egress" && (priority == 2 || priority == 3) {
+		return fmt.Errorf("%w: default security group egress rules cannot be deleted", catalog.ErrConflict)
+	}
+	if managedK3s, err := isActiveK3sManagedSecurityGroupTx(ctx, tx, projectID, sgName); err != nil {
+		return err
+	} else if managedK3s && direction == "ingress" && priority >= 10 && priority <= 13 {
+		return fmt.Errorf("%w: controller-managed K3s security group rules cannot be deleted while cluster is active", catalog.ErrConflict)
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM latticeve.security_group_rules WHERE project_id = $1 AND security_group_id = $2 AND id = $3`, projectID, sgID, ruleID)
 	if err != nil {
 		return err
@@ -402,6 +431,19 @@ func k3sManagedSecurityGroupName(clusterID string) string {
 		return "k3s-" + strings.ToLower(clusterID[:8])
 	}
 	return "k3s-" + strings.ToLower(clusterID)
+}
+
+func isActiveK3sManagedSecurityGroupTx(ctx context.Context, tx pgx.Tx, projectID, sgName string) (bool, error) {
+	if !strings.HasPrefix(sgName, "k3s-") {
+		return false, nil
+	}
+	var active bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.k3s_clusters
+		WHERE project_id = $1 AND state NOT IN ('deleted', 'deleting')
+			AND 'k3s-' || lower(left(id::text, 8)) = $2
+	)`, projectID, sgName).Scan(&active)
+	return active, err
 }
 
 func ensureK3sClusterSecurityGroupForPortTx(ctx context.Context, tx pgx.Tx, projectID, clusterID, clusterName, networkID, portID string) error {

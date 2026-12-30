@@ -18,31 +18,59 @@ type LocalAccessStore interface {
 	RedeemLocalAccess(ctx context.Context, purpose authn.LocalAccessPurpose, codeHash, sessionHash []byte, csrfToken string, expiresAt time.Time) (authn.BrowserSession, error)
 }
 
-type federatedSessions struct{ SessionStore }
+type federatedSessions struct {
+	SessionStore
+	allowLocalUsers bool
+}
 
 func (s federatedSessions) GetBrowserSession(ctx context.Context, tokenHash []byte) (authn.BrowserSession, error) {
 	session, err := s.SessionStore.GetBrowserSession(ctx, tokenHash)
 	if err == nil && session.Issuer == authn.LocalAdminIssuer {
-		return authn.BrowserSession{}, catalog.ErrNotFound
+		if !s.allowLocalUsers || session.Subject == authn.LocalAdminSubject {
+			return authn.BrowserSession{}, catalog.ErrNotFound
+		}
 	}
 	return session, err
 }
 
-type federatedAuthenticator struct{ base TokenAuthenticator }
+type federatedAuthenticator struct {
+	base            TokenAuthenticator
+	allowLocalUsers bool
+}
 
 func (a federatedAuthenticator) Authenticate(ctx context.Context, token string) (authn.Principal, error) {
 	principal, err := a.base.Authenticate(ctx, token)
 	if err == nil && principal.Issuer == authn.LocalAdminIssuer {
-		return authn.Principal{}, authn.ErrUnauthenticated
+		if !a.allowLocalUsers || principal.Subject == authn.LocalAdminSubject {
+			return authn.Principal{}, authn.ErrUnauthenticated
+		}
 	}
 	return principal, err
 }
 
-func localAccessStatus(store LocalAccessStore) http.HandlerFunc {
+type localAccessStatusReader interface {
+	LocalAccessStatus(context.Context) (authn.LocalAccessStatus, error)
+}
+
+func localAccessStatus(store LocalAccessStore, localUsers catalog.LocalUsers) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if store == nil {
-			writeJSON(w, http.StatusOK, authn.LocalAccessStatus{})
+			reader, ok := localUsers.(localAccessStatusReader)
+			if !ok || reader == nil {
+				writeJSON(w, http.StatusOK, authn.LocalAccessStatus{})
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			status, err := reader.LocalAccessStatus(ctx)
+			if err != nil {
+				writeProblem(w, "could not check installation setup", http.StatusServiceUnavailable)
+				return
+			}
+			status.SetupRequired = false
+			status.LocalSignIn = false
+			writeJSON(w, http.StatusOK, status)
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)

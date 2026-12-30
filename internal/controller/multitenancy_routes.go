@@ -204,6 +204,10 @@ func deleteSecurityGroupRule(sgs catalog.SecurityGroups) func(http.ResponseWrite
 			writeProblem(w, "security group rule not found", http.StatusNotFound)
 			return
 		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, err.Error(), http.StatusConflict)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "security group rule could not be deleted", http.StatusInternalServerError)
 			return

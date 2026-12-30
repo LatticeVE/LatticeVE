@@ -211,8 +211,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if useTLS && authenticator == nil && len(oidcManager.Providers()) == 0 && !localAdmin {
-		return errors.New("configure OAuth2/OIDC or enable local administrator access before enabling a TLS listener")
+	localStatusCtx, localStatusCancel := context.WithTimeout(ctx, 5*time.Second)
+	localStatus, _ := catalogStore.LocalAccessStatus(localStatusCtx)
+	localStatusCancel()
+	if useTLS && authenticator == nil && len(oidcManager.Providers()) == 0 && !localAdmin && !localStatus.LocalAdminPasswordEnabled {
+		return errors.New("configure OAuth2/OIDC, create a local administrator account, or enable local administrator access before enabling a TLS listener")
 	}
 	unreachableAfter, err := hostUnreachableAfter(os.Getenv("LATTICEVE_HOST_UNREACHABLE_AFTER"))
 	if err != nil {
@@ -500,12 +503,10 @@ func run() error {
 		ControllerCA:      controllerCAPEM != "" && controllerCASHA256 != "",
 		TemplateStore:     templateStore != nil,
 	}
-	if authenticator != nil || oidcManager != nil {
-		opts.Sessions = catalogStore
-	}
+	opts.Sessions = catalogStore
+	opts.LocalUsers = catalogStore
 	if localAdmin {
 		opts.LocalAccess = catalogStore
-		opts.LocalUsers = catalogStore
 	}
 	apiHandler := controller.HandlerWithOptions(opts)
 	srv := &http.Server{

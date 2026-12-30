@@ -50,7 +50,12 @@ func (f *fakeLocalUsersStore) RevokeBrowserSession(_ context.Context, hash []byt
 }
 
 func (f *fakeLocalUsersStore) LocalAccessStatus(context.Context) (authn.LocalAccessStatus, error) {
-	return authn.LocalAccessStatus{SetupRequired: false, LocalSignIn: true, LocalPasswordEnabled: len(f.users) > 0}, nil
+	return authn.LocalAccessStatus{
+		SetupRequired:             false,
+		LocalSignIn:               true,
+		LocalPasswordEnabled:      len(f.users) > 0,
+		LocalAdminPasswordEnabled: len(f.users) > 0,
+	}, nil
 }
 
 func (f *fakeLocalUsersStore) RedeemLocalAccess(context.Context, authn.LocalAccessPurpose, []byte, []byte, string, time.Time) (authn.BrowserSession, error) {
@@ -277,5 +282,99 @@ func TestLocalPasswordLoginChangeAndCRUDRoutes(t *testing.T) {
 	h.ServeHTTP(setupRec, setupReq)
 	if setupRec.Code != http.StatusNoContent || store.setupUser != "initadmin" {
 		t.Fatalf("POST /auth/setup with password status = %d user=%q body=%s", setupRec.Code, store.setupUser, setupRec.Body.String())
+	}
+}
+
+type localUserTokenMap map[string]authn.Principal
+
+func (a localUserTokenMap) Authenticate(_ context.Context, raw string) (authn.Principal, error) {
+	if p, ok := a[raw]; ok {
+		return p, nil
+	}
+	return authn.Principal{}, authn.ErrUnauthenticated
+}
+
+func TestLocalPasswordAccountsWorkWhenBreakGlassDisabled(t *testing.T) {
+	store := &fakeLocalUsersStore{
+		users: map[string]catalog.LocalUser{
+			"alice": {
+				ID: "00000000-0000-4000-8000-000000000010", PrincipalID: "00000000-0000-4000-8000-000000000011",
+				Username: "alice", State: "active", SystemRole: "system_admin", MustChangePassword: false,
+			},
+		},
+	}
+	h := HandlerWithOptions(HandlerOptions{
+		// LocalAccess intentionally nil (LATTICEVE_LOCAL_ADMIN=false).
+		Sessions:   store,
+		LocalUsers: store,
+		Authorizer: staticAdminAuthz{},
+		Authenticator: localUserTokenMap{
+			"Bearer alice-key":      {Issuer: authn.LocalAdminIssuer, Subject: "alice", Type: "user"},
+			"Bearer breakglass-key": {Issuer: authn.LocalAdminIssuer, Subject: authn.LocalAdminSubject, Type: "user"},
+		},
+	})
+
+	// 1. GET /auth/setup hides break-glass (local_sign_in=false, setup_required=false)
+	//    while exposing local_password_enabled and local_admin_password_enabled.
+	setupReq := httptest.NewRequest(http.MethodGet, "http://controller.example/auth/setup", nil)
+	setupRec := httptest.NewRecorder()
+	h.ServeHTTP(setupRec, setupReq)
+	if setupRec.Code != http.StatusOK {
+		t.Fatalf("GET /auth/setup status = %d body=%s", setupRec.Code, setupRec.Body.String())
+	}
+	var st authn.LocalAccessStatus
+	if err := json.Unmarshal(setupRec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.SetupRequired || st.LocalSignIn || !st.LocalPasswordEnabled || !st.LocalAdminPasswordEnabled {
+		t.Fatalf("GET /auth/setup = %+v, want setup_required=false local_sign_in=false local_password_enabled=true local_admin_password_enabled=true", st)
+	}
+
+	// 2. Break-glass POST /auth/local-login is disabled (503) and break-glass token is rejected (401).
+	bgLogin := httptest.NewRequest(http.MethodPost, "http://controller.example/auth/local-login", strings.NewReader(`{"code":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}`))
+	bgLogin.Header.Set("Content-Type", "application/json")
+	bgLoginRec := httptest.NewRecorder()
+	h.ServeHTTP(bgLoginRec, bgLogin)
+	if bgLoginRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /auth/local-login with LocalAccess=nil status = %d, want 503", bgLoginRec.Code)
+	}
+	bgMe := httptest.NewRequest(http.MethodGet, "http://controller.example/auth/me", nil)
+	bgMe.Header.Set("Authorization", "Bearer breakglass-key")
+	bgMeRec := httptest.NewRecorder()
+	h.ServeHTTP(bgMeRec, bgMe)
+	if bgMeRec.Code != http.StatusUnauthorized {
+		t.Fatalf("break-glass bearer with LocalAccess=nil status = %d, want 401", bgMeRec.Code)
+	}
+
+	// 3. Local password user sign-in and /api/v1/local-users management still work.
+	pwReq := httptest.NewRequest(http.MethodPost, "http://controller.example/auth/password-login", strings.NewReader(`{"username":"alice","password":"correct-horse-battery"}`))
+	pwReq.Header.Set("Content-Type", "application/json")
+	pwRec := httptest.NewRecorder()
+	h.ServeHTTP(pwRec, pwReq)
+	if pwRec.Code != http.StatusOK || len(pwRec.Result().Cookies()) == 0 {
+		t.Fatalf("POST /auth/password-login with LocalAccess=nil status = %d body=%s", pwRec.Code, pwRec.Body.String())
+	}
+	listReq := httptest.NewRequest(http.MethodGet, "http://controller.example/api/v1/local-users", nil)
+	listReq.AddCookie(pwRec.Result().Cookies()[0])
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), `"alice"`) {
+		t.Fatalf("GET /api/v1/local-users with LocalAccess=nil status = %d body=%s", listRec.Code, listRec.Body.String())
+	}
+
+	// 4. POST /auth/session with a local user's token includes local_user=true.
+	sessReq := httptest.NewRequest(http.MethodPost, "http://controller.example/auth/session", nil)
+	sessReq.Header.Set("Authorization", "Bearer alice-key")
+	sessRec := httptest.NewRecorder()
+	h.ServeHTTP(sessRec, sessReq)
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("POST /auth/session status = %d body=%s", sessRec.Code, sessRec.Body.String())
+	}
+	var sessBody struct {
+		LocalUser          bool `json:"local_user"`
+		MustChangePassword bool `json:"must_change_password"`
+	}
+	if err := json.Unmarshal(sessRec.Body.Bytes(), &sessBody); err != nil || !sessBody.LocalUser || sessBody.MustChangePassword {
+		t.Fatalf("POST /auth/session response = %s, want local_user=true must_change_password=false", sessRec.Body.String())
 	}
 }
