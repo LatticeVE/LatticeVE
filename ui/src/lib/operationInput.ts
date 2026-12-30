@@ -170,6 +170,17 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
     case 'cidr':
     case 'destination_cidr': {
       if (!ipaddr.IPv4.isValidCIDRFourPartDecimal(value)) return 'Enter an IPv4 CIDR, e.g. 10.110.0.0/16.';
+      const [, bits] = ipaddr.IPv4.parseCIDR(value);
+      const canonical = `${ipaddr.IPv4.networkAddressFromCIDR(value).toString()}/${bits}`;
+      if (canonical !== value) return `CIDR has host bits set — use ${canonical}.`;
+      if (key === 'cidr' && (bits < 16 || bits > 28)) return `VPC CIDR prefix must be between /16 and /28 (got /${bits}).`;
+      break;
+    }
+    case 'ipv4_cidr': {
+      if (!ipaddr.IPv4.isValidCIDRFourPartDecimal(value)) return 'Enter an IPv4 CIDR, e.g. 10.10.0.0/24.';
+      const [, bits] = ipaddr.IPv4.parseCIDR(value);
+      const canonical = `${ipaddr.IPv4.networkAddressFromCIDR(value).toString()}/${bits}`;
+      if (canonical !== value) return `CIDR has host bits set — use ${canonical}.`;
       break;
     }
     case 'next_hop':

@@ -2,11 +2,50 @@ package controller
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"net/netip"
+	"strings"
 
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/catalog"
 )
+
+func validateVPCCIDR(raw string) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "cidr is required (IPv4 CIDR between /16 and /28, e.g. 10.20.0.0/16)"
+	}
+	prefix, err := netip.ParsePrefix(trimmed)
+	if err != nil {
+		return "", fmt.Sprintf("cidr %q is not a valid IPv4 CIDR (example: 10.20.0.0/16)", trimmed)
+	}
+	if !prefix.Addr().Is4() {
+		return "", "VPC cidr must be an IPv4 CIDR between /16 and /28"
+	}
+	if prefix != prefix.Masked() {
+		return "", fmt.Sprintf("cidr %q has host bits set; use canonical network address %s", trimmed, prefix.Masked().String())
+	}
+	if prefix.Bits() < 16 || prefix.Bits() > 28 {
+		return "", fmt.Sprintf("VPC cidr prefix /%d is out of range; must be between /16 and /28", prefix.Bits())
+	}
+	return prefix.String(), ""
+}
+
+func validateIPv4Prefix(field, raw string) (string, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Sprintf("%s is required (example: 10.20.0.0/24)", field)
+	}
+	prefix, err := netip.ParsePrefix(trimmed)
+	if err != nil || !prefix.Addr().Is4() {
+		return "", fmt.Sprintf("%s %q is not a valid IPv4 CIDR (example: 10.20.0.0/24)", field, trimmed)
+	}
+	if prefix != prefix.Masked() {
+		return "", fmt.Sprintf("%s %q has host bits set; use canonical network address %s", field, trimmed, prefix.Masked().String())
+	}
+	return prefix.String(), ""
+}
 
 func listVPCs(vpcs catalog.VPCs) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -65,20 +104,32 @@ func createVPC(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Request, authn
 			return
 		}
 		name, ok := validName(input.Name)
-		if !ok || !catalog.ValidUUID(input.ZoneID) ||
-			(input.ExternalProviderNetworkID != "" && !catalog.ValidUUID(input.ExternalProviderNetworkID)) {
-			writeProblem(w, "valid name, zone_id, and optional external_provider_network_id are required", http.StatusBadRequest)
+		if !ok {
+			writeProblem(w, "name must be 1-128 characters without control characters", http.StatusBadRequest)
+			return
+		}
+		if !catalog.ValidUUID(input.ZoneID) {
+			writeProblem(w, "zone_id must be a valid UUID", http.StatusBadRequest)
+			return
+		}
+		if input.ExternalProviderNetworkID != "" && !catalog.ValidUUID(input.ExternalProviderNetworkID) {
+			writeProblem(w, "external_provider_network_id must be a valid UUID", http.StatusBadRequest)
+			return
+		}
+		canonicalCIDR, cidrErr := validateVPCCIDR(input.CIDR)
+		if cidrErr != "" {
+			writeProblem(w, cidrErr, http.StatusBadRequest)
 			return
 		}
 		item, err := vpcs.CreateVPC(r.Context(), catalog.VPCSpec{
 			ProjectID:                 r.PathValue("projectID"),
 			ZoneID:                    input.ZoneID,
 			Name:                      name,
-			CIDR:                      input.CIDR,
+			CIDR:                      canonicalCIDR,
 			ExternalProviderNetworkID: input.ExternalProviderNetworkID,
 		})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "VPC specification or CIDR is invalid", http.StatusBadRequest)
+			writeProblem(w, "VPC specification is invalid (check name, zone_id, and IPv4 CIDR /16-/28)", http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
@@ -89,8 +140,12 @@ func createVPC(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Request, authn
 			writeProblem(w, "external provider network is unavailable", http.StatusUnprocessableEntity)
 			return
 		}
-		if errors.Is(err, catalog.ErrQuotaExceeded) || errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "VPC name conflicts or public IPv4 pool/quota exhausted", http.StatusConflict)
+		if errors.Is(err, catalog.ErrQuotaExceeded) {
+			writeProblem(w, "project public IPv4 quota exceeded", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "VPC name already exists in this project, or the external provider network has no available public IPv4 addresses", http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -227,11 +282,22 @@ func addVPCRoute(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Request, aut
 		if !decodeJSON(w, r, &input) {
 			return
 		}
+		canonicalDest, destErr := validateIPv4Prefix("destination_cidr", input.DestinationCIDR)
+		if destErr != "" {
+			writeProblem(w, destErr, http.StatusBadRequest)
+			return
+		}
+		nextHopStr := strings.TrimSpace(input.NextHop)
+		nextHop, nhErr := netip.ParseAddr(nextHopStr)
+		if nhErr != nil || !nextHop.Is4() {
+			writeProblem(w, fmt.Sprintf("next_hop %q must be a valid IPv4 address", nextHopStr), http.StatusBadRequest)
+			return
+		}
 		item, err := vpcs.AddVPCRoute(r.Context(), catalog.VPCRouteSpec{
 			ProjectID:       r.PathValue("projectID"),
 			VPCID:           vpcID,
-			DestinationCIDR: input.DestinationCIDR,
-			NextHop:         input.NextHop,
+			DestinationCIDR: canonicalDest,
+			NextHop:         nextHop.String(),
 		})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
 			writeProblem(w, "valid destination_cidr and next_hop IPv4 address are required", http.StatusBadRequest)
