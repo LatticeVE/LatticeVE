@@ -5,7 +5,7 @@
   import { bytes, keyOf, nameOf, projectKinds, views, zoneKinds, type Action, type Data, type Kind, type Row, type Scope } from './model';
   import type { Client } from './api';
   import { allNetworkRuleWarning, initialValues, storagePoolFieldVisible, workflow } from './operationFields';
-  import { preview, validationError, type InputContext } from './operationInput';
+  import { preview, validationError, vpcCIDROverlapWarning, type InputContext } from './operationInput';
   import { queueVMAction, submit, type Receipt, type Track } from './operations';
   import { scopedHref } from './scopeLinks';
   import Field from './Field.svelte';
@@ -55,6 +55,7 @@
   const last = $derived(step === plan.steps.length - 1);
   const review = $derived(last && step > 0);
   const ruleWarning = $derived(action === 'add-rule' && review ? allNetworkRuleWarning(values) : undefined);
+  const vpcOverlapWarning = $derived(kind === 'vpcs' && action === 'create' ? vpcCIDROverlapWarning(values, data.vpcs) : undefined);
   const context: InputContext = $derived({ kind, action, values, data, issuer, row: rows[0], file, confirm: plan.confirm });
   const scopeLabel = $derived.by(() => {
     if (action === 'create-global') return views[kind][0];
@@ -295,6 +296,9 @@
             {/if}
             {#if ruleWarning}
               <div class="warning" role="alert"><TriangleAlert size={16} />{ruleWarning}</div>
+            {/if}
+            {#if vpcOverlapWarning}
+              <div class="warning" role="status"><TriangleAlert size={16} />{vpcOverlapWarning}</div>
             {/if}
             {#if plan.confirm}
               <div class="confirmation">Type <code>{plan.confirm}</code> to continue.</div>
