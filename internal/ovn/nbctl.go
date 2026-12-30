@@ -165,6 +165,19 @@ type LoadBalancerDesiredState struct {
 	Generation int64
 }
 
+type PortForwardingRuleDesiredState struct {
+	ID          string
+	NetworkID   string
+	VPCID       string
+	PublicIP    string
+	Protocol    string
+	PublicPort  int
+	TargetIP    string
+	PrivatePort int
+	State       string
+	Generation  int64
+}
+
 func SwitchName(networkID string) string            { return "ls-" + strings.ToLower(networkID) }
 func ExternalSwitchName(providerID string) string   { return "ls-ext-" + strings.ToLower(providerID) }
 func ExternalLocalnetName(providerID string) string { return "ln-ext-" + strings.ToLower(providerID) }
@@ -177,6 +190,7 @@ func VPCSwitchExtPortName(vpcID string) string      { return "lsp-ext-vpc-" + st
 func PeerPortAName(peeringID string) string         { return "lrp-peera-" + strings.ToLower(peeringID) }
 func PeerPortBName(peeringID string) string         { return "lrp-peerb-" + strings.ToLower(peeringID) }
 func LoadBalancerName(lbID string) string           { return "lb-" + strings.ToLower(lbID) }
+func PortForwardingRuleName(ruleID string) string   { return "pf-" + strings.ToLower(ruleID) }
 func RouterPortName(networkID string) string        { return "lrp-" + strings.ToLower(networkID) }
 func RouterExtPortName(networkID string) string     { return "lrp-ext-" + strings.ToLower(networkID) }
 func SwitchRouterPortName(networkID string) string  { return "lsp-rtr-" + strings.ToLower(networkID) }
@@ -272,11 +286,9 @@ func (c *Client) EnsureNetwork(ctx context.Context, net NetworkDesiredState) err
 		}
 	}
 	if net.Topology == "routed" && (net.IPv4Gateway != "" || net.IPv6Gateway != "") {
-		lr := RouterName(net.ZoneID)
+		lr := TenantRouterName(net.ID)
 		if net.VPCID != "" {
 			lr = VPCRouterName(net.VPCID)
-		} else if net.ExternalProviderNetworkID != "" && net.SNATIP != "" {
-			lr = TenantRouterName(net.ID)
 		}
 		if err := c.run(ctx, "--may-exist", "lr-add", lr); err != nil {
 			return err
@@ -449,10 +461,18 @@ func (c *Client) DeleteNetwork(ctx context.Context, net NetworkDesiredState) err
 		return errors.New("invalid network UUID")
 	}
 	if net.Topology == "routed" {
-		_ = c.run(ctx, "--if-exists", "lrp-del", RouterPortName(net.ID))
-		if net.VPCID == "" && net.ExternalProviderNetworkID != "" {
-			_ = c.run(ctx, "--if-exists", "lsp-del", SwitchExtPortName(net.ID))
-			_ = c.run(ctx, "--if-exists", "lr-del", TenantRouterName(net.ID))
+		if err := c.run(ctx, "--if-exists", "lrp-del", RouterPortName(net.ID)); err != nil {
+			return err
+		}
+		if net.VPCID == "" {
+			if net.ExternalProviderNetworkID != "" {
+				if err := c.run(ctx, "--if-exists", "lsp-del", SwitchExtPortName(net.ID)); err != nil {
+					return err
+				}
+			}
+			if err := c.run(ctx, "--if-exists", "lr-del", TenantRouterName(net.ID)); err != nil {
+				return err
+			}
 		}
 	}
 	if err := c.run(ctx, "--if-exists", "ls-del", SwitchName(net.ID)); err != nil {
@@ -647,7 +667,9 @@ func (c *Client) EnsureFloatingIP(ctx context.Context, fip FloatingIPDesiredStat
 	} else if !catalog.ValidUUID(fip.NetworkID) {
 		return errors.New("invalid network UUID for floating IP")
 	}
-	_ = c.run(ctx, "--if-exists", "lr-nat-del", lr, "dnat_and_snat", fip.Address)
+	if err := c.run(ctx, "--if-exists", "lr-nat-del", lr, "dnat_and_snat", fip.Address); err != nil {
+		return err
+	}
 	if fip.FixedIP == "" {
 		return nil
 	}
@@ -803,7 +825,9 @@ func (c *Client) DeleteVPC(ctx context.Context, vpc VPCDesiredState) error {
 		return errors.New("invalid VPC UUID")
 	}
 	if vpc.ExternalProviderNetworkID != "" {
-		_ = c.run(ctx, "--if-exists", "lsp-del", VPCSwitchExtPortName(vpc.ID))
+		if err := c.run(ctx, "--if-exists", "lsp-del", VPCSwitchExtPortName(vpc.ID)); err != nil {
+			return err
+		}
 	}
 	return c.run(ctx, "--if-exists", "lr-del", VPCRouterName(vpc.ID))
 }
@@ -853,18 +877,26 @@ func (c *Client) DeleteVPCPeering(ctx context.Context, p VPCPeeringDesiredState)
 	if !catalog.ValidUUID(p.ID) {
 		return errors.New("invalid VPC peering UUID")
 	}
-	ipA, ipB, _, err := peeringHostIPs(p.TransitCIDR)
-	if err == nil {
+	if strings.TrimSpace(p.TransitCIDR) != "" {
+		ipA, ipB, _, err := peeringHostIPs(p.TransitCIDR)
+		if err != nil {
+			return err
+		}
 		if p.VPCBCIDR != "" {
-			_ = c.run(ctx, "--if-exists", "lr-route-del", VPCRouterName(p.VPCAID), p.VPCBCIDR, ipB)
+			if err := c.run(ctx, "--if-exists", "lr-route-del", VPCRouterName(p.VPCAID), p.VPCBCIDR, ipB); err != nil {
+				return err
+			}
 		}
 		if p.VPCACIDR != "" {
-			_ = c.run(ctx, "--if-exists", "lr-route-del", VPCRouterName(p.VPCBID), p.VPCACIDR, ipA)
+			if err := c.run(ctx, "--if-exists", "lr-route-del", VPCRouterName(p.VPCBID), p.VPCACIDR, ipA); err != nil {
+				return err
+			}
 		}
 	}
-	_ = c.run(ctx, "--if-exists", "lrp-del", PeerPortAName(p.ID))
-	_ = c.run(ctx, "--if-exists", "lrp-del", PeerPortBName(p.ID))
-	return nil
+	if err := c.run(ctx, "--if-exists", "lrp-del", PeerPortAName(p.ID)); err != nil {
+		return err
+	}
+	return c.run(ctx, "--if-exists", "lrp-del", PeerPortBName(p.ID))
 }
 
 func (c *Client) EnsureLoadBalancer(ctx context.Context, lb LoadBalancerDesiredState) error {
@@ -872,35 +904,31 @@ func (c *Client) EnsureLoadBalancer(ctx context.Context, lb LoadBalancerDesiredS
 		return errors.New("invalid load balancer specification")
 	}
 	name := LoadBalancerName(lb.ID)
-	if err := c.run(ctx, "--if-exists", "lb-del", name); err != nil {
-		return err
-	}
 	if len(lb.Backends) == 0 {
-		return nil
+		return c.run(ctx, "--if-exists", "lb-del", name)
 	}
 	vip := fmt.Sprintf("%s:%d", lb.VIP, lb.VIPPort)
 	targets := make([]string, 0, len(lb.Backends))
 	for _, b := range lb.Backends {
 		targets = append(targets, fmt.Sprintf("%s:%d", b.IP, b.Port))
 	}
-	if err := c.run(ctx, "lb-add", name, vip, strings.Join(targets, ","), lb.Protocol); err != nil {
-		return err
+	// Replace the load balancer and its attachments in one atomic ovn-nbctl
+	// transaction so a transient failure never leaves the VIP removed.
+	args := []string{
+		"--if-exists", "lb-del", name,
+		"--", "lb-add", name, vip, strings.Join(targets, ","), lb.Protocol,
 	}
 	router := strings.TrimSpace(lb.RouterName)
 	if catalog.ValidUUID(lb.VPCID) {
 		router = VPCRouterName(lb.VPCID)
 	}
 	if router != "" {
-		if err := c.run(ctx, "lr-lb-add", router, name); err != nil {
-			return err
-		}
+		args = append(args, "--", "lr-lb-add", router, name)
 	}
 	for _, subnetID := range lb.SubnetIDs {
-		if err := c.run(ctx, "ls-lb-add", SwitchName(subnetID), name); err != nil {
-			return err
-		}
+		args = append(args, "--", "ls-lb-add", SwitchName(subnetID), name)
 	}
-	return nil
+	return c.run(ctx, args...)
 }
 
 func (c *Client) DeleteLoadBalancer(ctx context.Context, lb LoadBalancerDesiredState) error {
@@ -908,6 +936,38 @@ func (c *Client) DeleteLoadBalancer(ctx context.Context, lb LoadBalancerDesiredS
 		return errors.New("invalid load balancer UUID")
 	}
 	return c.run(ctx, "--if-exists", "lb-del", LoadBalancerName(lb.ID))
+}
+
+func (c *Client) EnsurePortForwardingRule(ctx context.Context, pf PortForwardingRuleDesiredState) error {
+	if !catalog.ValidUUID(pf.ID) || strings.TrimSpace(pf.PublicIP) == "" || strings.TrimSpace(pf.TargetIP) == "" ||
+		(pf.Protocol != "tcp" && pf.Protocol != "udp") ||
+		pf.PublicPort < 1 || pf.PublicPort > 65535 || pf.PrivatePort < 1 || pf.PrivatePort > 65535 {
+		return errors.New("invalid port forwarding specification")
+	}
+	router := ""
+	switch {
+	case catalog.ValidUUID(pf.VPCID):
+		router = VPCRouterName(pf.VPCID)
+	case catalog.ValidUUID(pf.NetworkID):
+		router = TenantRouterName(pf.NetworkID)
+	default:
+		return errors.New("floating IP is not associated with a routed network or VPC")
+	}
+	name := PortForwardingRuleName(pf.ID)
+	vip := fmt.Sprintf("%s:%d", pf.PublicIP, pf.PublicPort)
+	target := fmt.Sprintf("%s:%d", pf.TargetIP, pf.PrivatePort)
+	return c.run(ctx,
+		"--if-exists", "lb-del", name,
+		"--", "lb-add", name, vip, target, pf.Protocol,
+		"--", "lr-lb-add", router, name,
+	)
+}
+
+func (c *Client) DeletePortForwardingRule(ctx context.Context, pf PortForwardingRuleDesiredState) error {
+	if !catalog.ValidUUID(pf.ID) {
+		return errors.New("invalid port forwarding rule UUID")
+	}
+	return c.run(ctx, "--if-exists", "lb-del", PortForwardingRuleName(pf.ID))
 }
 
 func BuildACLMatch(pgName string, rule SecurityGroupRule) (dir, match, verdict string, err error) {

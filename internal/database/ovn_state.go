@@ -80,40 +80,17 @@ func (c *Catalog) UpdateProviderNetworkAllocationRange(ctx context.Context, zone
 	}
 	startAddr, endAddr = startAddr.Unmap(), endAddr.Unmap()
 
-	for _, q := range []string{
-		`SELECT host(a.address) FROM latticeve.ip_allocations a JOIN latticeve.network_provider_bindings b ON b.network_id = a.network_id WHERE b.provider_network_id = $1 AND a.allocation_type = 'public'`,
-		`SELECT host(address) FROM latticeve.floating_ips WHERE provider_network_id = $1 AND state <> 'deleting'`,
-		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-	} {
-		rows, err := tx.Query(ctx, q, providerNetworkID)
-		if err != nil {
-			return catalog.ProviderNetwork{}, err
+	used := make(map[netip.Addr]struct{})
+	if err := collectProviderNetworkUsedIPv4(ctx, tx, providerNetworkID, used); err != nil {
+		return catalog.ProviderNetwork{}, err
+	}
+	for addr := range used {
+		if !addr.Is4() {
+			continue
 		}
-		for rows.Next() {
-			var s string
-			if err := rows.Scan(&s); err != nil {
-				rows.Close()
-				return catalog.ProviderNetwork{}, err
-			}
-			addr, err := netip.ParseAddr(s)
-			if err != nil {
-				continue
-			}
-			addr = addr.Unmap()
-			if !addr.Is4() {
-				continue
-			}
-			if addr.Compare(startAddr) < 0 || addr.Compare(endAddr) > 0 {
-				rows.Close()
-				return catalog.ProviderNetwork{}, fmt.Errorf("%w: allocated IP %s falls outside %s-%s", catalog.ErrConflict, addr.String(), startAddr.String(), endAddr.String())
-			}
+		if addr.Compare(startAddr) < 0 || addr.Compare(endAddr) > 0 {
+			return catalog.ProviderNetwork{}, fmt.Errorf("%w: allocated IP %s falls outside %s-%s", catalog.ErrConflict, addr.String(), startAddr.String(), endAddr.String())
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return catalog.ProviderNetwork{}, err
-		}
-		rows.Close()
 	}
 
 	var item catalog.ProviderNetwork
@@ -395,6 +372,21 @@ func (c *Catalog) MarkPortReconciled(ctx context.Context, id string, generation 
 		defer tx.Rollback(context.Background())
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET port_id = NULL, updated_at = clock_timestamp()
 			WHERE port_id = $1 AND state IN ('deleting', 'deleted')`, id); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `WITH disassociated AS (
+			UPDATE latticeve.floating_ips
+			SET port_id = NULL, fixed_ip = NULL,
+				state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'pending' END,
+				desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+			WHERE port_id = $1
+			RETURNING id
+		)
+		UPDATE latticeve.port_forwarding_rules
+		SET state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'pending' END,
+			desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE floating_ip_id IN (SELECT id FROM disassociated)
+			AND state <> 'deleting'`, id); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM latticeve.network_ports WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation); err != nil {
@@ -691,11 +683,7 @@ func (c *Catalog) ListLoadBalancersToReconcile(ctx context.Context) ([]ovn.LoadB
 			return nil, err
 		}
 		if item.VPCID == "" && networkID != "" && netTopology == "routed" {
-			if extProviderID != "" && snatIP != "" {
-				item.RouterName = ovn.TenantRouterName(networkID)
-			} else if zoneID != "" {
-				item.RouterName = ovn.RouterName(zoneID)
-			}
+			item.RouterName = ovn.TenantRouterName(networkID)
 		}
 		if len(backendsRaw) > 0 {
 			_ = json.Unmarshal(backendsRaw, &item.Backends)
@@ -718,6 +706,50 @@ func (c *Catalog) MarkLoadBalancerReconciled(ctx context.Context, id string, gen
 
 func (c *Catalog) MarkLoadBalancerError(ctx context.Context, id string, generation int64, message string) error {
 	_, err := c.pool.Exec(ctx, `UPDATE latticeve.load_balancers
+		SET state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'error' END, ovn_error = $3, updated_at = clock_timestamp()
+		WHERE id = $1 AND desired_generation = $2`, id, generation, sanitizeOVNError(message))
+	return err
+}
+
+func (c *Catalog) ListPortForwardingRulesToReconcile(ctx context.Context) ([]ovn.PortForwardingRuleDesiredState, error) {
+	rows, err := c.pool.Query(ctx, `SELECT pf.id::text, coalesce(f.network_id::text, ''), coalesce(n.vpc_id::text, ''),
+			host(f.address), pf.protocol, pf.public_port, host(pf.target_ip), pf.private_port,
+			pf.state, pf.desired_generation
+		FROM latticeve.port_forwarding_rules pf
+		JOIN latticeve.floating_ips f ON f.id = pf.floating_ip_id
+		LEFT JOIN latticeve.networks n ON n.id = f.network_id
+		WHERE pf.observed_generation < pf.desired_generation OR pf.state = 'deleting'
+		ORDER BY pf.created_at, pf.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ovn.PortForwardingRuleDesiredState, 0)
+	for rows.Next() {
+		var item ovn.PortForwardingRuleDesiredState
+		if err := rows.Scan(&item.ID, &item.NetworkID, &item.VPCID, &item.PublicIP,
+			&item.Protocol, &item.PublicPort, &item.TargetIP, &item.PrivatePort,
+			&item.State, &item.Generation); err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (c *Catalog) MarkPortForwardingRuleReconciled(ctx context.Context, id string, generation int64, deleted bool) error {
+	if deleted {
+		_, err := c.pool.Exec(ctx, `DELETE FROM latticeve.port_forwarding_rules WHERE id = $1 AND state = 'deleting' AND desired_generation = $2`, id, generation)
+		return err
+	}
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.port_forwarding_rules
+		SET state = 'ready', observed_generation = $2, ovn_error = '', updated_at = clock_timestamp()
+		WHERE id = $1 AND state <> 'deleting' AND desired_generation = $2 AND observed_generation < $2`, id, generation)
+	return err
+}
+
+func (c *Catalog) MarkPortForwardingRuleError(ctx context.Context, id string, generation int64, message string) error {
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.port_forwarding_rules
 		SET state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'error' END, ovn_error = $3, updated_at = clock_timestamp()
 		WHERE id = $1 AND desired_generation = $2`, id, generation, sanitizeOVNError(message))
 	return err
