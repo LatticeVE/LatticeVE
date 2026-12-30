@@ -648,3 +648,57 @@ func TestCommitStagedFileReplacementsRollsBackRenameFailure(t *testing.T) {
 		t.Fatalf("backup files left behind after rollback: %v err=%v", backups, err)
 	}
 }
+
+func TestStorageExecutorVolumeDeleteAndPostRevertState(t *testing.T) {
+	// #17: volume_delete removes host artifact and is idempotent when missing.
+	executor, _, poolPath := newStorageTestExecutor(t, "shut off")
+	volPath, err := volumeArtifactPath(poolPath, testProjectID, testVolumeID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, volPath, "volume-data")
+	delTask := catalog.HostStorageTask{
+		Kind:          "volume_delete",
+		ProjectID:     testProjectID,
+		VolumeID:      testVolumeID,
+		Format:        "raw",
+		StoragePoolID: testPoolID,
+		PoolPath:      poolPath,
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &delTask}); err != nil {
+		t.Fatalf("volume_delete first call: %v", err)
+	}
+	if _, err := os.Stat(volPath); !os.IsNotExist(err) {
+		t.Fatalf("expected volume file removed, stat err=%v", err)
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &delTask}); err != nil {
+		t.Fatalf("volume_delete idempotent call: %v", err)
+	}
+
+	// #27: ExecuteWithResult reports actual post-revert runtime state ("stopped").
+	rootSnap, err := vmSnapshotArtifactPath(poolPath, testProjectID, testSnapshot, "root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, rootSnap, "snap-root")
+	rootDst := filepath.Join(poolPath, testRootDisk, "disk.qcow2")
+	writeTestFile(t, rootDst, "old-root")
+	revert := catalog.HostStorageTask{
+		Kind:       "vm_snapshot_revert",
+		ProjectID:  testProjectID,
+		VMID:       testVMID,
+		Runtime:    "libvirt",
+		SnapshotID: testSnapshot,
+		WasRunning: true, // stale DB state says running, actual domain is shut off
+		Disks: []catalog.HostStorageDisk{{
+			Kind: "root", DiskID: testRootDisk, Format: "qcow2", StoragePoolID: testPoolID, PoolPath: poolPath,
+		}},
+	}
+	vmState, err := executor.ExecuteWithResult(context.Background(), catalog.HostVMTask{Storage: &revert})
+	if err != nil {
+		t.Fatalf("ExecuteWithResult(vm_snapshot_revert): %v", err)
+	}
+	if vmState != "stopped" {
+		t.Fatalf("ExecuteWithResult returned vmState=%q, want stopped", vmState)
+	}
+}

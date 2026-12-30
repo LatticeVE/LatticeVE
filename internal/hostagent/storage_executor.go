@@ -17,33 +17,55 @@ import (
 )
 
 func (e *VMExecutor) executeStorage(ctx context.Context, task catalog.HostStorageTask) error {
+	_, err := e.executeStorageWithResult(ctx, task)
+	return err
+}
+
+func (e *VMExecutor) executeStorageWithResult(ctx context.Context, task catalog.HostStorageTask) (string, error) {
 	if e == nil || !catalog.ValidUUID(task.ProjectID) || strings.TrimSpace(task.Kind) == "" {
-		return errors.New("invalid storage task")
+		return "", errors.New("invalid storage task")
 	}
 	switch task.Kind {
 	case "volume_attach":
-		return e.storageVolumeAttach(ctx, task)
+		return "", e.storageVolumeAttach(ctx, task)
 	case "volume_detach":
-		return e.storageVolumeDetach(ctx, task)
+		return "", e.storageVolumeDetach(ctx, task)
 	case "volume_resize":
-		return e.storageVolumeResize(ctx, task)
+		return "", e.storageVolumeResize(ctx, task)
+	case "volume_delete":
+		return "", e.storageVolumeDelete(ctx, task)
 	case "volume_snapshot_create":
-		return e.storageVolumeSnapshotCreate(ctx, task)
+		return "", e.storageVolumeSnapshotCreate(ctx, task)
 	case "volume_snapshot_delete":
-		return e.storageSnapshotDelete(ctx, task.ProjectID, task.StoragePoolID, task.PoolPath, "snapshots", task.SnapshotID)
+		return "", e.storageSnapshotDelete(ctx, task.ProjectID, task.StoragePoolID, task.PoolPath, "snapshots", task.SnapshotID)
 	case "volume_clone":
-		return e.storageVolumeClone(ctx, task)
+		return "", e.storageVolumeClone(ctx, task)
 	case "vm_snapshot_create":
-		return e.storageVMSnapshotCreate(ctx, task)
+		return "", e.storageVMSnapshotCreate(ctx, task)
 	case "vm_snapshot_revert":
 		return e.storageVMSnapshotRevert(ctx, task)
 	case "vm_snapshot_delete":
-		return e.storageVMSnapshotDelete(ctx, task)
+		return "", e.storageVMSnapshotDelete(ctx, task)
 	case "vm_snapshot_clone":
-		return e.storageVMSnapshotClone(ctx, task)
+		return "", e.storageVMSnapshotClone(ctx, task)
 	default:
-		return fmt.Errorf("unsupported storage action %q", task.Kind)
+		return "", fmt.Errorf("unsupported storage action %q", task.Kind)
 	}
+}
+
+func (e *VMExecutor) storageVolumeDelete(ctx context.Context, task catalog.HostStorageTask) error {
+	_, poolPath, err := e.storagePool(task.StoragePoolID, task.PoolPath)
+	if err != nil {
+		return err
+	}
+	path, err := volumeArtifactPath(poolPath, task.ProjectID, task.VolumeID, task.Format)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return syncDirPath(filepath.Dir(path))
 }
 
 func (e *VMExecutor) storagePool(poolID, poolPath string) (*os.Root, string, error) {
@@ -368,29 +390,29 @@ func (e *VMExecutor) storageVMSnapshotCreate(ctx context.Context, task catalog.H
 	})
 }
 
-func (e *VMExecutor) storageVMSnapshotRevert(ctx context.Context, task catalog.HostStorageTask) error {
+func (e *VMExecutor) storageVMSnapshotRevert(ctx context.Context, task catalog.HostStorageTask) (string, error) {
 	if !catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.SnapshotID) || len(task.Disks) == 0 {
-		return errors.New("invalid VM snapshot revert request")
+		return "", errors.New("invalid VM snapshot revert request")
 	}
 	pairs := make([]fileCopyPair, 0, len(task.Disks))
 	seenDst := make(map[string]bool, len(task.Disks))
 	for _, disk := range task.Disks {
 		root, poolPath, err := e.storagePool(disk.StoragePoolID, disk.PoolPath)
 		if err != nil {
-			return err
+			return "", err
 		}
 		key, err := storageDiskKey(disk)
 		if err != nil {
-			return err
+			return "", err
 		}
 		src, err := vmSnapshotArtifactPath(poolPath, task.ProjectID, task.SnapshotID, key)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if info, err := os.Stat(src); err != nil {
-			return fmt.Errorf("snapshot artifact is not available: %w", err)
+			return "", fmt.Errorf("snapshot artifact is not available: %w", err)
 		} else if !info.Mode().IsRegular() {
-			return errors.New("snapshot artifact is not a regular file")
+			return "", errors.New("snapshot artifact is not a regular file")
 		}
 		var dst string
 		switch disk.Kind {
@@ -400,60 +422,63 @@ func (e *VMExecutor) storageVMSnapshotRevert(ctx context.Context, task catalog.H
 			dst, err = volumeArtifactPath(poolPath, task.ProjectID, disk.VolumeID, disk.Format)
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
 		cleanDst := filepath.Clean(dst)
 		if seenDst[cleanDst] {
-			return fmt.Errorf("duplicate snapshot revert destination %s", cleanDst)
+			return "", fmt.Errorf("duplicate snapshot revert destination %s", cleanDst)
 		}
 		seenDst[cleanDst] = true
 		pairs = append(pairs, fileCopyPair{src: src, dst: cleanDst})
 	}
 	staged, cleanupTemps, err := stageFileReplacements(ctx, pairs)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	restartLibvirt := false
 	if task.Runtime == "firecracker" {
 		if e.Firecracker == nil {
 			cleanupTemps()
-			return errors.New("firecracker runtime is not configured on this host")
+			return "", errors.New("firecracker runtime is not configured on this host")
 		}
 		inactive, err := e.Firecracker.unitInactive(ctx, FirecrackerUnitName(task.VMID))
 		if err != nil {
 			cleanupTemps()
-			return fmt.Errorf("check firecracker VM state before snapshot revert: %w", err)
+			return "", fmt.Errorf("check firecracker VM state before snapshot revert: %w", err)
 		}
 		if !inactive {
 			cleanupTemps()
-			return errors.New("firecracker VM must be stopped before reverting a snapshot")
+			return "", errors.New("firecracker VM must be stopped before reverting a snapshot")
 		}
 	} else {
 		if e.Libvirt == nil {
 			cleanupTemps()
-			return errors.New("libvirt runtime is not configured on this host")
+			return "", errors.New("libvirt runtime is not configured on this host")
 		}
 		state, err := e.Libvirt.DomainState(ctx, task.VMID)
 		if err != nil {
 			cleanupTemps()
-			return err
+			return "", err
 		}
 		if state != "shut off" && state != "missing" {
 			if err := e.Libvirt.StopDomain(ctx, task.VMID, 10*time.Second); err != nil {
 				cleanupTemps()
-				return err
+				return "", err
 			}
 			restartLibvirt = state == "running" || state == "paused" || state == "blocked" || state == "idle" || state == "in shutdown" || state == "pmsuspended"
 		}
 	}
 	if err := finalizeStagedFileReplacements(staged, cleanupTemps); err != nil {
-		return err
+		return "", err
 	}
 	if restartLibvirt {
-		return e.Libvirt.StartDomain(ctx, task.VMID)
+		if err := e.Libvirt.StartDomain(ctx, task.VMID); err != nil {
+			return "", err
+		}
+		return "running", nil
 	}
-	return nil
+	return "stopped", nil
 }
 
 func (e *VMExecutor) storageVMSnapshotDelete(ctx context.Context, task catalog.HostStorageTask) error {
