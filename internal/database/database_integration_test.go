@@ -2263,12 +2263,25 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := catalogStore.PromoteAgentCA(ctx, newCAFP[:]); err != nil {
 		t.Fatal("PromoteAgentCA:", err)
 	}
+	// Renew the host certificate under the newly promoted active CA before
+	// retiring the old CA so we verify retirement revokes only old-CA certs.
+	postRotationFP := sha256.Sum256([]byte("post-ca-rotation-host-cert"))
+	if err := catalogStore.RegisterRenewedHostCertificate(ctx, host.ID, renewedFingerprint[:], postRotationFP[:], "serial-post-rot", time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal("RegisterRenewedHostCertificate under new CA:", err)
+	}
 	if _, err := catalogStore.RetireAgentCA(ctx, newCAFP[:]); !errors.Is(err, catalog.ErrConflict) {
 		t.Fatalf("retiring active CA err = %v, want ErrConflict", err)
 	}
 	if retired, err := catalogStore.RetireAgentCA(ctx, agentCAFingerprint[:]); err != nil || retired.State != "retired" {
 		t.Fatalf("RetireAgentCA = %#v err=%v", retired, err)
 	}
+	if err := catalogStore.VerifyHostCertificate(ctx, host.ID, renewedFingerprint[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("old-CA host cert should be revoked on CA retirement, got err=%v", err)
+	}
+	if err := catalogStore.VerifyHostCertificate(ctx, host.ID, postRotationFP[:]); err != nil {
+		t.Fatalf("new-CA host cert should remain valid after old CA retirement, got err=%v", err)
+	}
+	renewedFingerprint = postRotationFP
 
 	// Verify official K3s image catalog upsert and automatic template resolution.
 	officialSpec := func(version, name, artifact string) catalog.OfficialK3sTemplateSpec {
@@ -3650,8 +3663,16 @@ func testRemainingFeaturesPostgres(
 		t.Fatalf("CreateVM with SSHKeyIDs: %v", err)
 	}
 	var cloudInit string
-	if err := pool.QueryRow(ctx, `SELECT cloud_init_user_data FROM latticeve.virtual_machines WHERE id = $1`, sshVM.ID).Scan(&cloudInit); err != nil || !strings.Contains(cloudInit, "ops@example.com") {
-		t.Fatalf("cloud_init_user_data missing injected SSH key: %q err=%v", cloudInit, err)
+	var cloudInitEncrypted bool
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_user_data, cloud_init_encrypted FROM latticeve.virtual_machines WHERE id = $1`, sshVM.ID).Scan(&cloudInit, &cloudInitEncrypted); err != nil {
+		t.Fatalf("query sshVM cloud_init_user_data: %v", err)
+	}
+	if !cloudInitEncrypted || strings.Contains(cloudInit, "ops@example.com") {
+		t.Fatalf("expected encrypted cloud_init_user_data without plaintext, enc=%v val=%q", cloudInitEncrypted, cloudInit)
+	}
+	decryptedCloudInit, err := decryptScopedText("k3s_vm_bootstrap", "virtual_machines:cloud_init_user_data:"+sshVM.ID, cloudInit, true)
+	if err != nil || !strings.Contains(decryptedCloudInit, "ops@example.com") {
+		t.Fatalf("decrypted cloud_init_user_data missing injected SSH key: %q err=%v", decryptedCloudInit, err)
 	}
 	if err := catalogStore.DeleteSSHKey(ctx, projID, sshKey.ID); err != nil {
 		t.Fatalf("DeleteSSHKey: %v", err)
@@ -4072,5 +4093,128 @@ func testRemainingFeaturesPostgres(
 	})
 	if err != nil || w1BGP.State != "disabled" {
 		t.Fatalf("CreateBGPPeer w1 = %#v err=%v", w1BGP, err)
+	}
+
+	// Wave 2 hardening invariants:
+	// #9: retiring a CA revokes certificates issued by it.
+	var oldCAFP, newCAFP, hostCertFP [32]byte
+	oldCAFP[0], newCAFP[0], hostCertFP[0] = 0x71, 0x72, 0x73
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.installation_ca_certificates (fingerprint, certificate_pem, state, not_after)
+		VALUES ($1, 'old-ca', 'retiring', now() + interval '1 day'), ($2, 'new-ca', 'active', now() + interval '1 day')
+		ON CONFLICT (fingerprint) DO UPDATE SET state = EXCLUDED.state`, oldCAFP[:], newCAFP[:]); err != nil {
+		// Replace any existing active CA row for this isolated test, then restore it.
+		var prevActive []byte
+		_ = pool.QueryRow(ctx, `SELECT fingerprint FROM latticeve.installation_ca_certificates WHERE state = 'active'`).Scan(&prevActive)
+		if _, err := pool.Exec(ctx, `UPDATE latticeve.installation_ca_certificates SET state = 'retiring' WHERE state = 'active'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO latticeve.installation_ca_certificates (fingerprint, certificate_pem, state, not_after)
+			VALUES ($1, 'old-ca', 'retiring', now() + interval '1 day'), ($2, 'new-ca', 'active', now() + interval '1 day')`, oldCAFP[:], newCAFP[:]); err != nil {
+			t.Fatalf("insert wave2 test CAs: %v", err)
+		}
+		defer func() {
+			_, _ = pool.Exec(ctx, `DELETE FROM latticeve.installation_ca_certificates WHERE fingerprint IN ($1, $2)`, oldCAFP[:], newCAFP[:])
+			if len(prevActive) > 0 {
+				_, _ = pool.Exec(ctx, `UPDATE latticeve.installation_ca_certificates SET state = 'active' WHERE fingerprint = $1`, prevActive)
+			}
+		}()
+	} else {
+		defer pool.Exec(ctx, `DELETE FROM latticeve.installation_ca_certificates WHERE fingerprint IN ($1, $2)`, oldCAFP[:], newCAFP[:])
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint, host_id, serial_number, not_after, issuer_ca_fingerprint)
+		VALUES ($1, $2, 'w2-serial-73', now() + interval '1 day', $3)`, hostCertFP[:], hostID, oldCAFP[:]); err != nil {
+		t.Fatalf("insert wave2 host cert: %v", err)
+	}
+	defer pool.Exec(ctx, `DELETE FROM latticeve.host_agent_certificates WHERE fingerprint = $1`, hostCertFP[:])
+	if err := catalogStore.VerifyHostCertificate(ctx, hostID, hostCertFP[:]); err != nil {
+		t.Fatalf("VerifyHostCertificate before CA retire err = %v", err)
+	}
+	if _, err := catalogStore.RetireAgentCA(ctx, oldCAFP[:]); err != nil {
+		t.Fatalf("RetireAgentCA oldCAFP err = %v", err)
+	}
+	if err := catalogStore.VerifyHostCertificate(ctx, hostID, hostCertFP[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("VerifyHostCertificate after CA retire err = %v, want ErrNotFound", err)
+	}
+
+	// #10: CreateVM encrypts cloud_init_user_data and omits plaintext from jobs.request.
+	t.Setenv("LATTICEVE_SECRET_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	secretUserData := "#cloud-config\npassword: super-secret-wave2-pw\n"
+	w2VM, w2JobID, err := catalogStore.CreateVM(ctx, adminIdentity, w1Proj.ID, catalog.VMCreateSpec{
+		Name: "w2-cloudinit-vm", TemplateID: vmTemplateID, OfferingID: vmOfferingID,
+		CloudInitUserData: secretUserData, IdempotencyKey: "w2-cloudinit-key-1",
+	})
+	if err != nil {
+		t.Fatalf("CreateVM w2 cloud-init: %v", err)
+	}
+	var storedUD string
+	var isEnc bool
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_user_data, cloud_init_encrypted FROM latticeve.virtual_machines WHERE id = $1`, w2VM.ID).Scan(&storedUD, &isEnc); err != nil {
+		t.Fatalf("query w2 vm cloud-init: %v", err)
+	}
+	if !isEnc || strings.Contains(storedUD, "super-secret-wave2-pw") {
+		t.Fatalf("expected encrypted cloud_init_user_data without plaintext, enc=%v val=%q", isEnc, storedUD)
+	}
+	var jobReqText string
+	if err := pool.QueryRow(ctx, `SELECT request::text FROM latticeve.jobs WHERE id = $1`, w2JobID).Scan(&jobReqText); err != nil {
+		t.Fatalf("query w2 job request: %v", err)
+	}
+	if strings.Contains(jobReqText, "super-secret-wave2-pw") {
+		t.Fatalf("jobs.request leaked plaintext cloud-init user data: %s", jobReqText)
+	}
+
+	// #11: AcceptInvite records authorization_audit and rejects disabled scope.
+	w2InvProj, err := catalogStore.CreateProject(ctx, acctID, "w2-invite-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject w2InvProj: %v", err)
+	}
+	_, w2InvTok, err := catalogStore.CreateInvite(ctx, adminIdentity, catalog.InviteSpec{
+		Scope: "project", ScopeID: w2InvProj.ID, Email: "w2-invitee@example.com", Role: "project_reader",
+	})
+	if err != nil {
+		t.Fatalf("CreateInvite w2: %v", err)
+	}
+	w2Invitee := catalog.Principal{Issuer: issuer, Subject: "w2-invitee-user", Type: "user"}
+	if _, _, err := catalogStore.AcceptInvite(ctx, w2Invitee, w2InvTok); err != nil {
+		t.Fatalf("AcceptInvite w2: %v", err)
+	}
+	var auditCnt int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.authorization_audit a
+		JOIN latticeve.principals p ON p.id = a.target_id
+		WHERE a.scope_type = 'project' AND a.scope_id = $1 AND p.subject = $2 AND a.action = 'grant' AND a.role = 'project_reader'`,
+		w2InvProj.ID, w2Invitee.Subject).Scan(&auditCnt); err != nil || auditCnt != 1 {
+		t.Fatalf("expected 1 authorization_audit row for AcceptInvite, got %d err=%v", auditCnt, err)
+	}
+
+	// #12: Deleting a project preserves events with project_id = NULL.
+	w2EvProj, err := catalogStore.CreateProject(ctx, acctID, "w2-event-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject w2EvProj: %v", err)
+	}
+	w2EvID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.events (id, project_id, actor_issuer, actor_subject, category, action, resource_type, resource_id, level, message)
+		VALUES ($1, $2::uuid, $3, $4, 'iam', 'test', 'projects', $2::text, 'info', 'before delete')`,
+		w2EvID, w2EvProj.ID, adminIdentity.Issuer, adminIdentity.Subject); err != nil {
+		t.Fatalf("insert w2 event: %v", err)
+	}
+	if err := catalogStore.DeleteProject(ctx, w2EvProj.ID); err != nil {
+		t.Fatalf("DeleteProject w2EvProj: %v", err)
+	}
+	var preservedNull bool
+	if err := pool.QueryRow(ctx, `SELECT project_id IS NULL FROM latticeve.events WHERE id = $1`, w2EvID).Scan(&preservedNull); err != nil || !preservedNull {
+		t.Fatalf("expected event preserved with project_id NULL after project delete, preservedNull=%v err=%v", preservedNull, err)
+	}
+
+	// #13: Unprovisioned principal cannot create API keys; provisioned principal is capped at 25.
+	ghost := catalog.Principal{Issuer: issuer, Subject: "w2-ghost-no-principal", Type: "user"}
+	if _, _, err := catalogStore.CreateAPIKey(ctx, ghost, catalog.APIKeySpec{Name: "ghost-key"}); !errors.Is(err, catalog.ErrForbidden) {
+		t.Fatalf("unprovisioned CreateAPIKey err = %v, want ErrForbidden", err)
+	}
+	for i := 0; i < 25; i++ {
+		if _, _, err := catalogStore.CreateAPIKey(ctx, w2Invitee, catalog.APIKeySpec{Name: fmt.Sprintf("k-%d", i)}); err != nil {
+			t.Fatalf("CreateAPIKey %d err = %v", i, err)
+		}
+	}
+	if _, _, err := catalogStore.CreateAPIKey(ctx, w2Invitee, catalog.APIKeySpec{Name: "k-25"}); !errors.Is(err, catalog.ErrQuotaExceeded) {
+		t.Fatalf("26th CreateAPIKey err = %v, want ErrQuotaExceeded", err)
 	}
 }
