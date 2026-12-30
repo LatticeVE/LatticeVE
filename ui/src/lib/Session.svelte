@@ -460,12 +460,23 @@
         {#if error}<p class="error" role="alert">{error}</p>{/if}
         {#if setupError}<p class="error" role="alert">{setupError}</p>{/if}
         {#if setupRequired}
-          <p class="muted">Welcome to LatticeVE. Set up the first system administrator to manage accounts, projects, zones, infrastructure, and access across this controller.</p>
+          <p class="muted">Welcome to LatticeVE. Create your first system administrator on the controller shell, then sign in to configure accounts, projects, zones, OIDC, or additional local users.</p>
           <ol class="setup-steps muted">
-            <li>On the controller shell, run {@render controllerCommand('latticeve setup-token')}.</li>
-            <li>Paste the one-time code below. It expires in 10 minutes.</li>
+            <li>On the controller shell, run {@render controllerCommand('latticeve create-admin --username admin')}.</li>
+            <li>Once created, continue below to sign in with your new credentials.</li>
           </ol>
-          {@render codeForm(true, true)}
+          <button class="btn primary" type="button" onclick={() => void showSignIn()}>Continue to sign in</button>
+          <details class="alternate">
+            <summary>Use a one-time setup code</summary>
+            <div class="stack">
+              <p class="muted">Alternatively, run {@render controllerCommand('latticeve setup-token')} on the controller and paste the 10-minute code below.</p>
+              {@render codeForm(true, false)}
+            </div>
+          </details>
+          <details class="alternate" open={triedBearer}>
+            <summary>Sign in with OAuth2 access token</summary>
+            <div class="stack">{@render bearerSignIn(false)}</div>
+          </details>
         {:else}
           {#if providersError}<p class="error" role="alert">{providersError}</p>{/if}
           {#if setup?.local_password_enabled}

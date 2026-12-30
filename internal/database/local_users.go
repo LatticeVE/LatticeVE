@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -557,4 +558,63 @@ func (c *Catalog) ChangeLocalUserPassword(ctx context.Context, username, current
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// BootstrapLocalAdmin creates a local system_admin user from the controller CLI
+// (`latticeve create-admin`). When allowExisting is false, it refuses if any
+// active system_admin already exists; otherwise it creates an additional admin.
+func (c *Catalog) BootstrapLocalAdmin(ctx context.Context, spec catalog.LocalUserCreateSpec, allowExisting bool) (catalog.LocalUser, error) {
+	username, err := authn.ValidateUsername(spec.Username)
+	if err != nil {
+		return catalog.LocalUser{}, catalog.ErrInvalidSpecification
+	}
+	displayName, email, err := normalizeLocalUserProfile(spec.DisplayName, spec.Email)
+	if err != nil {
+		return catalog.LocalUser{}, err
+	}
+	passwordHash, err := authn.HashPassword(spec.Password)
+	if err != nil {
+		return catalog.LocalUser{}, catalog.ErrInvalidSpecification
+	}
+
+	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return catalog.LocalUser{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var localPrincipalID *string
+	if err := tx.QueryRow(ctx, `SELECT local_principal_id::text FROM latticeve.local_access WHERE singleton FOR UPDATE`).Scan(&localPrincipalID); err != nil {
+		return catalog.LocalUser{}, err
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE latticeve.system_role_bindings IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return catalog.LocalUser{}, err
+	}
+	var hasAdmin bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.system_role_bindings srb
+		JOIN latticeve.principals p ON p.id = srb.principal_id
+		WHERE srb.role = 'system_admin' AND p.state = 'active'
+	)`).Scan(&hasAdmin); err != nil {
+		return catalog.LocalUser{}, err
+	}
+	if hasAdmin && !allowExisting {
+		return catalog.LocalUser{}, fmt.Errorf("%w: installation already has an active system administrator (pass --allow-existing to create another)", catalog.ErrConflict)
+	}
+	// Invalidate any unused initial setup code once a system administrator exists.
+	if localPrincipalID == nil {
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.local_access
+			SET code_hash = NULL, code_expires_at = NULL
+			WHERE singleton`); err != nil {
+			return catalog.LocalUser{}, err
+		}
+	}
+	user, err := insertLocalUserTx(ctx, tx, username, passwordHash, displayName, email, "system_admin", spec.MustChangePassword)
+	if err != nil {
+		return catalog.LocalUser{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.LocalUser{}, err
+	}
+	return user, nil
 }

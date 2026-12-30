@@ -38,9 +38,14 @@ The controller does not accept unverified JWTs as API bearer tokens.
 ## Initial setup, local password accounts, and break-glass sign-in
 
 1. Run `latticeve migrate` and `latticeve serve` with the installation's database configuration.
-2. On the controller shell, run `latticeve setup-token` with the same `LATTICEVE_DATABASE_URL`.
-3. Open the dashboard and paste the code into **Set up LatticeVE**. You can optionally supply an initial local administrator **username** and **password** (12–128 characters) during setup; otherwise only the break-glass `installation-admin` principal is created.
-4. Create the first account, project, and zone from the overview checklist.
+2. On the controller shell, create the first local system administrator:
+   ```sh
+   latticeve create-admin --username admin
+   ```
+   The command prompts interactively for a password (12–128 characters, hidden TTY input), or accepts `--password-stdin` / `--password-file` and optional `--must-change-password` for automated provisioning. Pass `--allow-existing` if you explicitly need to create an additional administrator after initial setup.
+3. Open the dashboard and sign in with your new username and password (or with an OAuth2 access token if an external JWT/OIDC provider is already configured), then configure OIDC providers, additional local users, accounts, projects, and zones.
+
+Alternatively, you can use `latticeve setup-token` to generate a single-use 10-minute browser setup code and complete setup from **Set up LatticeVE → Use a one-time setup code** (which can also create an optional local admin username and password).
 
 ### Local username/password accounts
 

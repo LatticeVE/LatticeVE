@@ -106,13 +106,15 @@ Or run `go run ./cmd/latticeve migrate` and `go run ./cmd/latticeve serve` separ
 
 ### 2. First-Time Local Administrator & Guided Setup
 
-If you skipped `init`, generate a one-time 10-minute setup code:
+Create the initial local system administrator on the controller shell (prompts for a 12–128 character password, or accepts `--password-stdin` / `--password-file` and `--must-change-password`):
 
 ```sh
-go run ./cmd/latticeve setup-token
+go run ./cmd/latticeve create-admin --username admin
 ```
 
-Open `http://127.0.0.1:8080/`, paste the token into **Set up LatticeVE** to bootstrap the initial local administrator (optionally creating a local username/password account during setup), and then open `http://127.0.0.1:8080/#/setup` (or click **Open Setup Wizard** on the Overview) to walk through workspace creation, host enrollment, storage pools, networking, and your first boot image. For break-glass CLI sign-ins on loopback (or when `LATTICEVE_LOCAL_ADMIN=true`), run:
+Open `http://127.0.0.1:8080/`, sign in with your new local administrator account (or use an OAuth2 access token if an external provider is already configured), and then open `http://127.0.0.1:8080/#/setup` (or click **Open Setup Wizard** on the Overview) to walk through workspace creation, host enrollment, storage pools, networking, and your first boot image.
+
+For one-time browser setup codes or break-glass CLI sign-ins on loopback (or when `LATTICEVE_LOCAL_ADMIN=true`), `latticeve setup-token` and `latticeve login-token` remain available:
 
 ```sh
 go run ./cmd/latticeve login-token

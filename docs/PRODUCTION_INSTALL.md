@@ -44,15 +44,17 @@ LatticeVE ships as a controller binary/package (`latticeve`), a pull-based host 
 
    Ensure `/var/lib/latticeve/templates`, `/var/lib/latticeve/pools`, and CA files are owned appropriately by the `latticeve` service user (private keys must be mode `0600` and never world-readable). If you do not set TLS files, the controller refuses non-loopback listeners; loopback-only development can omit TLS, but hosts cannot enroll over plain HTTP.
 
-4. Enable the service and issue a setup token:
+4. Enable the service and create the first local system administrator:
 
    ```sh
    systemctl daemon-reload
    systemctl enable --now latticeve
-   latticeve setup-token   # one-time local administrator setup code
+   latticeve create-admin --username admin
    ```
 
-5. Open `https://latticeve.example.com:8443/` (or the loopback URL), complete local administrator setup (optionally setting a local admin username and password hashed with Argon2id) or configure OIDC, and open **Setup Wizard**. The wizard calls `GET /api/v1/setup/readiness` and blocks launch until required checks pass (database, `LATTICEVE_SECRET_KEY`, HTTPS listener, host-agent CA). OVN and template store are reported as warnings when absent.
+   For unattended provisioning (e.g., Ansible), supply `--password-stdin` or `--password-file` together with `--must-change-password`. Alternatively, run `latticeve setup-token` for a 10-minute browser setup code.
+
+5. Open `https://latticeve.example.com:8443/` (or the loopback URL), sign in with your new local administrator (or an OAuth2 access token / configured OIDC provider), and open **Setup Wizard**. The wizard calls `GET /api/v1/setup/readiness` and blocks launch until required checks pass (database, `LATTICEVE_SECRET_KEY`, HTTPS listener, host-agent CA). OVN and template store are reported as warnings when absent.
 
 6. Authentication: use OIDC (`LATTICEVE_AUTH_PROVIDERS_FILE` or dynamic OIDC providers) or managed local password accounts (**Settings → Local Users**, Argon2id with per-password unique salts, lockout, and server-side mandatory password change) for team access. `LATTICEVE_LOCAL_ADMIN=true` is intended for break-glass CLI login tokens on protected networks. See [AUTHENTICATION.md](AUTHENTICATION.md).
 
