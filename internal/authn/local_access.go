@@ -19,8 +19,9 @@ const (
 )
 
 type LocalAccessStatus struct {
-	SetupRequired             bool `json:"setup_required"`
-	LocalSignIn               bool `json:"local_sign_in"`
-	LocalPasswordEnabled      bool `json:"local_password_enabled"`
-	LocalAdminPasswordEnabled bool `json:"local_admin_password_enabled"`
+	SetupRequired             bool   `json:"setup_required"`
+	LocalSignIn               bool   `json:"local_sign_in"`
+	LocalPasswordEnabled      bool   `json:"local_password_enabled"`
+	LocalAdminPasswordEnabled bool   `json:"local_admin_password_enabled"`
+	Version                   string `json:"version,omitempty"`
 }

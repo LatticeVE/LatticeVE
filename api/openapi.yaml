@@ -67,6 +67,7 @@ paths:
                   local_sign_in: { type: boolean }
                   local_password_enabled: { type: boolean }
                   local_admin_password_enabled: { type: boolean }
+                  version: { type: string }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
     post:
       tags: [Authentication]

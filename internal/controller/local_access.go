@@ -10,6 +10,7 @@ import (
 
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/version"
 )
 
 type LocalAccessStore interface {
@@ -58,7 +59,7 @@ func localAccessStatus(store LocalAccessStore, localUsers catalog.LocalUsers) ht
 		if store == nil {
 			reader, ok := localUsers.(localAccessStatusReader)
 			if !ok || reader == nil {
-				writeJSON(w, http.StatusOK, authn.LocalAccessStatus{})
+				writeJSON(w, http.StatusOK, authn.LocalAccessStatus{Version: version.Version})
 				return
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -70,6 +71,7 @@ func localAccessStatus(store LocalAccessStore, localUsers catalog.LocalUsers) ht
 			}
 			status.SetupRequired = false
 			status.LocalSignIn = false
+			status.Version = version.Version
 			writeJSON(w, http.StatusOK, status)
 			return
 		}
@@ -80,6 +82,7 @@ func localAccessStatus(store LocalAccessStore, localUsers catalog.LocalUsers) ht
 			writeProblem(w, "could not check installation setup", http.StatusServiceUnavailable)
 			return
 		}
+		status.Version = version.Version
 		writeJSON(w, http.StatusOK, status)
 	}
 }

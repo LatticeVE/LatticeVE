@@ -14,6 +14,7 @@ import (
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/version"
 )
 
 type fakeLocalUsersStore struct {
@@ -326,8 +327,8 @@ func TestLocalPasswordAccountsWorkWhenBreakGlassDisabled(t *testing.T) {
 	if err := json.Unmarshal(setupRec.Body.Bytes(), &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.SetupRequired || st.LocalSignIn || !st.LocalPasswordEnabled || !st.LocalAdminPasswordEnabled {
-		t.Fatalf("GET /auth/setup = %+v, want setup_required=false local_sign_in=false local_password_enabled=true local_admin_password_enabled=true", st)
+	if st.SetupRequired || st.LocalSignIn || !st.LocalPasswordEnabled || !st.LocalAdminPasswordEnabled || st.Version != version.Version {
+		t.Fatalf("GET /auth/setup = %+v, want setup_required=false local_sign_in=false local_password_enabled=true local_admin_password_enabled=true version=%q", st, version.Version)
 	}
 
 	// 2. Break-glass POST /auth/local-login is disabled (503) and break-glass token is rejected (401).

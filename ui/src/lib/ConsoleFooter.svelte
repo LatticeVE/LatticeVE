@@ -1,9 +1,41 @@
 <script module lang="ts">
   declare const __LATTICEVE_VERSION__: string;
+
+  let cachedVersion: string | undefined;
+  let versionPromise: Promise<string | undefined> | undefined;
+
+  function fetchRuntimeVersion(): Promise<string | undefined> {
+    if (cachedVersion) return Promise.resolve(cachedVersion);
+    if (!versionPromise) {
+      versionPromise = fetch('/auth/setup', { cache: 'no-store' })
+        .then(res => (res.ok ? res.json() : null))
+        .then((body: { version?: unknown } | null) => {
+          if (body && typeof body.version === 'string' && body.version.trim()) {
+            cachedVersion = body.version.trim();
+            return cachedVersion;
+          }
+          return undefined;
+        })
+        .catch(() => {
+          versionPromise = undefined;
+          return undefined;
+        });
+    }
+    return versionPromise;
+  }
 </script>
 
 <script lang="ts">
-  const version = typeof __LATTICEVE_VERSION__ === 'string' ? __LATTICEVE_VERSION__ : 'dev';
+  import { onMount } from 'svelte';
+
+  const fallbackVersion = typeof __LATTICEVE_VERSION__ === 'string' ? __LATTICEVE_VERSION__ : 'dev';
+  let version = $state(cachedVersion ?? fallbackVersion);
+
+  onMount(() => {
+    void fetchRuntimeVersion().then(v => {
+      if (v) version = v;
+    });
+  });
 </script>
 
 <footer class="console-footer">

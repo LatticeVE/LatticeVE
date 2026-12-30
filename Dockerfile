@@ -3,12 +3,13 @@ ARG GO_VERSION=1.27
 ARG UI_SOURCE=ui-builder
 
 FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-bookworm-slim AS ui-builder
+ARG VERSION=dev
 WORKDIR /src/ui
 COPY api/openapi.yaml /src/api/openapi.yaml
 COPY ui/package.json ui/package-lock.json ./
 RUN npm ci
 COPY ui/ ./
-RUN npm run build
+RUN VITE_LATTICEVE_VERSION="${VERSION}" npm run build
 
 FROM scratch AS ui-prebuilt
 COPY ui/build /src/ui/build
