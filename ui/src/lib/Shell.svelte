@@ -1,7 +1,7 @@
 <script lang="ts">
   import { afterNavigate, goto } from '$app/navigation';
   import { untrack } from 'svelte';
-  import { ArrowLeft, ChevronRight, Home, List, LoaderCircle, Plus, RefreshCw, Waypoints, X } from '@lucide/svelte';
+  import { ArrowLeft, ChevronRight, Home, List, LoaderCircle, Plus, RefreshCw, Trash2, Waypoints, X } from '@lucide/svelte';
   import type { Client, Principal } from './api';
   import type { ConsoleClient } from './consoleClient';
   import type { Catalog } from './catalog.svelte';
@@ -336,6 +336,9 @@
                 class="btn primary"
                 onclick={() => requestKind('networks', 'create', [], { zone_id: activeVPC.zone_id, vpc_id: activeVPC.id })}
               ><Plus size={16}/>Create network</button>
+              {#if activeVPC.state !== 'deleting'}
+                <button class="btn danger-outline" type="button" onclick={() => request('delete', [activeVPC])}><Trash2 size={14}/>Delete</button>
+              {/if}
             {:else}
               <button class="btn primary" disabled={!!unavailable} onclick={() => request('create')}><Plus size={16}/>Create VPC</button>
             {/if}
@@ -503,6 +506,8 @@
   .vpc-mode-btn{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:4px 11px;border-radius:6px;font-size:12.5px;font-weight:520;color:var(--muted);background:transparent}
   .vpc-mode-btn:hover{color:var(--fg)}
   .vpc-mode-btn.active{background:var(--primary);color:#fff}
+  .danger-outline{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 35%,var(--border-strong))}
+  .danger-outline:enabled:hover{background:color-mix(in srgb,var(--danger) 12%,var(--raised));border-color:var(--danger);color:var(--danger)}
   .access-tabs{display:flex;align-items:center;gap:4px;border-bottom:1px solid var(--line);margin-bottom:14px}
   .access-tab{display:inline-flex;align-items:center;gap:7px;padding:9px 14px;color:var(--muted);font-weight:520;border-bottom:2px solid transparent;margin-bottom:-1px}
   .access-tab:hover{color:var(--fg)}
