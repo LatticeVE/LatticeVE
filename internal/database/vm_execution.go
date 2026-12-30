@@ -52,7 +52,11 @@ func (c *Catalog) VerifyHostCertificate(ctx context.Context, hostID string, fing
 	var state string
 	err := c.pool.QueryRow(ctx, `SELECT h.state FROM latticeve.hosts h
 		JOIN latticeve.host_agent_certificates c ON c.host_id = h.id
-		WHERE h.id = $1 AND c.fingerprint = $2 AND c.revoked_at IS NULL AND c.not_after > clock_timestamp()`,
+		WHERE h.id = $1 AND c.fingerprint = $2 AND c.revoked_at IS NULL AND c.not_after > clock_timestamp()
+			AND (c.issuer_ca_fingerprint IS NULL OR NOT EXISTS (
+				SELECT 1 FROM latticeve.installation_ca_certificates ca
+				WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
+			))`,
 		hostID, fingerprint).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrNotFound
@@ -81,8 +85,12 @@ func verifyHostInTx(ctx context.Context, tx pgx.Tx, hostID string, fingerprint [
 		return "", "", catalog.ErrConflict
 	}
 	var certActive bool
-	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL AND not_after > clock_timestamp()
-		FROM latticeve.host_agent_certificates WHERE host_id = $1 AND fingerprint = $2 FOR SHARE`, hostID, fingerprint).Scan(&certActive)
+	err = tx.QueryRow(ctx, `SELECT c.revoked_at IS NULL AND c.not_after > clock_timestamp()
+			AND (c.issuer_ca_fingerprint IS NULL OR NOT EXISTS (
+				SELECT 1 FROM latticeve.installation_ca_certificates ca
+				WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
+			))
+		FROM latticeve.host_agent_certificates c WHERE c.host_id = $1 AND c.fingerprint = $2 FOR SHARE`, hostID, fingerprint).Scan(&certActive)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !certActive) {
 		return "", "", catalog.ErrNotFound
 	}

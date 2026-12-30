@@ -245,3 +245,46 @@ func TestOpsAPIKeysAlertsAndEvents(t *testing.T) {
 
 	_ = authn.ErrUnauthenticated
 }
+
+type quotaOpsStore struct {
+	fakeOpsStore
+}
+
+func (*quotaOpsStore) CreateAPIKey(context.Context, catalog.Principal, catalog.APIKeySpec) (catalog.APIKey, string, error) {
+	return catalog.APIKey{}, "", catalog.ErrQuotaExceeded
+}
+
+func TestCreateAPIKeyQuotaMapsTo429AndDeleteProjectAuditClearsProjectID(t *testing.T) {
+	auth := allowAllProjectsAuth{}
+	h := HandlerWithOptions(HandlerOptions{
+		Authenticator:     auth,
+		Authorizer:        auth,
+		AccountAuthorizer: auth,
+		Ops:               &quotaOpsStore{},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/api-keys", bytes.NewBufferString(`{"name":"too-many"}`))
+	req.Header.Set("Authorization", "Bearer admin-token")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("create API key over quota status = %d, want 429 (%s)", rec.Code, rec.Body.String())
+	}
+
+	ops := &fakeOpsStore{}
+	projID := "00000000-0000-4000-8000-000000000777"
+	am := auditMiddleware(ops, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setAuditPrincipal(r.Context(), authn.Principal{Issuer: "iss", Subject: "admin", Type: "user"})
+		setAuditProject(r.Context(), projID)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	delReq := httptest.NewRequest(http.MethodDelete, "/api/v1/projects/"+projID, nil)
+	delRec := httptest.NewRecorder()
+	am.ServeHTTP(delRec, delReq)
+	if len(ops.events) != 1 {
+		t.Fatalf("expected 1 audit event, got %d", len(ops.events))
+	}
+	if ops.events[0].ProjectID != "" || ops.events[0].ResourceID != projID {
+		t.Fatalf("expected project deletion audit to clear project_id and keep resource_id=%s, got %+v", projID, ops.events[0])
+	}
+}

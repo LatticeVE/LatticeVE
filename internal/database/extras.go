@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/latticeve/latticeve/internal/catalog"
 )
 
@@ -481,6 +482,17 @@ func (c *Catalog) AcceptInvite(ctx context.Context, actor catalog.Principal, raw
 		return catalog.Invite{}, catalog.Member{}, catalog.ErrConflict
 	}
 
+	if !validRole(item.Scope, item.Role) {
+		return catalog.Invite{}, catalog.Member{}, catalog.ErrInvalidSpecification
+	}
+	scopeID := item.ProjectID
+	if item.Scope == "account" {
+		scopeID = item.AccountID
+	}
+	if err := lockMembershipScope(ctx, tx, item.Scope, scopeID); err != nil {
+		return catalog.Invite{}, catalog.Member{}, err
+	}
+
 	var principalID string
 	var principalState string
 	err = tx.QueryRow(ctx, `SELECT id::text, state FROM latticeve.principals WHERE issuer = $1 AND subject = $2 FOR SHARE`,
@@ -501,19 +513,38 @@ func (c *Catalog) AcceptInvite(ctx context.Context, actor catalog.Principal, raw
 		return catalog.Invite{}, catalog.Member{}, catalog.ErrForbidden
 	}
 
+	var tag pgconn.CommandTag
 	if item.Scope == "account" {
-		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.account_role_bindings (account_id, principal_id, role)
+		tag, err = tx.Exec(ctx, `INSERT INTO latticeve.account_role_bindings AS current (account_id, principal_id, role)
 			VALUES ($1, $2, $3)
-			ON CONFLICT (account_id, principal_id) DO UPDATE SET role = EXCLUDED.role`,
-			item.AccountID, principalID, item.Role); err != nil {
+			ON CONFLICT (account_id, principal_id) DO UPDATE SET role = EXCLUDED.role
+			WHERE current.role IS DISTINCT FROM EXCLUDED.role`,
+			item.AccountID, principalID, item.Role)
+		if err != nil {
 			return catalog.Invite{}, catalog.Member{}, fmt.Errorf("bind account role: %w", err)
 		}
 	} else {
-		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.project_role_bindings (project_id, principal_id, role)
+		tag, err = tx.Exec(ctx, `INSERT INTO latticeve.project_role_bindings AS current (project_id, principal_id, role)
 			VALUES ($1, $2, $3)
-			ON CONFLICT (project_id, principal_id) DO UPDATE SET role = EXCLUDED.role`,
-			item.ProjectID, principalID, item.Role); err != nil {
+			ON CONFLICT (project_id, principal_id) DO UPDATE SET role = EXCLUDED.role
+			WHERE current.role IS DISTINCT FROM EXCLUDED.role`,
+			item.ProjectID, principalID, item.Role)
+		if err != nil {
 			return catalog.Invite{}, catalog.Member{}, fmt.Errorf("bind project role: %w", err)
+		}
+	}
+	if tag.RowsAffected() > 0 {
+		auditActorID := principalID
+		var inviterID string
+		if qErr := tx.QueryRow(ctx, `SELECT p.id::text FROM latticeve.invites i
+			JOIN latticeve.principals p ON p.issuer = i.invited_by_issuer AND p.subject = i.invited_by_subject
+			WHERE i.id = $1 LIMIT 1`, item.ID).Scan(&inviterID); qErr == nil && inviterID != "" {
+			auditActorID = inviterID
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.authorization_audit (actor_id, target_id, scope_type, scope_id, action, role)
+			VALUES ($1, $2, $3, $4, 'grant', $5)`,
+			auditActorID, principalID, item.Scope, scopeID, item.Role); err != nil {
+			return catalog.Invite{}, catalog.Member{}, fmt.Errorf("record authorization audit: %w", err)
 		}
 	}
 

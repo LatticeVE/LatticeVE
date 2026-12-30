@@ -602,6 +602,24 @@ func (c *Catalog) EnrollmentHost(ctx context.Context, token string) (string, err
 	return hostID, err
 }
 
+func activeAgentCAFingerprintTx(ctx context.Context, tx pgx.Tx) ([]byte, error) {
+	var fp []byte
+	err := tx.QueryRow(ctx, `SELECT COALESCE(
+		(SELECT fingerprint FROM latticeve.installation_ca_certificates WHERE state = 'active' LIMIT 1),
+		(SELECT host_agent_ca_fingerprint FROM latticeve.installation_identity WHERE singleton = true)
+	)`).Scan(&fp)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(fp) != sha256.Size {
+		return nil, nil
+	}
+	return fp, nil
+}
+
 func (c *Catalog) ConsumeHostEnrollment(ctx context.Context, token, hostID string, fingerprint []byte, serial string, notAfter time.Time) error {
 	hash, err := enrollmentTokenHash(token)
 	if err != nil || !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || serial == "" || !notAfter.After(time.Now()) {
@@ -625,7 +643,11 @@ func (c *Catalog) ConsumeHostEnrollment(ctx context.Context, token, hostID strin
 	if registeredHost != hostID && !strings.EqualFold(registeredHost, hostID) || state != "discovered" {
 		return catalog.ErrConflict
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint,host_id,serial_number,not_after) VALUES ($1,$2,$3,$4)`, fingerprint, hostID, serial, notAfter); err != nil {
+	issuerCA, err := activeAgentCAFingerprintTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint,host_id,serial_number,not_after,issuer_ca_fingerprint) VALUES ($1,$2,$3,$4,$5)`, fingerprint, hostID, serial, notAfter, issuerCA); err != nil {
 		return mapConflict(err)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.host_enrollment_tokens SET consumed_at=clock_timestamp() WHERE token_hash=$1 AND consumed_at IS NULL`, hash[:]); err != nil {
@@ -655,14 +677,24 @@ func (c *Catalog) RegisterRenewedHostCertificate(ctx context.Context, hostID str
 		return catalog.ErrConflict
 	}
 	var active bool
-	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL AND not_after>clock_timestamp() FROM latticeve.host_agent_certificates WHERE host_id=$1 AND fingerprint=$2 FOR SHARE`, hostID, previousFingerprint).Scan(&active)
+	err = tx.QueryRow(ctx, `SELECT c.revoked_at IS NULL AND c.not_after>clock_timestamp()
+			AND (c.issuer_ca_fingerprint IS NULL OR NOT EXISTS (
+				SELECT 1 FROM latticeve.installation_ca_certificates ca
+				WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
+			))
+		FROM latticeve.host_agent_certificates c
+		WHERE c.host_id=$1 AND c.fingerprint=$2 FOR SHARE`, hostID, previousFingerprint).Scan(&active)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !active {
 		return catalog.ErrNotFound
 	}
 	if err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint,host_id,serial_number,not_after) VALUES ($1,$2,$3,$4)`, fingerprint, hostID, serial, notAfter); err != nil {
+	issuerCA, err := activeAgentCAFingerprintTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint,host_id,serial_number,not_after,issuer_ca_fingerprint) VALUES ($1,$2,$3,$4,$5)`, fingerprint, hostID, serial, notAfter, issuerCA); err != nil {
 		return mapConflict(err)
 	}
 	return tx.Commit(ctx)
@@ -729,7 +761,12 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 	}
 	var certificateActive bool
 	var certificateCreatedAt time.Time
-	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL AND not_after>clock_timestamp(), created_at FROM latticeve.host_agent_certificates WHERE host_id=$1 AND fingerprint=$2 FOR SHARE`, hostID, fingerprint).Scan(&certificateActive, &certificateCreatedAt)
+	err = tx.QueryRow(ctx, `SELECT c.revoked_at IS NULL AND c.not_after>clock_timestamp()
+			AND (c.issuer_ca_fingerprint IS NULL OR NOT EXISTS (
+				SELECT 1 FROM latticeve.installation_ca_certificates ca
+				WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
+			)), c.created_at
+		FROM latticeve.host_agent_certificates c WHERE c.host_id=$1 AND c.fingerprint=$2 FOR SHARE`, hostID, fingerprint).Scan(&certificateActive, &certificateCreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !certificateActive {
 		return catalog.Host{}, catalog.ErrNotFound
 	}

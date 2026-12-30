@@ -93,6 +93,9 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if consoleHub == nil {
 		consoleHub = NewConsoleHub()
 	}
+	if opts.HostTasks != nil {
+		consoleHub.SetHostVerifier(opts.HostTasks.VerifyHostCertificate)
+	}
 	k3sInspector := opts.K3sInspector
 	if k3sInspector == nil {
 		k3sInspector = k3s.NewInspector(15 * time.Second)
@@ -168,7 +171,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/cluster/agent-ca", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listAgentCAs(opts.AgentCARotation)))
 		mux.Handle("POST /api/v1/cluster/agent-ca/stage", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, stageAgentCA(opts.AgentCARotation)))
 		mux.Handle("POST /api/v1/cluster/agent-ca/promote", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, promoteAgentCA(opts.AgentCARotation)))
-		mux.Handle("POST /api/v1/cluster/agent-ca/retire", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, retireAgentCA(opts.AgentCARotation)))
+		mux.Handle("POST /api/v1/cluster/agent-ca/retire", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, retireAgentCA(opts.AgentCARotation, opts.HostTasks, consoleHub)))
 	}
 	if opts.OIDCProviders != nil {
 		mux.Handle("GET /api/v1/cluster/oidc-providers", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listOIDCProviders(opts.OIDCProviders)))
@@ -401,8 +404,9 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 				listEvents(opts.Ops, true)(w, r)
 			}))
 		}
+		apiKeyLimiter := newIPRateLimiter(20, time.Minute)
 		mux.Handle("GET /api/v1/api-keys", requireAuthenticationWithSessions(authenticator, sessions, listAPIKeys(opts.Ops)))
-		mux.Handle("POST /api/v1/api-keys", requireAuthenticationWithSessions(authenticator, sessions, createAPIKey(opts.Ops)))
+		mux.Handle("POST /api/v1/api-keys", apiKeyLimiter.wrapHandler(requireAuthenticationWithSessions(authenticator, sessions, createAPIKey(opts.Ops))))
 		mux.Handle("DELETE /api/v1/api-keys/{keyID}", requireAuthenticationWithSessions(authenticator, sessions, revokeAPIKey(opts.Ops)))
 	}
 	if opts.SMTP != nil {
