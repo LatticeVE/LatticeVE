@@ -277,21 +277,22 @@ func (c *Catalog) DeleteSecurityGroupRule(ctx context.Context, projectID, sgID, 
 	} else if err != nil {
 		return err
 	}
-	var direction string
-	var priority int
-	if err := tx.QueryRow(ctx, `SELECT direction, priority FROM latticeve.security_group_rules
-		WHERE project_id = $1 AND security_group_id = $2 AND id = $3`, projectID, sgID, ruleID).Scan(&direction, &priority); errors.Is(err, pgx.ErrNoRows) {
+	var managed bool
+	if err := tx.QueryRow(ctx, `SELECT managed FROM latticeve.security_group_rules
+		WHERE project_id = $1 AND security_group_id = $2 AND id = $3`, projectID, sgID, ruleID).Scan(&managed); errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrNotFound
 	} else if err != nil {
 		return err
 	}
-	if sgName == "default" && direction == "egress" && (priority == 2 || priority == 3) {
-		return fmt.Errorf("%w: default security group egress rules cannot be deleted", catalog.ErrConflict)
-	}
-	if managedK3s, err := isActiveK3sManagedSecurityGroupTx(ctx, tx, projectID, sgName); err != nil {
-		return err
-	} else if managedK3s && direction == "ingress" && priority >= 10 && priority <= 13 {
-		return fmt.Errorf("%w: controller-managed K3s security group rules cannot be deleted while cluster is active", catalog.ErrConflict)
+	if managed {
+		if sgName == "default" {
+			return fmt.Errorf("%w: default security group egress rules cannot be deleted", catalog.ErrConflict)
+		}
+		if managedK3s, err := isActiveK3sManagedSecurityGroupTx(ctx, tx, projectID, sgName); err != nil {
+			return err
+		} else if managedK3s {
+			return fmt.Errorf("%w: controller-managed K3s security group rules cannot be deleted while cluster is active", catalog.ErrConflict)
+		}
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM latticeve.security_group_rules WHERE project_id = $1 AND security_group_id = $2 AND id = $3`, projectID, sgID, ruleID)
 	if err != nil {
@@ -433,8 +434,8 @@ func ensureProjectDefaultSecurityGroupForPortTx(ctx context.Context, tx pgx.Tx, 
 				return err
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.security_group_rules
-				(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr)
-				VALUES ($1, $2, $3, 'egress', $4, 'allow', 'any', $5::cidr)
+				(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr, managed)
+				VALUES ($1, $2, $3, 'egress', $4, 'allow', 'any', $5::cidr, true)
 				ON CONFLICT (security_group_id, direction, priority) DO NOTHING`,
 				rID, projectID, sgID, rule.prio, rule.cidr); err != nil {
 				return err
@@ -525,8 +526,8 @@ func ensureK3sClusterSecurityGroupForPortTx(ctx context.Context, tx pgx.Tx, proj
 				return err
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.security_group_rules
-				(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr, port_start, port_end)
-				VALUES ($1, $2, $3, 'ingress', $4, 'allow', $5, $6::cidr, $7, $8)
+				(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr, port_start, port_end, managed)
+				VALUES ($1, $2, $3, 'ingress', $4, 'allow', $5, $6::cidr, $7, $8, true)
 				ON CONFLICT (security_group_id, direction, priority) DO NOTHING`,
 				rID, projectID, sgID, rule.prio, rule.protocol, rule.cidr, rule.portStart, rule.portEnd); err != nil {
 				return err

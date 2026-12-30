@@ -1268,8 +1268,8 @@ func ensureProjectDefaultSecurityGroupForPortTx(ctx context.Context, tx pgx.Tx, 
 				return err
 			}
 			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.security_group_rules
-				(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr)
-				VALUES ($1, $2, $3, 'egress', $4, 'allow', 'any', $5::cidr)
+				(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr, managed)
+				VALUES ($1, $2, $3, 'egress', $4, 'allow', 'any', $5::cidr, true)
 				ON CONFLICT (security_group_id, direction, priority) DO NOTHING`,
 				rID, projectID, sgID, rule.prio, rule.cidr); err != nil {
 				return err

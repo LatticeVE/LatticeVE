@@ -5070,6 +5070,23 @@ func testRemainingFeaturesPostgres(
 	if err := catalogStore.DeleteSecurityGroupRule(ctx, bfProj.ID, managedSGID, managedRuleID); !errors.Is(err, catalog.ErrConflict) {
 		t.Fatalf("DeleteSecurityGroupRule on active K3s managed rule err = %v, want ErrConflict", err)
 	}
+	// A legacy user-created rule in priority 13 on an IPv4-only K3s cluster (managed=false) MUST remain deletable.
+	legacyUserP13ID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.security_group_rules
+		(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr, port_start, port_end, managed)
+		VALUES ($1, $2, $3, 'ingress', 13, 'allow', 'tcp', '0.0.0.0/0'::cidr, 8080, 8080, false)`,
+		legacyUserP13ID, bfProj.ID, managedSGID); err != nil {
+		t.Fatalf("seed legacy user rule at priority 13: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.schema_version SET version = 55 WHERE singleton = true`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate(55 -> 56): %v", err)
+	}
+	if err := catalogStore.DeleteSecurityGroupRule(ctx, bfProj.ID, managedSGID, legacyUserP13ID); err != nil {
+		t.Fatalf("DeleteSecurityGroupRule on legacy user-created priority-13 rule err = %v, want nil", err)
+	}
 	// User-added rule in reserved K3s managed ingress band (10-13) is rejected, while >=14 works.
 	k3sP80 := 80
 	if _, err := catalogStore.AddSecurityGroupRule(ctx, catalog.SecurityGroupRuleSpec{
