@@ -4779,6 +4779,85 @@ func testRemainingFeaturesPostgres(
 		t.Fatalf("RegisterRenewedHostCertificate NULL-issuer with retired CA err = %v, want ErrNotFound", err)
 	}
 
+	// --- Conflict-safe v54 default SG upgrade + concurrent SG attach/delete ---
+	migProj, err := catalogStore.CreateProject(ctx, acctID, "v54-conflict-proj", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migSGID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.security_groups (id, project_id, name) VALUES ($1, $2, 'default')`, migSGID, migProj.ID); err != nil {
+		t.Fatal(err)
+	}
+	rU2, _ := newUUID()
+	rU3, _ := newUUID()
+	rD100, _ := newUUID()
+	rD101, _ := newUUID()
+	for _, r := range []struct {
+		id, action, cidr string
+		prio             int
+	}{
+		{rU2, "deny", "198.51.100.0/24", 2},
+		{rU3, "deny", "2001:db8:dead::/48", 3},
+		{rD100, "allow", "0.0.0.0/0", 100},
+		{rD101, "allow", "::/0", 101},
+	} {
+		if _, err := pool.Exec(ctx, `INSERT INTO latticeve.security_group_rules
+			(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr)
+			VALUES ($1, $2, $3, 'egress', $4, $5, 'any', $6::cidr)`,
+			r.id, migProj.ID, migSGID, r.prio, r.action, r.cidr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Exercise the actual schema-53 -> schema-54 Migrate path with conflicting priority 2/3 rules.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.schema_version SET version = 53 WHERE singleton = true`); err != nil {
+		t.Fatalf("rewind schema_version to 53: %v", err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate(53 -> 54) on conflicting default SG rules: %v", err)
+	}
+	var postMigVer int
+	if err := pool.QueryRow(ctx, `SELECT version FROM latticeve.schema_version WHERE singleton = true`).Scan(&postMigVer); err != nil || postMigVer != schemaVersion {
+		t.Fatalf("post-Migrate schema version = %d, want %d err=%v", postMigVer, schemaVersion, err)
+	}
+	var p2Action, p3Action string
+	if err := pool.QueryRow(ctx, `SELECT action FROM latticeve.security_group_rules WHERE security_group_id = $1 AND direction = 'egress' AND priority = 2`, migSGID).Scan(&p2Action); err != nil || p2Action != "allow" {
+		t.Fatalf("expected priority 2 allow after v54, got %q err=%v", p2Action, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT action FROM latticeve.security_group_rules WHERE security_group_id = $1 AND direction = 'egress' AND priority = 3`, migSGID).Scan(&p3Action); err != nil || p3Action != "allow" {
+		t.Fatalf("expected priority 3 allow after v54, got %q err=%v", p3Action, err)
+	}
+	var relocatedCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.security_group_rules WHERE id IN ($1, $2) AND priority >= 4`, rU2, rU3).Scan(&relocatedCount); err != nil || relocatedCount != 2 {
+		t.Fatalf("expected both conflicting user rules relocated to priority >= 4, got %d err=%v", relocatedCount, err)
+	}
+	var oldLeft int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.security_group_rules WHERE security_group_id = $1 AND priority IN (100, 101)`, migSGID).Scan(&oldLeft); err != nil || oldLeft != 0 {
+		t.Fatalf("expected old 100/101 default rules gone, got %d err=%v", oldLeft, err)
+	}
+
+	// Concurrent AttachPortSecurityGroup + DeleteSecurityGroup must never deadlock (SQLSTATE 40P01).
+	for round := 0; round < 6; round++ {
+		raceSG, err := catalogStore.CreateSecurityGroup(ctx, catalog.SecurityGroupSpec{
+			ProjectID: l2DHCPProj.ID, Name: fmt.Sprintf("race-sg-%d", round),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		errCh := make(chan error, 2)
+		go func() {
+			errCh <- catalogStore.AttachPortSecurityGroup(ctx, l2DHCPProj.ID, l2Port1, raceSG.ID)
+		}()
+		go func() {
+			_, err := catalogStore.DeleteSecurityGroup(ctx, l2DHCPProj.ID, raceSG.ID)
+			errCh <- err
+		}()
+		for i := 0; i < 2; i++ {
+			if err := <-errCh; err != nil && !errors.Is(err, catalog.ErrConflict) && !errors.Is(err, catalog.ErrNotFound) {
+				t.Fatalf("concurrent attach/delete round %d unexpected error (possible deadlock): %v", round, err)
+			}
+		}
+	}
+
 	// --- Local username/password auth (Argon2id + unique salt, lockout, session & API-key revocation) ---
 	sharedPW := "super-secure-password-1234"
 	luAlice, err := catalogStore.CreateLocalUser(ctx, catalog.LocalUserCreateSpec{

@@ -154,9 +154,15 @@ func (c *Catalog) DeleteSecurityGroup(ctx context.Context, projectID, sgID strin
 	if err != nil {
 		return catalog.SecurityGroup{}, err
 	}
-	if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports
-		SET desired_generation = desired_generation + 1, updated_at = clock_timestamp()
-		WHERE id IN (SELECT port_id FROM latticeve.port_security_groups WHERE security_group_id = $1)`, sgID); err != nil {
+	if _, err := tx.Exec(ctx, `WITH locked AS (
+		SELECT id FROM latticeve.network_ports
+		WHERE id IN (SELECT port_id FROM latticeve.port_security_groups WHERE security_group_id = $1)
+		ORDER BY id
+		FOR UPDATE
+	)
+	UPDATE latticeve.network_ports p
+	SET desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+	FROM locked WHERE p.id = locked.id`, sgID); err != nil {
 		return catalog.SecurityGroup{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -274,13 +280,14 @@ func (c *Catalog) AttachPortSecurityGroup(ctx context.Context, projectID, portID
 	}
 	defer tx.Rollback(context.Background())
 
-	var portState, sgState string
-	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.network_ports WHERE project_id = $1 AND id = $2 FOR SHARE`, projectID, portID).Scan(&portState); errors.Is(err, pgx.ErrNoRows) {
+	// Canonical lock order across SG/port mutations: security_groups -> network_ports.
+	var sgState, portState string
+	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.security_groups WHERE project_id = $1 AND id = $2 FOR UPDATE`, projectID, sgID).Scan(&sgState); errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrNotFound
 	} else if err != nil {
 		return err
 	}
-	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.security_groups WHERE project_id = $1 AND id = $2 FOR UPDATE`, projectID, sgID).Scan(&sgState); errors.Is(err, pgx.ErrNoRows) {
+	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.network_ports WHERE project_id = $1 AND id = $2 FOR UPDATE`, projectID, portID).Scan(&portState); errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrNotFound
 	} else if err != nil {
 		return err
@@ -313,6 +320,19 @@ func (c *Catalog) DetachPortSecurityGroup(ctx context.Context, projectID, portID
 		return err
 	}
 	defer tx.Rollback(context.Background())
+	// Canonical lock order: security_groups -> network_ports.
+	var sgState string
+	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.security_groups WHERE project_id = $1 AND id = $2 FOR UPDATE`, projectID, sgID).Scan(&sgState); errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	var portState string
+	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.network_ports WHERE project_id = $1 AND id = $2 FOR UPDATE`, projectID, portID).Scan(&portState); errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	} else if err != nil {
+		return err
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM latticeve.port_security_groups WHERE project_id = $1 AND port_id = $2 AND security_group_id = $3`, projectID, portID, sgID)
 	if err != nil {
 		return err

@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaVersion = 53
+const schemaVersion = 54
 
 // Migrate initializes only LatticeVE's namespace and serializes competing
 // migrations. Existing or unknown schema versions are never overwritten.
@@ -342,6 +342,11 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 				return fmt.Errorf("apply schema version 53: %w", err)
 			}
 			version = 53
+		case 53:
+			if _, err = tx.Exec(ctx, defaultSGRulesSchemaV54); err != nil {
+				return fmt.Errorf("apply schema version 54: %w", err)
+			}
+			version = 54
 		default:
 			return fmt.Errorf("no migration path from LatticeVE schema version %d", version)
 		}
