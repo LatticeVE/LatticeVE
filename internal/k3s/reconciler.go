@@ -43,8 +43,13 @@ type Store interface {
 	SyncK3sClusterState(ctx context.Context, clusterID string) error
 }
 
+type ReconcileErrorStore interface {
+	RecordK3sReconcileError(ctx context.Context, clusterID, message string) error
+}
+
 type Reconciler struct {
 	store                  Store
+	reconcileErrorStore    ReconcileErrorStore
 	autoscaleStore         AutoscaleStore
 	autoUpgradeStore       AutoUpgradeStore
 	healthStore            HealthStore
@@ -72,6 +77,9 @@ func NewReconciler(store Store) (*Reconciler, error) {
 		pendingPodsFn:          CountUnschedulablePendingPods,
 		channelsFn:             feed.FetchChannels,
 		now:                    time.Now,
+	}
+	if es, ok := store.(ReconcileErrorStore); ok {
+		r.reconcileErrorStore = es
 	}
 	if as, ok := store.(AutoscaleStore); ok {
 		r.autoscaleStore = as
@@ -126,7 +134,14 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 	var errs []error
 	for _, cluster := range clusters {
 		if err := r.reconcileCluster(ctx, cluster); err != nil {
+			if r.reconcileErrorStore != nil {
+				_ = r.reconcileErrorStore.RecordK3sReconcileError(ctx, cluster.ID, err.Error())
+			}
 			errs = append(errs, fmt.Errorf("cluster %s: %w", cluster.ID, err))
+			continue
+		}
+		if r.reconcileErrorStore != nil && cluster.State != "degraded" {
+			_ = r.reconcileErrorStore.RecordK3sReconcileError(ctx, cluster.ID, "")
 		}
 	}
 	if r.autoscaleStore != nil {
