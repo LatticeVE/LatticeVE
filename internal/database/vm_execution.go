@@ -53,10 +53,16 @@ func (c *Catalog) VerifyHostCertificate(ctx context.Context, hostID string, fing
 	err := c.pool.QueryRow(ctx, `SELECT h.state FROM latticeve.hosts h
 		JOIN latticeve.host_agent_certificates c ON c.host_id = h.id
 		WHERE h.id = $1 AND c.fingerprint = $2 AND c.revoked_at IS NULL AND c.not_after > clock_timestamp()
-			AND (c.issuer_ca_fingerprint IS NULL OR NOT EXISTS (
-				SELECT 1 FROM latticeve.installation_ca_certificates ca
-				WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
-			))`,
+			AND (
+				(c.issuer_ca_fingerprint IS NOT NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
+				))
+				OR (c.issuer_ca_fingerprint IS NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.state = 'retired'
+				))
+			)`,
 		hostID, fingerprint).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrNotFound
@@ -86,10 +92,16 @@ func verifyHostInTx(ctx context.Context, tx pgx.Tx, hostID string, fingerprint [
 	}
 	var certActive bool
 	err = tx.QueryRow(ctx, `SELECT c.revoked_at IS NULL AND c.not_after > clock_timestamp()
-			AND (c.issuer_ca_fingerprint IS NULL OR NOT EXISTS (
-				SELECT 1 FROM latticeve.installation_ca_certificates ca
-				WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
-			))
+			AND (
+				(c.issuer_ca_fingerprint IS NOT NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
+				))
+				OR (c.issuer_ca_fingerprint IS NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.state = 'retired'
+				))
+			)
 		FROM latticeve.host_agent_certificates c WHERE c.host_id = $1 AND c.fingerprint = $2 FOR SHARE`, hostID, fingerprint).Scan(&certActive)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !certActive) {
 		return "", "", catalog.ErrNotFound

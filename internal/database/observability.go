@@ -385,7 +385,7 @@ func (c *Catalog) ListQuotaPressureForAlerts(ctx context.Context) ([]QuotaPressu
 			(SELECT coalesce(sum(vm.cpus), 0) FROM latticeve.virtual_machines vm WHERE vm.project_id = p.id AND vm.state <> 'deleted') AS vcpus,
 			(SELECT coalesce(sum(vm.memory_bytes), 0) FROM latticeve.virtual_machines vm WHERE vm.project_id = p.id AND vm.state <> 'deleted') AS memory_bytes,
 			(SELECT coalesce(sum(vm.root_disk_bytes), 0) FROM latticeve.virtual_machines vm WHERE vm.project_id = p.id AND vm.state <> 'deleted')
-				+ (SELECT coalesce(sum(v.size_bytes), 0) FROM latticeve.volumes v WHERE v.project_id = p.id AND v.state <> 'deleted') AS storage_bytes
+				+ (SELECT coalesce(sum(GREATEST(v.size_bytes, v.pending_size_bytes)), 0) FROM latticeve.volumes v WHERE v.project_id = p.id AND v.state <> 'deleted') AS storage_bytes
 		FROM latticeve.projects p
 		WHERE p.state = 'enabled'
 	)

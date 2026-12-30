@@ -187,13 +187,22 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 		userData = injectCloudInitSSHKeys(userData, pubKeys)
 	}
 
+	cloudInitEncrypted := false
+	if userData != "" {
+		userData, err = encryptScopedText("k3s_vm_bootstrap", "virtual_machines:cloud_init_user_data:"+newVMID, userData)
+		if err != nil {
+			return catalog.VM{}, err
+		}
+		cloudInitEncrypted = true
+	}
+
 	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
 		(id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes,
-			host_id, storage_pool_id, preferred_storage_pool_id, root_disk_id, cloud_init_user_data, desired_generation, observed_generation)
-		VALUES ($1, $2, $3, $4, $5, $6, 'provisioning', $7, $8, $9, $10, $11, $11, $12, $13, 1, 0)
+			host_id, storage_pool_id, preferred_storage_pool_id, root_disk_id, cloud_init_user_data, cloud_init_encrypted, desired_generation, observed_generation)
+		VALUES ($1, $2, $3, $4, $5, $6, 'provisioning', $7, $8, $9, $10, $11, $11, $12, $13, $14, 1, 0)
 		RETURNING `+vmColumns,
 		newVMID, spec.ProjectID, name, srcTemplateID, offeringID, srcRuntime, cpus, memoryBytes, diskBytes,
-		targetHostID, rootPoolID, newRootDiskID, userData))
+		targetHostID, rootPoolID, newRootDiskID, userData, cloudInitEncrypted))
 	if err != nil {
 		return catalog.VM{}, mapConflict(err)
 	}
@@ -219,6 +228,9 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr, $6)`,
 			portID, spec.ProjectID, spec.NetworkID, newVMID, portMAC, targetHostID); err != nil {
 			return catalog.VM{}, mapConflict(err)
+		}
+		if err := ensureProjectDefaultSecurityGroupForPortTx(ctx, tx, spec.ProjectID, portID); err != nil {
+			return catalog.VM{}, err
 		}
 		alloc, err := allocateAutoPortIPsInTx(ctx, tx, spec.ProjectID, spec.NetworkID, portID, portMAC)
 		if err != nil {

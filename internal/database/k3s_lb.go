@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/k3s"
+	"github.com/latticeve/latticeve/internal/ovn"
 )
 
 func (c *Catalog) ListK3sLoadBalancers(ctx context.Context, projectID, clusterID string) ([]catalog.LoadBalancer, error) {
@@ -228,9 +229,12 @@ func (c *Catalog) SyncK3sClusterLoadBalancerPort(ctx context.Context, clusterID,
 	}
 
 	var zoneID, vpcID, netCIDR, netGateway string
-	if err := tx.QueryRow(ctx, `SELECT zone_id::text, coalesce(vpc_id::text, ''), coalesce(ipv4_cidr::text, ''), coalesce(host(ipv4_gateway), '')
-		FROM latticeve.networks WHERE id = $1 FOR UPDATE`, networkID).
-		Scan(&zoneID, &vpcID, &netCIDR, &netGateway); err != nil {
+	var dhcp4Enabled bool
+	if err := tx.QueryRow(ctx, `SELECT n.zone_id::text, coalesce(n.vpc_id::text, ''), coalesce(n.ipv4_cidr::text, ''), coalesce(host(n.ipv4_gateway), ''), o.dhcp4_enabled
+		FROM latticeve.networks n
+		JOIN latticeve.network_offerings o ON o.id = n.offering_id
+		WHERE n.id = $1 FOR UPDATE OF n`, networkID).
+		Scan(&zoneID, &vpcID, &netCIDR, &netGateway, &dhcp4Enabled); err != nil {
 		return catalog.LoadBalancer{}, err
 	}
 
@@ -248,6 +252,9 @@ func (c *Catalog) SyncK3sClusterLoadBalancerPort(ctx context.Context, clusterID,
 			return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
 		}
 		used := make(map[string]struct{})
+		if dhcpIP, ok := ovn.DHCPv4ReservedServerIP(prefix, netGateway, dhcp4Enabled); ok {
+			used[dhcpIP.String()] = struct{}{}
+		}
 		if providerNetworkID != "" {
 			provUsed := make(map[netip.Addr]struct{})
 			if err := collectProviderNetworkUsedIPv4(ctx, tx, providerNetworkID, provUsed); err != nil {

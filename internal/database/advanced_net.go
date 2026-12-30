@@ -18,7 +18,7 @@ func (c *Catalog) ListPortForwardingRules(ctx context.Context, projectID string)
 		return nil, catalog.ErrInvalidSpecification
 	}
 	rows, err := c.pool.Query(ctx, `SELECT id, project_id, floating_ip_id, name, protocol, public_port, host(target_ip), private_port, state, created_at
-		FROM latticeve.port_forwarding_rules WHERE project_id = $1 AND state <> 'deleting' ORDER BY created_at DESC`, projectID)
+		FROM latticeve.port_forwarding_rules WHERE project_id = $1 AND ($2::bool OR state <> 'deleting') ORDER BY created_at DESC`, projectID, catalog.IncludeDeleting(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +74,11 @@ func (c *Catalog) CreatePortForwardingRule(ctx context.Context, spec catalog.Por
 	netRows, err := c.pool.Query(ctx, `SELECT ipv4_cidr::text, coalesce(host(ipv4_gateway), '')
 		FROM latticeve.networks
 		WHERE project_id = $1 AND state <> 'deleting' AND ipv4_cidr IS NOT NULL
-			AND ($2 = '' OR vpc_id = $2::uuid OR ($3 <> '' AND id = $3::uuid))`,
+			AND (
+				($2 <> '' AND vpc_id = $2::uuid)
+				OR ($2 = '' AND $3 <> '' AND id = $3::uuid)
+				OR ($2 = '' AND $3 = '')
+			)`,
 		spec.ProjectID, fipVPCID, fipNetID)
 	if err != nil {
 		return catalog.PortForwardingRule{}, err
@@ -349,7 +353,7 @@ func (c *Catalog) computeProjectUsage(ctx context.Context, projectID string) ([]
 	var volCount, volBytes, fipCount, vpcCount, lbCount, vpnCount, bgpCount int64
 	if err := c.pool.QueryRow(ctx, `SELECT
 		(SELECT count(*) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'),
-		(SELECT COALESCE(sum(size_bytes),0) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'),
+		(SELECT COALESCE(sum(GREATEST(size_bytes, pending_size_bytes)),0) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'),
 		(SELECT count(*) FROM latticeve.floating_ips WHERE project_id = $1 AND state <> 'deleting'),
 		(SELECT count(*) FROM latticeve.vpcs WHERE project_id = $1 AND state <> 'deleting'),
 		(SELECT count(*) FROM latticeve.load_balancers WHERE project_id = $1 AND state <> 'deleting'),

@@ -43,10 +43,10 @@ func allocateAutoPortIPsInTx(ctx context.Context, tx pgx.Tx, projectID, networkI
 		}
 	}
 	var ipv4Text, gw4Text, ipv6Text, gw6Text, pnState, pnStartText, pnEndText, vpcIDText pgtype.Text
-	var providerBound, dhcp6Enabled, raEnabled bool
+	var providerBound, dhcp4Enabled, dhcp6Enabled, raEnabled bool
 	if err := tx.QueryRow(ctx, `SELECT n.ipv4_cidr::text, host(n.ipv4_gateway),
 			n.ipv6_prefix::text, host(n.ipv6_gateway),
-			o.dhcp6_enabled, o.ra_enabled,
+			o.dhcp4_enabled, o.dhcp6_enabled, o.ra_enabled,
 			b.provider_network_id IS NOT NULL, coalesce(b.provider_network_id::text, ''), pn.state,
 			host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end),
 			n.vpc_id::text
@@ -55,7 +55,7 @@ func allocateAutoPortIPsInTx(ctx context.Context, tx pgx.Tx, projectID, networkI
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
 		WHERE n.id = $1 FOR UPDATE OF n`, networkID).
-		Scan(&ipv4Text, &gw4Text, &ipv6Text, &gw6Text, &dhcp6Enabled, &raEnabled,
+		Scan(&ipv4Text, &gw4Text, &ipv6Text, &gw6Text, &dhcp4Enabled, &dhcp6Enabled, &raEnabled,
 			&providerBound, &providerNetworkID, &pnState, &pnStartText, &pnEndText, &vpcIDText); err != nil {
 		return portAutoAllocation{}, err
 	}
@@ -133,6 +133,14 @@ func allocateAutoPortIPsInTx(ctx context.Context, tx pgx.Tx, projectID, networkI
 			if prefix.Bits() < 31 {
 				start = start.Next()
 			}
+		}
+
+		gw4Str := ""
+		if gw4Text.Valid {
+			gw4Str = gw4Text.String
+		}
+		if dhcpIP, ok := ovn.DHCPv4ReservedServerIP(prefix, gw4Str, dhcp4Enabled); ok {
+			used[dhcpIP] = struct{}{}
 		}
 
 		var chosen netip.Addr

@@ -117,6 +117,10 @@ func deleteSecurityGroup(sgs catalog.SecurityGroups) func(http.ResponseWriter, *
 			writeProblem(w, "security group not found", http.StatusNotFound)
 			return
 		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "project default security group cannot be deleted", http.StatusConflict)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "security group could not be deleted", http.StatusInternalServerError)
 			return

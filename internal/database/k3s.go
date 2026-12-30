@@ -776,6 +776,9 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 		VALUES ($1, $2, $3, 'k3s_node', $4, $5::macaddr)`, portID, projectID, networkID, nodeID, mac); err != nil {
 		return k3s.NodeState{}, err
 	}
+	if err := ensureProjectDefaultSecurityGroupForPortTx(ctx, tx, projectID, portID); err != nil {
+		return k3s.NodeState{}, err
+	}
 	alloc, err := allocateAutoPortIPsInTx(ctx, tx, projectID, networkID, portID, mac)
 	if err != nil {
 		return k3s.NodeState{}, err

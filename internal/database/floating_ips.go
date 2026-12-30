@@ -28,7 +28,7 @@ func (c *Catalog) ListFloatingIPs(ctx context.Context, projectID string) ([]cata
 		return nil, catalog.ErrInvalidSpecification
 	}
 	rows, err := c.pool.Query(ctx, `SELECT `+floatingIPColumns+` FROM latticeve.floating_ips
-		WHERE project_id = $1 AND state <> 'deleting' ORDER BY created_at, id`, projectID)
+		WHERE project_id = $1 AND ($2::bool OR state <> 'deleting') ORDER BY created_at, id`, projectID, catalog.IncludeDeleting(ctx))
 	if err != nil {
 		return nil, err
 	}

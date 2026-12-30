@@ -540,6 +540,9 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		if r.TLS != nil {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
+		if r.Method == http.MethodGet && r.URL.Query().Get("include_deleting") == "true" {
+			r = r.WithContext(catalog.WithIncludeDeleting(r.Context()))
+		}
 		next.ServeHTTP(w, r)
 	})
 }

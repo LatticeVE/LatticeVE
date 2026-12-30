@@ -678,10 +678,16 @@ func (c *Catalog) RegisterRenewedHostCertificate(ctx context.Context, hostID str
 	}
 	var active bool
 	err = tx.QueryRow(ctx, `SELECT c.revoked_at IS NULL AND c.not_after>clock_timestamp()
-			AND (c.issuer_ca_fingerprint IS NULL OR NOT EXISTS (
-				SELECT 1 FROM latticeve.installation_ca_certificates ca
-				WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
-			))
+			AND (
+				(c.issuer_ca_fingerprint IS NOT NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
+				))
+				OR (c.issuer_ca_fingerprint IS NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.state = 'retired'
+				))
+			)
 		FROM latticeve.host_agent_certificates c
 		WHERE c.host_id=$1 AND c.fingerprint=$2 FOR SHARE`, hostID, previousFingerprint).Scan(&active)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !active {
@@ -762,10 +768,16 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 	var certificateActive bool
 	var certificateCreatedAt time.Time
 	err = tx.QueryRow(ctx, `SELECT c.revoked_at IS NULL AND c.not_after>clock_timestamp()
-			AND (c.issuer_ca_fingerprint IS NULL OR NOT EXISTS (
-				SELECT 1 FROM latticeve.installation_ca_certificates ca
-				WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
-			)), c.created_at
+			AND (
+				(c.issuer_ca_fingerprint IS NOT NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
+				))
+				OR (c.issuer_ca_fingerprint IS NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.state = 'retired'
+				))
+			), c.created_at
 		FROM latticeve.host_agent_certificates c WHERE c.host_id=$1 AND c.fingerprint=$2 FOR SHARE`, hostID, fingerprint).Scan(&certificateActive, &certificateCreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !certificateActive {
 		return catalog.Host{}, catalog.ErrNotFound
@@ -1552,7 +1564,7 @@ func (c *Catalog) DeleteProject(ctx context.Context, projectID string) error {
 		UNION ALL
 		SELECT 1 FROM latticeve.floating_ips WHERE project_id = $1::uuid
 		UNION ALL
-		SELECT 1 FROM latticeve.security_groups WHERE project_id = $1::uuid
+		SELECT 1 FROM latticeve.security_groups WHERE project_id = $1::uuid AND name <> 'default'
 		UNION ALL
 		SELECT 1 FROM latticeve.volumes WHERE project_id = $1::uuid AND state <> 'deleted'
 		UNION ALL
@@ -1596,6 +1608,7 @@ func (c *Catalog) DeleteProject(ctx context.Context, projectID string) error {
 		`DELETE FROM latticeve.templates WHERE project_id = $1::uuid`,
 		`DELETE FROM latticeve.vm_offerings WHERE project_id = $1::uuid`,
 		`DELETE FROM latticeve.network_offerings WHERE project_id = $1::uuid`,
+		`DELETE FROM latticeve.security_groups WHERE project_id = $1::uuid AND name = 'default'`,
 		`DELETE FROM latticeve.projects WHERE id = $1::uuid`,
 	} {
 		if _, err := tx.Exec(ctx, stmt, projectID); err != nil {

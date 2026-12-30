@@ -210,6 +210,9 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, portID, projectID, spec.NetworkID, vmID, portMAC); err != nil {
 			return catalog.VM{}, "", mapConflict(err)
 		}
+		if err := ensureProjectDefaultSecurityGroupForPortTx(ctx, tx, projectID, portID); err != nil {
+			return catalog.VM{}, "", err
+		}
 		alloc, err := allocateAutoPortIPsInTx(ctx, tx, projectID, spec.NetworkID, portID, portMAC)
 		if err != nil {
 			return catalog.VM{}, "", err
@@ -598,4 +601,60 @@ func authorizeVMCreate(ctx context.Context, tx pgx.Tx, actor catalog.Principal, 
 func quotaExceeded(limits map[string]int64, resource string, used, requested int64) bool {
 	limit, constrained := limits[resource]
 	return constrained && (used > limit || requested > limit-used)
+}
+
+// MigratePlaintextCloudInit encrypts any legacy unencrypted VM cloud-init /
+// MMDS payloads in place and removes plaintext cloud_init_user_data from
+// historical VM job requests.
+func (c *Catalog) MigratePlaintextCloudInit(ctx context.Context) error {
+	if _, err := c.pool.Exec(ctx, `UPDATE latticeve.jobs
+		SET request = request - 'cloud_init_user_data'
+		WHERE resource_type = 'vm' AND request ? 'cloud_init_user_data'`); err != nil {
+		return err
+	}
+	rows, err := c.pool.Query(ctx, `SELECT id::text, cloud_init_user_data, mmds_json
+		FROM latticeve.virtual_machines
+		WHERE cloud_init_encrypted = false AND (cloud_init_user_data <> '' OR mmds_json <> '')`)
+	if err != nil {
+		return err
+	}
+	type legacyRow struct {
+		id, userData, mmds string
+	}
+	var legacy []legacyRow
+	for rows.Next() {
+		var r legacyRow
+		if err := rows.Scan(&r.id, &r.userData, &r.mmds); err != nil {
+			rows.Close()
+			return err
+		}
+		legacy = append(legacy, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, r := range legacy {
+		encUD := r.userData
+		if encUD != "" {
+			encUD, err = encryptScopedText("k3s_vm_bootstrap", "virtual_machines:cloud_init_user_data:"+r.id, encUD)
+			if err != nil {
+				return err
+			}
+		}
+		encMMDS := r.mmds
+		if encMMDS != "" {
+			encMMDS, err = encryptScopedText("k3s_vm_bootstrap", "virtual_machines:mmds_json:"+r.id, encMMDS)
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := c.pool.Exec(ctx, `UPDATE latticeve.virtual_machines
+			SET cloud_init_user_data = $2, mmds_json = $3, cloud_init_encrypted = true
+			WHERE id = $1 AND cloud_init_encrypted = false`, r.id, encUD, encMMDS); err != nil {
+			return err
+		}
+	}
+	return nil
 }

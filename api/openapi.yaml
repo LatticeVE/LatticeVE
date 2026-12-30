@@ -2843,7 +2843,7 @@ paths:
               required: [direction, priority, action, protocol, remote_cidr]
               properties:
                 direction: { type: string, enum: [ingress, egress] }
-                priority: { type: integer, minimum: 2, maximum: 32767 }
+                priority: { type: integer, minimum: 4, maximum: 32767 }
                 action: { type: string, enum: [allow, deny] }
                 protocol: { type: string, enum: [any, tcp, udp, icmp, icmpv6] }
                 remote_cidr: { type: string }

@@ -693,6 +693,35 @@ func TestEUI64IPv6AndLastUsableIPv4(t *testing.T) {
 	}
 }
 
+func TestDHCPv4ReservedServerIP(t *testing.T) {
+	cases := []struct {
+		name         string
+		cidr         string
+		gateway      string
+		dhcp4Enabled bool
+		wantAddr     string
+		wantOK       bool
+	}{
+		{"gatewayless /24 dhcp4 on", "10.20.0.0/24", "", true, "10.20.0.254", true},
+		{"gatewayless /30 dhcp4 on", "10.20.0.0/30", "", true, "10.20.0.2", true},
+		{"gatewayless /31 dhcp4 on", "10.20.0.0/31", "", true, "10.20.0.1", true},
+		{"gateway set dhcp4 on", "10.20.0.0/24", "10.20.0.1", true, "", false},
+		{"gatewayless dhcp4 off", "10.20.0.0/24", "", false, "", false},
+		{"ipv6 prefix", "2001:db8::/64", "", true, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := DHCPv4ReservedServerIP(netip.MustParsePrefix(tc.cidr), tc.gateway, tc.dhcp4Enabled)
+			if ok != tc.wantOK {
+				t.Fatalf("DHCPv4ReservedServerIP ok = %t, want %t (addr=%v)", ok, tc.wantOK, got)
+			}
+			if tc.wantOK && got.String() != tc.wantAddr {
+				t.Fatalf("DHCPv4ReservedServerIP addr = %s, want %s", got, tc.wantAddr)
+			}
+		})
+	}
+}
+
 func TestReconcileDualStackDHCPAndRA(t *testing.T) {
 	runner := newDHCPFakeRunner()
 	client, err := NewClient(runner)
@@ -879,6 +908,51 @@ func TestEnsurePortMissingDHCPv4OptionsAndIPv4OnlyPortOnDualStack(t *testing.T) 
 	if !runner.hasCallContaining("lsp-set-dhcpv4-options "+portID+" dhcp-uuid-1") ||
 		!runner.hasCallContaining("clear Logical_Switch_Port "+portID+" dhcpv6_options") {
 		t.Fatalf("expected v4 bound and v6 cleared, calls=%v", runner.calls)
+	}
+}
+
+func TestEnsurePortDefaultDenyFallbackACLs(t *testing.T) {
+	runner := newDHCPFakeRunner()
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID := "00000000-0000-4000-8000-000000000451"
+	portID := "00000000-0000-4000-8000-000000000452"
+	ls := SwitchName(netID)
+	lsp := PortName(portID)
+
+	if err := client.EnsurePort(context.Background(), PortDesiredState{
+		ID: portID, NetworkID: netID, MAC: "02:00:00:00:00:45", Addresses: []string{"10.45.0.10"},
+	}); err != nil {
+		t.Fatalf("EnsurePort ungrouped: %v", err)
+	}
+	if !runner.hasCallContaining(`--may-exist acl-add `+ls+` from-lport 0 inport == "`+lsp+`" && ip4 drop`) ||
+		!runner.hasCallContaining(`--may-exist acl-add `+ls+` to-lport 0 outport == "`+lsp+`" && ip4 drop`) ||
+		!runner.hasCallContaining(`--may-exist acl-add `+ls+` from-lport 1 inport == "`+lsp+`" && ip4 && udp.src == 68 && udp.dst == 67 allow`) {
+		t.Fatalf("expected fallback default-deny + DHCP allow ACLs for ungrouped port, calls=%v", runner.calls)
+	}
+
+	runner.calls = nil
+	if err := client.EnsurePort(context.Background(), PortDesiredState{
+		ID: portID, NetworkID: netID, MAC: "02:00:00:00:00:45", Addresses: []string{"10.45.0.10"},
+		SecurityGroupIDs: []string{"00000000-0000-4000-8000-000000000453"},
+	}); err != nil {
+		t.Fatalf("EnsurePort with SG: %v", err)
+	}
+	if !runner.hasCallContaining(`--may-exist acl-add `+ls+` from-lport 0 inport == "`+lsp+`" && ip4 drop`) ||
+		!runner.hasCallContaining(`--may-exist acl-add `+ls+` to-lport 0 outport == "`+lsp+`" && ip4 drop`) ||
+		!runner.hasCallContaining(`--may-exist acl-add `+ls+` from-lport 1 inport == "`+lsp+`" && ip4 && udp.src == 68 && udp.dst == 67 allow`) {
+		t.Fatalf("expected fallback ACLs kept installed when SG attached, calls=%v", runner.calls)
+	}
+
+	runner.calls = nil
+	if err := client.DeletePort(context.Background(), PortDesiredState{ID: portID, NetworkID: netID}); err != nil {
+		t.Fatalf("DeletePort: %v", err)
+	}
+	if !runner.hasCallContaining(`--if-exists acl-del `+ls+` from-lport 0 inport == "`+lsp+`" && ip4`) ||
+		!runner.hasCallContaining(`--if-exists lsp-del `+lsp) {
+		t.Fatalf("expected DeletePort to clean fallback ACLs and delete LSP, calls=%v", runner.calls)
 	}
 }
 

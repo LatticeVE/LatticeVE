@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"unicode/utf8"
@@ -17,7 +18,7 @@ func (c *Catalog) ListSecurityGroups(ctx context.Context, projectID string) ([]c
 		return nil, catalog.ErrInvalidSpecification
 	}
 	rows, err := c.pool.Query(ctx, `SELECT id::text, project_id::text, name, description, state, desired_generation, observed_generation, created_at, updated_at
-		FROM latticeve.security_groups WHERE project_id = $1 AND state <> 'deleting' ORDER BY name, id`, projectID)
+		FROM latticeve.security_groups WHERE project_id = $1 AND ($2::bool OR state <> 'deleting') ORDER BY name, id`, projectID, catalog.IncludeDeleting(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -39,7 +40,7 @@ func (c *Catalog) GetSecurityGroup(ctx context.Context, projectID, sgID string) 
 	}
 	var item catalog.SecurityGroup
 	err := c.pool.QueryRow(ctx, `SELECT id::text, project_id::text, name, description, state, desired_generation, observed_generation, created_at, updated_at
-		FROM latticeve.security_groups WHERE project_id = $1 AND id = $2 AND state <> 'deleting'`, projectID, sgID).
+		FROM latticeve.security_groups WHERE project_id = $1 AND id = $2 AND ($3::bool OR state <> 'deleting')`, projectID, sgID, catalog.IncludeDeleting(ctx)).
 		Scan(&item.ID, &item.ProjectID, &item.Name, &item.Description, &item.State, &item.DesiredGeneration, &item.ObservedGeneration, &item.CreatedAt, &item.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.SecurityGroup{}, catalog.ErrNotFound
@@ -122,8 +123,26 @@ func (c *Catalog) DeleteSecurityGroup(ctx context.Context, projectID, sgID strin
 	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(sgID) {
 		return catalog.SecurityGroup{}, catalog.ErrInvalidSpecification
 	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.SecurityGroup{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var name, state string
+	err = tx.QueryRow(ctx, `SELECT name, state FROM latticeve.security_groups
+		WHERE project_id = $1 AND id = $2 FOR UPDATE`, projectID, sgID).Scan(&name, &state)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && state == "deleting") {
+		return catalog.SecurityGroup{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.SecurityGroup{}, err
+	}
+	if name == "default" {
+		return catalog.SecurityGroup{}, fmt.Errorf("%w: project default security group cannot be deleted", catalog.ErrConflict)
+	}
 	var item catalog.SecurityGroup
-	err := c.pool.QueryRow(ctx, `UPDATE latticeve.security_groups
+	err = tx.QueryRow(ctx, `UPDATE latticeve.security_groups
 		SET state = 'deleting', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
 		WHERE project_id = $1 AND id = $2 AND state <> 'deleting'
 		RETURNING id::text, project_id::text, name, description, state, desired_generation, observed_generation, created_at, updated_at`,
@@ -132,13 +151,24 @@ func (c *Catalog) DeleteSecurityGroup(ctx context.Context, projectID, sgID strin
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.SecurityGroup{}, catalog.ErrNotFound
 	}
-	return item, err
+	if err != nil {
+		return catalog.SecurityGroup{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports
+		SET desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE id IN (SELECT port_id FROM latticeve.port_security_groups WHERE security_group_id = $1)`, sgID); err != nil {
+		return catalog.SecurityGroup{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.SecurityGroup{}, err
+	}
+	return item, nil
 }
 
 func (c *Catalog) AddSecurityGroupRule(ctx context.Context, spec catalog.SecurityGroupRuleSpec) (catalog.SecurityGroupRule, error) {
 	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.SecurityGroupID) ||
 		(spec.Direction != "ingress" && spec.Direction != "egress") ||
-		spec.Priority < 2 || spec.Priority > 32767 ||
+		spec.Priority < 4 || spec.Priority > 32767 ||
 		(spec.Action != "allow" && spec.Action != "deny") ||
 		(spec.Protocol != "any" && spec.Protocol != "tcp" && spec.Protocol != "udp" && spec.Protocol != "icmp" && spec.Protocol != "icmpv6") {
 		return catalog.SecurityGroupRule{}, catalog.ErrInvalidSpecification
@@ -267,6 +297,9 @@ func (c *Catalog) AttachPortSecurityGroup(ctx context.Context, projectID, portID
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.security_groups SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE id = $1`, sgID); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE id = $1`, portID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -290,5 +323,56 @@ func (c *Catalog) DetachPortSecurityGroup(ctx context.Context, projectID, portID
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.security_groups SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE id = $1`, sgID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.network_ports SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE id = $1`, portID); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
+}
+
+func ensureProjectDefaultSecurityGroupForPortTx(ctx context.Context, tx pgx.Tx, projectID, portID string) error {
+	newSGID, err := newUUID()
+	if err != nil {
+		return err
+	}
+	insTag, err := tx.Exec(ctx, `INSERT INTO latticeve.security_groups (id, project_id, name, description)
+		VALUES ($1, $2, 'default', 'Default project security group (allow egress, deny ingress)')
+		ON CONFLICT (project_id, name) DO NOTHING`, newSGID, projectID)
+	if err != nil {
+		return err
+	}
+	var sgID, sgState string
+	if err := tx.QueryRow(ctx, `SELECT id::text, state FROM latticeve.security_groups
+		WHERE project_id = $1 AND name = 'default' FOR UPDATE`, projectID).Scan(&sgID, &sgState); err != nil {
+		return err
+	}
+	if sgState == "deleting" {
+		return nil
+	}
+	if insTag.RowsAffected() > 0 {
+		for _, rule := range []struct {
+			prio int
+			cidr string
+		}{
+			{2, "0.0.0.0/0"},
+			{3, "::/0"},
+		} {
+			rID, err := newUUID()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.security_group_rules
+				(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr)
+				VALUES ($1, $2, $3, 'egress', $4, 'allow', 'any', $5::cidr)
+				ON CONFLICT (security_group_id, direction, priority) DO NOTHING`,
+				rID, projectID, sgID, rule.prio, rule.cidr); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.port_security_groups (port_id, security_group_id, project_id)
+		VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, portID, sgID, projectID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE latticeve.security_groups SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE id = $1`, sgID)
+	return err
 }

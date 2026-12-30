@@ -28,7 +28,7 @@ func templateQuotaRemaining(ctx context.Context, q queryRower, projectID, exclud
 	var used int64
 	err = q.QueryRow(ctx, `SELECT
 		COALESCE((SELECT sum(root_disk_bytes) FROM latticeve.virtual_machines WHERE project_id=$1 AND state <> 'deleted'), 0)
-		+ COALESCE((SELECT sum(size_bytes) FROM latticeve.volumes WHERE project_id=$1 AND state <> 'deleted'), 0)
+		+ COALESCE((SELECT sum(GREATEST(size_bytes, pending_size_bytes)) FROM latticeve.volumes WHERE project_id=$1 AND state <> 'deleted'), 0)
 		+ COALESCE((SELECT sum(raw_size_bytes) FROM latticeve.templates
 			WHERE project_id=$1 AND id <> $2::uuid AND raw_size_bytes IS NOT NULL), 0)`, projectID, excludeTemplateID).Scan(&used)
 	if err != nil {

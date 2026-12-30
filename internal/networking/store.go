@@ -2,6 +2,7 @@ package networking
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/ovn"
 )
 
 var (
@@ -111,7 +113,7 @@ func (s *Store) ListNetworks(ctx context.Context, projectID string) ([]Network, 
 		coalesce(n.ipv4_cidr::text, ''), coalesce(host(n.ipv4_gateway), ''), coalesce(n.ipv6_prefix::text, ''), coalesce(host(n.ipv6_gateway), ''),
 		coalesce(b.provider_network_id::text, ''), coalesce(n.external_provider_network_id::text, ''), coalesce(host(n.snat_ip), ''), n.state, n.desired_generation, n.created_at
 		FROM latticeve.networks n LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
-		WHERE n.project_id = $1 AND n.state <> 'deleting' ORDER BY n.name, n.id`, projectID)
+		WHERE n.project_id = $1 AND ($2::bool OR n.state <> 'deleting') ORDER BY n.name, n.id`, projectID, catalog.IncludeDeleting(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -225,6 +227,17 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 		gateway4, gateway6, err = validateProviderNetwork(ctx, tx, spec.ProviderNetworkID, spec.ZoneID, ipv4, gateway4, ipv6, gateway6)
 		if err != nil {
 			return Network{}, err
+		}
+		var sharedWithOtherProject bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM latticeve.network_provider_bindings b
+			JOIN latticeve.networks n ON n.id = b.network_id
+			WHERE b.provider_network_id = $1 AND b.project_id <> $2 AND n.state <> 'deleting'
+		)`, spec.ProviderNetworkID, spec.ProjectID).Scan(&sharedWithOtherProject); err != nil {
+			return Network{}, err
+		}
+		if sharedWithOtherProject {
+			return Network{}, fmt.Errorf("%w: provider network is already bound to another project", ErrConflict)
 		}
 		overlap, err := providerNetworkOverlap(ctx, tx, spec.ID, spec.ProviderNetworkID, ipv4, ipv6)
 		if err != nil {
@@ -435,6 +448,9 @@ func (s *Store) CreatePort(ctx context.Context, spec PortSpec) (Port, error) {
 			mac_address::text, state, desired_generation, created_at`,
 		spec.ID, spec.ProjectID, spec.NetworkID, spec.OwnerType, spec.OwnerID, mac.String()))
 	if err == nil {
+		if err := ensureProjectDefaultSecurityGroupForPortTx(ctx, tx, spec.ProjectID, port.ID); err != nil {
+			return Port{}, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return Port{}, err
 		}
@@ -528,17 +544,18 @@ func (s *Store) AllocateAddress(ctx context.Context, portID, addressText, alloca
 		return Allocation{}, err
 	}
 	var networkID, projectID, state, networkState, providerNetworkID string
-	var providerBound bool
+	var providerBound, dhcp4Enabled bool
 	var ipv4, gw4, ipv6, gw6, pnState, pnStart, pnEnd pgtype.Text
 	err = tx.QueryRow(ctx, `SELECT p.network_id::text, p.project_id::text, p.state,
-		n.ipv4_cidr::text, host(n.ipv4_gateway), n.ipv6_prefix::text, host(n.ipv6_gateway), n.state,
+		n.ipv4_cidr::text, host(n.ipv4_gateway), n.ipv6_prefix::text, host(n.ipv6_gateway), n.state, o.dhcp4_enabled,
 		b.provider_network_id IS NOT NULL, coalesce(b.provider_network_id::text, ''), pn.state, host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end)
 		FROM latticeve.network_ports p
 		JOIN latticeve.networks n ON n.id = p.network_id
+		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
 		WHERE p.id = $1 FOR UPDATE OF p, n`, portID).
-		Scan(&networkID, &projectID, &state, &ipv4, &gw4, &ipv6, &gw6, &networkState, &providerBound, &providerNetworkID, &pnState, &pnStart, &pnEnd)
+		Scan(&networkID, &projectID, &state, &ipv4, &gw4, &ipv6, &gw6, &networkState, &dhcp4Enabled, &providerBound, &providerNetworkID, &pnState, &pnStart, &pnEnd)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Allocation{}, ErrNotFound
 	}
@@ -561,7 +578,7 @@ func (s *Store) AllocateAddress(ctx context.Context, portID, addressText, alloca
 	if !prefixContains(ipv4, ipv6, address) {
 		return Allocation{}, ErrAddressOutsideNetwork
 	}
-	if isReservedAddress(ipv4, gw4, ipv6, gw6, address) {
+	if isReservedAddress(ipv4, gw4, ipv6, gw6, dhcp4Enabled, address) {
 		return Allocation{}, ErrAddressReserved
 	}
 	if providerBound && address.Is4() {
@@ -658,17 +675,18 @@ func (s *Store) AllocateNextPublicIPv4(ctx context.Context, portID string) (Allo
 	}
 
 	var networkID, projectID, state, networkState, providerNetworkID string
-	var providerBound bool
+	var providerBound, dhcp4Enabled bool
 	var ipv4, gw4, ipv6, gw6, pnState, pnStart, pnEnd pgtype.Text
 	err = tx.QueryRow(ctx, `SELECT p.network_id::text, p.project_id::text, p.state,
-		n.ipv4_cidr::text, host(n.ipv4_gateway), n.ipv6_prefix::text, host(n.ipv6_gateway), n.state,
+		n.ipv4_cidr::text, host(n.ipv4_gateway), n.ipv6_prefix::text, host(n.ipv6_gateway), n.state, o.dhcp4_enabled,
 		b.provider_network_id IS NOT NULL, coalesce(b.provider_network_id::text, ''), pn.state, host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end)
 		FROM latticeve.network_ports p
 		JOIN latticeve.networks n ON n.id = p.network_id
+		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
 		WHERE p.id = $1 FOR UPDATE OF p, n`, portID).
-		Scan(&networkID, &projectID, &state, &ipv4, &gw4, &ipv6, &gw6, &networkState, &providerBound, &providerNetworkID, &pnState, &pnStart, &pnEnd)
+		Scan(&networkID, &projectID, &state, &ipv4, &gw4, &ipv6, &gw6, &networkState, &dhcp4Enabled, &providerBound, &providerNetworkID, &pnState, &pnStart, &pnEnd)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Allocation{}, ErrNotFound
 	}
@@ -703,7 +721,7 @@ func (s *Store) AllocateNextPublicIPv4(ctx context.Context, portID string) (Allo
 		if _, taken := used[cur]; taken {
 			continue
 		}
-		if !prefixContains(ipv4, ipv6, cur) || isReservedAddress(ipv4, gw4, ipv6, gw6, cur) {
+		if !prefixContains(ipv4, ipv6, cur) || isReservedAddress(ipv4, gw4, ipv6, gw6, dhcp4Enabled, cur) {
 			continue
 		}
 		chosen = cur
@@ -1144,17 +1162,24 @@ func prefixContains(ipv4, ipv6 pgtype.Text, address netip.Addr) bool {
 	return false
 }
 
-func isReservedAddress(ipv4, gw4, ipv6, gw6 pgtype.Text, address netip.Addr) bool {
+func isReservedAddress(ipv4, gw4, ipv6, gw6 pgtype.Text, dhcp4Enabled bool, address netip.Addr) bool {
 	value := address.Unmap()
 	if value.Is4() && ipv4.Valid {
+		gw4Str := ""
 		if gw4.Valid {
-			if gw, err := netip.ParseAddr(gw4.String); err == nil && gw == value {
+			gw4Str = strings.TrimSpace(gw4.String)
+			if gw, err := netip.ParseAddr(gw4Str); err == nil && gw == value {
 				return true
 			}
 		}
 		prefix, err := netip.ParsePrefix(ipv4.String)
-		if err == nil && prefix.Bits() < 31 {
-			return value == prefix.Addr() || value == lastIPv4Addr(prefix)
+		if err == nil {
+			if prefix.Bits() < 31 && (value == prefix.Addr() || value == lastIPv4Addr(prefix)) {
+				return true
+			}
+			if dhcpIP, ok := ovn.DHCPv4ReservedServerIP(prefix, gw4Str, dhcp4Enabled); ok && value == dhcpIP {
+				return true
+			}
 		}
 	}
 	if value.Is6() && ipv6.Valid {
@@ -1199,4 +1224,62 @@ func isZeroMAC(mac net.HardwareAddr) bool {
 		}
 	}
 	return true
+}
+
+func newUUID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func ensureProjectDefaultSecurityGroupForPortTx(ctx context.Context, tx pgx.Tx, projectID, portID string) error {
+	newSGID, err := newUUID()
+	if err != nil {
+		return err
+	}
+	insTag, err := tx.Exec(ctx, `INSERT INTO latticeve.security_groups (id, project_id, name, description)
+		VALUES ($1, $2, 'default', 'Default project security group (allow egress, deny ingress)')
+		ON CONFLICT (project_id, name) DO NOTHING`, newSGID, projectID)
+	if err != nil {
+		return err
+	}
+	var sgID, sgState string
+	if err := tx.QueryRow(ctx, `SELECT id::text, state FROM latticeve.security_groups
+		WHERE project_id = $1 AND name = 'default' FOR UPDATE`, projectID).Scan(&sgID, &sgState); err != nil {
+		return err
+	}
+	if sgState == "deleting" {
+		return nil
+	}
+	if insTag.RowsAffected() > 0 {
+		for _, rule := range []struct {
+			prio int
+			cidr string
+		}{
+			{2, "0.0.0.0/0"},
+			{3, "::/0"},
+		} {
+			rID, err := newUUID()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.security_group_rules
+				(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr)
+				VALUES ($1, $2, $3, 'egress', $4, 'allow', 'any', $5::cidr)
+				ON CONFLICT (security_group_id, direction, priority) DO NOTHING`,
+				rID, projectID, sgID, rule.prio, rule.cidr); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.port_security_groups (port_id, security_group_id, project_id)
+		VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, portID, sgID, projectID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE latticeve.security_groups SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE id = $1`, sgID)
+	return err
 }

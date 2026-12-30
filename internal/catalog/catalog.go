@@ -21,6 +21,20 @@ var ErrTemplateTooLarge = errors.New("raw template exceeds size limit")
 var ErrTemplateVersionMismatch = errors.New("template does not match requested k3s version")
 var ErrK3sImageUnavailable = errors.New("no ready official k3s image is available")
 
+type includeDeletingKey struct{}
+
+// WithIncludeDeleting marks a read context as opting into resources currently
+// in the asynchronous 'deleting' state (used by delete completion waiters).
+func WithIncludeDeleting(ctx context.Context) context.Context {
+	return context.WithValue(ctx, includeDeletingKey{}, true)
+}
+
+// IncludeDeleting reports whether a read context opted into 'deleting' rows.
+func IncludeDeleting(ctx context.Context) bool {
+	v, _ := ctx.Value(includeDeletingKey{}).(bool)
+	return v
+}
+
 type Zone struct {
 	ID          string    `json:"id"`
 	Name        string    `json:"name"`

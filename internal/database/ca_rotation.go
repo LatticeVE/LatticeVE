@@ -216,7 +216,7 @@ func (c *Catalog) RetireAgentCA(ctx context.Context, fingerprint []byte) (catalo
 	}
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.host_agent_certificates
 		SET revoked_at = clock_timestamp()
-		WHERE issuer_ca_fingerprint = $1 AND revoked_at IS NULL`, fingerprint); err != nil {
+		WHERE (issuer_ca_fingerprint = $1 OR issuer_ca_fingerprint IS NULL) AND revoked_at IS NULL`, fingerprint); err != nil {
 		return catalog.AgentCARecord{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

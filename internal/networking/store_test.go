@@ -26,16 +26,39 @@ func TestIsReservedAddress(t *testing.T) {
 		{"fd12:3456:789a:1::10", false},
 	} {
 		addr := netip.MustParseAddr(tc.addr)
-		if got := isReservedAddress(ipv4, gw4, ipv6, gw6, addr); got != tc.want {
+		if got := isReservedAddress(ipv4, gw4, ipv6, gw6, true, addr); got != tc.want {
 			t.Errorf("isReservedAddress(%s) = %t, want %t", tc.addr, got, tc.want)
 		}
 	}
-	p2p := pgtype.Text{String: "10.20.0.0/31", Valid: true}
-	if isReservedAddress(p2p, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, netip.MustParseAddr("10.20.0.0")) {
-		t.Error("/31 network address should not be reserved when no gateway is set")
+	slash24 := pgtype.Text{String: "10.20.0.0/24", Valid: true}
+	if !isReservedAddress(slash24, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, true, netip.MustParseAddr("10.20.0.254")) {
+		t.Error("gatewayless /24 with dhcp4 enabled should reserve DHCP server_id .254")
 	}
-	if isReservedAddress(p2p, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, netip.MustParseAddr("10.20.0.1")) {
-		t.Error("/31 broadcast address should not be reserved when no gateway is set")
+	if isReservedAddress(slash24, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, true, netip.MustParseAddr("10.20.0.253")) {
+		t.Error("gatewayless /24 with dhcp4 enabled should not reserve .253")
+	}
+	if isReservedAddress(slash24, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, false, netip.MustParseAddr("10.20.0.254")) {
+		t.Error("gatewayless /24 with dhcp4 disabled should not reserve .254")
+	}
+	gwSlash24 := pgtype.Text{String: "10.20.0.1", Valid: true}
+	if !isReservedAddress(slash24, gwSlash24, pgtype.Text{}, pgtype.Text{}, true, netip.MustParseAddr("10.20.0.1")) {
+		t.Error("/24 with gateway and dhcp4 enabled should reserve gateway .1")
+	}
+	if isReservedAddress(slash24, gwSlash24, pgtype.Text{}, pgtype.Text{}, true, netip.MustParseAddr("10.20.0.254")) {
+		t.Error("/24 with gateway and dhcp4 enabled should not reserve .254")
+	}
+	p2p := pgtype.Text{String: "10.20.0.0/31", Valid: true}
+	if isReservedAddress(p2p, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, false, netip.MustParseAddr("10.20.0.0")) {
+		t.Error("/31 network address should not be reserved when no gateway is set and dhcp4 disabled")
+	}
+	if isReservedAddress(p2p, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, false, netip.MustParseAddr("10.20.0.1")) {
+		t.Error("/31 broadcast address should not be reserved when no gateway is set and dhcp4 disabled")
+	}
+	if isReservedAddress(p2p, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, true, netip.MustParseAddr("10.20.0.0")) {
+		t.Error("/31 .0 should not be reserved when no gateway is set and dhcp4 enabled")
+	}
+	if !isReservedAddress(p2p, pgtype.Text{}, pgtype.Text{}, pgtype.Text{}, true, netip.MustParseAddr("10.20.0.1")) {
+		t.Error("/31 .1 should be reserved as DHCP server_id when no gateway is set and dhcp4 enabled")
 	}
 }
 

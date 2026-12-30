@@ -153,6 +153,12 @@ func run() error {
 		return fmt.Errorf("validate installation identity: %w", err)
 	}
 	catalogStore := database.NewCatalog(pool)
+	if err := catalogStore.MigratePlaintextCloudInit(ctx); err != nil {
+		if strings.TrimSpace(os.Getenv("LATTICEVE_SECRET_KEY")) != "" {
+			return fmt.Errorf("migrate plaintext cloud-init: %w", err)
+		}
+		log.Printf("warning: migrate plaintext cloud-init: %v", err)
+	}
 	catalogStore.SetPublicURL(os.Getenv("LATTICEVE_PUBLIC_URL"))
 	catalogStore.SetControllerCAPEM(controllerCAPEM)
 	if rawVis := strings.TrimSpace(os.Getenv("LATTICEVE_DELETED_VISIBILITY")); rawVis != "" {

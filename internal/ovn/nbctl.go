@@ -484,6 +484,45 @@ func (c *Client) DeleteNetwork(ctx context.Context, net NetworkDesiredState) err
 	return c.deleteDHCPOptions(ctx, net.ID, "v6")
 }
 
+type fallbackACL struct {
+	dir     string
+	prio    string
+	match   string
+	verdict string
+}
+
+func defaultPortFallbackACLs(lsp string) []fallbackACL {
+	infra := strconv.Itoa(defaultSecurityGroupInfraAllowPriority)
+	deny := strconv.Itoa(defaultSecurityGroupDenyPriority)
+	inMatch := `inport == "` + lsp + `"`
+	outMatch := `outport == "` + lsp + `"`
+	return []fallbackACL{
+		{"from-lport", infra, inMatch + " && ip4 && udp.src == 68 && udp.dst == 67", "allow"},
+		{"from-lport", infra, inMatch + " && ip6 && udp.src == 546 && udp.dst == 547", "allow"},
+		{"from-lport", infra, inMatch + " && ip6 && (nd_rs || nd_ns || nd_na)", "allow"},
+		{"to-lport", infra, outMatch + " && ip6 && (nd_ra || nd_ns || nd_na)", "allow"},
+		{"from-lport", deny, inMatch + " && ip4", "drop"},
+		{"from-lport", deny, inMatch + " && ip6", "drop"},
+		{"to-lport", deny, outMatch + " && ip4", "drop"},
+		{"to-lport", deny, outMatch + " && ip6", "drop"},
+	}
+}
+
+func (c *Client) ensurePortFallbackACLs(ctx context.Context, ls, lsp string, install bool) error {
+	for _, acl := range defaultPortFallbackACLs(lsp) {
+		if install {
+			if err := c.run(ctx, "--may-exist", "acl-add", ls, acl.dir, acl.prio, acl.match, acl.verdict); err != nil {
+				return err
+			}
+		} else {
+			if err := c.run(ctx, "--if-exists", "acl-del", ls, acl.dir, acl.prio, acl.match); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (c *Client) EnsurePort(ctx context.Context, port PortDesiredState) error {
 	if !catalog.ValidUUID(port.ID) || !catalog.ValidUUID(port.NetworkID) || strings.TrimSpace(port.MAC) == "" {
 		return errors.New("invalid port specification")
@@ -510,6 +549,9 @@ func (c *Client) EnsurePort(ctx context.Context, port PortDesiredState) error {
 		return err
 	}
 	if err := c.run(ctx, "lsp-set-port-security", lsp, addrEntry); err != nil {
+		return err
+	}
+	if err := c.ensurePortFallbackACLs(ctx, ls, lsp, true); err != nil {
 		return err
 	}
 	if port.DHCP4Enabled && hasV4 {
@@ -550,6 +592,9 @@ func (c *Client) EnsurePort(ctx context.Context, port PortDesiredState) error {
 func (c *Client) DeletePort(ctx context.Context, port PortDesiredState) error {
 	if !catalog.ValidUUID(port.ID) {
 		return errors.New("invalid port UUID")
+	}
+	if catalog.ValidUUID(port.NetworkID) {
+		_ = c.ensurePortFallbackACLs(ctx, SwitchName(port.NetworkID), PortName(port.ID), false)
 	}
 	return c.run(ctx, "--if-exists", "lsp-del", PortName(port.ID))
 }
@@ -1062,7 +1107,9 @@ func EUI64IPv6(prefixText, macText string) (string, error) {
 	return netip.AddrFrom16(ip).String(), nil
 }
 
-func lastUsableIPv4(prefix netip.Prefix) string {
+// LastUsableIPv4 returns the last usable host address in an IPv4 prefix
+// (matching OVN DHCPv4 fallback server_id selection).
+func LastUsableIPv4(prefix netip.Prefix) netip.Addr {
 	ip4 := prefix.Masked().Addr().As4()
 	u := binary.BigEndian.Uint32(ip4[:])
 	hostMask := (uint64(1) << (32 - prefix.Bits())) - 1
@@ -1078,7 +1125,20 @@ func lastUsableIPv4(prefix netip.Prefix) string {
 	}
 	var out [4]byte
 	binary.BigEndian.PutUint32(out[:], target)
-	return netip.AddrFrom4(out).String()
+	return netip.AddrFrom4(out)
+}
+
+// DHCPv4ReservedServerIP returns the extra IPv4 address OVN uses as the
+// DHCPv4 server_id when a DHCPv4-enabled subnet has no IPv4 gateway.
+func DHCPv4ReservedServerIP(prefix netip.Prefix, gateway string, dhcp4Enabled bool) (netip.Addr, bool) {
+	if !dhcp4Enabled || strings.TrimSpace(gateway) != "" || !prefix.IsValid() || !prefix.Addr().Is4() {
+		return netip.Addr{}, false
+	}
+	return LastUsableIPv4(prefix), true
+}
+
+func lastUsableIPv4(prefix netip.Prefix) string {
+	return LastUsableIPv4(prefix).String()
 }
 
 func hasIPFamily(addresses []string, wantV6 bool) bool {

@@ -40,7 +40,7 @@ func (c *Catalog) GetProjectQuotas(ctx context.Context, projectID string) ([]cat
 	}
 
 	var usedVolumeDisk int64
-	if err := c.pool.QueryRow(ctx, `SELECT COALESCE(sum(size_bytes),0) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'`, projectID).
+	if err := c.pool.QueryRow(ctx, `SELECT COALESCE(sum(GREATEST(size_bytes, pending_size_bytes)),0) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'`, projectID).
 		Scan(&usedVolumeDisk); err != nil {
 		return nil, err
 	}
