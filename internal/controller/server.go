@@ -493,13 +493,25 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/vpn-tunnels", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listVPNTunnels(opts.AdvancedNet)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/vpn-tunnels", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVPNTunnel(opts.AdvancedNet)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vpn-tunnels", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, p authn.Principal) {
+			if !opts.EnableExperimentalVPNBGP {
+				writeProblem(w, "VPN tunnel dataplane is not enabled on this controller", http.StatusNotImplemented)
+				return
+			}
+			createVPNTunnel(opts.AdvancedNet)(w, r, p)
+		}))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vpn-tunnels/{tunnelID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPNTunnel(opts.AdvancedNet)))
 
 		mux.Handle("GET /api/v1/projects/{projectID}/bgp-peers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listBGPPeers(opts.AdvancedNet)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/bgp-peers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createBGPPeer(opts.AdvancedNet)))
+		mux.Handle("POST /api/v1/projects/{projectID}/bgp-peers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, p authn.Principal) {
+			if !opts.EnableExperimentalVPNBGP {
+				writeProblem(w, "BGP peering dataplane is not enabled on this controller", http.StatusNotImplemented)
+				return
+			}
+			createBGPPeer(opts.AdvancedNet)(w, r, p)
+		}))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/bgp-peers/{peerID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteBGPPeer(opts.AdvancedNet)))
 
 		mux.Handle("GET /api/v1/projects/{projectID}/usage", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {

@@ -3538,6 +3538,12 @@ func testRemainingFeaturesPostgres(
 	if _, err := catalogStore.DeleteFloatingIP(ctx, projID, poolFIP.ID); err != nil {
 		t.Fatalf("DeleteFloatingIP for pool edit: %v", err)
 	}
+	if _, err := catalogStore.UpdateProviderNetworkAllocationRange(ctx, zoneID, providerPool.ID, "198.19.0.100", "198.19.0.150"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("move range while FIP is still deleting err = %v, want ErrConflict", err)
+	}
+	if err := catalogStore.MarkFloatingIPReconciled(ctx, poolFIP.ID, poolFIP.DesiredGeneration+1, true); err != nil {
+		t.Fatalf("MarkFloatingIPReconciled deleted: %v", err)
+	}
 	if updated, err := catalogStore.UpdateProviderNetworkAllocationRange(ctx, zoneID, providerPool.ID, "198.19.0.100", "198.19.0.150"); err != nil || updated.IPv4AllocationStart != "198.19.0.100" || updated.IPv4AllocationEnd != "198.19.0.150" {
 		t.Fatalf("move range after deleting FIP = %#v err=%v", updated, err)
 	}
@@ -3896,5 +3902,175 @@ func testRemainingFeaturesPostgres(
 	}
 	if err := catalogStore.DeleteZone(ctx, emptyZone.ID); err != nil {
 		t.Fatalf("DeleteZone emptyZone after cleanup: %v", err)
+	}
+
+	// Wave 1 hardening invariants: VPC route next-hop validation, LB VIP vs subnet GW/IPAM,
+	// port deletion with associated FIP + port-forwarding rule, and honest VPN/BGP states.
+	w1Zone, err := catalogStore.CreateZone(ctx, "wave1-zone", "")
+	if err != nil {
+		t.Fatalf("CreateZone wave1: %v", err)
+	}
+	w1Proj, err := catalogStore.CreateProject(ctx, acctID, "wave1-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject wave1: %v", err)
+	}
+	w1Prov, err := catalogStore.CreateProviderNetwork(ctx, catalog.ProviderNetworkSpec{
+		ZoneID: w1Zone.ID, Name: "w1-ext", PhysicalNetwork: "physw1", MTU: 1500,
+		IPv4CIDR: "198.18.10.0/24", IPv4Gateway: "198.18.10.1",
+		IPv4AllocationStart: "198.18.10.10", IPv4AllocationEnd: "198.18.10.20",
+	})
+	if err != nil {
+		t.Fatalf("CreateProviderNetwork w1: %v", err)
+	}
+	if _, err := catalogStore.SetProviderNetworkState(ctx, w1Zone.ID, w1Prov.ID, "enabled"); err != nil {
+		t.Fatalf("SetProviderNetworkState w1: %v", err)
+	}
+	w1VPC, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: w1Proj.ID, ZoneID: w1Zone.ID, Name: "w1-vpc", CIDR: "10.220.0.0/16",
+		ExternalProviderNetworkID: w1Prov.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateVPC w1: %v", err)
+	}
+	if _, err := catalogStore.AddVPCRoute(ctx, catalog.VPCRouteSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, DestinationCIDR: "172.30.0.0/16", NextHop: "169.254.1.2",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("AddVPCRoute link-local next_hop err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, err := catalogStore.AddVPCRoute(ctx, catalog.VPCRouteSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, DestinationCIDR: "172.30.0.0/16", NextHop: "198.51.100.99",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("AddVPCRoute foreign next_hop err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, err := catalogStore.AddVPCRoute(ctx, catalog.VPCRouteSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, DestinationCIDR: "172.30.0.0/16", NextHop: "10.220.1.254",
+	}); err != nil {
+		t.Fatalf("AddVPCRoute in-VPC next_hop err = %v", err)
+	}
+	w1Off, err := catalogStore.CreateNetworkOffering(ctx, catalog.NetworkOfferingSpec{
+		Name: "w1-routed", Topology: "routed", IPv4Enabled: true, DHCP4Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateNetworkOffering w1: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.network_offerings SET state = 'enabled' WHERE id = $1`, w1Off.ID); err != nil {
+		t.Fatalf("enable network offering w1: %v", err)
+	}
+	w1NetID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1Net, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: w1NetID, ProjectID: w1Proj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID, VPCID: w1VPC.ID,
+		Name: "w1-sub", IPv4CIDR: "10.220.1.0/24", IPv4Gateway: "10.220.1.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork w1: %v", err)
+	}
+	// LB VIP must reject subnet gateway.
+	if _, err := catalogStore.CreateLoadBalancer(ctx, catalog.LoadBalancerSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, Name: "w1-lb-gw", VIP: "10.220.1.1", Protocol: "tcp", VIPPort: 80,
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("CreateLoadBalancer at subnet GW err = %v, want ErrInvalidSpecification", err)
+	}
+	w1PortID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1OwnerID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes)
+		VALUES ($1, $2, 'w1-vm-1', $3, $4, 'libvirt', 'stopped', 1, 1073741824, 10737418240)`,
+		w1OwnerID, w1Proj.ID, vmTemplateID, vmOfferingID); err != nil {
+		t.Fatalf("insert w1-vm-1: %v", err)
+	}
+	if _, err := portStore.CreatePort(ctx, networking.PortSpec{
+		ID: w1PortID, ProjectID: w1Proj.ID, NetworkID: w1Net.ID, OwnerType: "vm", OwnerID: w1OwnerID, MAC: "02:aa:bb:cc:dd:01",
+	}); err != nil {
+		t.Fatalf("CreatePort w1: %v", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, w1PortID, "10.220.1.10", "private"); err != nil {
+		t.Fatalf("AllocateAddress w1: %v", err)
+	}
+	// LB VIP must reject already-allocated VM IP.
+	if _, err := catalogStore.CreateLoadBalancer(ctx, catalog.LoadBalancerSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, Name: "w1-lb-dup", VIP: "10.220.1.10", Protocol: "tcp", VIPPort: 80,
+	}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("CreateLoadBalancer at allocated IP err = %v, want ErrConflict", err)
+	}
+	// VPC LB VIP must block private IP allocation on the subnet.
+	if _, err := catalogStore.CreateLoadBalancer(ctx, catalog.LoadBalancerSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, Name: "w1-lb-ok", VIP: "10.220.1.50", Protocol: "tcp", VIPPort: 443,
+	}); err != nil {
+		t.Fatalf("CreateLoadBalancer valid: %v", err)
+	}
+	w1Port2ID, _ := newUUID()
+	w1Owner2ID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes)
+		VALUES ($1, $2, 'w1-vm-2', $3, $4, 'libvirt', 'stopped', 1, 1073741824, 10737418240)`,
+		w1Owner2ID, w1Proj.ID, vmTemplateID, vmOfferingID); err != nil {
+		t.Fatalf("insert w1-vm-2: %v", err)
+	}
+	if _, err := portStore.CreatePort(ctx, networking.PortSpec{
+		ID: w1Port2ID, ProjectID: w1Proj.ID, NetworkID: w1Net.ID, OwnerType: "vm", OwnerID: w1Owner2ID, MAC: "02:aa:bb:cc:dd:02",
+	}); err != nil {
+		t.Fatalf("CreatePort w1 2: %v", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, w1Port2ID, "10.220.1.50", "private"); !errors.Is(err, networking.ErrAddressInUse) {
+		t.Fatalf("AllocateAddress at VPC LB VIP err = %v, want ErrAddressInUse", err)
+	}
+	// Port forwarding validates target_ip ownership and starts pending; deleting associated port disassociates FIP cleanly.
+	w1FIP, err := catalogStore.CreateFloatingIP(ctx, catalog.FloatingIPCreateSpec{
+		ProjectID: w1Proj.ID, ZoneID: w1Zone.ID, ProviderNetworkID: w1Prov.ID, PortID: w1PortID,
+	})
+	if err != nil {
+		t.Fatalf("CreateFloatingIP w1: %v", err)
+	}
+	if _, err := catalogStore.CreatePortForwardingRule(ctx, catalog.PortForwardingRuleSpec{
+		ProjectID: w1Proj.ID, FloatingIPID: w1FIP.ID, Name: "bad-target", Protocol: "tcp", PublicPort: 8080, TargetIP: "192.0.2.50", PrivatePort: 80,
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("CreatePortForwardingRule foreign target_ip err = %v, want ErrInvalidSpecification", err)
+	}
+	w1PF, err := catalogStore.CreatePortForwardingRule(ctx, catalog.PortForwardingRuleSpec{
+		ProjectID: w1Proj.ID, FloatingIPID: w1FIP.ID, Name: "ok-target", Protocol: "tcp", PublicPort: 8080, TargetIP: "10.220.1.10", PrivatePort: 80,
+	})
+	if err != nil || w1PF.State != "pending" {
+		t.Fatalf("CreatePortForwardingRule valid = %#v err=%v", w1PF, err)
+	}
+	if err := catalogStore.MarkPortForwardingRuleReconciled(ctx, w1PF.ID, 1, false); err != nil {
+		t.Fatalf("MarkPortForwardingRuleReconciled: %v", err)
+	}
+	if err := portStore.MarkPortDeleting(ctx, w1PortID, "vm", w1OwnerID); err != nil {
+		t.Fatalf("MarkPortDeleting w1: %v", err)
+	}
+	if err := catalogStore.MarkPortReconciled(ctx, w1PortID, 2, true); err != nil {
+		t.Fatalf("MarkPortReconciled deleted with FIP+PF failed: %v", err)
+	}
+	var fipPortCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.floating_ips WHERE id = $1 AND port_id IS NULL AND state = 'pending'`, w1FIP.ID).Scan(&fipPortCount); err != nil || fipPortCount != 1 {
+		t.Fatalf("expected FIP disassociated and pending after port delete, count=%d err=%v", fipPortCount, err)
+	}
+	var pfPendingCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.port_forwarding_rules WHERE id = $1 AND state = 'pending' AND observed_generation < desired_generation`, w1PF.ID).Scan(&pfPendingCount); err != nil || pfPendingCount != 1 {
+		t.Fatalf("expected PF rule re-queued after FIP disassociation, count=%d err=%v", pfPendingCount, err)
+	}
+	// VPN/BGP start pending/disabled rather than falsely claiming ready/active.
+	w1VPN, err := catalogStore.CreateVPNTunnel(ctx, catalog.VPNTunnelSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, Name: "w1-vpn",
+		PeerGatewayIP: "203.0.113.42", PeerCIDR: "10.251.0.0/16", PreSharedKey: "secret-w1-psk",
+	})
+	if err != nil || w1VPN.State != "pending" {
+		t.Fatalf("CreateVPNTunnel w1 = %#v err=%v", w1VPN, err)
+	}
+	w1BGP, err := catalogStore.CreateBGPPeer(ctx, catalog.BGPPeerSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, Name: "w1-bgp",
+		LocalASN: 64512, PeerASN: 64513, PeerIP: "198.51.100.42",
+	})
+	if err != nil || w1BGP.State != "disabled" {
+		t.Fatalf("CreateBGPPeer w1 = %#v err=%v", w1BGP, err)
 	}
 }

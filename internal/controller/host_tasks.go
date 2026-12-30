@@ -69,9 +69,10 @@ type HandlerOptions struct {
 	Ops                catalog.OpsStore
 	Storage            catalog.StorageStore
 	VMStorageMaturity  catalog.VMStorageMaturityStore
-	ComputeGroups      catalog.ComputeGroupsStore
-	AdvancedNet        catalog.AdvancedNetworkStore
-	OIDCProviders      catalog.OIDCProviders
+	ComputeGroups            catalog.ComputeGroupsStore
+	AdvancedNet              catalog.AdvancedNetworkStore
+	EnableExperimentalVPNBGP bool
+	OIDCProviders            catalog.OIDCProviders
 	OnOIDCChange       func(context.Context) error
 	SMTP               catalog.SMTPStore
 	Mailer             MailSender

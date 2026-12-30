@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/latticeve/latticeve/internal/catalog"
 )
@@ -49,13 +50,59 @@ func (c *Catalog) CreatePortForwardingRule(ctx context.Context, spec catalog.Por
 	if err != nil || !addr.Is4() {
 		return catalog.PortForwardingRule{}, catalog.ErrInvalidSpecification
 	}
+	addr = addr.Unmap()
+	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return catalog.PortForwardingRule{}, catalog.ErrInvalidSpecification
+	}
 
-	var fipExists bool
-	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.floating_ips WHERE id = $1 AND project_id = $2 AND state <> 'deleting')`, spec.FloatingIPID, spec.ProjectID).Scan(&fipExists); err != nil {
+	var fipNetID, fipVPCID string
+	err = c.pool.QueryRow(ctx, `SELECT coalesce(f.network_id::text, ''), coalesce(n.vpc_id::text, '')
+		FROM latticeve.floating_ips f
+		LEFT JOIN latticeve.networks n ON n.id = f.network_id
+		WHERE f.id = $1 AND f.project_id = $2 AND f.state <> 'deleting'`,
+		spec.FloatingIPID, spec.ProjectID).Scan(&fipNetID, &fipVPCID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.PortForwardingRule{}, catalog.ErrNotFound
+	}
+	if err != nil {
 		return catalog.PortForwardingRule{}, err
 	}
-	if !fipExists {
-		return catalog.PortForwardingRule{}, catalog.ErrNotFound
+
+	// Ensure target_ip falls inside an active network owned by the project
+	// (scoped to the FIP's VPC or network when the FIP is associated).
+	netRows, err := c.pool.Query(ctx, `SELECT ipv4_cidr::text, coalesce(host(ipv4_gateway), '')
+		FROM latticeve.networks
+		WHERE project_id = $1 AND state <> 'deleting' AND ipv4_cidr IS NOT NULL
+			AND ($2 = '' OR vpc_id = $2::uuid OR ($3 <> '' AND id = $3::uuid))`,
+		spec.ProjectID, fipVPCID, fipNetID)
+	if err != nil {
+		return catalog.PortForwardingRule{}, err
+	}
+	targetOwned := false
+	for netRows.Next() {
+		var cidrText, gwText string
+		if err := netRows.Scan(&cidrText, &gwText); err != nil {
+			netRows.Close()
+			return catalog.PortForwardingRule{}, err
+		}
+		prefix, pErr := netip.ParsePrefix(cidrText)
+		if pErr != nil || !usableLoadBalancerVIP(addr, prefix) {
+			continue
+		}
+		if gwText != "" && addr.String() == gwText {
+			continue
+		}
+		targetOwned = true
+		break
+	}
+	if err := netRows.Err(); err != nil {
+		netRows.Close()
+		return catalog.PortForwardingRule{}, err
+	}
+	netRows.Close()
+	if !targetOwned {
+		return catalog.PortForwardingRule{}, catalog.ErrInvalidSpecification
 	}
 
 	id, err := newUUID()
@@ -64,8 +111,8 @@ func (c *Catalog) CreatePortForwardingRule(ctx context.Context, spec catalog.Por
 	}
 	var item catalog.PortForwardingRule
 	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.port_forwarding_rules
-		(id, project_id, floating_ip_id, name, protocol, public_port, target_ip, private_port, state)
-		VALUES ($1, $2, $3, $4, $5, $6, $7::inet, $8, 'ready')
+		(id, project_id, floating_ip_id, name, protocol, public_port, target_ip, private_port, state, desired_generation, observed_generation)
+		VALUES ($1, $2, $3, $4, $5, $6, $7::inet, $8, 'pending', 1, 0)
 		RETURNING id, project_id, floating_ip_id, name, protocol, public_port, host(target_ip), private_port, state, created_at`,
 		id, spec.ProjectID, spec.FloatingIPID, name, spec.Protocol, spec.PublicPort, addr.String(), spec.PrivatePort).
 		Scan(&item.ID, &item.ProjectID, &item.FloatingIPID, &item.Name, &item.Protocol,
@@ -84,7 +131,9 @@ func (c *Catalog) DeletePortForwardingRule(ctx context.Context, projectID, ruleI
 	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(ruleID) {
 		return catalog.ErrInvalidSpecification
 	}
-	tag, err := c.pool.Exec(ctx, `DELETE FROM latticeve.port_forwarding_rules WHERE id = $1 AND project_id = $2`, ruleID, projectID)
+	tag, err := c.pool.Exec(ctx, `UPDATE latticeve.port_forwarding_rules
+		SET state = 'deleting', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'`, ruleID, projectID)
 	if err != nil {
 		return err
 	}
@@ -167,7 +216,7 @@ func (c *Catalog) CreateVPNTunnel(ctx context.Context, spec catalog.VPNTunnelSpe
 	var item catalog.VPNTunnel
 	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.vpn_tunnels
 		(id, project_id, vpc_id, name, protocol, peer_gateway_ip, peer_cidr, ike_policy, esp_policy, psk_hash, state)
-		VALUES ($1, $2, $3, $4, $5, $6::inet, $7::cidr, $8, $9, $10, 'ready')
+		VALUES ($1, $2, $3, $4, $5, $6::inet, $7::cidr, $8, $9, $10, 'pending')
 		RETURNING id, project_id, vpc_id, name, protocol, host(peer_gateway_ip), peer_cidr::text, ike_policy, esp_policy, (psk_hash IS NOT NULL), state, created_at, updated_at`,
 		id, spec.ProjectID, spec.VPCID, name, proto, gw.String(), cidr.Masked().String(), ike, esp, pskHash).
 		Scan(&item.ID, &item.ProjectID, &item.VPCID, &item.Name, &item.Protocol,
@@ -259,7 +308,7 @@ func (c *Catalog) CreateBGPPeer(ctx context.Context, spec catalog.BGPPeerSpec) (
 	var item catalog.BGPPeer
 	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.bgp_peers
 		(id, project_id, vpc_id, name, local_asn, peer_asn, peer_ip, hold_time_seconds, advertise_subnets, state)
-		VALUES ($1, $2, $3, $4, $5, $6, $7::inet, $8, $9, 'active')
+		VALUES ($1, $2, $3, $4, $5, $6, $7::inet, $8, $9, 'disabled')
 		RETURNING id, project_id, vpc_id, name, local_asn, peer_asn, host(peer_ip), hold_time_seconds, advertise_subnets, state, created_at, updated_at`,
 		id, spec.ProjectID, spec.VPCID, name, spec.LocalASN, spec.PeerASN, ip.String(), hold, adv).
 		Scan(&item.ID, &item.ProjectID, &item.VPCID, &item.Name, &item.LocalASN, &item.PeerASN,
@@ -304,8 +353,8 @@ func (c *Catalog) computeProjectUsage(ctx context.Context, projectID string) ([]
 		(SELECT count(*) FROM latticeve.floating_ips WHERE project_id = $1 AND state <> 'deleting'),
 		(SELECT count(*) FROM latticeve.vpcs WHERE project_id = $1 AND state <> 'deleting'),
 		(SELECT count(*) FROM latticeve.load_balancers WHERE project_id = $1 AND state <> 'deleting'),
-		(SELECT count(*) FROM latticeve.vpn_tunnels WHERE project_id = $1 AND state <> 'deleting'),
-		(SELECT count(*) FROM latticeve.bgp_peers WHERE project_id = $1 AND state <> 'deleting')`, projectID).
+		(SELECT count(*) FROM latticeve.vpn_tunnels WHERE project_id = $1 AND state = 'ready'),
+		(SELECT count(*) FROM latticeve.bgp_peers WHERE project_id = $1 AND state = 'active')`, projectID).
 		Scan(&volCount, &volBytes, &fipCount, &vpcCount, &lbCount, &vpnCount, &bgpCount); err != nil {
 		return nil, err
 	}
