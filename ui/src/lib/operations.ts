@@ -505,7 +505,5 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       throw new Error('Role definitions are fixed by the API.');
     case 'oidc-providers':
       throw new Error('Use the SSO / OIDC settings view to manage providers.');
-    case 'vpc-topology':
-      throw new Error('Use the Create network action on the VPC topology page.');
   }
 }

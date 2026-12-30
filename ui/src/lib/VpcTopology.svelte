@@ -27,7 +27,7 @@
   type Edge = { key: string; d: string; kind: 'member' | 'backend' };
 
   let {
-    detail, catalog, client, refreshTick = 0, mutationBlocked,
+    detail, catalog, client, refreshTick = 0, mutationBlocked, flush = false,
     resourceHref, onAddRoute, onCreate, onSelectTab
   }: {
     detail: VPCDetail;
@@ -35,6 +35,7 @@
     client: Client;
     refreshTick?: number;
     mutationBlocked?: string;
+    flush?: boolean;
     resourceHref: (target: Kind, id: string, resource?: Row) => string;
     onAddRoute: () => void;
     onCreate?: (kind: Kind, prefill?: Record<string, string>) => void;
@@ -427,7 +428,7 @@
   });
 </script>
 
-<div class="topo-shell">
+<div class={['topo-shell', { flush }]}>
   <!-- Toolbar -->
   <div class="topo-toolbar">
     <div class="row flex-wrap gap-3">
@@ -489,6 +490,7 @@
                 <span class="node-text">
                   <span class="node-title">{vpc.name}</span>
                   <span class="node-sub mono">{vpc.cidr}</span>
+                  <span class="node-type-tag">VPC</span>
                 </span>
                 <span class={['state-dot', `dot-${stateTone(vpc.state)}`]} title={vpc.state}></span>
               </button>
@@ -504,6 +506,7 @@
                   <span class="node-text">
                     <span class="node-title">{lb.name}</span>
                     <span class="node-sub mono">{lb.vip}:{lb.vip_port}</span>
+                    <span class="node-type-tag">Load Balancer</span>
                   </span>
                   <span class={['state-dot', `dot-${stateTone(lb.state)}`]} title={lb.state}></span>
                 </button>
@@ -993,6 +996,10 @@
     overflow: hidden;
     display: grid;
   }
+  .topo-shell.flush {
+    border: 0;
+    border-radius: 0;
+  }
 
   .topo-toolbar {
     display: flex;
@@ -1140,8 +1147,21 @@
     background: color-mix(in srgb, var(--active) 65%, var(--panel));
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 22%, transparent);
   }
-  .vpc-node, .lb-node { min-width: 204px; }
-  .subnet-node { width: 100%; }
+  .vpc-node, .lb-node { min-width: 212px; border-top: 3px solid var(--primary); padding-top: 8px; }
+  .lb-node { border-top-color: #6366f1; }
+  .subnet-node { width: 100%; border-top: 3px solid var(--primary); padding-top: 8px; }
+  .node-type-tag {
+    justify-self: start;
+    margin-top: 3px;
+    font-size: 10px;
+    font-weight: 550;
+    padding: 0 6px;
+    line-height: 16px;
+    border-radius: 4px;
+    background: var(--raised);
+    border: 1px solid var(--line);
+    color: var(--muted);
+  }
   .child-node {
     position: relative;
     width: 100%;

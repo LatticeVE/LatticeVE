@@ -44,13 +44,14 @@
   type K3sLoadBalancerListResponse = components['schemas']['K3sLoadBalancerListResponse'];
   type SnapshotPolicyListResponse = components['schemas']['SnapshotPolicyListResponse'];
   type VMMigrationListResponse = components['schemas']['VMMigrationListResponse'];
+  type VPCDetail = components['schemas']['VPCDetail'];
 
   let {
     kind, row, catalog, client, consoleClient, initialTab, refreshTick = 0, canViewSystem = true,
-    mutationBlocked, back, request, createResource, notify
+    embedded = false, mutationBlocked, back, request, createResource, notify
   }: {
     kind: Kind; row: Row; catalog: Catalog; client: Client; consoleClient: ConsoleClient;
-    initialTab?: string; refreshTick?: number; canViewSystem?: boolean; mutationBlocked?: string;
+    initialTab?: string; refreshTick?: number; canViewSystem?: boolean; embedded?: boolean; mutationBlocked?: string;
     back: () => void; request: RequestAction; createResource?: (kind: Kind, prefill?: Record<string, string>) => void; notify: (msg: string) => void;
   } = $props();
 
@@ -141,6 +142,8 @@
     return mapped && tabs.includes(mapped) ? mapped : defaultTab(kind);
   }));
   const isConsoleTab = $derived(kind === 'vms' && tab === consoleTabLabel);
+  const isTopologyTab = $derived(kind === 'vpcs' && tab === 'Topology');
+  const hideInfoCard = $derived(isConsoleTab || isTopologyTab);
   let lastResource = untrack(() => `${kind}:${keyOf(row)}:${initialTab ?? ''}`);
   $effect(() => {
     const marker = `${kind}:${keyOf(row)}:${initialTab ?? ''}`;
@@ -611,13 +614,47 @@
     );
   }
 
-  const vpcDetail = $derived.by(() => {
+  let vpcDetailData = $state<VPCDetail | undefined>(undefined);
+  let vpcDetailLoading = $state(false);
+  let vpcDetailError = $state('');
+  let vpcDetailSeq = 0;
+
+  $effect(() => {
     tick;
-    if (kind !== 'vpcs' || !['Topology', 'Subnets', 'Routes', 'Peerings', 'Load balancers'].includes(tab)) return undefined;
-    return unwrap(client.GET('/api/v1/projects/{projectID}/vpcs/{vpcID}', {
-      params: { path: { projectID: row.project_id, vpcID: row.id } }
-    }));
+    if (kind !== 'vpcs') {
+      vpcDetailData = undefined;
+      vpcDetailLoading = false;
+      vpcDetailError = '';
+      return;
+    }
+    const projectID = row.project_id;
+    const vpcID = row.id;
+    const seq = ++vpcDetailSeq;
+    vpcDetailLoading = true;
+    vpcDetailError = '';
+    unwrap(client.GET('/api/v1/projects/{projectID}/vpcs/{vpcID}', {
+      params: { path: { projectID, vpcID } }
+    })).then(res => {
+      if (seq !== vpcDetailSeq) return;
+      vpcDetailData = res;
+      vpcDetailLoading = false;
+    }).catch(err => {
+      if (seq !== vpcDetailSeq) return;
+      vpcDetailError = message(err);
+      vpcDetailLoading = false;
+    });
   });
+
+  const vpcTabCounts = $derived<Record<string, number | undefined>>(
+    kind === 'vpcs' && vpcDetailData && vpcDetailData.vpc.id === row.id
+      ? {
+          Subnets: vpcDetailData.subnets?.length ?? 0,
+          Routes: vpcDetailData.routes?.length ?? 0,
+          Peerings: vpcDetailData.peerings?.length ?? 0,
+          'Load balancers': vpcDetailData.load_balancers?.length ?? 0
+        }
+      : {}
+  );
 
   async function removeVPCRoute(routeID: string) {
     if (mutationBlocked) return;
@@ -859,6 +896,7 @@
 {/snippet}
 
 <div class="detail-page">
+  {#if !embedded}
   <div class="detail-header">
     <div class="detail-title">
       <button class="btn back-btn" type="button" onclick={back} aria-label={`Back to ${views[kind][0]}`} title={`Back to ${views[kind][0]}`}>
@@ -931,7 +969,22 @@
         <a href={scopedHref('/ports', { projectID: row.project_id, zoneID: row.zone_id, networkID: row.id })} class="btn">View ports <ArrowRight size={14}/></a>
         {#if row.state !== 'deleting'}<button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>{/if}
       {:else if kind === 'vpcs' && row.state !== 'deleting'}
-        <button class="btn primary" type="button" onclick={() => request('add-route', [row])}><Plus size={14}/>Add route</button>
+        {#if catalog.data.vpcs.length > 1}
+          <select
+            class="input vpc-switcher"
+            aria-label="Switch VPC"
+            value={row.id}
+            onchange={e => { location.hash = resourceHref('vpcs', e.currentTarget.value); }}
+          >
+            {#each catalog.data.vpcs as v (v.id)}
+              <option value={v.id}>{v.name}</option>
+            {/each}
+          </select>
+        {/if}
+        <button class="btn" type="button" onclick={() => request('add-route', [row])}><Plus size={14}/>Add route</button>
+        {#if createResource}
+          <button class="btn primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('networks', { zone_id: row.zone_id, vpc_id: row.id })}><Plus size={14}/>Create network</button>
+        {/if}
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if (kind === 'vpc-peerings' || kind === 'port-forwarding' || kind === 'vpn-tunnels' || kind === 'bgp-peers') && row.state !== 'deleting'}
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
@@ -993,9 +1046,10 @@
       {/if}
     </div>
   </div>
+  {/if}
 
-  <div class={['detail-layout', { 'console-mode': isConsoleTab }]}>
-    {#if !isConsoleTab}
+  <div class={['detail-layout', { 'console-mode': hideInfoCard }]}>
+    {#if !hideInfoCard}
       <aside class="panel info-card">
         <div class="info-head">
           <div class="info-id">
@@ -1050,10 +1104,14 @@
     <section class="panel detail-main">
       <Tabs.Root bind:value={tab} class="flex flex-col min-h-0 flex-1">
         <Tabs.List class="row overflow-x-auto border-b border-border px-5 shrink-0" aria-label="Resource details">
-          {#each tabs as label}<Tabs.Trigger class="detail-tab" value={label}>{label}</Tabs.Trigger>{/each}
+          {#each tabs as label}
+            <Tabs.Trigger class="detail-tab" value={label}>
+              {label}{#if kind === 'vpcs' && vpcTabCounts[label] !== undefined}<span class="tab-badge mono">{vpcTabCounts[label]}</span>{/if}
+            </Tabs.Trigger>
+          {/each}
         </Tabs.List>
         {#each tabs as label}
-          <Tabs.Content value={label} class={kind === 'vms' && label === consoleTabLabel ? 'console-wrap' : 'detail-content overflow-x-auto'}>
+          <Tabs.Content value={label} class={kind === 'vms' && label === consoleTabLabel ? 'console-wrap' : kind === 'vpcs' && label === 'Topology' ? 'topology-wrap' : 'detail-content overflow-x-auto'}>
             {#if label === 'Details'}
               {#if kind === 'jobs'}<JobProgress job={row}/>{/if}
               {#if kind === 'hosts'}
@@ -2477,21 +2535,24 @@
                 {:else}<p class="muted">No ports attached to this security group.</p>{/if}
               {:catch error}<p class="error">{message(error)}</p>{/await}
             {:else if label === 'Topology'}
-              {#await vpcDetail}<p class="muted">Loading VPC topology…</p>{:then d}
-                {#if d}
-                  <VpcTopology
-                    detail={d}
-                    {catalog}
-                    {client}
-                    refreshTick={tick}
-                    {mutationBlocked}
-                    {resourceHref}
-                    onAddRoute={() => request('add-route', [row])}
-                    onCreate={createResource}
-                    onSelectTab={next => { tab = next; }}
-                  />
-                {/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vpcDetailError}
+                <div class="p-6"><p class="error">{vpcDetailError}</p></div>
+              {:else if vpcDetailLoading && (!vpcDetailData || vpcDetailData.vpc.id !== row.id)}
+                <div class="p-8 text-center muted">Loading VPC topology…</div>
+              {:else if vpcDetailData && vpcDetailData.vpc.id === row.id}
+                <VpcTopology
+                  detail={vpcDetailData}
+                  {catalog}
+                  {client}
+                  refreshTick={tick}
+                  {mutationBlocked}
+                  flush
+                  {resourceHref}
+                  onAddRoute={() => request('add-route', [row])}
+                  onCreate={createResource}
+                  onSelectTab={next => { tab = next; }}
+                />
+              {/if}
             {:else if label === 'Subnets'}
               {#if createResource}
                 <div class="row mb-4">
@@ -2500,45 +2561,49 @@
                   <button class="btn small primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('networks', { zone_id: row.zone_id, vpc_id: row.id })}><Plus size={13}/>Add subnet</button>
                 </div>
               {/if}
-              {#await vpcDetail}<p class="muted">Loading subnets…</p>{:then d}
-                {#if d?.subnets?.length}
-                  <table class="sub-table">
-                    <thead><tr><th>Name</th><th>IPv4 CIDR</th><th>Gateway</th><th>State</th></tr></thead>
-                    <tbody>
-                      {#each d.subnets as sub (sub.id)}
-                        <tr>
-                          <td><a class="link font-medium" href={resourceHref('networks', sub.id, sub)}>{sub.name}</a></td>
-                          <td class="mono">{sub.ipv4_cidr}</td>
-                          <td class="mono muted">{sub.ipv4_gateway}</td>
-                          <td><Badge value={sub.state}/></td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                {:else}<p class="muted">No subnets in this VPC.</p>{/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vpcDetailError}
+                <p class="error">{vpcDetailError}</p>
+              {:else if vpcDetailLoading && (!vpcDetailData || vpcDetailData.vpc.id !== row.id)}
+                <p class="muted">Loading subnets…</p>
+              {:else if vpcDetailData?.subnets?.length}
+                <table class="sub-table">
+                  <thead><tr><th>Name</th><th>IPv4 CIDR</th><th>Gateway</th><th>State</th></tr></thead>
+                  <tbody>
+                    {#each vpcDetailData.subnets as sub (sub.id)}
+                      <tr>
+                        <td><a class="link font-medium" href={resourceHref('networks', sub.id, sub)}>{sub.name}</a></td>
+                        <td class="mono">{sub.ipv4_cidr}</td>
+                        <td class="mono muted">{sub.ipv4_gateway}</td>
+                        <td><Badge value={sub.state}/></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No subnets in this VPC.</p>{/if}
             {:else if label === 'Routes'}
               <div class="row mb-4">
                 <span class="text-xs muted">Static routes for VPC traffic steering</span>
                 <span class="spacer"></span>
                 <button class="btn small primary" type="button" onclick={() => request('add-route', [row])}><Plus size={13}/>Add route</button>
               </div>
-              {#await vpcDetail}<p class="muted">Loading routes…</p>{:then d}
-                {#if d?.routes?.length}
-                  <table class="sub-table">
-                    <thead><tr><th>Destination CIDR</th><th>Next hop</th><th></th></tr></thead>
-                    <tbody>
-                      {#each d.routes as r (r.id)}
-                        <tr>
-                          <td class="mono">{r.destination_cidr}</td>
-                          <td class="mono">{r.next_hop}</td>
-                          <td class="text-right"><button class="icon" type="button" disabled={vpcBusy || !!mutationBlocked} aria-label="Remove route" title={mutationBlocked || 'Remove route'} onclick={() => removeVPCRoute(r.id)}><Trash2 size={14}/></button></td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                {:else}<p class="muted">No custom static routes.</p>{/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vpcDetailError}
+                <p class="error">{vpcDetailError}</p>
+              {:else if vpcDetailLoading && (!vpcDetailData || vpcDetailData.vpc.id !== row.id)}
+                <p class="muted">Loading routes…</p>
+              {:else if vpcDetailData?.routes?.length}
+                <table class="sub-table">
+                  <thead><tr><th>Destination CIDR</th><th>Next hop</th><th></th></tr></thead>
+                  <tbody>
+                    {#each vpcDetailData.routes as r (r.id)}
+                      <tr>
+                        <td class="mono">{r.destination_cidr}</td>
+                        <td class="mono">{r.next_hop}</td>
+                        <td class="text-right"><button class="icon" type="button" disabled={vpcBusy || !!mutationBlocked} aria-label="Remove route" title={mutationBlocked || 'Remove route'} onclick={() => removeVPCRoute(r.id)}><Trash2 size={14}/></button></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No custom static routes.</p>{/if}
             {:else if label === 'Peerings'}
               {#if createResource}
                 <div class="row mb-4">
@@ -2547,22 +2612,24 @@
                   <button class="btn small primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('vpc-peerings', { zone_id: row.zone_id, vpc_a_id: row.id })}><Plus size={13}/>Add peering</button>
                 </div>
               {/if}
-              {#await vpcDetail}<p class="muted">Loading peerings…</p>{:then d}
-                {#if d?.peerings?.length}
-                  <table class="sub-table">
-                    <thead><tr><th>Name</th><th>Transit CIDR</th><th>State</th></tr></thead>
-                    <tbody>
-                      {#each d.peerings as p (p.id)}
-                        <tr>
-                          <td><a class="link font-medium" href={resourceHref('vpc-peerings', p.id, p)}>{p.name}</a></td>
-                          <td class="mono">{p.transit_cidr}</td>
-                          <td><Badge value={p.state}/></td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                {:else}<p class="muted">No VPC peerings attached.</p>{/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vpcDetailError}
+                <p class="error">{vpcDetailError}</p>
+              {:else if vpcDetailLoading && (!vpcDetailData || vpcDetailData.vpc.id !== row.id)}
+                <p class="muted">Loading peerings…</p>
+              {:else if vpcDetailData?.peerings?.length}
+                <table class="sub-table">
+                  <thead><tr><th>Name</th><th>Transit CIDR</th><th>State</th></tr></thead>
+                  <tbody>
+                    {#each vpcDetailData.peerings as p (p.id)}
+                      <tr>
+                        <td><a class="link font-medium" href={resourceHref('vpc-peerings', p.id, p)}>{p.name}</a></td>
+                        <td class="mono">{p.transit_cidr}</td>
+                        <td><Badge value={p.state}/></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No VPC peerings attached.</p>{/if}
             {:else if label === 'Load balancers'}
               {#if createResource}
                 <div class="row mb-4">
@@ -2571,23 +2638,25 @@
                   <button class="btn small primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('load-balancers', { vpc_id: row.id })}><Plus size={13}/>Add load balancer</button>
                 </div>
               {/if}
-              {#await vpcDetail}<p class="muted">Loading load balancers…</p>{:then d}
-                {#if d?.load_balancers?.length}
-                  <table class="sub-table">
-                    <thead><tr><th>Name</th><th>VIP</th><th>Backends</th><th>State</th></tr></thead>
-                    <tbody>
-                      {#each d.load_balancers as lb (lb.id)}
-                        <tr>
-                          <td><a class="link font-medium" href={resourceHref('load-balancers', lb.id, lb)}>{lb.name}</a></td>
-                          <td class="mono">{lb.protocol.toUpperCase()} {lb.vip}:{lb.vip_port}</td>
-                          <td class="mono muted">{lb.backends.map(b => `${b.ip}:${b.port}`).join(', ') || '—'}</td>
-                          <td><Badge value={lb.state}/></td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                {:else}<p class="muted">No load balancers in this VPC.</p>{/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vpcDetailError}
+                <p class="error">{vpcDetailError}</p>
+              {:else if vpcDetailLoading && (!vpcDetailData || vpcDetailData.vpc.id !== row.id)}
+                <p class="muted">Loading load balancers…</p>
+              {:else if vpcDetailData?.load_balancers?.length}
+                <table class="sub-table">
+                  <thead><tr><th>Name</th><th>VIP</th><th>Backends</th><th>State</th></tr></thead>
+                  <tbody>
+                    {#each vpcDetailData.load_balancers as lb (lb.id)}
+                      <tr>
+                        <td><a class="link font-medium" href={resourceHref('load-balancers', lb.id, lb)}>{lb.name}</a></td>
+                        <td class="mono">{lb.protocol.toUpperCase()} {lb.vip}:{lb.vip_port}</td>
+                        <td class="mono muted">{lb.backends.map(b => `${b.ip}:${b.port}`).join(', ') || '—'}</td>
+                        <td><Badge value={lb.state}/></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No load balancers in this VPC.</p>{/if}
             {:else if label === 'Projects'}
               {#if accountProjects.length}
                 <table class="sub-table">
@@ -2749,10 +2818,13 @@
   .cluster-link { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; }
 
   .detail-main { container: detail-panel / inline-size; min-width: 0; overflow: hidden; }
-  .detail-main :global(.detail-tab) { flex: none; padding: 12px 6px; color: var(--muted); font-weight: 500; border-bottom: 2px solid transparent; white-space: nowrap; }
+  .vpc-switcher { min-height: 34px; padding-block: 4px; font-size: 13px; max-width: 14rem; }
+  .detail-main :global(.detail-tab) { flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 12px 6px; color: var(--muted); font-weight: 500; border-bottom: 2px solid transparent; white-space: nowrap; }
   .detail-main :global(.detail-tab[data-state=active]) { color: var(--fg); border-color: var(--accent); }
   .detail-main :global(.detail-tab:focus-visible) { outline-offset: -2px; }
+  .detail-main :global(.tab-badge) { font-size: 10.5px; line-height: 16px; padding: 0 5px; border-radius: 999px; background: var(--raised); border: 1px solid var(--line); color: var(--muted); }
   .detail-main :global(.detail-content) { padding: 24px; }
+  .detail-main :global(.topology-wrap) { padding: 0; overflow: hidden; }
   .detail-main :global(.console-wrap) { padding: 14px; height: max(21rem, calc(100dvh - 210px)); }
   .property { display: grid; grid-template-columns: minmax(120px, 28%) minmax(0, 1fr); gap: 12px; align-items: center; padding: 11px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   .property:last-child { border-bottom: none; }

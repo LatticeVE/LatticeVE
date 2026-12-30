@@ -6,7 +6,7 @@ type Resources = {
   vms: 'VM'; clusters: 'K3sCluster'; 'instance-groups': 'InstanceGroup'; 'affinity-groups': 'AffinityGroup'; 'autoscale-groups': 'AutoScaleGroup'; 'ssh-keys': 'SSHKey';
   volumes: 'Volume'; 'volume-snapshots': 'VolumeSnapshot'; 'vm-snapshots': 'VMSnapshot';
   hosts: 'Host'; templates: 'Template'; isos: 'ISO'; 'vm-offerings': 'VMOffering';
-  networks: 'Network'; ports: 'Port'; vpcs: 'VPC'; 'vpc-topology': 'VPC'; 'vpc-peerings': 'VPCPeering'; 'load-balancers': 'LoadBalancer';
+  networks: 'Network'; ports: 'Port'; vpcs: 'VPC'; 'vpc-peerings': 'VPCPeering'; 'load-balancers': 'LoadBalancer';
   'security-groups': 'SecurityGroup'; 'floating-ips': 'FloatingIP';
   'port-forwarding': 'PortForwardingRule'; 'vpn-tunnels': 'VPNTunnel'; 'bgp-peers': 'BGPPeer'; usage: 'UsageRecord';
   'provider-networks': 'ProviderNetwork';
@@ -115,7 +115,6 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'zone_id', label: 'Zone', format: 'id', reference: 'zones' },
     { key: 'external_provider_network_id', label: 'External provider', format: 'id', reference: 'provider-networks' },
     { key: 'snat_ip', label: 'SNAT IP', format: 'address' }, updated],
-  'vpc-topology': [],
   'vpc-peerings': [name, state, { key: 'vpc_a_id', label: 'VPC A', format: 'id', reference: 'vpcs' },
     { key: 'vpc_b_id', label: 'VPC B', format: 'id', reference: 'vpcs' },
     { key: 'transit_cidr', label: 'Transit CIDR', format: 'address' }, updated],
