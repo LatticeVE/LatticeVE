@@ -137,7 +137,7 @@
   });
 
   function navigateAccess(kind: 'members' | 'invites', memberScope: Scope['memberScope'], accountID?: string) {
-    void goto(scopedHref(`/${kind}`, { ...catalog.scope, memberScope, accountID }), { keepFocus: true, noScroll: true });
+    void goto(scopedHref(`/${kind}`, { ...catalog.scope, memberScope, accountID }), { reset: false });
   }
 
   function switchMemberScope(kind: 'members' | 'invites', next: Scope['memberScope']) {
@@ -154,7 +154,7 @@
       ? (resourceID ? `/${current}/${encodeURIComponent(resourceID)}` : `/${current}`)
       : '/';
     void goto(scopedHref(path, { ...catalog.scope, ...next }, initialTab), {
-      replaceState: true, keepFocus: true, noScroll: true
+      replace: true, reset: false
     });
   }
 

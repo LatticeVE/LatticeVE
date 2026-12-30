@@ -26,7 +26,7 @@ export function scopedHref(path: string, scope: Partial<Scope>, tab?: string): s
   return `#${path}${params.size ? `?${params}` : ''}`;
 }
 
-export function routeContext(url: URL): { scope: Partial<Scope>; tab?: string } {
+export function routeContext(url: { hash: string; pathname: string; searchParams: { get(name: string): string | null } }): { scope: Partial<Scope>; tab?: string } {
   const question = url.hash.indexOf('?');
   const hashPath = url.hash.slice(1, question === -1 ? undefined : question);
   const hashParams = new URLSearchParams(question === -1 ? '' : url.hash.slice(question + 1).split('#', 1)[0]);
