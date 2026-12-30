@@ -212,8 +212,11 @@ func run() error {
 		return err
 	}
 	localStatusCtx, localStatusCancel := context.WithTimeout(ctx, 5*time.Second)
-	localStatus, _ := catalogStore.LocalAccessStatus(localStatusCtx)
+	localStatus, err := catalogStore.LocalAccessStatus(localStatusCtx)
 	localStatusCancel()
+	if err != nil {
+		return fmt.Errorf("check local access status: %w", err)
+	}
 	if useTLS && authenticator == nil && len(oidcManager.Providers()) == 0 && !localAdmin && !localStatus.LocalAdminPasswordEnabled {
 		return errors.New("configure OAuth2/OIDC, create a local administrator account, or enable local administrator access before enabling a TLS listener")
 	}

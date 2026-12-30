@@ -5070,8 +5070,14 @@ func testRemainingFeaturesPostgres(
 	if err := catalogStore.DeleteSecurityGroupRule(ctx, bfProj.ID, managedSGID, managedRuleID); !errors.Is(err, catalog.ErrConflict) {
 		t.Fatalf("DeleteSecurityGroupRule on active K3s managed rule err = %v, want ErrConflict", err)
 	}
-	// User-added rule on the same managed K3s SG can still be added and deleted.
+	// User-added rule in reserved K3s managed ingress band (10-13) is rejected, while >=14 works.
 	k3sP80 := 80
+	if _, err := catalogStore.AddSecurityGroupRule(ctx, catalog.SecurityGroupRuleSpec{
+		ProjectID: bfProj.ID, SecurityGroupID: managedSGID, Direction: "ingress",
+		Priority: 13, Action: "allow", Protocol: "tcp", RemoteCIDR: "0.0.0.0/0", PortStart: &k3sP80, PortEnd: &k3sP80,
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("AddSecurityGroupRule in reserved K3s band err = %v, want ErrInvalidSpecification", err)
+	}
 	userK3sRule, err := catalogStore.AddSecurityGroupRule(ctx, catalog.SecurityGroupRuleSpec{
 		ProjectID: bfProj.ID, SecurityGroupID: managedSGID, Direction: "ingress",
 		Priority: 50, Action: "allow", Protocol: "tcp", RemoteCIDR: "0.0.0.0/0", PortStart: &k3sP80, PortEnd: &k3sP80,
@@ -5081,5 +5087,42 @@ func testRemainingFeaturesPostgres(
 	}
 	if err := catalogStore.DeleteSecurityGroupRule(ctx, bfProj.ID, managedSGID, userK3sRule.ID); err != nil {
 		t.Fatalf("DeleteSecurityGroupRule user rule on K3s SG: %v", err)
+	}
+
+	// Detaching the managed K3s SG from an active K3s node port must return ErrConflict and keep the attachment.
+	k3sNodeID, _ := newUUID()
+	k3sNodePortID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, state)
+		VALUES ($1, $2, $3, 'k3s_node', $4, '52:54:00:55:00:02'::macaddr, 'ready')`, k3sNodePortID, bfProj.ID, bfNet.ID, k3sNodeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_nodes (id, cluster_id, project_id, role, ordinal, port_id, k3s_version, state)
+		VALUES ($1, $2, $3, 'server', 0, $4, 'v1.32.2+k3s1', 'ready')`, k3sNodeID, k3sSGClusterID, bfProj.ID, k3sNodePortID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.AttachPortSecurityGroup(ctx, bfProj.ID, k3sNodePortID, managedSGID); err != nil {
+		t.Fatalf("attach managed K3s SG to node port: %v", err)
+	}
+	if err := catalogStore.DetachPortSecurityGroup(ctx, bfProj.ID, k3sNodePortID, managedSGID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DetachPortSecurityGroup on active K3s node port err = %v, want ErrConflict", err)
+	}
+	var stillAttached bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.port_security_groups WHERE port_id = $1 AND security_group_id = $2)`, k3sNodePortID, managedSGID).Scan(&stillAttached); err != nil || !stillAttached {
+		t.Fatalf("expected managed K3s SG attachment preserved after rejected detach, stillAttached=%t err=%v", stillAttached, err)
+	}
+
+	// Multibyte UTF-8 K3s cluster name must not fail UTF-8 truncation in ensureK3sClusterSecurityGroupForPortTx.
+	mbClusterID, _ := newUUID()
+	mbClusterName := strings.Repeat("日本語テストクラスター", 24) // 264 runes, 792 bytes (>256 runes & bytes)
+	mbTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureK3sClusterSecurityGroupForPortTx(ctx, mbTx, bfProj.ID, mbClusterID, mbClusterName, bfNet.ID, bfPortID); err != nil {
+		mbTx.Rollback(ctx)
+		t.Fatalf("ensureK3sClusterSecurityGroupForPortTx multibyte UTF-8 name: %v", err)
+	}
+	if err := mbTx.Commit(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

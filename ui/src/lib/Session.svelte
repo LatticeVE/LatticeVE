@@ -76,6 +76,8 @@
   async function openSession(auth: ReturnType<typeof connect>, bearer: boolean) {
     const me = await auth.identify();
     if (!mounted) return;
+    stop?.();
+    stop = undefined;
     if (!bearer) cookieAuth = auth;
     const catalog = new Catalog(auth.client, !!(me.capabilities?.system_view || me.capabilities?.system_admin));
     setup = undefined;

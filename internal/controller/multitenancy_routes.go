@@ -118,7 +118,7 @@ func deleteSecurityGroup(sgs catalog.SecurityGroups) func(http.ResponseWriter, *
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "project default security group cannot be deleted", http.StatusConflict)
+			writeProblem(w, err.Error(), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -269,6 +269,10 @@ func detachPortSecurityGroup(sgs catalog.SecurityGroups) func(http.ResponseWrite
 		err := sgs.DetachPortSecurityGroup(r.Context(), r.PathValue("projectID"), portID, sgID)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "port security group attachment not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, err.Error(), http.StatusConflict)
 			return
 		}
 		if err != nil {

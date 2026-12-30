@@ -209,15 +209,22 @@ func (c *Catalog) AddSecurityGroupRule(ctx context.Context, spec catalog.Securit
 	}
 	defer tx.Rollback(context.Background())
 
-	var state string
-	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.security_groups WHERE project_id = $1 AND id = $2 FOR UPDATE`,
-		spec.ProjectID, spec.SecurityGroupID).Scan(&state); errors.Is(err, pgx.ErrNoRows) {
+	var sgName, state string
+	if err := tx.QueryRow(ctx, `SELECT name, state FROM latticeve.security_groups WHERE project_id = $1 AND id = $2 FOR UPDATE`,
+		spec.ProjectID, spec.SecurityGroupID).Scan(&sgName, &state); errors.Is(err, pgx.ErrNoRows) {
 		return catalog.SecurityGroupRule{}, catalog.ErrNotFound
 	} else if err != nil {
 		return catalog.SecurityGroupRule{}, err
 	}
 	if state == "deleting" {
 		return catalog.SecurityGroupRule{}, catalog.ErrConflict
+	}
+	if spec.Direction == "ingress" && spec.Priority >= 10 && spec.Priority <= 13 {
+		if managedK3s, err := isActiveK3sManagedSecurityGroupTx(ctx, tx, spec.ProjectID, sgName); err != nil {
+			return catalog.SecurityGroupRule{}, err
+		} else if managedK3s {
+			return catalog.SecurityGroupRule{}, fmt.Errorf("%w: ingress priorities 10-13 are reserved for controller-managed K3s rules", catalog.ErrInvalidSpecification)
+		}
 	}
 
 	var psArg, peArg any
@@ -350,8 +357,8 @@ func (c *Catalog) DetachPortSecurityGroup(ctx context.Context, projectID, portID
 	}
 	defer tx.Rollback(context.Background())
 	// Canonical lock order: security_groups -> network_ports.
-	var sgState string
-	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.security_groups WHERE project_id = $1 AND id = $2 FOR UPDATE`, projectID, sgID).Scan(&sgState); errors.Is(err, pgx.ErrNoRows) {
+	var sgName, sgState string
+	if err := tx.QueryRow(ctx, `SELECT name, state FROM latticeve.security_groups WHERE project_id = $1 AND id = $2 FOR UPDATE`, projectID, sgID).Scan(&sgName, &sgState); errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrNotFound
 	} else if err != nil {
 		return err
@@ -361,6 +368,22 @@ func (c *Catalog) DetachPortSecurityGroup(ctx context.Context, projectID, portID
 		return catalog.ErrNotFound
 	} else if err != nil {
 		return err
+	}
+	if strings.HasPrefix(sgName, "k3s-") {
+		var protectedK3sPort bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM latticeve.k3s_nodes kn
+			JOIN latticeve.k3s_clusters c ON c.id = kn.cluster_id
+			WHERE kn.port_id = $1 AND c.project_id = $2
+				AND kn.state NOT IN ('deleted', 'deleting')
+				AND c.state NOT IN ('deleted', 'deleting')
+				AND 'k3s-' || lower(left(c.id::text, 8)) = $3
+		)`, portID, projectID, sgName).Scan(&protectedK3sPort); err != nil {
+			return err
+		}
+		if protectedK3sPort {
+			return fmt.Errorf("%w: controller-managed K3s security group cannot be detached from an active K3s node port", catalog.ErrConflict)
+		}
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM latticeve.port_security_groups WHERE project_id = $1 AND port_id = $2 AND security_group_id = $3`, projectID, portID, sgID)
 	if err != nil {
@@ -448,9 +471,9 @@ func isActiveK3sManagedSecurityGroupTx(ctx context.Context, tx pgx.Tx, projectID
 
 func ensureK3sClusterSecurityGroupForPortTx(ctx context.Context, tx pgx.Tx, projectID, clusterID, clusterName, networkID, portID string) error {
 	sgName := k3sManagedSecurityGroupName(clusterID)
-	desc := "Managed security group for K3s cluster " + clusterName
-	if len(desc) > 256 {
-		desc = desc[:256]
+	desc := strings.ToValidUTF8("Managed security group for K3s cluster "+clusterName, "")
+	if runes := []rune(desc); len(runes) > 256 {
+		desc = string(runes[:256])
 	}
 	newSGID, err := newUUID()
 	if err != nil {
