@@ -595,6 +595,42 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/zones/{zoneID}/provider-networks/{providerNetworkID}:
+    parameters:
+      - name: zoneID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: providerNetworkID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Infrastructure]
+      operationId: updateProviderNetwork
+      summary: Update a provider network's IPv4 allocation pool range
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProviderNetworkRequest'
+      responses:
+        '200':
+          description: Provider network updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [provider_network]
+                properties:
+                  provider_network: { $ref: '#/components/schemas/ProviderNetwork' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/zones/{zoneID}/provider-networks/{providerNetworkID}/state:
     parameters:
       - name: zoneID
@@ -7089,6 +7125,13 @@ components:
         ipv4_allocation_end: { type: string, format: ipv4 }
         ipv6_prefix: { type: string, description: Canonical IPv6 /64 prefix }
         ipv6_gateway: { type: string, format: ipv6 }
+    UpdateProviderNetworkRequest:
+      type: object
+      additionalProperties: false
+      required: [ipv4_allocation_start, ipv4_allocation_end]
+      properties:
+        ipv4_allocation_start: { type: string, format: ipv4 }
+        ipv4_allocation_end: { type: string, format: ipv4 }
     ProviderNetwork:
       type: object
       required: [id, zone_id, name, physical_network, vlan_id, mtu, state, created_at, updated_at]

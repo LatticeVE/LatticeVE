@@ -46,6 +46,54 @@ func setProviderNetworkState(store catalog.ProviderNetworks) http.HandlerFunc {
 	}
 }
 
+func updateProviderNetwork(store catalog.ProviderNetworks) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		zoneID := r.PathValue("zoneID")
+		providerID := r.PathValue("providerNetworkID")
+		if !catalog.ValidUUID(zoneID) || !catalog.ValidUUID(providerID) {
+			writeProblem(w, "zoneID and providerNetworkID must be UUIDs", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			IPv4AllocationStart string `json:"ipv4_allocation_start"`
+			IPv4AllocationEnd   string `json:"ipv4_allocation_end"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		start := strings.TrimSpace(input.IPv4AllocationStart)
+		end := strings.TrimSpace(input.IPv4AllocationEnd)
+		if start == "" || end == "" {
+			writeProblem(w, "ipv4_allocation_start and ipv4_allocation_end are required", http.StatusBadRequest)
+			return
+		}
+		item, err := store.UpdateProviderNetworkAllocationRange(r.Context(), zoneID, providerID, start, end)
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "IPv4 allocation range must be valid IPv4 bounds inside the provider CIDR, with start <= end and excluding the gateway", http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "provider network or enabled zone not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			detail := strings.TrimPrefix(err.Error(), catalog.ErrConflict.Error()+": ")
+			if detail == "" || detail == err.Error() {
+				detail = "new allocation range excludes currently allocated IP addresses"
+			}
+			writeProblem(w, detail, http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "provider network allocation range could not be updated", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			ProviderNetwork catalog.ProviderNetwork `json:"provider_network"`
+		}{item})
+	}
+}
+
 func listNetworkPorts(ports catalog.NetworkPorts) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if ports == nil {

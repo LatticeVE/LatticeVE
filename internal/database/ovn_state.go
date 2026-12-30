@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/netip"
 	"strings"
 	"unicode/utf8"
 
@@ -36,6 +38,104 @@ func (c *Catalog) SetProviderNetworkState(ctx context.Context, zoneID, providerN
 		return catalog.ProviderNetwork{}, catalog.ErrNotFound
 	}
 	return item, err
+}
+
+func (c *Catalog) UpdateProviderNetworkAllocationRange(ctx context.Context, zoneID, providerNetworkID, start, end string) (catalog.ProviderNetwork, error) {
+	start, end = strings.TrimSpace(start), strings.TrimSpace(end)
+	if !catalog.ValidUUID(zoneID) || !catalog.ValidUUID(providerNetworkID) || start == "" || end == "" {
+		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.ProviderNetwork{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var ipv4CIDR, ipv4Gateway string
+	err = tx.QueryRow(ctx, `SELECT coalesce(pn.ipv4_cidr::text, ''), coalesce(host(pn.ipv4_gateway), '')
+		FROM latticeve.provider_networks pn
+		JOIN latticeve.zones z ON z.id = pn.zone_id AND z.state = 'enabled'
+		WHERE pn.id = $1 AND pn.zone_id = $2
+		FOR UPDATE OF pn`,
+		providerNetworkID, zoneID).Scan(&ipv4CIDR, &ipv4Gateway)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ProviderNetwork{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.ProviderNetwork{}, err
+	}
+	if ipv4CIDR == "" {
+		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
+	}
+	if _, err := validateProviderIPv4(ipv4CIDR, ipv4Gateway, start, end); err != nil {
+		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
+	}
+	startAddr, err := netip.ParseAddr(start)
+	if err != nil || !startAddr.Is4() {
+		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
+	}
+	endAddr, err := netip.ParseAddr(end)
+	if err != nil || !endAddr.Is4() {
+		return catalog.ProviderNetwork{}, catalog.ErrInvalidSpecification
+	}
+	startAddr, endAddr = startAddr.Unmap(), endAddr.Unmap()
+
+	for _, q := range []string{
+		`SELECT host(a.address) FROM latticeve.ip_allocations a JOIN latticeve.network_provider_bindings b ON b.network_id = a.network_id WHERE b.provider_network_id = $1 AND a.allocation_type = 'public'`,
+		`SELECT host(address) FROM latticeve.floating_ips WHERE provider_network_id = $1 AND state <> 'deleting'`,
+		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
+		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
+	} {
+		rows, err := tx.Query(ctx, q, providerNetworkID)
+		if err != nil {
+			return catalog.ProviderNetwork{}, err
+		}
+		for rows.Next() {
+			var s string
+			if err := rows.Scan(&s); err != nil {
+				rows.Close()
+				return catalog.ProviderNetwork{}, err
+			}
+			addr, err := netip.ParseAddr(s)
+			if err != nil {
+				continue
+			}
+			addr = addr.Unmap()
+			if !addr.Is4() {
+				continue
+			}
+			if addr.Compare(startAddr) < 0 || addr.Compare(endAddr) > 0 {
+				rows.Close()
+				return catalog.ProviderNetwork{}, fmt.Errorf("%w: allocated IP %s falls outside %s-%s", catalog.ErrConflict, addr.String(), startAddr.String(), endAddr.String())
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return catalog.ProviderNetwork{}, err
+		}
+		rows.Close()
+	}
+
+	var item catalog.ProviderNetwork
+	err = tx.QueryRow(ctx, `UPDATE latticeve.provider_networks
+		SET ipv4_allocation_start = $3::inet, ipv4_allocation_end = $4::inet, updated_at = clock_timestamp()
+		WHERE id = $1 AND zone_id = $2
+		RETURNING id::text, zone_id::text, name, physical_network, vlan_id, mtu,
+			coalesce(ipv4_cidr::text, ''), coalesce(host(ipv4_gateway), ''),
+			coalesce(host(ipv4_allocation_start), ''), coalesce(host(ipv4_allocation_end), ''),
+			coalesce(ipv6_prefix::text, ''), coalesce(host(ipv6_gateway), ''),
+			state, created_at, updated_at`,
+		providerNetworkID, zoneID, startAddr.String(), endAddr.String()).
+		Scan(&item.ID, &item.ZoneID, &item.Name, &item.PhysicalNetwork, &item.VLANID, &item.MTU,
+			&item.IPv4CIDR, &item.IPv4Gateway, &item.IPv4AllocationStart, &item.IPv4AllocationEnd,
+			&item.IPv6Prefix, &item.IPv6Gateway, &item.State, &item.CreatedAt, &item.UpdatedAt)
+	if err != nil {
+		return catalog.ProviderNetwork{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.ProviderNetwork{}, err
+	}
+	return item, nil
 }
 
 func (c *Catalog) ListPorts(ctx context.Context, projectID, networkID string) ([]catalog.Port, error) {

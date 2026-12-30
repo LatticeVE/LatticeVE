@@ -154,6 +154,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("POST /api/v1/zones/{zoneID}/storage-pools", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createStoragePool(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/provider-networks", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listProviderNetworks(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/provider-networks", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createProviderNetwork(zones)))
+		mux.Handle("PATCH /api/v1/zones/{zoneID}/provider-networks/{providerNetworkID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateProviderNetwork(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/provider-networks/{providerNetworkID}/state", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, setProviderNetworkState(zones)))
 		mux.Handle("GET /api/v1/templates", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listTemplates(zones)))
 		mux.Handle("POST /api/v1/templates", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createTemplate(zones, opts.TemplateStore != nil)))
