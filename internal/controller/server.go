@@ -313,10 +313,12 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			listProjectVMOfferings(opts.ProjectCatalog)(w, r)
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/vm-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createProjectVMOffering(opts.ProjectCatalog)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/vm-offerings/{offeringID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProjectVMOffering(opts.ProjectCatalog)))
 		mux.Handle("GET /api/v1/projects/{projectID}/network-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listProjectNetworkOfferings(opts.ProjectCatalog)(w, r)
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/network-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createProjectNetworkOffering(opts.ProjectCatalog)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/network-offerings/{offeringID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProjectNetworkOffering(opts.ProjectCatalog)))
 		mux.Handle("GET /api/v1/projects/{projectID}/jobs", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listJobs(projects)(w, r) }))
 		mux.Handle("GET /api/v1/projects/{projectID}/jobs/{jobID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { getJob(projects)(w, r) }))
 		mux.Handle("GET /api/v1/projects/{projectID}/quotas", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {

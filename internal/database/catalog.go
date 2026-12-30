@@ -1574,12 +1574,6 @@ func (c *Catalog) DeleteProject(ctx context.Context, projectID string) error {
 		UNION ALL
 		SELECT 1 FROM latticeve.bgp_peers WHERE project_id = $1::uuid
 		UNION ALL
-		SELECT 1 FROM latticeve.templates WHERE project_id = $1::uuid
-		UNION ALL
-		SELECT 1 FROM latticeve.vm_offerings WHERE project_id = $1::uuid
-		UNION ALL
-		SELECT 1 FROM latticeve.network_offerings WHERE project_id = $1::uuid
-		UNION ALL
 		SELECT 1 FROM latticeve.jobs WHERE project_id = $1::uuid AND status IN ('queued', 'running')
 	)`, projectID).Scan(&inUse); err != nil {
 		return err
@@ -1599,6 +1593,9 @@ func (c *Catalog) DeleteProject(ctx context.Context, projectID string) error {
 		`DELETE FROM latticeve.virtual_machines WHERE project_id = $1::uuid AND state = 'deleted'`,
 		`DELETE FROM latticeve.autoscale_groups WHERE project_id = $1::uuid AND state = 'deleted'`,
 		`DELETE FROM latticeve.isos WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.templates WHERE project_id = $1::uuid`,
+		`DELETE FROM latticeve.vm_offerings WHERE project_id = $1::uuid`,
+		`DELETE FROM latticeve.network_offerings WHERE project_id = $1::uuid`,
 		`DELETE FROM latticeve.projects WHERE id = $1::uuid`,
 	} {
 		if _, err := tx.Exec(ctx, stmt, projectID); err != nil {

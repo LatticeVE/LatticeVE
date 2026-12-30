@@ -94,9 +94,14 @@ func (c *TaskClient) Renew(ctx context.Context, jobID string, fencingToken int64
 }
 
 func (c *TaskClient) Complete(ctx context.Context, jobID string, fencingToken int64) error {
+	return c.CompleteWithVMState(ctx, jobID, fencingToken, "")
+}
+
+func (c *TaskClient) CompleteWithVMState(ctx context.Context, jobID string, fencingToken int64, vmState string) error {
 	return c.postTaskAction(ctx, "/api/agent/v1/tasks/"+strings.ToLower(jobID)+"/complete", struct {
-		FencingToken int64 `json:"fencing_token"`
-	}{fencingToken})
+		FencingToken int64  `json:"fencing_token"`
+		VMState      string `json:"vm_state,omitempty"`
+	}{fencingToken, vmState})
 }
 
 func (c *TaskClient) Fail(ctx context.Context, jobID string, fencingToken int64, cause error, retryAfter time.Duration) error {
@@ -214,7 +219,15 @@ func runTaskOnce(ctx context.Context, store TaskStore, executor TaskExecutor, le
 	defer cancel()
 	renewDone := make(chan error, 1)
 	go renewTaskWhileRunning(execCtx, cancel, store, task, leaseDuration, renewDone)
-	execErr := executor.Execute(execCtx, task)
+	var vmState string
+	var execErr error
+	if withResult, ok := executor.(interface {
+		ExecuteWithResult(context.Context, catalog.HostVMTask) (string, error)
+	}); ok {
+		vmState, execErr = withResult.ExecuteWithResult(execCtx, task)
+	} else {
+		execErr = executor.Execute(execCtx, task)
+	}
 	cancel()
 	if renewErr := <-renewDone; renewErr != nil {
 		return true, fmt.Errorf("task lease renewal failed: %w", renewErr)
@@ -227,6 +240,14 @@ func runTaskOnce(ctx context.Context, store TaskStore, executor TaskExecutor, le
 	if execErr != nil {
 		if err := store.Fail(reportCtx, task.JobID, task.FencingToken, execErr, 5*time.Second); err != nil {
 			return true, fmt.Errorf("report task failure: %w", err)
+		}
+		return true, nil
+	}
+	if withState, ok := store.(interface {
+		CompleteWithVMState(context.Context, string, int64, string) error
+	}); ok && vmState != "" {
+		if err := withState.CompleteWithVMState(reportCtx, task.JobID, task.FencingToken, vmState); err != nil {
+			return true, fmt.Errorf("complete task: %w", err)
 		}
 		return true, nil
 	}

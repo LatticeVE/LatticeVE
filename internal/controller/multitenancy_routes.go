@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -658,5 +659,76 @@ func createProjectNetworkOffering(pc catalog.ProjectCatalog) func(http.ResponseW
 		writeJSON(w, http.StatusCreated, struct {
 			Offering catalog.NetworkOffering `json:"offering"`
 		}{item})
+	}
+}
+
+type projectOfferingDeleter interface {
+	DeleteProjectVMOffering(context.Context, string, string) error
+	DeleteProjectNetworkOffering(context.Context, string, string) error
+}
+
+func deleteProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		deleter, ok := pc.(projectOfferingDeleter)
+		if !ok || deleter == nil {
+			writeProblem(w, "project offering deletion is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		offeringID := r.PathValue("offeringID")
+		if !catalog.ValidUUID(offeringID) {
+			writeProblem(w, "offeringID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		err := deleter.DeleteProjectVMOffering(r.Context(), r.PathValue("projectID"), offeringID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "project VM offering not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "project VM offering is still referenced by active resources", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid project VM offering ID", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "project VM offering could not be deleted", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func deleteProjectNetworkOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		deleter, ok := pc.(projectOfferingDeleter)
+		if !ok || deleter == nil {
+			writeProblem(w, "project offering deletion is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		offeringID := r.PathValue("offeringID")
+		if !catalog.ValidUUID(offeringID) {
+			writeProblem(w, "offeringID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		err := deleter.DeleteProjectNetworkOffering(r.Context(), r.PathValue("projectID"), offeringID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "project network offering not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "project network offering is still referenced by active networks", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid project network offering ID", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "project network offering could not be deleted", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}
 }

@@ -738,7 +738,14 @@ func (c *Catalog) RenewHostVMTask(ctx context.Context, hostID string, fingerprin
 }
 
 func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerprint []byte, jobID string, fencingToken int64) error {
+	return c.CompleteHostVMTaskWithResult(ctx, hostID, fingerprint, jobID, fencingToken, "")
+}
+
+func (c *Catalog) CompleteHostVMTaskWithResult(ctx context.Context, hostID string, fingerprint []byte, jobID string, fencingToken int64, resultVMState string) error {
 	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || !catalog.ValidUUID(jobID) || fencingToken <= 0 {
+		return catalog.ErrInvalidSpecification
+	}
+	if resultVMState != "" && resultVMState != "running" && resultVMState != "stopped" {
 		return catalog.ErrInvalidSpecification
 	}
 	tx, err := c.pool.Begin(ctx)
@@ -769,7 +776,7 @@ func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerp
 		if err := json.Unmarshal(requestRaw, &storageTask); err != nil {
 			return catalog.ErrInvalidSpecification
 		}
-		if err := completeStorageTaskTx(ctx, tx, projectID, action, storageTask); err != nil {
+		if err := completeStorageTaskTxWithState(ctx, tx, projectID, action, storageTask, resultVMState); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
