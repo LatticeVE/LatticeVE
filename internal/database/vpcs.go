@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -233,6 +234,24 @@ func allocateVPCSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, provid
 	return netip.Addr{}, catalog.ErrConflict
 }
 
+func (c *Catalog) UpdateVPC(ctx context.Context, projectID, vpcID, name string) (catalog.VPC, error) {
+	name = strings.TrimSpace(name)
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(vpcID) || !utf8.ValidString(name) || len([]rune(name)) < 1 || len([]rune(name)) > 128 || strings.ContainsRune(name, '\x00') {
+		return catalog.VPC{}, catalog.ErrInvalidSpecification
+	}
+	item, err := scanVPC(c.pool.QueryRow(ctx, `UPDATE latticeve.vpcs
+		SET name = $3, updated_at = clock_timestamp()
+		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'
+		RETURNING `+vpcColumns, vpcID, projectID, name))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VPC{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.VPC{}, mapConflict(err)
+	}
+	return item, nil
+}
+
 func (c *Catalog) DeleteVPC(ctx context.Context, projectID, vpcID string) (catalog.VPC, error) {
 	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(vpcID) {
 		return catalog.VPC{}, catalog.ErrInvalidSpecification
@@ -259,6 +278,10 @@ func (c *Catalog) DeleteVPC(ctx context.Context, projectID, vpcID string) (catal
 		SELECT 1 FROM latticeve.vpc_peerings WHERE (vpc_a_id = $1 OR vpc_b_id = $1) AND state <> 'deleting'
 		UNION ALL
 		SELECT 1 FROM latticeve.load_balancers WHERE vpc_id = $1 AND state <> 'deleting'
+		UNION ALL
+		SELECT 1 FROM latticeve.vpn_tunnels WHERE vpc_id = $1 AND state <> 'deleting'
+		UNION ALL
+		SELECT 1 FROM latticeve.bgp_peers WHERE vpc_id = $1 AND state <> 'deleting'
 	)`, vpcID).Scan(&inUse); err != nil {
 		return catalog.VPC{}, err
 	}

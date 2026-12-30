@@ -1,7 +1,7 @@
 <script lang="ts">
   import { afterNavigate, goto } from '$app/navigation';
   import { untrack } from 'svelte';
-  import { ArrowLeft, ChevronRight, Home, LoaderCircle, Plus, RefreshCw, X } from '@lucide/svelte';
+  import { ArrowLeft, ChevronRight, Home, List, LoaderCircle, Pencil, Plus, RefreshCw, Trash2, Waypoints, X } from '@lucide/svelte';
   import type { Client, Principal } from './api';
   import type { ConsoleClient } from './consoleClient';
   import type { Catalog } from './catalog.svelte';
@@ -37,6 +37,11 @@
   let timer: ReturnType<typeof setTimeout>;
   let detailTick = $state(0);
   let openOIDCCreate = $state(false);
+  let vpcViewMode = $state<'topology' | 'list'>('topology');
+  let selectedVPCID = $state('');
+  const activeVPC = $derived(
+    catalog.data.vpcs.find(v => v.id === selectedVPCID) ?? catalog.data.vpcs[0]
+  );
   const inventories = new Map<string, InventoryMemory>();
   const scopedOfferings: Kind[] = ['templates', 'vm-offerings', 'network-offerings'];
 
@@ -132,7 +137,7 @@
   });
 
   function navigateAccess(kind: 'members' | 'invites', memberScope: Scope['memberScope'], accountID?: string) {
-    void goto(scopedHref(`/${kind}`, { ...catalog.scope, memberScope, accountID }), { keepFocus: true, noScroll: true });
+    void goto(scopedHref(`/${kind}`, { ...catalog.scope, memberScope, accountID }), { reset: false });
   }
 
   function switchMemberScope(kind: 'members' | 'invites', next: Scope['memberScope']) {
@@ -149,7 +154,7 @@
       ? (resourceID ? `/${current}/${encodeURIComponent(resourceID)}` : `/${current}`)
       : '/';
     void goto(scopedHref(path, { ...catalog.scope, ...next }, initialTab), {
-      replaceState: true, keepFocus: true, noScroll: true
+      replace: true, reset: false
     });
   }
 
@@ -179,6 +184,14 @@
   }
 
   function handleOperationRefresh() {
+    if (operation?.action === 'delete') {
+      if (operation.kind === 'zones' && operation.rows.some(r => keyOf(r) === catalog.scope.zoneID)) {
+        void catalog.selectScope({ zoneID: '' });
+      }
+      if (operation.kind === 'projects' && operation.rows.some(r => keyOf(r) === catalog.scope.projectID)) {
+        void catalog.selectScope({ projectID: '', networkID: '' });
+      }
+    }
     void catalog.refresh();
     detailTick++;
     if (
@@ -300,6 +313,44 @@
             {#if !me.capabilities || me.capabilities.system_admin}
               <button class="btn primary" onclick={()=>request('create')}><Plus size={16}/>{views.alerts[2]}</button>
             {/if}
+          {:else if current === 'vpcs'}
+            <div class="vpc-mode-toggle" role="group" aria-label="VPCs view mode">
+              <button
+                type="button"
+                class={['vpc-mode-btn', { active: vpcViewMode === 'topology' }]}
+                aria-pressed={vpcViewMode === 'topology'}
+                onclick={() => vpcViewMode = 'topology'}
+              ><Waypoints size={14}/>Topology</button>
+              <button
+                type="button"
+                class={['vpc-mode-btn', { active: vpcViewMode === 'list' }]}
+                aria-pressed={vpcViewMode === 'list'}
+                onclick={() => vpcViewMode = 'list'}
+              ><List size={14}/>List</button>
+            </div>
+            {#if vpcViewMode === 'topology' && activeVPC}
+              <select
+                class="input scope-select"
+                aria-label="Select VPC"
+                value={activeVPC.id}
+                onchange={e => selectedVPCID = e.currentTarget.value}
+              >
+                {#each catalog.data.vpcs as v (v.id)}
+                  <option value={v.id}>{v.name}</option>
+                {/each}
+              </select>
+              <button class="btn" disabled={!!unavailable} onclick={() => request('create')}><Plus size={15}/>Create VPC</button>
+              <button
+                class="btn primary"
+                onclick={() => requestKind('networks', 'create', [], { zone_id: activeVPC.zone_id, vpc_id: activeVPC.id })}
+              ><Plus size={16}/>Create network</button>
+              {#if activeVPC.state !== 'deleting'}
+                <button class="btn" type="button" onclick={() => request('edit', [activeVPC])}><Pencil size={14}/>Rename</button>
+                <button class="btn danger-outline" type="button" onclick={() => request('delete', [activeVPC])}><Trash2 size={14}/>Delete</button>
+              {/if}
+            {:else}
+              <button class="btn primary" disabled={!!unavailable} onclick={() => request('create')}><Plus size={16}/>Create VPC</button>
+            {/if}
           {:else if !current || current === 'vms'}
             <button class="btn primary" disabled={current ? !!unavailable : !catalog.project} onclick={() => goto(scopedHref('/vms/new', catalog.scope))}><Plus size={16}/>{views.vms[2]}</button>
           {:else if current === 'clusters'}
@@ -319,6 +370,35 @@
       {:else if current === 'smtp'}
         <SMTPSettings {client} {me} {notify}/>
         <WebhookSettings {client} {me} {notify}/>
+      {:else if current === 'vpcs' && vpcViewMode === 'topology'}
+        {#if !catalog.project}
+          <div class="panel p-8 text-center muted">Select a project to view VPCs.</div>
+        {:else if catalog.errors.vpcs && !catalog.data.vpcs.length}
+          <div role="alert" class="error mb-4">{catalog.errors.vpcs}</div>
+        {:else if !catalog.data.vpcs.length && (catalog.busy.vpcs || !catalog.updated)}
+          <div class="panel row p-8 justify-center muted" role="status"><LoaderCircle size={16} class="animate-spin"/>Loading VPCs…</div>
+        {:else if !activeVPC}
+          <div class="panel p-8 text-center stack justify-items-center">
+            <p class="font-medium">No VPCs in this project yet</p>
+            <p class="text-xs muted">Create a VPC and attach routed subnets to visualize routing, load balancers, security groups, and instances.</p>
+            <button class="btn primary" type="button" onclick={() => request('create')}><Plus size={15}/>Create VPC</button>
+          </div>
+        {:else}
+          <Detail
+            kind="vpcs"
+            row={activeVPC}
+            embedded
+            refreshTick={detailTick}
+            {canViewSystem}
+            {catalog}
+            {client}
+            {consoleClient}
+            request={(action, rows, prefill) => requestKind('vpcs', action, rows, prefill)}
+            createResource={(targetKind, prefill) => requestKind(targetKind, 'create', [], prefill)}
+            {notify}
+            back={() => { vpcViewMode = 'list'; }}
+          />
+        {/if}
       {:else}
         {#if teamAccessKinds.includes(current)}
           <nav class="access-tabs" aria-label="Team and access sections">
@@ -431,6 +511,12 @@
   .refresh{padding:0;width:34px;background:var(--panel);color:var(--soft)}
   .dashboard-heading .refresh{width:auto;padding:0 12px;gap:7px}
   .scope-select{min-height:36px;padding-block:4px;font-size:13px;max-width:min(15rem,65vw)}
+  .vpc-mode-toggle{display:inline-flex;align-items:center;padding:2px;border-radius:8px;border:1px solid var(--line);background:var(--raised);gap:2px}
+  .vpc-mode-btn{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:4px 11px;border-radius:6px;font-size:12.5px;font-weight:520;color:var(--muted);background:transparent}
+  .vpc-mode-btn:hover{color:var(--fg)}
+  .vpc-mode-btn.active{background:var(--primary);color:#fff}
+  .danger-outline{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 35%,var(--border-strong))}
+  .danger-outline:enabled:hover{background:color-mix(in srgb,var(--danger) 12%,var(--raised));border-color:var(--danger);color:var(--danger)}
   .access-tabs{display:flex;align-items:center;gap:4px;border-bottom:1px solid var(--line);margin-bottom:14px}
   .access-tab{display:inline-flex;align-items:center;gap:7px;padding:9px 14px;color:var(--muted);font-weight:520;border-bottom:2px solid transparent;margin-bottom:-1px}
   .access-tab:hover{color:var(--fg)}

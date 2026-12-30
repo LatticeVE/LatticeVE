@@ -11,6 +11,7 @@
   import K3sPodLogsModal from './K3sPodLogsModal.svelte';
   import K3sUpgradeModal from './K3sUpgradeModal.svelte';
   import VmMigrateModal from './VmMigrateModal.svelte';
+  import VmSecurityGroups from './VmSecurityGroups.svelte';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
   import { columns, display, shortKey } from './columns';
@@ -42,13 +43,15 @@
   type K3sEtcdSnapshotListResponse = components['schemas']['K3sEtcdSnapshotListResponse'];
   type K3sLoadBalancerListResponse = components['schemas']['K3sLoadBalancerListResponse'];
   type SnapshotPolicyListResponse = components['schemas']['SnapshotPolicyListResponse'];
+  type VMMigrationListResponse = components['schemas']['VMMigrationListResponse'];
+  type VPCDetail = components['schemas']['VPCDetail'];
 
   let {
     kind, row, catalog, client, consoleClient, initialTab, refreshTick = 0, canViewSystem = true,
-    mutationBlocked, back, request, createResource, notify
+    embedded = false, mutationBlocked, back, request, createResource, notify
   }: {
     kind: Kind; row: Row; catalog: Catalog; client: Client; consoleClient: ConsoleClient;
-    initialTab?: string; refreshTick?: number; canViewSystem?: boolean; mutationBlocked?: string;
+    initialTab?: string; refreshTick?: number; canViewSystem?: boolean; embedded?: boolean; mutationBlocked?: string;
     back: () => void; request: RequestAction; createResource?: (kind: Kind, prefill?: Record<string, string>) => void; notify: (msg: string) => void;
   } = $props();
 
@@ -113,9 +116,16 @@
   let k8sActionBusy = $state(false);
   let logPod = $state<LivePod | null>(null);
 
+  const isFirecracker = $derived(kind === 'vms' && row.runtime === 'firecracker');
+  const consoleTabLabel = $derived(isFirecracker ? 'Serial Console' : 'VNC Console');
+  const normalizeTab = (t?: string) => {
+    if (!t) return undefined;
+    if (kind === 'vms' && t === 'Console') return consoleTabLabel;
+    return t;
+  };
   const tabs = $derived([
     ...(kind === 'vpcs' ? ['Topology', 'Details'] : ['Details']),
-    ...(kind === 'vms' ? ['Networking', 'Storage', 'Snapshots', 'Events / Jobs', 'Console']
+    ...(kind === 'vms' ? ['Networking', 'Security groups', 'Storage', 'Snapshots', 'Events / Jobs', consoleTabLabel]
       : kind === 'clusters' ? ['Nodes', 'Pods', 'Workloads', 'Services', 'Backups', 'Events']
       : kind === 'instance-groups' || kind === 'affinity-groups' ? ['Instances']
       : kind === 'security-groups' ? ['Rules', 'Ports']
@@ -127,13 +137,20 @@
   ]);
 
   const defaultTab = (k: Kind) => (k === 'vpcs' ? 'Topology' : 'Details');
-  let tab = $state<string>(untrack(() => (initialTab && tabs.includes(initialTab) ? initialTab : defaultTab(kind))));
+  let tab = $state<string>(untrack(() => {
+    const mapped = normalizeTab(initialTab);
+    return mapped && tabs.includes(mapped) ? mapped : defaultTab(kind);
+  }));
+  const isConsoleTab = $derived(kind === 'vms' && tab === consoleTabLabel);
+  const isTopologyTab = $derived(kind === 'vpcs' && tab === 'Topology');
+  const hideInfoCard = $derived(isConsoleTab || isTopologyTab);
   let lastResource = untrack(() => `${kind}:${keyOf(row)}:${initialTab ?? ''}`);
   $effect(() => {
     const marker = `${kind}:${keyOf(row)}:${initialTab ?? ''}`;
     if (marker !== lastResource) {
       lastResource = marker;
-      tab = initialTab && tabs.includes(initialTab) ? initialTab : defaultTab(kind);
+      const mapped = normalizeTab(initialTab);
+      tab = mapped && tabs.includes(mapped) ? mapped : defaultTab(kind);
       podNamespace = '';
       podNode = '';
       podFilter = '';
@@ -597,13 +614,47 @@
     );
   }
 
-  const vpcDetail = $derived.by(() => {
+  let vpcDetailData = $state<VPCDetail | undefined>(undefined);
+  let vpcDetailLoading = $state(false);
+  let vpcDetailError = $state('');
+  let vpcDetailSeq = 0;
+
+  $effect(() => {
     tick;
-    if (kind !== 'vpcs' || !['Topology', 'Subnets', 'Routes', 'Peerings', 'Load balancers'].includes(tab)) return undefined;
-    return unwrap(client.GET('/api/v1/projects/{projectID}/vpcs/{vpcID}', {
-      params: { path: { projectID: row.project_id, vpcID: row.id } }
-    }));
+    if (kind !== 'vpcs') {
+      vpcDetailData = undefined;
+      vpcDetailLoading = false;
+      vpcDetailError = '';
+      return;
+    }
+    const projectID = row.project_id;
+    const vpcID = row.id;
+    const seq = ++vpcDetailSeq;
+    vpcDetailLoading = true;
+    vpcDetailError = '';
+    unwrap(client.GET('/api/v1/projects/{projectID}/vpcs/{vpcID}', {
+      params: { path: { projectID, vpcID } }
+    })).then(res => {
+      if (seq !== vpcDetailSeq) return;
+      vpcDetailData = res;
+      vpcDetailLoading = false;
+    }).catch(err => {
+      if (seq !== vpcDetailSeq) return;
+      vpcDetailError = message(err);
+      vpcDetailLoading = false;
+    });
   });
+
+  const vpcTabCounts = $derived<Record<string, number | undefined>>(
+    kind === 'vpcs' && vpcDetailData && vpcDetailData.vpc.id === row.id
+      ? {
+          Subnets: vpcDetailData.subnets?.length ?? 0,
+          Routes: vpcDetailData.routes?.length ?? 0,
+          Peerings: vpcDetailData.peerings?.length ?? 0,
+          'Load balancers': vpcDetailData.load_balancers?.length ?? 0
+        }
+      : {}
+  );
 
   async function removeVPCRoute(routeID: string) {
     if (mutationBlocked) return;
@@ -696,9 +747,81 @@
     }));
     return results.flat();
   }
-  const ports = $derived.by(() => {
+  let vmPortsData = $state<Port[] | undefined>(undefined);
+  let vmPortsLoading = $state(false);
+  let vmPortsError = $state('');
+  let vmPortsSeq = 0;
+  let vmSGByPortID = $state<Record<string, { id: string; name: string }[]>>({});
+  let vmSGSeq = 0;
+  let vmMigrations = $state<Promise<VMMigrationListResponse | { error: string }> | undefined>(undefined);
+
+  $effect(() => {
     tick;
-    return tab === 'Networking' ? interfaces(row.project_id, row.id, catalog.data.networks) : undefined;
+    if (kind !== 'vms' || (tab !== 'Networking' && tab !== 'Security groups')) {
+      vmPortsData = undefined;
+      vmPortsLoading = false;
+      vmPortsError = '';
+      return;
+    }
+    const seq = ++vmPortsSeq;
+    vmPortsLoading = true;
+    vmPortsError = '';
+    interfaces(row.project_id, row.id, catalog.data.networks)
+      .then(list => {
+        if (seq !== vmPortsSeq) return;
+        vmPortsData = list;
+        vmPortsLoading = false;
+      })
+      .catch(err => {
+        if (seq !== vmPortsSeq) return;
+        vmPortsData = undefined;
+        vmPortsError = message(err);
+        vmPortsLoading = false;
+      });
+  });
+
+  $effect(() => {
+    tick;
+    const portsList = vmPortsData ?? [];
+    if (kind !== 'vms' || tab !== 'Networking' || !portsList.length) {
+      vmSGByPortID = {};
+      return;
+    }
+    const projectID = row.project_id;
+    const sgs = (catalog.data['security-groups'] ?? []).filter(s => s.project_id === projectID);
+    const seq = ++vmSGSeq;
+    const portSet = new Set(portsList.map(p => p.id));
+    Promise.allSettled(
+      sgs.map(async s => {
+        const res = await unwrap(client.GET('/api/v1/projects/{projectID}/security-groups/{securityGroupID}', {
+          params: { path: { projectID, securityGroupID: s.id } }
+        }));
+        return res.security_group;
+      })
+    ).then(results => {
+      if (seq !== vmSGSeq) return;
+      const next: Record<string, { id: string; name: string }[]> = {};
+      for (const r of results) {
+        if (r.status !== 'fulfilled') continue;
+        const sg = r.value;
+        for (const pid of sg.port_ids ?? []) {
+          if (!portSet.has(pid)) continue;
+          (next[pid] ??= []).push({ id: sg.id, name: sg.name });
+        }
+      }
+      vmSGByPortID = next;
+    });
+  });
+
+  $effect(() => {
+    tick;
+    if (kind !== 'vms' || tab !== 'Events / Jobs') {
+      vmMigrations = undefined;
+      return;
+    }
+    vmMigrations = unwrap(client.GET('/api/v1/projects/{projectID}/vms/{vmID}/migrations', {
+      params: { path: { projectID: row.project_id, vmID: row.id } }
+    })).catch((err): { error: string } => ({ error: message(err) }));
   });
 
   const scopeMembers = $derived.by(() => {
@@ -773,6 +896,7 @@
 {/snippet}
 
 <div class="detail-page">
+  {#if !embedded}
   <div class="detail-header">
     <div class="detail-title">
       <button class="btn back-btn" type="button" onclick={back} aria-label={`Back to ${views[kind][0]}`} title={`Back to ${views[kind][0]}`}>
@@ -783,6 +907,11 @@
         <div class="row detail-name-row">
           <h1 class="detail-name" title={nameOf(row)}>{nameOf(row)}</h1>
           {#if statusValue}<Badge value={String(statusValue)}/>{/if}
+          {#if kind === 'vms'}
+            <span class={['pill text-xs font-medium', isFirecracker ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300' : 'border-primary/30 bg-primary/10 text-primary']}>
+              {isFirecracker ? 'Firecracker microVM' : 'KVM / libvirt'}
+            </span>
+          {/if}
         </div>
         <p class="text-xs muted">{views[kind][0]}{#if sectionName && sectionName !== views[kind][0]}{' · '}{sectionName}{/if}</p>
       </div>
@@ -796,11 +925,19 @@
         {:else}
           {#if row.state === 'stopped'}<button class="btn primary" type="button" onclick={() => request('start', [row])}><Play size={14}/>Start</button>{/if}
           {#if row.state === 'running'}<button class="btn" type="button" onclick={() => request('stop', [row])}><Square size={14}/>Stop</button>{/if}
-          {#if row.state === 'stopped' || row.state === 'running'}<button class="btn" type="button" onclick={() => migrateModalOpen = true}><ArrowRight size={14}/>Migrate</button>{/if}
+          {#if row.state === 'stopped' || row.state === 'running'}
+            <button
+              class="btn"
+              type="button"
+              disabled={isFirecracker && row.state === 'running'}
+              title={isFirecracker && row.state === 'running' ? 'Firecracker microVMs support cold migration only — stop the instance first' : undefined}
+              onclick={() => migrateModalOpen = true}
+            ><ArrowRight size={14}/>Migrate</button>
+          {/if}
           {#if row.state === 'stopped' || row.state === 'error'}<button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>{/if}
         {/if}
-        {#if tab !== 'Console'}
-          <button class="btn" type="button" disabled={!!unavailable} aria-describedby={unavailable ? consoleReasonID : undefined} onclick={() => tab = 'Console'}><SquareTerminal size={14}/>Console</button>
+        {#if !isConsoleTab}
+          <button class="btn" type="button" disabled={!!unavailable} aria-describedby={unavailable ? consoleReasonID : undefined} onclick={() => tab = consoleTabLabel}><SquareTerminal size={14}/>{consoleTabLabel}</button>
           {#if unavailable}<p class="console-reason text-xs muted" id={consoleReasonID}>{unavailable}</p>{/if}
         {/if}
       {:else if kind === 'clusters' && !['deleted', 'deleting'].includes(row.state)}
@@ -832,7 +969,23 @@
         <a href={scopedHref('/ports', { projectID: row.project_id, zoneID: row.zone_id, networkID: row.id })} class="btn">View ports <ArrowRight size={14}/></a>
         {#if row.state !== 'deleting'}<button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>{/if}
       {:else if kind === 'vpcs' && row.state !== 'deleting'}
-        <button class="btn primary" type="button" onclick={() => request('add-route', [row])}><Plus size={14}/>Add route</button>
+        {#if catalog.data.vpcs.length > 1}
+          <select
+            class="input vpc-switcher"
+            aria-label="Switch VPC"
+            value={row.id}
+            onchange={e => { location.hash = resourceHref('vpcs', e.currentTarget.value); }}
+          >
+            {#each catalog.data.vpcs as v (v.id)}
+              <option value={v.id}>{v.name}</option>
+            {/each}
+          </select>
+        {/if}
+        <button class="btn" type="button" onclick={() => request('edit', [row])}><Pencil size={14}/>Rename</button>
+        <button class="btn" type="button" onclick={() => request('add-route', [row])}><Plus size={14}/>Add route</button>
+        {#if createResource}
+          <button class="btn primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('networks', { zone_id: row.zone_id, vpc_id: row.id })}><Plus size={14}/>Create network</button>
+        {/if}
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if (kind === 'vpc-peerings' || kind === 'port-forwarding' || kind === 'vpn-tunnels' || kind === 'bgp-peers') && row.state !== 'deleting'}
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
@@ -889,14 +1042,19 @@
         {#if createResource}<button class="btn primary" type="button" onclick={() => createResource('projects', { account_id: row.id })}><Plus size={14}/>Create project</button>{/if}
       {:else if kind === 'projects'}
         <a class="btn primary" href={scopedHref('/', { ...catalog.scope, projectID: row.id, networkID: '' })}>Select project</a>
+        <button class="btn" type="button" onclick={() => request('edit', [row])}><Pencil size={14}/>Rename</button>
+        <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'zones'}
         <a class="btn primary" href={scopedHref('/', { ...catalog.scope, zoneID: row.id })}>Select zone</a>
+        <button class="btn" type="button" onclick={() => request('edit', [row])}><Pencil size={14}/>Rename</button>
+        <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {/if}
     </div>
   </div>
+  {/if}
 
-  <div class={['detail-layout', { 'console-mode': tab === 'Console' }]}>
-    {#if tab !== 'Console'}
+  <div class={['detail-layout', { 'console-mode': hideInfoCard }]}>
+    {#if !hideInfoCard}
       <aside class="panel info-card">
         <div class="info-head">
           <div class="info-id">
@@ -951,10 +1109,14 @@
     <section class="panel detail-main">
       <Tabs.Root bind:value={tab} class="flex flex-col min-h-0 flex-1">
         <Tabs.List class="row overflow-x-auto border-b border-border px-5 shrink-0" aria-label="Resource details">
-          {#each tabs as label}<Tabs.Trigger class="detail-tab" value={label}>{label}</Tabs.Trigger>{/each}
+          {#each tabs as label}
+            <Tabs.Trigger class="detail-tab" value={label}>
+              {label}{#if kind === 'vpcs' && vpcTabCounts[label] !== undefined}<span class="tab-badge mono">{vpcTabCounts[label]}</span>{/if}
+            </Tabs.Trigger>
+          {/each}
         </Tabs.List>
         {#each tabs as label}
-          <Tabs.Content value={label} class={label === 'Console' ? 'console-wrap' : 'detail-content overflow-x-auto'}>
+          <Tabs.Content value={label} class={kind === 'vms' && label === consoleTabLabel ? 'console-wrap' : kind === 'vpcs' && label === 'Topology' ? 'topology-wrap' : 'detail-content overflow-x-auto'}>
             {#if label === 'Details'}
               {#if kind === 'jobs'}<JobProgress job={row}/>{/if}
               {#if kind === 'hosts'}
@@ -1016,6 +1178,134 @@
                 </div>
               {/if}
               {#if kind === 'vms'}
+                {const vmTemplate = $derived(catalog.data.templates.find(t => t.id === row.template_id))}
+                {const vmOffering = $derived(catalog.data['vm-offerings'].find(o => o.id === row.offering_id))}
+                {const vmHost = $derived(row.host_id ? catalog.data.hosts.find(h => h.id === row.host_id) : undefined)}
+                {const vmCPUPct = $derived(row.cpu_percent != null ? Math.min(100, Math.max(0, Number(row.cpu_percent))) : null)}
+                {const vmMemTotal = $derived(Number(row.memory_bytes ?? 0))}
+                {const vmMemUsed = $derived(row.memory_used_bytes != null ? Number(row.memory_used_bytes) : null)}
+                {const vmMemPct = $derived(vmMemUsed != null && vmMemTotal > 0 ? Math.min(100, Math.round((vmMemUsed / vmMemTotal) * 100)) : null)}
+                {const vmIGs = $derived((catalog.data['instance-groups'] ?? []).filter(g => (g.vm_ids ?? []).includes(row.id)))}
+                {const vmAGs = $derived((catalog.data['affinity-groups'] ?? []).filter(g => (g.vm_ids ?? []).includes(row.id)))}
+                {const vmISOs = $derived((catalog.data.isos ?? []).filter(i => i.attached_vm_id === row.id))}
+                <div class="grid gap-4 mb-6">
+                  <!-- Telemetry & Capacity Strip -->
+                  <div class="panel p-4 bg-(--raised) grid sm:grid-cols-3 gap-4">
+                    <div class="grid gap-1.5 text-xs">
+                      <div class="row justify-between">
+                        <span class="muted">Compute (vCPUs)</span>
+                        <span class="mono font-medium">{vmCPUPct != null ? `${vmCPUPct.toFixed(1)}% · ` : ''}{row.cpus} vCPU{row.cpus === 1 ? '' : 's'}</span>
+                      </div>
+                      {#if vmCPUPct != null}
+                        <div class="h-1.5 rounded bg-border overflow-hidden"><div class="h-full bg-primary" style:width={vmCPUPct + '%'}></div></div>
+                      {:else}
+                        <div class="muted">Live CPU telemetry pending</div>
+                      {/if}
+                    </div>
+                    <div class="grid gap-1.5 text-xs">
+                      <div class="row justify-between">
+                        <span class="muted">Memory</span>
+                        <span class="mono font-medium">{vmMemUsed != null && vmMemTotal > 0 ? `${bytes(vmMemUsed)} / ${bytes(vmMemTotal)} (${vmMemPct}%)` : bytes(vmMemTotal)}</span>
+                      </div>
+                      {#if vmMemPct != null}
+                        <div class="h-1.5 rounded bg-border overflow-hidden"><div class="h-full bg-primary" style:width={vmMemPct + '%'}></div></div>
+                      {:else}
+                        <div class="muted">Allocated capacity</div>
+                      {/if}
+                    </div>
+                    <div class="grid gap-1 text-xs">
+                      <div class="row justify-between">
+                        <span class="muted">{isFirecracker ? 'Rootfs (ext4)' : 'Root disk'}</span>
+                        <span class="mono font-medium">{bytes(Number(row.root_disk_bytes ?? 0))}</span>
+                      </div>
+                      <div class="muted truncate">{vmOffering ? `${vmOffering.name} offering` : 'Custom allocation'}</div>
+                    </div>
+                  </div>
+
+                  <!-- Runtime-Specific Profile Card -->
+                  {#if isFirecracker}
+                    <div class="panel p-4 grid gap-3">
+                      <div class="row flex-wrap justify-between gap-2">
+                        <h3 class="text-sm font-semibold">Firecracker microVM Profile</h3>
+                        <span class="pill text-xs">Jailer isolation · Serial ttyS0</span>
+                      </div>
+                      <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                        <div class="grid gap-0.5"><span class="muted">Hypervisor</span><span class="font-medium">Firecracker microVM</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Rootfs format</span><span class="mono font-medium">firecracker_ext4</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Template</span><span class="font-medium">{vmTemplate ? `${vmTemplate.name} (${vmTemplate.os_type})` : row.template_id}</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Host</span><span>{#if vmHost}<a class="link font-medium" href={resourceHref('hosts', vmHost.id, vmHost)}>{vmHost.name}</a>{:else}<span class="muted">{row.host_id || 'Unassigned'}</span>{/if}</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Metadata service</span><span class="font-medium">MMDS / cloud-init</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Console</span><span class="font-medium">Serial (ttyS0)</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Migration</span><span class="font-medium">Cold only (stop first)</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Snapshots / Volumes</span><span class="font-medium">Cold snapshots · raw volumes</span></div>
+                      </div>
+                      {#if row.k3s_cluster_id}
+                        <div class="pt-2 border-t border-border text-xs row gap-2">
+                          <Boxes size={14} class="muted"/>
+                          <span class="muted">Kubernetes node in cluster</span>
+                          <a class="link font-medium" href={resourceHref('clusters', row.k3s_cluster_id)}>{row.k3s_cluster_name || shortKey(row.k3s_cluster_id)}</a>
+                        </div>
+                      {/if}
+                    </div>
+                  {:else}
+                    <div class="panel p-4 grid gap-3">
+                      <div class="row flex-wrap justify-between gap-2">
+                        <h3 class="text-sm font-semibold">KVM / libvirt VM Profile</h3>
+                        <span class="pill text-xs">Full virtualization · VNC display</span>
+                      </div>
+                      <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                        <div class="grid gap-0.5"><span class="muted">Hypervisor</span><span class="font-medium">libvirt / QEMU-KVM</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Image format</span><span class="mono font-medium">{vmTemplate?.format || 'raw'}</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Template</span><span class="font-medium">{vmTemplate ? `${vmTemplate.name} (${vmTemplate.os_type})` : row.template_id}</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Host</span><span>{#if vmHost}<a class="link font-medium" href={resourceHref('hosts', vmHost.id, vmHost)}>{vmHost.name}</a>{:else}<span class="muted">{row.host_id || 'Unassigned'}</span>{/if}</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Console</span><span class="font-medium">VNC graphical</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Migration</span><span class="font-medium">Live &amp; cold</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Storage</span><span class="font-medium">raw / qcow2 · hot-plug</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Snapshots</span><span class="font-medium">Online, quiesce &amp; memory</span></div>
+                      </div>
+                      {#if vmISOs.length}
+                        <div class="pt-2 border-t border-border text-xs row flex-wrap gap-2">
+                          <span class="muted">Attached ISO{vmISOs.length === 1 ? '' : 's'}:</span>
+                          {#each vmISOs as iso (iso.id)}
+                            <span class="pill row gap-1.5">
+                              <a class="link font-medium" href={resourceHref('isos', iso.id, iso)}>{iso.name}</a>
+                              <button type="button" class="muted hover:text-ink" aria-label={`Detach ${iso.name}`} onclick={() => request('detach', [iso])}>×</button>
+                            </span>
+                          {/each}
+                        </div>
+                      {/if}
+                      {#if row.k3s_cluster_id}
+                        <div class="pt-2 border-t border-border text-xs row gap-2">
+                          <Boxes size={14} class="muted"/>
+                          <span class="muted">Kubernetes node in cluster</span>
+                          <a class="link font-medium" href={resourceHref('clusters', row.k3s_cluster_id)}>{row.k3s_cluster_name || shortKey(row.k3s_cluster_id)}</a>
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  <!-- Groups & Placement -->
+                  {#if vmIGs.length || vmAGs.length}
+                    <div class="panel p-4 grid sm:grid-cols-2 gap-3 text-xs">
+                      <div class="grid gap-1.5">
+                        <span class="muted font-medium">Instance groups</span>
+                        {#if vmIGs.length}
+                          <div class="row flex-wrap gap-1.5">
+                            {#each vmIGs as g (g.id)}<a class="pill link" href={resourceHref('instance-groups', g.id, g)}>{g.name}</a>{/each}
+                          </div>
+                        {:else}<span class="muted">None</span>{/if}
+                      </div>
+                      <div class="grid gap-1.5">
+                        <span class="muted font-medium">Affinity groups</span>
+                        {#if vmAGs.length}
+                          <div class="row flex-wrap gap-1.5">
+                            {#each vmAGs as g (g.id)}<a class="pill link" href={resourceHref('affinity-groups', g.id, g)}>{g.name} ({title(g.type)})</a>{/each}
+                          </div>
+                        {:else}<span class="muted">None</span>{/if}
+                      </div>
+                    </div>
+                  {/if}
+                </div>
   <VmMigrateModal
     open={migrateModalOpen}
     projectID={row.project_id}
@@ -1170,13 +1460,34 @@
                 {/await}
               {/if}
               {@render properties(fields)}
-            {:else if label === 'Console' && tab === 'Console'}
+            {:else if kind === 'vms' && label === consoleTabLabel && tab === consoleTabLabel}
               <VmConsole vmID={row.id} projectID={row.project_id} name={row.name} {unavailable} {consoleClient}/>
+            {:else if label === 'Security groups'}
+              <VmSecurityGroups
+                vm={row}
+                ports={vmPortsData}
+                portsLoading={vmPortsLoading}
+                portsError={vmPortsError}
+                {catalog}
+                {client}
+                refreshTick={tick}
+                {mutationBlocked}
+                {resourceHref}
+                {notify}
+                onChanged={() => { localTick++; void catalog.refresh(); }}
+              />
             {:else if label === 'Raw JSON'}
               <pre>{JSON.stringify(row, null, 2)}</pre>
             {:else if label === 'Storage'}
+              <div class="row mb-2">
+                <h3 class="text-sm font-semibold">{isFirecracker ? 'Rootfs (firecracker_ext4)' : 'Root Disk'}</h3>
+              </div>
               {@render properties(disk.map(key => [key, row[key]]))}
+              {#if isFirecracker}
+                <p class="text-xs muted mt-3 panel p-3 bg-(--raised)">Firecracker microVMs require <code class="mono">raw</code> format for attached data volumes.</p>
+              {/if}
               {const attachedVolumes = $derived((catalog.data.volumes ?? []).filter(v => v.attached_vm_id === row.id))}
+              {const attachedISOs = $derived((catalog.data.isos ?? []).filter(i => i.attached_vm_id === row.id))}
               <div class="row mt-6 mb-3">
                 <h3 class="text-sm font-semibold">Attached Data Volumes</h3>
                 <span class="spacer"></span>
@@ -1186,12 +1497,13 @@
               </div>
               {#if attachedVolumes.length}
                 <table class="sub-table">
-                  <thead><tr><th>Volume</th><th>Device</th><th>Size</th><th>State</th><th></th></tr></thead>
+                  <thead><tr><th>Volume</th><th>Device</th><th>Format</th><th>Size</th><th>State</th><th></th></tr></thead>
                   <tbody>
                     {#each attachedVolumes as vol (vol.id)}
                       <tr>
                         <td><a class="link font-medium" href={resourceHref('volumes', vol.id, vol)}>{vol.name}</a></td>
                         <td class="mono">{vol.device_name || '—'}</td>
+                        <td class="mono text-xs">{vol.format || 'raw'}</td>
                         <td class="mono">{bytes(vol.size_bytes)}</td>
                         <td><Badge value={vol.state}/></td>
                         <td class="text-right"><button class="btn small" type="button" onclick={() => request('detach', [vol])}>Detach</button></td>
@@ -1200,37 +1512,75 @@
                   </tbody>
                 </table>
               {:else}<p class="muted">No data volumes attached to this instance.</p>{/if}
+              {#if !isFirecracker}
+                <div class="row mt-6 mb-3">
+                  <h3 class="text-sm font-semibold">Attached ISOs</h3>
+                  <span class="spacer"></span>
+                  <a class="link text-xs" href={scopedHref('/isos', catalog.scope)}>Manage ISOs</a>
+                </div>
+                {#if attachedISOs.length}
+                  <table class="sub-table">
+                    <thead><tr><th>ISO</th><th>OS</th><th>Bootable</th><th>State</th><th></th></tr></thead>
+                    <tbody>
+                      {#each attachedISOs as iso (iso.id)}
+                        <tr>
+                          <td><a class="link font-medium" href={resourceHref('isos', iso.id, iso)}>{iso.name}</a></td>
+                          <td>{iso.os_type || '—'}</td>
+                          <td>{iso.bootable ? 'Yes' : 'No'}</td>
+                          <td><Badge value={iso.state}/></td>
+                          <td class="text-right"><button class="btn small" type="button" onclick={() => request('detach', [iso])}>Detach</button></td>
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                {:else}<p class="muted">No ISOs attached to this instance.</p>{/if}
+              {/if}
             {:else if label === 'Snapshots'}
               {const vmSnaps = $derived((catalog.data['vm-snapshots'] ?? []).filter(s => s.vm_id === row.id))}
+              {#if isFirecracker}
+                <p class="text-xs muted mb-3 panel p-3 bg-(--raised)">Firecracker microVMs support cold snapshots only — stop the instance before creating or reverting a snapshot. Filesystem quiesce and memory capture are KVM-only.</p>
+              {/if}
               <div class="row mb-4">
                 <span class="text-xs muted">Point-in-time snapshots for this instance</span>
                 <span class="spacer"></span>
                 {#if createResource}
-                  <button class="btn small primary" type="button" onclick={() => createResource('vm-snapshots', { vm_id: row.id })}><Plus size={13}/>Create snapshot</button>
+                  <button
+                    class="btn small primary"
+                    type="button"
+                    disabled={isFirecracker && row.state === 'running'}
+                    title={isFirecracker && row.state === 'running' ? 'Stop this Firecracker microVM before creating a snapshot' : undefined}
+                    onclick={() => createResource('vm-snapshots', { vm_id: row.id })}
+                  ><Plus size={13}/>Create snapshot</button>
                 {/if}
               </div>
               {#if vmSnaps.length}
                 <table class="sub-table">
-                  <thead><tr><th>Name</th><th>Size</th><th>Memory</th><th>State</th><th>Created</th><th></th></tr></thead>
+                  <thead><tr><th>Name</th><th>Size</th>{#if !isFirecracker}<th>Memory</th>{/if}<th>State</th><th>Created</th><th></th></tr></thead>
                   <tbody>
                     {#each vmSnaps as snap (snap.id)}
                       <tr>
                         <td><a class="link font-medium" href={resourceHref('vm-snapshots', snap.id, snap)}>{snap.name}</a></td>
                         <td class="mono">{bytes(snap.size_bytes)}</td>
-                        <td>{snap.include_memory ? 'Yes' : 'No'}</td>
+                        {#if !isFirecracker}<td>{snap.include_memory ? 'Yes' : 'No'}</td>{/if}
                         <td><Badge value={snap.state}/></td>
                         <td class="mono text-xs muted">{time(snap.created_at)}</td>
                         <td class="text-right row justify-end">
                           {#if snap.state === 'ready'}
                             <button class="btn small" type="button" onclick={() => { cloneSnapID = snap.id; cloneName = `${row.name}-clone`; }}>Clone VM</button>
                           {/if}
-                          <button class="btn small" type="button" onclick={() => request('revert', [snap])}>Revert</button>
+                          <button
+                            class="btn small"
+                            type="button"
+                            disabled={isFirecracker && row.state === 'running'}
+                            title={isFirecracker && row.state === 'running' ? 'Stop this Firecracker microVM before reverting a snapshot' : undefined}
+                            onclick={() => request('revert', [snap])}
+                          >Revert</button>
                           <button class="icon" type="button" aria-label={`Delete ${snap.name}`} onclick={() => request('delete', [snap])}><Trash2 size={14}/></button>
                         </td>
                       </tr>
                       {#if cloneSnapID === snap.id}
                         <tr>
-                          <td colspan="6">
+                          <td colspan={isFirecracker ? 5 : 6}>
                             <form
                               class="row flex-wrap gap-2 py-1"
                               onsubmit={async (e) => {
@@ -1461,26 +1811,73 @@
                     </table>
                   {:else}<p class="muted">No audit events recorded for this VM.</p>{/if}
                 </section>
+                <section aria-labelledby="vm-migrations-heading">
+                  <div class="row mb-3">
+                    <h3 id="vm-migrations-heading" class="text-sm font-semibold">Migration History</h3>
+                  </div>
+                  {#await vmMigrations}
+                    <p class="text-xs muted">Loading migration history…</p>
+                  {:then migRes}
+                    {#if migRes && 'error' in migRes}
+                      <p class="text-xs error">{migRes.error}</p>
+                    {:else if migRes?.migrations?.length}
+                      <table class="sub-table">
+                        <thead><tr><th>Mode</th><th>Source → Target</th><th>State</th><th>Created</th></tr></thead>
+                        <tbody>
+                          {#each migRes.migrations as mig (mig.id)}
+                            {const srcHost = $derived(catalog.data.hosts.find(h => h.id === mig.source_host_id))}
+                            {const dstHost = $derived(catalog.data.hosts.find(h => h.id === mig.target_host_id))}
+                            <tr>
+                              <td><span class="pill text-xs">{title(mig.mode)}</span></td>
+                              <td class="text-xs">
+                                <span>{srcHost?.name ?? shortKey(mig.source_host_id)}</span>
+                                <span class="muted"> → </span>
+                                <span>{dstHost?.name ?? shortKey(mig.target_host_id)}</span>
+                                {#if mig.error}<div class="text-xs error mt-0.5">{mig.error}</div>{/if}
+                              </td>
+                              <td><Badge value={mig.state}/></td>
+                              <td class="mono text-xs muted">{time(mig.created_at)}</td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    {:else}
+                      <p class="muted text-xs">No migrations recorded for this instance.</p>
+                    {/if}
+                  {/await}
+                </section>
               </div>
             {:else if label === 'Networking'}
-              {#await ports}<p class="muted">Loading ports…</p>{:then list}
-                {#if list?.length}
-                  <table class="sub-table">
-                    <thead><tr><th>MAC address</th><th>State</th><th>IP addresses</th><th>Floating IP</th><th></th></tr></thead>
-                    <tbody>
-                      {#each list as port (port.id)}
-                        <tr>
-                          <td class="mono">{port.mac_address}</td>
-                          <td><Badge value={port.state}/></td>
-                          <td class="mono">{port.ip_addresses?.join(', ') || '—'}</td>
-                          <td class="mono">{port.floating_ip || '—'}</td>
-                          <td class="text-right"><a class="link" href={resourceHref('ports', port.id, port)}>Inspect</a></td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                {:else}<p class="muted">No VM ports found in project networks.</p>{/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vmPortsError}
+                <p class="error">{vmPortsError}</p>
+              {:else if vmPortsLoading}
+                <p class="muted">Loading ports…</p>
+              {:else if vmPortsData?.length}
+                <table class="sub-table">
+                  <thead><tr><th>MAC address</th><th>State</th><th>IP addresses</th><th>Floating IP</th><th>Security groups</th><th></th></tr></thead>
+                  <tbody>
+                    {#each vmPortsData as port (port.id)}
+                      {const portSGs = $derived(vmSGByPortID[port.id] ?? [])}
+                      <tr>
+                        <td class="mono">{port.mac_address}</td>
+                        <td><Badge value={port.state}/></td>
+                        <td class="mono">{port.ip_addresses?.join(', ') || '—'}</td>
+                        <td class="mono">{port.floating_ip || '—'}</td>
+                        <td>
+                          {#if portSGs.length}
+                            <button type="button" class="link text-xs" onclick={() => tab = 'Security groups'}>
+                              {portSGs.map(s => s.name).join(', ')}
+                            </button>
+                          {:else}
+                            <button type="button" class="muted hover:text-ink text-xs" onclick={() => tab = 'Security groups'}>None</button>
+                          {/if}
+                        </td>
+                        <td class="text-right"><a class="link" href={resourceHref('ports', port.id, port)}>Inspect</a></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No VM ports found in project networks.</p>{/if}
             {:else if label === 'Instances'}
               {const memberIDs = $derived((row.vm_ids ?? []) as string[])}
               <div class="row mb-4">
@@ -2143,21 +2540,24 @@
                 {:else}<p class="muted">No ports attached to this security group.</p>{/if}
               {:catch error}<p class="error">{message(error)}</p>{/await}
             {:else if label === 'Topology'}
-              {#await vpcDetail}<p class="muted">Loading VPC topology…</p>{:then d}
-                {#if d}
-                  <VpcTopology
-                    detail={d}
-                    {catalog}
-                    {client}
-                    refreshTick={tick}
-                    {mutationBlocked}
-                    {resourceHref}
-                    onAddRoute={() => request('add-route', [row])}
-                    onCreate={createResource}
-                    onSelectTab={next => { tab = next; }}
-                  />
-                {/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vpcDetailError}
+                <div class="p-6"><p class="error">{vpcDetailError}</p></div>
+              {:else if vpcDetailLoading && (!vpcDetailData || vpcDetailData.vpc.id !== row.id)}
+                <div class="p-8 text-center muted">Loading VPC topology…</div>
+              {:else if vpcDetailData && vpcDetailData.vpc.id === row.id}
+                <VpcTopology
+                  detail={vpcDetailData}
+                  {catalog}
+                  {client}
+                  refreshTick={tick}
+                  {mutationBlocked}
+                  flush
+                  {resourceHref}
+                  onAddRoute={() => request('add-route', [row])}
+                  onCreate={createResource}
+                  onSelectTab={next => { tab = next; }}
+                />
+              {/if}
             {:else if label === 'Subnets'}
               {#if createResource}
                 <div class="row mb-4">
@@ -2166,45 +2566,49 @@
                   <button class="btn small primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('networks', { zone_id: row.zone_id, vpc_id: row.id })}><Plus size={13}/>Add subnet</button>
                 </div>
               {/if}
-              {#await vpcDetail}<p class="muted">Loading subnets…</p>{:then d}
-                {#if d?.subnets?.length}
-                  <table class="sub-table">
-                    <thead><tr><th>Name</th><th>IPv4 CIDR</th><th>Gateway</th><th>State</th></tr></thead>
-                    <tbody>
-                      {#each d.subnets as sub (sub.id)}
-                        <tr>
-                          <td><a class="link font-medium" href={resourceHref('networks', sub.id, sub)}>{sub.name}</a></td>
-                          <td class="mono">{sub.ipv4_cidr}</td>
-                          <td class="mono muted">{sub.ipv4_gateway}</td>
-                          <td><Badge value={sub.state}/></td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                {:else}<p class="muted">No subnets in this VPC.</p>{/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vpcDetailError}
+                <p class="error">{vpcDetailError}</p>
+              {:else if vpcDetailLoading && (!vpcDetailData || vpcDetailData.vpc.id !== row.id)}
+                <p class="muted">Loading subnets…</p>
+              {:else if vpcDetailData?.subnets?.length}
+                <table class="sub-table">
+                  <thead><tr><th>Name</th><th>IPv4 CIDR</th><th>Gateway</th><th>State</th></tr></thead>
+                  <tbody>
+                    {#each vpcDetailData.subnets as sub (sub.id)}
+                      <tr>
+                        <td><a class="link font-medium" href={resourceHref('networks', sub.id, sub)}>{sub.name}</a></td>
+                        <td class="mono">{sub.ipv4_cidr}</td>
+                        <td class="mono muted">{sub.ipv4_gateway}</td>
+                        <td><Badge value={sub.state}/></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No subnets in this VPC.</p>{/if}
             {:else if label === 'Routes'}
               <div class="row mb-4">
                 <span class="text-xs muted">Static routes for VPC traffic steering</span>
                 <span class="spacer"></span>
                 <button class="btn small primary" type="button" onclick={() => request('add-route', [row])}><Plus size={13}/>Add route</button>
               </div>
-              {#await vpcDetail}<p class="muted">Loading routes…</p>{:then d}
-                {#if d?.routes?.length}
-                  <table class="sub-table">
-                    <thead><tr><th>Destination CIDR</th><th>Next hop</th><th></th></tr></thead>
-                    <tbody>
-                      {#each d.routes as r (r.id)}
-                        <tr>
-                          <td class="mono">{r.destination_cidr}</td>
-                          <td class="mono">{r.next_hop}</td>
-                          <td class="text-right"><button class="icon" type="button" disabled={vpcBusy || !!mutationBlocked} aria-label="Remove route" title={mutationBlocked || 'Remove route'} onclick={() => removeVPCRoute(r.id)}><Trash2 size={14}/></button></td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                {:else}<p class="muted">No custom static routes.</p>{/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vpcDetailError}
+                <p class="error">{vpcDetailError}</p>
+              {:else if vpcDetailLoading && (!vpcDetailData || vpcDetailData.vpc.id !== row.id)}
+                <p class="muted">Loading routes…</p>
+              {:else if vpcDetailData?.routes?.length}
+                <table class="sub-table">
+                  <thead><tr><th>Destination CIDR</th><th>Next hop</th><th></th></tr></thead>
+                  <tbody>
+                    {#each vpcDetailData.routes as r (r.id)}
+                      <tr>
+                        <td class="mono">{r.destination_cidr}</td>
+                        <td class="mono">{r.next_hop}</td>
+                        <td class="text-right"><button class="icon" type="button" disabled={vpcBusy || !!mutationBlocked} aria-label="Remove route" title={mutationBlocked || 'Remove route'} onclick={() => removeVPCRoute(r.id)}><Trash2 size={14}/></button></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No custom static routes.</p>{/if}
             {:else if label === 'Peerings'}
               {#if createResource}
                 <div class="row mb-4">
@@ -2213,22 +2617,24 @@
                   <button class="btn small primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('vpc-peerings', { zone_id: row.zone_id, vpc_a_id: row.id })}><Plus size={13}/>Add peering</button>
                 </div>
               {/if}
-              {#await vpcDetail}<p class="muted">Loading peerings…</p>{:then d}
-                {#if d?.peerings?.length}
-                  <table class="sub-table">
-                    <thead><tr><th>Name</th><th>Transit CIDR</th><th>State</th></tr></thead>
-                    <tbody>
-                      {#each d.peerings as p (p.id)}
-                        <tr>
-                          <td><a class="link font-medium" href={resourceHref('vpc-peerings', p.id, p)}>{p.name}</a></td>
-                          <td class="mono">{p.transit_cidr}</td>
-                          <td><Badge value={p.state}/></td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                {:else}<p class="muted">No VPC peerings attached.</p>{/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vpcDetailError}
+                <p class="error">{vpcDetailError}</p>
+              {:else if vpcDetailLoading && (!vpcDetailData || vpcDetailData.vpc.id !== row.id)}
+                <p class="muted">Loading peerings…</p>
+              {:else if vpcDetailData?.peerings?.length}
+                <table class="sub-table">
+                  <thead><tr><th>Name</th><th>Transit CIDR</th><th>State</th></tr></thead>
+                  <tbody>
+                    {#each vpcDetailData.peerings as p (p.id)}
+                      <tr>
+                        <td><a class="link font-medium" href={resourceHref('vpc-peerings', p.id, p)}>{p.name}</a></td>
+                        <td class="mono">{p.transit_cidr}</td>
+                        <td><Badge value={p.state}/></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No VPC peerings attached.</p>{/if}
             {:else if label === 'Load balancers'}
               {#if createResource}
                 <div class="row mb-4">
@@ -2237,23 +2643,25 @@
                   <button class="btn small primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('load-balancers', { vpc_id: row.id })}><Plus size={13}/>Add load balancer</button>
                 </div>
               {/if}
-              {#await vpcDetail}<p class="muted">Loading load balancers…</p>{:then d}
-                {#if d?.load_balancers?.length}
-                  <table class="sub-table">
-                    <thead><tr><th>Name</th><th>VIP</th><th>Backends</th><th>State</th></tr></thead>
-                    <tbody>
-                      {#each d.load_balancers as lb (lb.id)}
-                        <tr>
-                          <td><a class="link font-medium" href={resourceHref('load-balancers', lb.id, lb)}>{lb.name}</a></td>
-                          <td class="mono">{lb.protocol.toUpperCase()} {lb.vip}:{lb.vip_port}</td>
-                          <td class="mono muted">{lb.backends.map(b => `${b.ip}:${b.port}`).join(', ') || '—'}</td>
-                          <td><Badge value={lb.state}/></td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
-                {:else}<p class="muted">No load balancers in this VPC.</p>{/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {#if vpcDetailError}
+                <p class="error">{vpcDetailError}</p>
+              {:else if vpcDetailLoading && (!vpcDetailData || vpcDetailData.vpc.id !== row.id)}
+                <p class="muted">Loading load balancers…</p>
+              {:else if vpcDetailData?.load_balancers?.length}
+                <table class="sub-table">
+                  <thead><tr><th>Name</th><th>VIP</th><th>Backends</th><th>State</th></tr></thead>
+                  <tbody>
+                    {#each vpcDetailData.load_balancers as lb (lb.id)}
+                      <tr>
+                        <td><a class="link font-medium" href={resourceHref('load-balancers', lb.id, lb)}>{lb.name}</a></td>
+                        <td class="mono">{lb.protocol.toUpperCase()} {lb.vip}:{lb.vip_port}</td>
+                        <td class="mono muted">{lb.backends.map(b => `${b.ip}:${b.port}`).join(', ') || '—'}</td>
+                        <td><Badge value={lb.state}/></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No load balancers in this VPC.</p>{/if}
             {:else if label === 'Projects'}
               {#if accountProjects.length}
                 <table class="sub-table">
@@ -2415,10 +2823,13 @@
   .cluster-link { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; }
 
   .detail-main { container: detail-panel / inline-size; min-width: 0; overflow: hidden; }
-  .detail-main :global(.detail-tab) { flex: none; padding: 12px 6px; color: var(--muted); font-weight: 500; border-bottom: 2px solid transparent; white-space: nowrap; }
+  .vpc-switcher { min-height: 34px; padding-block: 4px; font-size: 13px; max-width: 14rem; }
+  .detail-main :global(.detail-tab) { flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 12px 6px; color: var(--muted); font-weight: 500; border-bottom: 2px solid transparent; white-space: nowrap; }
   .detail-main :global(.detail-tab[data-state=active]) { color: var(--fg); border-color: var(--accent); }
   .detail-main :global(.detail-tab:focus-visible) { outline-offset: -2px; }
+  .detail-main :global(.tab-badge) { font-size: 10.5px; line-height: 16px; padding: 0 5px; border-radius: 999px; background: var(--raised); border: 1px solid var(--line); color: var(--muted); }
   .detail-main :global(.detail-content) { padding: 24px; }
+  .detail-main :global(.topology-wrap) { padding: 0; overflow: hidden; }
   .detail-main :global(.console-wrap) { padding: 14px; height: max(21rem, calc(100dvh - 210px)); }
   .property { display: grid; grid-template-columns: minmax(120px, 28%) minmax(0, 1fr); gap: 12px; align-items: center; padding: 11px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   .property:last-child { border-bottom: none; }

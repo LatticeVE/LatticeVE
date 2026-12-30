@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
-    Activity, Bell, ChevronsUpDown, Check, ChevronDown, ChevronRight, FolderKanban,
-    LayoutDashboard, LogOut, MapPin, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Sun, Users, X
+    Activity, Bell, ChevronsUpDown, Check, ChevronDown, ChevronRight, FolderKanban, Globe,
+    LayoutDashboard, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Sun, Users, X
   } from '@lucide/svelte';
   import { Dialog, DropdownMenu } from 'bits-ui';
   import { untrack } from 'svelte';
@@ -172,16 +172,22 @@
   </nav>
 {/snippet}
 
-{#snippet context(k: 'projects'|'zones')}
+{#snippet context(k: 'zones'|'projects')}
   {const project = $derived(k === 'projects')}
   {const selected = $derived(project ? catalog.project : catalog.zone)}
   <DropdownMenu.Root>
     <DropdownMenu.Trigger class="scope-trigger" title={selected?.name} aria-label={'Switch ' + (project ? 'project' : 'zone') + ': ' + (selected?.name ?? 'none')}>
-      {#if project}<FolderKanban size={16}/>{:else}<MapPin size={16}/>{/if}
-      <span class="truncate">{selected?.name ?? (project?'Select project':'Select zone')}</span><ChevronDown size={14} class="muted"/>
+      <span class="scope-icon" aria-hidden="true">
+        {#if project}<FolderKanban size={18}/>{:else}<Globe size={18}/>{/if}
+      </span>
+      <span class="scope-stack">
+        <span class="scope-label">{project ? 'Project' : 'Zone'}</span>
+        <span class="scope-value truncate">{selected?.name ?? (project ? 'Select project' : 'Select zone')}</span>
+      </span>
+      <ChevronDown size={14} class="scope-chevron"/>
     </DropdownMenu.Trigger>
     <DropdownMenu.Portal>
-      <DropdownMenu.Content class="floating dropdown scope-dropdown" align="start" sideOffset={9}>
+      <DropdownMenu.Content class="floating dropdown scope-dropdown" align="start" sideOffset={8}>
         <p class="text-xs muted px-2 py-1">{project?'Project':'Zone'} context</p>
         {#each catalog.data[k] as item (item.id)}
           <DropdownMenu.Item class="option" onSelect={()=>{const next = project ? { projectID: item.id } : { zoneID: item.id }; if (onSelectScope) onSelectScope(next); else void catalog.selectScope(next);}}>
@@ -214,9 +220,10 @@
         <Dialog.Content class="mobile-nav"><Dialog.Title class="sr-only">Navigation</Dialog.Title><Dialog.Description class="sr-only">Browse LatticeVE</Dialog.Description>{@render sidebar(true)}</Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
-    <div class="scope-switches" aria-label="Project and zone context">
-      <span class="view-icon" aria-hidden="true"><FolderKanban size={15}/></span>
-      {@render context('projects')}<span class="slash" aria-hidden="true">/</span>{@render context('zones')}
+    <div class="context-divider" aria-hidden="true"></div>
+    <div class="scope-switches" aria-label="Zone and project context">
+      {@render context('zones')}
+      {@render context('projects')}
     </div>
   </div>
   <div class="header-actions">
@@ -276,20 +283,18 @@
   .contexts,.header-actions{display:flex;align-items:center;gap:8px}
   .contexts{flex:1;min-width:0}
   .header-actions{flex:none}
-  .scope-switches{display:flex;align-items:center;gap:2px;flex:0 1 clamp(15rem, 22vw, 25rem);min-width:0;max-width:44vw;height:34px;padding:0 4px;border:1px solid var(--border-strong);border-radius:4px;background:var(--panel)}
-  .scope-switches:hover{border-color:var(--accent)}
-  .view-icon{color:var(--muted);margin:0 4px 0 6px;flex:none}
-  .scope-switches :global(.scope-trigger){border:0;background:transparent;padding:4px 6px;height:30px;flex:1;min-width:0;max-width:none;font-weight:450}
-  .scope-switches :global(.scope-trigger:hover){border-color:transparent;color:var(--accent)}
-  .scope-switches :global(.scope-trigger svg:first-child){display:none}
-  .scope-switches :global(.scope-trigger svg:last-child){margin-left:auto}
+  .context-divider{height:22px;width:1px;background:var(--line);margin:0 4px 0 2px;flex:none}
+  .scope-switches{display:flex;align-items:center;gap:6px;min-width:0}
   .collapse-btn{color:var(--soft)}
-  :global(.scope-trigger){display:flex;align-items:center;gap:7px;padding:5px 10px;font-weight:500;min-width:0;max-width:min(44%,20rem);border-radius:4px;background:var(--raised);border:1px solid var(--line)}
-  :global(.scope-trigger:hover){border-color:var(--accent);color:var(--accent)}
-  :global(.scope-trigger svg:first-child){color:var(--muted)}
+  :global(.scope-trigger){display:inline-flex;align-items:center;gap:9px;padding:4px 10px;min-width:0;max-width:min(16rem,28vw);border-radius:6px;background:transparent;border:1px solid transparent;text-align:left;transition:background .14s ease,border-color .14s ease}
+  :global(.scope-trigger:hover),:global(.scope-trigger[data-state="open"]){background:var(--hover);border-color:color-mix(in srgb,var(--line) 80%,transparent)}
+  :global(.scope-trigger .scope-icon){display:inline-flex;align-items:center;color:var(--muted);flex:none}
+  :global(.scope-trigger .scope-stack){display:grid;min-width:0;gap:1px}
+  :global(.scope-trigger .scope-label){font-size:11px;line-height:1.15;color:var(--muted);font-weight:450}
+  :global(.scope-trigger .scope-value){font-size:13.5px;line-height:1.25;color:var(--fg);font-weight:600;max-width:clamp(5.5rem,12vw,12rem)}
+  :global(.scope-trigger .scope-chevron){color:var(--muted);flex:none;margin-left:2px}
   :global(.scope-dropdown){width:min(24rem,calc(100vw - 24px));min-width:0}
   .scope-item{display:grid;gap:2px;flex:1;min-width:0;overflow-wrap:anywhere}
-  .slash{color:var(--border-strong);font-size:16px}
   .search{display:flex;align-items:center;gap:8px;background:var(--raised);border:1px solid var(--line);border-radius:4px;padding:5px 8px 5px 10px;color:var(--muted);width:clamp(160px,15vw,220px);font-size:12.5px}
   .search:hover{border-color:var(--accent);color:var(--fg)}.key{margin-left:auto}
   .divider{height:20px;width:1px;background:var(--line);margin:0 2px}
@@ -309,22 +314,22 @@
   @media(max-width:760px){
     header{gap:6px;min-height:54px}
     .contexts,.header-actions{gap:4px}
-    .scope-switches{flex:1;min-width:0;justify-content:flex-end;max-width:none}
-    .view-icon{display:none}
-    .scope-switches :global(.scope-trigger){flex:1;min-width:0;max-width:44%}
+    .context-divider{display:none}
+    .scope-switches{flex:1;min-width:0;gap:2px}
+    :global(.scope-trigger){padding:4px 6px;gap:5px;max-width:48%}
+    :global(.scope-trigger .scope-icon){display:none}
+    :global(.scope-trigger .scope-value){font-size:12.5px;max-width:clamp(4rem,22vw,8rem)}
     .search span,.jobs span:not(.activity),.key,.divider,.profile-name,:global(.profile-chevron){display:none}
     .search,.jobs,.theme,:global(.mobile-menu){width:auto;min-width:40px;min-height:40px;justify-content:center;padding-inline:6px}
     .search{background:none;border:none}
     .jobs{gap:3px}
-    :global(.scope-trigger){padding-inline:6px;gap:4px;font-size:12px}
-    :global(.scope-trigger svg:first-child){display:none}
   }
   @media(max-width:480px){
     header{display:grid;grid-template-columns:minmax(0,1fr);gap:0;padding-block:3px}
     .contexts{justify-content:space-between}
-    .scope-switches{flex:1}
+    .scope-switches{flex:1;justify-content:flex-end}
     :global(.scope-trigger){flex:1;max-width:none}
-    :global(.scope-trigger svg:last-child){margin-left:auto}
+    :global(.scope-trigger .scope-chevron){margin-left:auto}
     :global(.mobile-menu){margin-right:auto}
   }
   @media(pointer:coarse){

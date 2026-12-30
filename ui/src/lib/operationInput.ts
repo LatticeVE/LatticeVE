@@ -5,6 +5,22 @@ import ipaddr from 'ipaddr.js';
   import type { operations } from './schema';
   import type { Field, Rule, Values } from './operationFields';
 
+export function vpcCIDROverlapWarning(values: Values, vpcs: Row[]): string | undefined {
+  const raw = values.cidr?.trim();
+  if (!raw || !ipaddr.IPv4.isValidCIDRFourPartDecimal(raw)) return;
+  const [addrA, bitsA] = ipaddr.IPv4.parseCIDR(raw);
+  const matches = vpcs.filter(v => {
+    if (v.state === 'deleting') return false;
+    if (values.zone_id && v.zone_id !== values.zone_id) return false;
+    if (!v.cidr || !ipaddr.IPv4.isValidCIDRFourPartDecimal(v.cidr)) return false;
+    const [addrB, bitsB] = ipaddr.IPv4.parseCIDR(v.cidr);
+    return addrA.match(addrB, Math.min(bitsA, bitsB));
+  });
+  if (!matches.length) return;
+  const list = matches.map(v => `${v.name} (${v.cidr})`).join(', ');
+  return `Overlaps existing VPC ${list} in this zone. Allowed for isolated VPCs, but overlapping VPCs cannot be peered later.`;
+}
+
 export const units: Record<string, number> = { GiB: 2 ** 30, MiB: 2 ** 20, TiB: 2 ** 40, B: 1 };
 export type Choice = { value: string; label: string };
 const uuid = /^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i;
@@ -170,6 +186,17 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
     case 'cidr':
     case 'destination_cidr': {
       if (!ipaddr.IPv4.isValidCIDRFourPartDecimal(value)) return 'Enter an IPv4 CIDR, e.g. 10.110.0.0/16.';
+      const [, bits] = ipaddr.IPv4.parseCIDR(value);
+      const canonical = `${ipaddr.IPv4.networkAddressFromCIDR(value).toString()}/${bits}`;
+      if (canonical !== value) return `CIDR has host bits set — use ${canonical}.`;
+      if (key === 'cidr' && (bits < 16 || bits > 28)) return `VPC CIDR prefix must be between /16 and /28 (got /${bits}).`;
+      break;
+    }
+    case 'ipv4_cidr': {
+      if (!ipaddr.IPv4.isValidCIDRFourPartDecimal(value)) return 'Enter an IPv4 CIDR, e.g. 10.10.0.0/24.';
+      const [, bits] = ipaddr.IPv4.parseCIDR(value);
+      const canonical = `${ipaddr.IPv4.networkAddressFromCIDR(value).toString()}/${bits}`;
+      if (canonical !== value) return `CIDR has host bits set — use ${canonical}.`;
       break;
     }
     case 'next_hop':

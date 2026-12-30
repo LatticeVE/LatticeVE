@@ -3739,4 +3739,124 @@ func testRemainingFeaturesPostgres(
 	if err := catalogStore.DeleteTemplate(ctx, "", vmTemplateID); !errors.Is(err, catalog.ErrConflict) {
 		t.Fatalf("DeleteTemplate referenced err = %v, want ErrConflict", err)
 	}
+
+	// Verify rename and safe-delete guards for zones, projects, and VPCs.
+	emptyZone, err := catalogStore.CreateZone(ctx, "rename-del-zone-a", "initial")
+	if err != nil {
+		t.Fatalf("CreateZone(rename-del-zone-a): %v", err)
+	}
+	otherZone, err := catalogStore.CreateZone(ctx, "rename-del-zone-b", "")
+	if err != nil {
+		t.Fatalf("CreateZone(rename-del-zone-b): %v", err)
+	}
+	if _, err := catalogStore.UpdateZone(ctx, emptyZone.ID, "rename-del-zone-b", "dup"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("UpdateZone duplicate err = %v, want ErrConflict", err)
+	}
+	updatedZone, err := catalogStore.UpdateZone(ctx, emptyZone.ID, "rename-del-zone-a2", "updated desc")
+	if err != nil || updatedZone.Name != "rename-del-zone-a2" || updatedZone.Description != "updated desc" {
+		t.Fatalf("UpdateZone = %#v err=%v", updatedZone, err)
+	}
+	if err := catalogStore.DeleteZone(ctx, zoneID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteZone with active resources err = %v, want ErrConflict", err)
+	}
+	if err := catalogStore.DeleteZone(ctx, otherZone.ID); err != nil {
+		t.Fatalf("DeleteZone empty otherZone: %v", err)
+	}
+
+	var acctID string
+	if err := pool.QueryRow(ctx, `SELECT account_id::text FROM latticeve.projects WHERE id = $1`, projID).Scan(&acctID); err != nil {
+		t.Fatalf("lookup account_id for project test: %v", err)
+	}
+	emptyProj, err := catalogStore.CreateProject(ctx, acctID, "rename-del-proj-a", nil)
+	if err != nil {
+		t.Fatalf("CreateProject(rename-del-proj-a): %v", err)
+	}
+	otherProj, err := catalogStore.CreateProject(ctx, acctID, "rename-del-proj-b", nil)
+	if err != nil {
+		t.Fatalf("CreateProject(rename-del-proj-b): %v", err)
+	}
+	if _, err := catalogStore.UpdateProject(ctx, emptyProj.ID, "rename-del-proj-b"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("UpdateProject duplicate err = %v, want ErrConflict", err)
+	}
+	updatedProj, err := catalogStore.UpdateProject(ctx, emptyProj.ID, "rename-del-proj-a2")
+	if err != nil || updatedProj.Name != "rename-del-proj-a2" {
+		t.Fatalf("UpdateProject = %#v err=%v", updatedProj, err)
+	}
+	if err := catalogStore.DeleteProject(ctx, projID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteProject with active resources err = %v, want ErrConflict", err)
+	}
+	// VPC rename, duplicate conflict, and VPN/BGP delete guard inside emptyProj before deleting emptyProj.
+	vpcOne, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: emptyProj.ID, ZoneID: emptyZone.ID, Name: "rd-vpc-1", CIDR: "10.220.0.0/16",
+	})
+	if err != nil {
+		t.Fatalf("CreateVPC(rd-vpc-1): %v", err)
+	}
+	vpcTwo, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: emptyProj.ID, ZoneID: emptyZone.ID, Name: "rd-vpc-2", CIDR: "10.221.0.0/16",
+	})
+	if err != nil {
+		t.Fatalf("CreateVPC(rd-vpc-2): %v", err)
+	}
+	if _, err := catalogStore.UpdateVPC(ctx, emptyProj.ID, vpcOne.ID, "rd-vpc-2"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("UpdateVPC duplicate err = %v, want ErrConflict", err)
+	}
+	renamedVPC, err := catalogStore.UpdateVPC(ctx, emptyProj.ID, vpcOne.ID, "rd-vpc-1-renamed")
+	if err != nil || renamedVPC.Name != "rd-vpc-1-renamed" {
+		t.Fatalf("UpdateVPC = %#v err=%v", renamedVPC, err)
+	}
+	// Project with active VPCs must reject deletion.
+	if err := catalogStore.DeleteProject(ctx, emptyProj.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteProject with VPC err = %v, want ErrConflict", err)
+	}
+	// Zone with active VPC must reject deletion.
+	if err := catalogStore.DeleteZone(ctx, emptyZone.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteZone with VPC err = %v, want ErrConflict", err)
+	}
+	// VPN tunnel referencing vpcOne must block DeleteVPC.
+	rdVPN, err := catalogStore.CreateVPNTunnel(ctx, catalog.VPNTunnelSpec{
+		ProjectID: emptyProj.ID, VPCID: vpcOne.ID, Name: "rd-vpn",
+		PeerGatewayIP: "203.0.113.10", PeerCIDR: "10.250.0.0/16", PreSharedKey: "super-secret-psk-1234",
+	})
+	if err != nil {
+		t.Fatalf("CreateVPNTunnel: %v", err)
+	}
+	if _, err := catalogStore.DeleteVPC(ctx, emptyProj.ID, vpcOne.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteVPC with VPN tunnel err = %v, want ErrConflict", err)
+	}
+	if err := catalogStore.DeleteVPNTunnel(ctx, emptyProj.ID, rdVPN.ID); err != nil {
+		t.Fatalf("DeleteVPNTunnel: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.vpn_tunnels WHERE id = $1`, rdVPN.ID); err != nil {
+		t.Fatalf("cleanup vpn_tunnels: %v", err)
+	}
+	// BGP peer referencing vpcTwo must block DeleteVPC.
+	rdBGP, err := catalogStore.CreateBGPPeer(ctx, catalog.BGPPeerSpec{
+		ProjectID: emptyProj.ID, VPCID: vpcTwo.ID, Name: "rd-bgp",
+		LocalASN: 64512, PeerASN: 64513, PeerIP: "198.51.100.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateBGPPeer: %v", err)
+	}
+	if _, err := catalogStore.DeleteVPC(ctx, emptyProj.ID, vpcTwo.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteVPC with BGP peer err = %v, want ErrConflict", err)
+	}
+	if err := catalogStore.DeleteBGPPeer(ctx, emptyProj.ID, rdBGP.ID); err != nil {
+		t.Fatalf("DeleteBGPPeer: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.bgp_peers WHERE id = $1`, rdBGP.ID); err != nil {
+		t.Fatalf("cleanup bgp_peers: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.vpcs WHERE project_id = $1`, emptyProj.ID); err != nil {
+		t.Fatalf("cleanup vpcs: %v", err)
+	}
+	if err := catalogStore.DeleteProject(ctx, otherProj.ID); err != nil {
+		t.Fatalf("DeleteProject empty otherProj: %v", err)
+	}
+	if err := catalogStore.DeleteProject(ctx, emptyProj.ID); err != nil {
+		t.Fatalf("DeleteProject emptyProj after cleanup: %v", err)
+	}
+	if err := catalogStore.DeleteZone(ctx, emptyZone.ID); err != nil {
+		t.Fatalf("DeleteZone emptyZone after cleanup: %v", err)
+	}
 }

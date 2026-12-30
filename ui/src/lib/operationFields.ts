@@ -129,7 +129,11 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope):
   switch (action) {
     case 'account': return form('Create account', 'Save the returned account ID to create projects and manage membership.', schemas.createAccount);
     case 'track': return form('Track job', 'Look up a VM operation in the current project by its job ID.', { job_id: idRule });
-    case 'edit': return memberForm(scope, true);
+    case 'edit':
+      if (kind === 'zones') return form('Rename zone', 'Update this zone name or description.', schemas.updateZone);
+      if (kind === 'projects') return form('Rename project', 'Update this project name.', schemas.updateProject);
+      if (kind === 'vpcs') return form('Rename VPC', 'Update this VPC name.', schemas.updateVPC);
+      return memberForm(scope, true);
     case 'join': return form('Join host', 'Register this host and issue a one-time enrollment token. The agent must still enroll and report capacity.', schemas.joinHostToZone);
     case 'enrollment': return {
       ...form('Issue enrollment token', 'Issue a new one-time token valid for 15 minutes. The controller needs HTTPS and a host-agent CA.'),
@@ -161,6 +165,8 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope):
       if (kind === 'port-forwarding') return irreversible('Delete port forwarding rule', 'Remove this port forwarding rule.', 'Traffic to this public port will stop forwarding.', nameOf(target));
       if (kind === 'vpn-tunnels') return irreversible('Delete VPN tunnel', 'Remove this site-to-site VPN tunnel.', 'Site-to-site connectivity to the remote CIDR will stop.', nameOf(target));
       if (kind === 'bgp-peers') return irreversible('Delete BGP peer', 'Remove this BGP peer session.', 'Dynamic routes exchanged with this peer will be withdrawn.', nameOf(target));
+      if (kind === 'zones') return irreversible('Delete zone', 'Remove this empty zone. Zones with active hosts, storage pools, provider networks, VPCs, networks, or volumes cannot be deleted.', 'This cannot be undone.', nameOf(target));
+      if (kind === 'projects') return irreversible('Delete project', 'Remove this empty project. Projects with active workloads, networks, VPCs, volumes, or in-flight jobs cannot be deleted.', 'This cannot be undone.', nameOf(target));
       return irreversible('Delete cluster', 'Mark this K3s cluster for deletion.', 'Cluster workloads and nodes are at risk of permanent loss. Back up your data and move workloads first.', nameOf(target));
     case 'attach':
       if (kind === 'instance-groups') return form('Add instance to group', 'Add a project instance to this group.', schemas.addInstanceGroupVM);

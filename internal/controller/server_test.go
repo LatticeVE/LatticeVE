@@ -84,6 +84,15 @@ func (s *projectStore) ListForPrincipal(_ context.Context, issuer, subject strin
 func (s *projectStore) CreateProject(context.Context, string, string, map[string]int64) (catalog.Project, error) {
 	return catalog.Project{}, s.err
 }
+func (s *projectStore) UpdateProject(_ context.Context, projectID, name string) (catalog.Project, error) {
+	if s.err != nil {
+		return catalog.Project{}, s.err
+	}
+	return catalog.Project{ID: projectID, Name: name, State: "enabled"}, nil
+}
+func (s *projectStore) DeleteProject(context.Context, string) error {
+	return s.err
+}
 
 func (s *projectStore) CreateVM(_ context.Context, actor catalog.Principal, projectID string, spec catalog.VMCreateSpec) (catalog.VM, string, error) {
 	s.vmActor, s.vmSpec = actor, spec
@@ -197,6 +206,16 @@ func (s *zoneStore) CreateZone(_ context.Context, name, description string) (cat
 	}
 	s.created = catalog.Zone{ID: "zone-id", Name: name, Description: description, State: "enabled", CreatedAt: time.Unix(1, 0).UTC()}
 	return s.created, nil
+}
+func (s *zoneStore) UpdateZone(_ context.Context, zoneID, name, description string) (catalog.Zone, error) {
+	if s.err != nil {
+		return catalog.Zone{}, s.err
+	}
+	s.created = catalog.Zone{ID: zoneID, Name: name, Description: description, State: "enabled", CreatedAt: time.Unix(1, 0).UTC()}
+	return s.created, nil
+}
+func (s *zoneStore) DeleteZone(context.Context, string) error {
+	return s.err
 }
 
 func (s *zoneStore) ListHosts(context.Context, string) ([]catalog.Host, error) {
@@ -1724,5 +1743,77 @@ func TestK3sClusterRoutes(t *testing.T) {
 	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"state":"deleting"`) {
 		t.Fatalf("delete k3s cluster: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestUpdateAndDeleteZonesAndProjects(t *testing.T) {
+	zones := &zoneStore{}
+	projects := &projectStore{}
+	auth := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin", Type: "user"}}
+	adminAuth := accountRoleAuthorizer{true}
+	sysAllow := &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.View: true, authz.Admin: true}}
+	handler := Handler(nil, zones, projects, nil, nil, auth, sysAllow, adminAuth)
+	zoneID := "00000000-0000-4000-8000-000000000101"
+	projectID := "00000000-0000-4000-8000-000000000202"
+
+	req := func(method, path, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer good")
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+
+	if w := req(http.MethodPatch, "/api/v1/zones/"+zoneID, `{"name":"east","description":"updated"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"name":"east"`) {
+		t.Fatalf("update zone: %d %s", w.Code, w.Body.String())
+	}
+	if w := req(http.MethodPatch, "/api/v1/zones/"+zoneID, `{"name":" "}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("blank zone name: %d %s", w.Code, w.Body.String())
+	}
+	if w := req(http.MethodDelete, "/api/v1/zones/"+zoneID, ""); w.Code != http.StatusNoContent {
+		t.Fatalf("delete zone: %d %s", w.Code, w.Body.String())
+	}
+	zones.err = catalog.ErrConflict
+	if w := req(http.MethodDelete, "/api/v1/zones/"+zoneID, ""); w.Code != http.StatusConflict {
+		t.Fatalf("delete busy zone: %d %s", w.Code, w.Body.String())
+	}
+	zones.err = nil
+
+	if w := req(http.MethodPatch, "/api/v1/projects/"+projectID, `{"name":"platform"}`); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"name":"platform"`) {
+		t.Fatalf("update project: %d %s", w.Code, w.Body.String())
+	}
+	if w := req(http.MethodPatch, "/api/v1/projects/"+projectID, `{"name":""}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("blank project name: %d %s", w.Code, w.Body.String())
+	}
+	if w := req(http.MethodDelete, "/api/v1/projects/"+projectID, ""); w.Code != http.StatusNoContent {
+		t.Fatalf("delete project: %d %s", w.Code, w.Body.String())
+	}
+	projects.err = catalog.ErrConflict
+	if w := req(http.MethodDelete, "/api/v1/projects/"+projectID, ""); w.Code != http.StatusConflict {
+		t.Fatalf("delete busy project: %d %s", w.Code, w.Body.String())
+	}
+	projects.err = nil
+
+	sysDeny := &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{}}
+	deniedHandler := Handler(nil, zones, projects, nil, nil, auth, sysDeny, accountRoleAuthorizer{false})
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPatch, "/api/v1/zones/" + zoneID, `{"name":"x"}`},
+		{http.MethodDelete, "/api/v1/zones/" + zoneID, ""},
+		{http.MethodPatch, "/api/v1/projects/" + projectID, `{"name":"x"}`},
+		{http.MethodDelete, "/api/v1/projects/" + projectID, ""},
+	} {
+		r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		r.Header.Set("Authorization", "Bearer good")
+		if tc.body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		deniedHandler.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("denied %s %s: got %d want 403", tc.method, tc.path, w.Code)
+		}
 	}
 }

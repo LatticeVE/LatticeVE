@@ -53,6 +53,22 @@ func (f *fakeVPCStore) CreateVPC(_ context.Context, spec catalog.VPCSpec) (catal
 	return v, nil
 }
 
+func (f *fakeVPCStore) UpdateVPC(_ context.Context, projectID, vpcID, name string) (catalog.VPC, error) {
+	v, ok := f.vpcs[vpcID]
+	if !ok || v.ProjectID != projectID {
+		return catalog.VPC{}, catalog.ErrNotFound
+	}
+	for id, other := range f.vpcs {
+		if id != vpcID && other.ProjectID == projectID && other.Name == name {
+			return catalog.VPC{}, catalog.ErrConflict
+		}
+	}
+	v.Name = name
+	v.UpdatedAt = time.Now()
+	f.vpcs[vpcID] = v
+	return v, nil
+}
+
 func (f *fakeVPCStore) DeleteVPC(_ context.Context, projectID, vpcID string) (catalog.VPC, error) {
 	v, ok := f.vpcs[vpcID]
 	if !ok || v.ProjectID != projectID {
@@ -227,7 +243,41 @@ func TestVPCRoutesPeeringAndLoadBalancers(t *testing.T) {
 	if w := req(http.MethodDelete, "/api/v1/projects/"+projID+"/load-balancers/00000000-0000-4000-8000-000000000404", nil); w.Code != http.StatusAccepted {
 		t.Fatalf("delete LB status = %d: %s", w.Code, w.Body.String())
 	}
+	if w := req(http.MethodPatch, "/api/v1/projects/"+projID+"/vpcs/"+vpcID, map[string]any{
+		"name": "renamed-vpc",
+	}); w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"name":"renamed-vpc"`)) {
+		t.Fatalf("rename VPC status = %d: %s", w.Code, w.Body.String())
+	}
+	if w := req(http.MethodPatch, "/api/v1/projects/"+projID+"/vpcs/"+vpcID, map[string]any{
+		"name": "   ",
+	}); w.Code != http.StatusBadRequest {
+		t.Fatalf("blank rename VPC status = %d: %s", w.Code, w.Body.String())
+	}
+	if w := req(http.MethodPatch, "/api/v1/projects/"+projID+"/vpcs/00000000-0000-4000-8000-000000000999", map[string]any{
+		"name": "missing",
+	}); w.Code != http.StatusNotFound {
+		t.Fatalf("missing rename VPC status = %d: %s", w.Code, w.Body.String())
+	}
 	if w := req(http.MethodDelete, "/api/v1/projects/"+projID+"/vpcs/"+vpcID, nil); w.Code != http.StatusAccepted {
 		t.Fatalf("delete VPC status = %d: %s", w.Code, w.Body.String())
+	}
+
+	for _, tc := range []struct {
+		name string
+		cidr string
+		want string
+	}{
+		{"host bits set", "10.20.1.0/16", "10.20.0.0/16"},
+		{"prefix too large", "10.0.0.0/8", "/16 and /28"},
+		{"prefix too small", "10.20.0.0/29", "/16 and /28"},
+		{"ipv6", "fd00::/56", "IPv4 CIDR"},
+		{"malformed", "not-a-cidr", "not a valid IPv4 CIDR"},
+	} {
+		w := req(http.MethodPost, "/api/v1/projects/"+projID+"/vpcs", map[string]any{
+			"zone_id": zoneID, "name": "bad-" + tc.name, "cidr": tc.cidr,
+		})
+		if w.Code != http.StatusBadRequest || !bytes.Contains(w.Body.Bytes(), []byte(tc.want)) {
+			t.Fatalf("create VPC %s (%s): status=%d body=%s want substring %q", tc.name, tc.cidr, w.Code, w.Body.String(), tc.want)
+		}
 	}
 }

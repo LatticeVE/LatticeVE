@@ -11,8 +11,8 @@ export const sections = {
   },
   Storage: {
     volumes: ['Volumes', HardDrive, 'Create volume'],
-    'volume-snapshots': ['Snapshots', Camera, 'Create snapshot'],
-    'vm-snapshots': ['Instance snapshots', History, 'Create snapshot']
+    'volume-snapshots': ['Volume snapshots', Camera, 'Create volume snapshot'],
+    'vm-snapshots': ['Instance snapshots', History, 'Create instance snapshot']
   },
   Network: {
     vpcs: ['VPCs', Cloud, 'Create VPC'],

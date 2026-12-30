@@ -144,6 +144,8 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if zones != nil {
 		mux.Handle("GET /api/v1/zones", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listZones(zones)))
 		mux.Handle("POST /api/v1/zones", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createZone(zones)))
+		mux.Handle("PATCH /api/v1/zones/{zoneID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateZone(zones)))
+		mux.Handle("DELETE /api/v1/zones/{zoneID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteZone(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/hosts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listHosts(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createHost(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/join", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, joinHost(enrollment, opts.ControllerCASHA256)))
@@ -176,6 +178,8 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	}
 	if projects != nil {
 		mux.Handle("GET /api/v1/projects", requireAuthenticationWithSessions(authenticator, sessions, listProjects(projects)))
+		mux.Handle("PATCH /api/v1/projects/{projectID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, updateProject(projects)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProject(projects)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVM(projects)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/actions", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, queueVMAction(projects)))
@@ -195,6 +199,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/vpcs/{vpcID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			getVPC(opts.VPCs)(w, r)
 		}))
+		mux.Handle("PATCH /api/v1/projects/{projectID}/vpcs/{vpcID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, updateVPC(opts.VPCs)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vpcs/{vpcID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPC(opts.VPCs)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vpcs/{vpcID}/routes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, addVPCRoute(opts.VPCs)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vpcs/{vpcID}/routes/{routeID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPCRoute(opts.VPCs)))
@@ -2073,6 +2078,132 @@ func createZone(zones catalog.Zones) http.HandlerFunc {
 		writeJSON(w, http.StatusCreated, struct {
 			Zone catalog.Zone `json:"zone"`
 		}{zone})
+	}
+}
+
+func updateZone(zones catalog.Zones) http.HandlerFunc {
+	type request struct {
+		Name        string `json:"name"`
+		Description string `json:"description"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		zoneID := r.PathValue("zoneID")
+		if !catalog.ValidUUID(zoneID) {
+			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input request
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		input.Description = strings.TrimSpace(input.Description)
+		if !validText(input.Name, 128, true) || !validText(input.Description, 1024, false) {
+			writeProblem(w, "name must be 1-128 characters and description at most 1024 characters", http.StatusBadRequest)
+			return
+		}
+		zone, err := zones.UpdateZone(r.Context(), zoneID, input.Name, input.Description)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "zone not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "zone name already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Zone catalog.Zone `json:"zone"`
+		}{zone})
+	}
+}
+
+func deleteZone(zones catalog.Zones) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		zoneID := r.PathValue("zoneID")
+		if !catalog.ValidUUID(zoneID) {
+			writeProblem(w, "zoneID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		err := zones.DeleteZone(r.Context(), zoneID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "zone not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "zone has active resources and cannot be deleted", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func updateProject(projects catalog.Projects) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	type request struct {
+		Name string `json:"name"`
+	}
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		projectID := r.PathValue("projectID")
+		if !catalog.ValidUUID(projectID) {
+			writeProblem(w, "projectID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		var input request
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if !validText(input.Name, 128, true) {
+			writeProblem(w, "name must be 1-128 characters", http.StatusBadRequest)
+			return
+		}
+		project, err := projects.UpdateProject(r.Context(), projectID, input.Name)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "project not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "project name already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "project catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Project catalog.Project `json:"project"`
+		}{project})
+	}
+}
+
+func deleteProject(projects catalog.Projects) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		projectID := r.PathValue("projectID")
+		if !catalog.ValidUUID(projectID) {
+			writeProblem(w, "projectID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		err := projects.DeleteProject(r.Context(), projectID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "project not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "project has active resources and cannot be deleted", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "project catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
