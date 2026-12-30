@@ -5005,4 +5005,35 @@ func testRemainingFeaturesPostgres(
 	if _, err := catalogStore.GetBrowserSession(ctx, sessHashBob[:]); !errors.Is(err, catalog.ErrNotFound) {
 		t.Fatalf("expected deleted bob session revoked, err=%v", err)
 	}
+
+	// --- Schema v55 backfill: ungrouped legacy ports get 'default' SG ---
+	bfProj, err := catalogStore.CreateProject(ctx, acctID, "v55-backfill-proj", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bfNetID, _ := newUUID()
+	bfNet, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: bfNetID, ProjectID: bfProj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID,
+		Name: "v55-bf-net", IPv4CIDR: "10.220.0.0/24", IPv4Gateway: "10.220.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bfPortID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, state)
+		VALUES ($1, $2, $3, 'vm', $4, '52:54:00:55:00:01'::macaddr, 'ready')`, bfPortID, bfProj.ID, bfNet.ID, bfPortID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.schema_version SET version = 54 WHERE singleton = true`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate(54 -> 55): %v", err)
+	}
+	var bfSGName string
+	if err := pool.QueryRow(ctx, `SELECT sg.name FROM latticeve.port_security_groups psg
+		JOIN latticeve.security_groups sg ON sg.id = psg.security_group_id
+		WHERE psg.port_id = $1`, bfPortID).Scan(&bfSGName); err != nil || bfSGName != "default" {
+		t.Fatalf("expected v55 backfill to attach 'default' SG to legacy port, got %q err=%v", bfSGName, err)
+	}
 }

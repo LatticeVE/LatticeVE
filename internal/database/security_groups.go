@@ -396,3 +396,95 @@ func ensureProjectDefaultSecurityGroupForPortTx(ctx context.Context, tx pgx.Tx, 
 	_, err = tx.Exec(ctx, `UPDATE latticeve.security_groups SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE id = $1`, sgID)
 	return err
 }
+
+func k3sManagedSecurityGroupName(clusterID string) string {
+	if len(clusterID) >= 8 {
+		return "k3s-" + strings.ToLower(clusterID[:8])
+	}
+	return "k3s-" + strings.ToLower(clusterID)
+}
+
+func ensureK3sClusterSecurityGroupForPortTx(ctx context.Context, tx pgx.Tx, projectID, clusterID, clusterName, networkID, portID string) error {
+	sgName := k3sManagedSecurityGroupName(clusterID)
+	desc := "Managed security group for K3s cluster " + clusterName
+	if len(desc) > 256 {
+		desc = desc[:256]
+	}
+	newSGID, err := newUUID()
+	if err != nil {
+		return err
+	}
+	insTag, err := tx.Exec(ctx, `INSERT INTO latticeve.security_groups (id, project_id, name, description)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (project_id, name) DO NOTHING`, newSGID, projectID, sgName, desc)
+	if err != nil {
+		return err
+	}
+	var sgID, sgState string
+	if err := tx.QueryRow(ctx, `SELECT id::text, state FROM latticeve.security_groups
+		WHERE project_id = $1 AND name = $2 FOR UPDATE`, projectID, sgName).Scan(&sgID, &sgState); err != nil {
+		return err
+	}
+	if sgState == "deleting" {
+		return nil
+	}
+	if insTag.RowsAffected() > 0 {
+		var v4CIDR, v6CIDR string
+		if err := tx.QueryRow(ctx, `SELECT coalesce(v.cidr::cidr::text, n.ipv4_cidr::text, ''), coalesce(n.ipv6_prefix::text, '')
+			FROM latticeve.networks n
+			LEFT JOIN latticeve.vpcs v ON v.id = n.vpc_id
+			WHERE n.id = $1`, networkID).Scan(&v4CIDR, &v6CIDR); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		type sgRuleSpec struct {
+			prio      int
+			protocol  string
+			cidr      string
+			portStart *int
+			portEnd   *int
+		}
+		p6443 := 6443
+		rules := []sgRuleSpec{
+			{10, "tcp", "0.0.0.0/0", &p6443, &p6443},
+			{11, "tcp", "::/0", &p6443, &p6443},
+		}
+		if v4CIDR != "" {
+			rules = append(rules, sgRuleSpec{12, "any", v4CIDR, nil, nil})
+		}
+		if v6CIDR != "" {
+			rules = append(rules, sgRuleSpec{13, "any", v6CIDR, nil, nil})
+		}
+		for _, rule := range rules {
+			rID, err := newUUID()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.security_group_rules
+				(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr, port_start, port_end)
+				VALUES ($1, $2, $3, 'ingress', $4, 'allow', $5, $6::cidr, $7, $8)
+				ON CONFLICT (security_group_id, direction, priority) DO NOTHING`,
+				rID, projectID, sgID, rule.prio, rule.protocol, rule.cidr, rule.portStart, rule.portEnd); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.port_security_groups (port_id, security_group_id, project_id)
+		VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, portID, sgID, projectID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `UPDATE latticeve.security_groups SET desired_generation = desired_generation + 1, updated_at = clock_timestamp() WHERE id = $1`, sgID)
+	return err
+}
+
+func deleteK3sClusterSecurityGroupTx(ctx context.Context, tx pgx.Tx, projectID, clusterID string) error {
+	sgName := k3sManagedSecurityGroupName(clusterID)
+	_, err := tx.Exec(ctx, `UPDATE latticeve.security_groups sg
+		SET state = 'deleting', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE sg.project_id = $1 AND sg.name = $2 AND sg.state <> 'deleting'
+			AND NOT EXISTS (
+				SELECT 1 FROM latticeve.port_security_groups psg
+				JOIN latticeve.network_ports p ON p.id = psg.port_id
+				WHERE psg.security_group_id = sg.id AND p.state <> 'deleting'
+			)`, projectID, sgName)
+	return err
+}
