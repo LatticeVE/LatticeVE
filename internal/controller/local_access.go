@@ -72,9 +72,13 @@ func redeemLocalAccess(store LocalAccessStore, purpose authn.LocalAccessPurpose,
 			return
 		}
 		var body struct {
-			Code string `json:"code"`
+			Code        string `json:"code"`
+			Username    string `json:"username"`
+			Password    string `json:"password"`
+			DisplayName string `json:"display_name"`
+			Email       string `json:"email"`
 		}
-		if !decodeJSONWithLimit(w, r, 1024, &body) {
+		if !decodeJSONWithLimit(w, r, 4096, &body) {
 			return
 		}
 		var code [authn.LocalAccessCodeBytes]byte
@@ -84,6 +88,15 @@ func redeemLocalAccess(store LocalAccessStore, purpose authn.LocalAccessPurpose,
 		}
 		if _, err := base64.RawURLEncoding.Strict().Decode(code[:], []byte(body.Code)); err != nil {
 			writeProblem(w, "invalid access code format", http.StatusBadRequest)
+			return
+		}
+		wantsLocalUser := body.Username != "" || body.Password != "" || body.DisplayName != "" || body.Email != ""
+		if wantsLocalUser && purpose != authn.LocalAccessSetup {
+			writeProblem(w, "username and password are only accepted during initial setup", http.StatusBadRequest)
+			return
+		}
+		if wantsLocalUser && (body.Username == "" || body.Password == "") {
+			writeProblem(w, "both username and password are required to create a local admin account", http.StatusBadRequest)
 			return
 		}
 		sessionToken, err := randomAuthToken(32)
@@ -98,10 +111,21 @@ func redeemLocalAccess(store LocalAccessStore, purpose authn.LocalAccessPurpose,
 		}
 		codeHash := sha256.Sum256(code[:])
 		sessionHash := sha256.Sum256([]byte(sessionToken))
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
-		_, err = store.RedeemLocalAccess(ctx, purpose, codeHash[:], sessionHash[:], csrfToken, time.Now().UTC().Add(sessionTTL))
+		if wantsLocalUser {
+			pwStore, ok := store.(LocalPasswordLoginStore)
+			if !ok {
+				writeProblem(w, "local password accounts are not supported by this store", http.StatusServiceUnavailable)
+				return
+			}
+			_, _, err = pwStore.RedeemLocalSetupWithPassword(ctx, codeHash[:], body.Username, body.Password, body.DisplayName, body.Email, sessionHash[:], csrfToken, time.Now().UTC().Add(sessionTTL))
+		} else {
+			_, err = store.RedeemLocalAccess(ctx, purpose, codeHash[:], sessionHash[:], csrfToken, time.Now().UTC().Add(sessionTTL))
+		}
 		switch {
+		case errors.Is(err, catalog.ErrInvalidSpecification):
+			writeProblem(w, "invalid username or password (username 2-64 chars, password 12-128 chars)", http.StatusBadRequest)
 		case errors.Is(err, catalog.ErrNotFound):
 			writeProblem(w, "access code is invalid, expired, or already used", http.StatusUnauthorized)
 		case errors.Is(err, catalog.ErrConflict):

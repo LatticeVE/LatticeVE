@@ -1,9 +1,11 @@
 <script lang="ts">
   import { afterNavigate, goto } from '$app/navigation';
   import { untrack } from 'svelte';
-  import { ArrowLeft, ChevronRight, Home, LoaderCircle, Plus, RefreshCw, X } from '@lucide/svelte';
+  import { ArrowLeft, ChevronRight, Home, KeyRound, LoaderCircle, Plus, RefreshCw, X } from '@lucide/svelte';
+  import { Dialog } from 'bits-ui';
   import VpcHeader from './VpcHeader.svelte';
   import type { Client, Principal } from './api';
+  import { unwrap } from './api';
   import type { ConsoleClient } from './consoleClient';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
@@ -19,6 +21,7 @@
   import DeployClusterWizard from './DeployClusterWizard.svelte';
   import SetupWizard from './SetupWizard.svelte';
   import OIDCSettings from './OIDCSettings.svelte';
+  import LocalUsersSettings from './LocalUsersSettings.svelte';
   import SMTPSettings from './SMTPSettings.svelte';
   import WebhookSettings from './WebhookSettings.svelte';
   import Roles from './Roles.svelte';
@@ -38,6 +41,41 @@
   let timer: ReturnType<typeof setTimeout>;
   let detailTick = $state(0);
   let openOIDCCreate = $state(false);
+  let openLocalUserCreate = $state(false);
+  let changePWOpen = $state(false);
+  let changePWCurrent = $state('');
+  let changePWNew = $state('');
+  let changePWConfirm = $state('');
+  let changePWBusy = $state(false);
+  let changePWError = $state('');
+
+  async function submitChangePassword(e: Event) {
+    e.preventDefault();
+    changePWError = '';
+    if (changePWNew.length < 12) {
+      changePWError = 'New password must be at least 12 characters.';
+      return;
+    }
+    if (changePWNew !== changePWConfirm) {
+      changePWError = 'New passwords do not match.';
+      return;
+    }
+    changePWBusy = true;
+    try {
+      await unwrap(client.POST('/auth/change-password', {
+        body: { current_password: changePWCurrent, new_password: changePWNew }
+      }));
+      changePWOpen = false;
+      changePWCurrent = '';
+      changePWNew = '';
+      changePWConfirm = '';
+      notify('Password updated. Other browser sessions and API keys were revoked.');
+    } catch (err) {
+      changePWError = message(err);
+    } finally {
+      changePWBusy = false;
+    }
+  }
   const activeRow = $derived(current && resourceID ? catalog.data[current].find(r => keyOf(r) === resourceID) : undefined);
   const vpcInventory = $derived(current === 'vpcs' && !resourceID && initialTab === 'List');
   const activeVPC = $derived(current === 'vpcs' && !vpcInventory
@@ -119,7 +157,7 @@
     if (projectKinds.includes(current)) return `Project · ${catalog.project?.name ?? 'None selected'}`;
     if (zoneKinds.includes(current)) return `Zone · ${catalog.zone?.name ?? 'None selected'}`;
     if (current === 'projects' || current === 'accounts') return 'Tenancy';
-    if (current === 'oidc-providers') return 'Cluster';
+    if (current === 'oidc-providers' || current === 'local-users') return 'Cluster';
     if (current === 'roles') return 'Access control';
     if (current === 'api-keys') return 'Personal';
     return 'Infrastructure';
@@ -214,7 +252,7 @@
 <svelte:window onkeydown={shortcut}/>
 <div class={['shell', { collapsed, focused: focusedMode }]}>
   {#if !focusedMode}
-    <Navigation {current} {catalog} {me} {collapsed} onToggleCollapsed={toggleCollapsed} onSelectScope={selectScope} signOut={()=>signOut().catch(e=>notify(message(e)))} search={()=>palette=true}/>
+    <Navigation {current} {catalog} {me} {collapsed} onToggleCollapsed={toggleCollapsed} onSelectScope={selectScope} onChangePassword={() => { changePWError = ''; changePWCurrent = ''; changePWNew = ''; changePWConfirm = ''; changePWOpen = true; }} signOut={()=>signOut().catch(e=>notify(message(e)))} search={()=>palette=true}/>
   {/if}
   <main>
     {#if setup}
@@ -311,6 +349,10 @@
             {#if !me.capabilities || me.capabilities.system_admin}
               <button class="btn primary" onclick={()=>openOIDCCreate=true}><Plus size={16}/>{views['oidc-providers'][2]}</button>
             {/if}
+          {:else if current === 'local-users'}
+            {#if !me.capabilities || me.capabilities.system_admin}
+              <button class="btn primary" onclick={()=>openLocalUserCreate=true}><Plus size={16}/>{views['local-users'][2]}</button>
+            {/if}
           {:else if current === 'smtp'}
             <!-- SMTP settings are edited inline -->
           {:else if current === 'roles'}
@@ -338,6 +380,8 @@
         <Overview {catalog} {canViewSystem} createFirstResource={me.capabilities?.system_admin ? kind=>requestKind(kind, 'create') : undefined}/>
       {:else if current === 'oidc-providers'}
         <OIDCSettings {catalog} {client} {me} {notify} bind:openCreate={openOIDCCreate}/>
+      {:else if current === 'local-users'}
+        <LocalUsersSettings {catalog} {client} {me} {notify} bind:openCreate={openLocalUserCreate}/>
       {:else if current === 'smtp'}
         <SMTPSettings {client} {me} {notify}/>
         <WebhookSettings {client} {me} {notify}/>
@@ -460,6 +504,31 @@
   <Operation {...operation} data={catalog.data} {client} {upload} issuer={me.issuer} close={()=>operation=undefined} refresh={handleOperationRefresh} track={(id,job)=>catalog.track(target,id,job)} {notify}/>
 {/if}
 {#if toast}<div class="floating toast row" role="status">{toast}<button class="icon" aria-label="Dismiss notification" onclick={()=>toast=''}><X size={15}/></button></div>{/if}
+<Dialog.Root bind:open={changePWOpen}>
+  <Dialog.Portal>
+    <Dialog.Overlay class="overlay"/>
+    <Dialog.Content class="modal panel stack max-w-md w-full p-6">
+      <Dialog.Title class="text-lg font-semibold row"><KeyRound size={18}/>Change password</Dialog.Title>
+      <p class="text-xs muted">Updating your password immediately revokes all other active browser sessions and active API keys.</p>
+      {#if changePWError}<p class="error" role="alert">{changePWError}</p>{/if}
+      <form class="stack" onsubmit={submitChangePassword}>
+        <label class="label">Current password
+          <input class="input mt-1" type="password" bind:value={changePWCurrent} required autocomplete="current-password"/>
+        </label>
+        <label class="label">New password (min 12 characters)
+          <input class="input mt-1" type="password" bind:value={changePWNew} required minlength="12" maxlength="128" autocomplete="new-password"/>
+        </label>
+        <label class="label">Confirm new password
+          <input class="input mt-1" type="password" bind:value={changePWConfirm} required minlength="12" maxlength="128" autocomplete="new-password"/>
+        </label>
+        <div class="row justify-end gap-2 mt-2">
+          <button class="btn" type="button" onclick={() => changePWOpen = false}>Cancel</button>
+          <button class="btn primary" disabled={changePWBusy}>{changePWBusy ? 'Saving…' : 'Change password'}</button>
+        </div>
+      </form>
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>
 <style>
   .shell{--rail:256px;--gutter:clamp(18px,2vw,28px);padding-left:var(--rail);transition:padding-left .16s ease;min-height:100dvh;display:flex;flex-direction:column}
   .shell.collapsed{--rail:64px}

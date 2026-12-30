@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 68 {
-		t.Fatalf("LatticeVE schema table count = %d, want 68: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 69 {
+		t.Fatalf("LatticeVE schema table count = %d, want 69: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -4777,5 +4777,153 @@ func testRemainingFeaturesPostgres(
 	renewedLegacyFP := sha256.Sum256([]byte("legacy-null-issuer-renewed"))
 	if err := catalogStore.RegisterRenewedHostCertificate(ctx, legacyHost.ID, legacyFP[:], renewedLegacyFP[:], "legacy-renew-01", time.Now().Add(24*time.Hour)); !errors.Is(err, catalog.ErrNotFound) {
 		t.Fatalf("RegisterRenewedHostCertificate NULL-issuer with retired CA err = %v, want ErrNotFound", err)
+	}
+
+	// --- Local username/password auth (Argon2id + unique salt, lockout, session & API-key revocation) ---
+	sharedPW := "super-secure-password-1234"
+	luAlice, err := catalogStore.CreateLocalUser(ctx, catalog.LocalUserCreateSpec{
+		Username: "Alice", Password: sharedPW, DisplayName: "Alice Local", Email: "alice@example.com",
+		SystemRole: "system_admin", MustChangePassword: true,
+	})
+	if err != nil || luAlice.Username != "alice" || luAlice.SystemRole != "system_admin" || !luAlice.MustChangePassword {
+		t.Fatalf("CreateLocalUser alice = %#v err=%v", luAlice, err)
+	}
+	luBob, err := catalogStore.CreateLocalUser(ctx, catalog.LocalUserCreateSpec{
+		Username: "bob", Password: sharedPW, SystemRole: "system_reader",
+	})
+	if err != nil || luBob.Username != "bob" {
+		t.Fatalf("CreateLocalUser bob = %#v err=%v", luBob, err)
+	}
+	// Duplicate username (case-insensitive) must conflict.
+	if _, err := catalogStore.CreateLocalUser(ctx, catalog.LocalUserCreateSpec{
+		Username: "ALICE", Password: sharedPW,
+	}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("duplicate local user err = %v, want ErrConflict", err)
+	}
+	// Identical passwords MUST produce different Argon2id salts/hashes.
+	var hashAlice, hashBob string
+	if err := pool.QueryRow(ctx, `SELECT password_hash FROM latticeve.local_users WHERE id = $1`, luAlice.ID).Scan(&hashAlice); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT password_hash FROM latticeve.local_users WHERE id = $1`, luBob.ID).Scan(&hashBob); err != nil {
+		t.Fatal(err)
+	}
+	if hashAlice == hashBob || !strings.HasPrefix(hashAlice, "$argon2id$v=19$") {
+		t.Fatalf("expected unique Argon2id hashes, alice=%q bob=%q", hashAlice, hashBob)
+	}
+	laStatus, err := catalogStore.LocalAccessStatus(ctx)
+	if err != nil || !laStatus.LocalPasswordEnabled || !laStatus.LocalAdminPasswordEnabled {
+		t.Fatalf("LocalAccessStatus = %#v err=%v, want LocalPasswordEnabled=true & LocalAdminPasswordEnabled=true", laStatus, err)
+	}
+	// Non-admin or locked local user must NOT satisfy LocalAdminPasswordEnabled.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.local_users SET locked_until = clock_timestamp() + interval '10 minutes' WHERE id = $1`, luAlice.ID); err != nil {
+		t.Fatal(err)
+	}
+	laLockedStatus, err := catalogStore.LocalAccessStatus(ctx)
+	if err != nil || !laLockedStatus.LocalPasswordEnabled || laLockedStatus.LocalAdminPasswordEnabled {
+		t.Fatalf("LocalAccessStatus with locked admin + active reader = %#v err=%v, want LocalPasswordEnabled=true & LocalAdminPasswordEnabled=false", laLockedStatus, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.local_users SET locked_until = NULL WHERE id = $1`, luAlice.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an API key for alice to verify self-service password change revokes API keys.
+	alicePrincipal := catalog.Principal{Issuer: authn.LocalAdminIssuer, Subject: "alice", Type: "user"}
+	_, aliceKeyRaw, err := catalogStore.CreateAPIKey(ctx, alicePrincipal, catalog.APIKeySpec{Name: "alice-pre-change-key"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey alice: %v", err)
+	}
+	if _, err := catalogStore.AuthenticateAPIKey(ctx, aliceKeyRaw); err != nil {
+		t.Fatalf("AuthenticateAPIKey alice before change: %v", err)
+	}
+
+	// Authenticate alice twice (two sessions) then change password and confirm other session & API key are revoked.
+	sessHash1 := sha256.Sum256([]byte("local-sess-1"))
+	sessHash2 := sha256.Sum256([]byte("local-sess-2"))
+	csrf1 := "csrf-token-1-012345678901234567890123456789"
+	csrf2 := "csrf-token-2-012345678901234567890123456789"
+	if _, gotU, err := catalogStore.AuthenticateLocalPassword(ctx, "alice", sharedPW, sessHash1[:], csrf1, time.Now().UTC().Add(time.Hour)); err != nil || gotU.Username != "alice" {
+		t.Fatalf("AuthenticateLocalPassword 1: %#v err=%v", gotU, err)
+	}
+	if _, _, err := catalogStore.AuthenticateLocalPassword(ctx, "alice", sharedPW, sessHash2[:], csrf2, time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatalf("AuthenticateLocalPassword 2: %v", err)
+	}
+	newPW := "rotated-secure-password-5678"
+	if err := catalogStore.ChangeLocalUserPassword(ctx, "alice", "wrong-current-pw", newPW, sessHash1[:]); !errors.Is(err, catalog.ErrForbidden) {
+		t.Fatalf("ChangeLocalUserPassword wrong current err = %v, want ErrForbidden", err)
+	}
+	if err := catalogStore.ChangeLocalUserPassword(ctx, "alice", sharedPW, newPW, sessHash1[:]); err != nil {
+		t.Fatalf("ChangeLocalUserPassword: %v", err)
+	}
+	if _, err := catalogStore.GetBrowserSession(ctx, sessHash1[:]); err != nil {
+		t.Fatalf("expected current session kept after password change: %v", err)
+	}
+	if _, err := catalogStore.GetBrowserSession(ctx, sessHash2[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected other session revoked after password change, err=%v", err)
+	}
+	if _, err := catalogStore.AuthenticateAPIKey(ctx, aliceKeyRaw); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected API key revoked after password change, err=%v", err)
+	}
+	if gotU, err := catalogStore.GetLocalUserBySubject(ctx, "alice"); err != nil || gotU.MustChangePassword {
+		t.Fatalf("expected must_change_password cleared after change, user=%#v err=%v", gotU, err)
+	}
+
+	// Admin password reset and disable must also revoke active API keys (even after re-enable).
+	bobPrincipal := catalog.Principal{Issuer: authn.LocalAdminIssuer, Subject: "bob", Type: "user"}
+	_, bobKey1, err := catalogStore.CreateAPIKey(ctx, bobPrincipal, catalog.APIKeySpec{Name: "bob-reset-key"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey bob 1: %v", err)
+	}
+	resetBobPW := "admin-reset-bob-password-9999"
+	if _, err := catalogStore.UpdateLocalUser(ctx, luBob.ID, catalog.LocalUserUpdateSpec{Password: &resetBobPW}); err != nil {
+		t.Fatalf("UpdateLocalUser reset bob pw: %v", err)
+	}
+	if _, err := catalogStore.AuthenticateAPIKey(ctx, bobKey1); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected bob API key revoked after admin password reset, err=%v", err)
+	}
+	_, bobKey2, err := catalogStore.CreateAPIKey(ctx, bobPrincipal, catalog.APIKeySpec{Name: "bob-disable-key"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey bob 2: %v", err)
+	}
+	disabledState, activeState := "disabled", "active"
+	if _, err := catalogStore.UpdateLocalUser(ctx, luBob.ID, catalog.LocalUserUpdateSpec{State: &disabledState}); err != nil {
+		t.Fatalf("UpdateLocalUser disable bob: %v", err)
+	}
+	if _, err := catalogStore.UpdateLocalUser(ctx, luBob.ID, catalog.LocalUserUpdateSpec{State: &activeState}); err != nil {
+		t.Fatalf("UpdateLocalUser re-enable bob: %v", err)
+	}
+	if _, err := catalogStore.AuthenticateAPIKey(ctx, bobKey2); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected bob API key permanently revoked on disable even after re-enable, err=%v", err)
+	}
+	sharedPW = resetBobPW
+
+	// Lockout after 5 failed attempts on bob, then admin unlock.
+	for i := 1; i <= 5; i++ {
+		badHash := sha256.Sum256([]byte(fmt.Sprintf("bad-sess-%d", i)))
+		_, _, err := catalogStore.AuthenticateLocalPassword(ctx, "bob", "wrong-password-1234", badHash[:], csrf1, time.Now().UTC().Add(time.Hour))
+		if i < 5 && !errors.Is(err, catalog.ErrNotFound) {
+			t.Fatalf("attempt %d err = %v, want ErrNotFound", i, err)
+		}
+		if i == 5 && !errors.Is(err, catalog.ErrRateLimited) {
+			t.Fatalf("attempt 5 err = %v, want ErrRateLimited", err)
+		}
+	}
+	sessHashBob := sha256.Sum256([]byte("local-sess-bob"))
+	if _, _, err := catalogStore.AuthenticateLocalPassword(ctx, "bob", sharedPW, sessHashBob[:], csrf2, time.Now().UTC().Add(time.Hour)); !errors.Is(err, catalog.ErrRateLimited) {
+		t.Fatalf("locked bob login err = %v, want ErrRateLimited", err)
+	}
+	if _, err := catalogStore.UpdateLocalUser(ctx, luBob.ID, catalog.LocalUserUpdateSpec{Unlock: true}); err != nil {
+		t.Fatalf("UpdateLocalUser unlock bob: %v", err)
+	}
+	if _, _, err := catalogStore.AuthenticateLocalPassword(ctx, "bob", sharedPW, sessHashBob[:], csrf2, time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatalf("unlocked bob login err = %v", err)
+	}
+
+	// Delete bob works cleanly and revokes his session.
+	if err := catalogStore.DeleteLocalUser(ctx, luBob.ID); err != nil {
+		t.Fatalf("DeleteLocalUser bob: %v", err)
+	}
+	if _, err := catalogStore.GetBrowserSession(ctx, sessHashBob[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected deleted bob session revoked, err=%v", err)
 	}
 }

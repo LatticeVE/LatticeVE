@@ -505,6 +505,7 @@ func run() error {
 	}
 	if localAdmin {
 		opts.LocalAccess = catalogStore
+		opts.LocalUsers = catalogStore
 	}
 	apiHandler := controller.HandlerWithOptions(opts)
 	srv := &http.Server{

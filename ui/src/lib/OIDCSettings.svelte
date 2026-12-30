@@ -250,8 +250,8 @@
       if (alternative) {
         return { blocked: false, detail: `The sign-in page also advertises ${alternative}. Test that you can sign in with an administrator account in a separate browser session before continuing.` };
       }
-      if (!setup.setup_required && setup.local_sign_in) {
-        return { blocked: false, detail: 'This is the last SSO sign-in option. Local administrator sign-in is available. Make sure you can obtain a sign-in code from the controller before continuing.' };
+      if (!setup.setup_required && (setup.local_sign_in || setup.local_admin_password_enabled)) {
+        return { blocked: false, detail: 'This is the last SSO sign-in option. Local administrator sign-in is available. Make sure you can sign in with a local administrator account or controller code before continuing.' };
       }
       return { blocked: true, detail: 'This is the last available sign-in option. To avoid lockout, enable and test another administrator sign-in method before continuing.' };
     } catch {

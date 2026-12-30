@@ -17,7 +17,7 @@
   };
   let { children, standalone = false }: { children: Snippet<[Session]>; standalone?: boolean } = $props();
   let session = $state.raw<Session>();
-  let setup = $state.raw<{ setup_required: boolean; local_sign_in: boolean }>();
+  let setup = $state.raw<{ setup_required: boolean; local_sign_in: boolean; local_password_enabled?: boolean }>();
   let providers = $state.raw<string[]>([]);
   let busy = $state('Connecting to LatticeVE…');
   let error = $state('');
@@ -26,6 +26,16 @@
   let providersError = $state('');
   let code = $state('');
   let token = $state('');
+  let username = $state('');
+  let password = $state('');
+  let setupUsername = $state('');
+  let setupPassword = $state('');
+  let setupConfirm = $state('');
+  let curPassword = $state('');
+  let newPassword = $state('');
+  let confirmNewPassword = $state('');
+  let changingPassword = $state(false);
+  let changePasswordError = $state('');
   let triedBearer = $state(false);
   let triedLocalCode = $state(false);
   let retrySession = $state(false);
@@ -39,6 +49,15 @@
     session = undefined;
     code = '';
     token = '';
+    username = '';
+    password = '';
+    setupUsername = '';
+    setupPassword = '';
+    setupConfirm = '';
+    curPassword = '';
+    newPassword = '';
+    confirmNewPassword = '';
+    changePasswordError = '';
     triedBearer = false;
     triedLocalCode = false;
     retrySession = false;
@@ -179,8 +198,22 @@
 
   async function redeemCode(setupMode: boolean) {
     const value = code.trim();
-    code = '';
     if (!value || busy) return;
+    if (setupMode && (setupUsername.trim() || setupPassword || setupConfirm)) {
+      if (!setupUsername.trim() || !setupPassword) {
+        error = 'Enter both a username and password to create a local admin account, or leave all local account fields blank.';
+        return;
+      }
+      if (setupPassword.length < 12) {
+        error = 'Password must be at least 12 characters.';
+        return;
+      }
+      if (setupPassword !== setupConfirm) {
+        error = 'Passwords do not match.';
+        return;
+      }
+    }
+    code = '';
     if (!setupMode) triedLocalCode = true;
     error = '';
     notice = '';
@@ -190,11 +223,21 @@
     try {
       let status: number | undefined;
       try {
-        const { response } = await auth.client.POST(setupMode ? '/auth/setup' : '/auth/local-login', {
-          body: { code: value }, redirect: 'error'
-        });
+        const { response } = setupMode
+          ? await auth.client.POST('/auth/setup', {
+            body: setupUsername.trim()
+              ? { code: value, username: setupUsername.trim(), password: setupPassword }
+              : { code: value },
+            redirect: 'error'
+          })
+          : await auth.client.POST('/auth/local-login', {
+            body: { code: value }, redirect: 'error'
+          });
         status = response.status;
         if (status === 204) {
+          setupUsername = '';
+          setupPassword = '';
+          setupConfirm = '';
           await openSession(auth, false);
           return;
         }
@@ -222,6 +265,74 @@
         }
       }
     } finally { busy = ''; }
+  }
+
+  async function loginWithPassword() {
+    const u = username.trim();
+    const pw = password;
+    if (!u || !pw || busy) return;
+    password = '';
+    error = '';
+    notice = '';
+    retrySession = false;
+    busy = 'Signing in…';
+    const auth = makeAuth();
+    try {
+      const { response } = await auth.client.POST('/auth/password-login', {
+        body: { username: u, password: pw }, redirect: 'error'
+      });
+      if (response.ok) {
+        username = '';
+        await openSession(auth, false);
+        return;
+      }
+      if (response.status === 401 || response.status === 400) {
+        error = 'Invalid username or password.';
+      } else if (response.status === 429) {
+        error = 'Account temporarily locked due to too many failed sign-in attempts. Try again later or ask an administrator to unlock it.';
+      } else if (response.status === 403) {
+        error = 'Cross-origin sign-in is not allowed. Open LatticeVE from its controller URL and try again.';
+      } else {
+        retrySession = response.status >= 500;
+        error = `Could not sign in right now (HTTP ${response.status}).`;
+      }
+    } catch (e) {
+      retrySession = true;
+      error = e instanceof TypeError ? 'Could not reach the controller. Check your connection and try again.' : message(e);
+    } finally { busy = ''; }
+  }
+
+  async function submitForcedPasswordChange(e: Event) {
+    e.preventDefault();
+    if (!session || changingPassword) return;
+    changePasswordError = '';
+    if (newPassword.length < 12) {
+      changePasswordError = 'New password must be at least 12 characters.';
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      changePasswordError = 'New passwords do not match.';
+      return;
+    }
+    if (newPassword === curPassword) {
+      changePasswordError = 'New password must differ from current password.';
+      return;
+    }
+    changingPassword = true;
+    try {
+      await unwrap(session.client.POST('/auth/change-password', {
+        body: { current_password: curPassword, new_password: newPassword }
+      }));
+      curPassword = '';
+      newPassword = '';
+      confirmNewPassword = '';
+      const activeAuth = cookieAuth ?? makeAuth();
+      await openSession(activeAuth, session.bearer);
+    } catch (err) {
+      changePasswordError = message(err);
+    } finally {
+      changingPassword = false;
+    }
   }
 
   async function signOut() {
@@ -254,7 +365,35 @@
     <label class="label">{setupMode ? 'Setup code' : 'Sign-in code'}
       <input class="input mt-1" type="password" bind:value={code} required autocomplete="one-time-code" spellcheck="false" autocapitalize="none"/>
     </label>
+    {#if setupMode}
+      <details class="alternate">
+        <summary>Also create a local admin username &amp; password (optional)</summary>
+        <div class="stack">
+          <label class="label">Admin username
+            <input class="input mt-1 mono" bind:value={setupUsername} minlength="2" maxlength="64" autocomplete="username" spellcheck="false" autocapitalize="none" placeholder="admin"/>
+          </label>
+          <label class="label">Password (min 12 characters)
+            <input class="input mt-1" type="password" bind:value={setupPassword} minlength="12" maxlength="128" autocomplete="new-password"/>
+          </label>
+          <label class="label">Confirm password
+            <input class="input mt-1" type="password" bind:value={setupConfirm} minlength="12" maxlength="128" autocomplete="new-password"/>
+          </label>
+        </div>
+      </details>
+    {/if}
     <button class={['btn', {primary}]} disabled={!code.trim()}>{setupMode ? 'Complete setup' : 'Sign in with code'}</button>
+  </form>
+{/snippet}
+
+{#snippet passwordSignIn(primary: boolean)}
+  <form class="stack" onsubmit={e=>{e.preventDefault();void loginWithPassword()}}>
+    <label class="label">Username
+      <input class="input mt-1 mono" bind:value={username} required autocomplete="username" spellcheck="false" autocapitalize="none"/>
+    </label>
+    <label class="label">Password
+      <input class="input mt-1" type="password" bind:value={password} required autocomplete="current-password"/>
+    </label>
+    <button class={['btn', {primary}]} disabled={!username.trim() || !password}>Sign in</button>
   </form>
 {/snippet}
 
@@ -275,7 +414,34 @@
 {/snippet}
 
 {#if session}
-  {@render children(session)}
+  {#if session.me.must_change_password}
+    <div class="auth-shell">
+      <main class="flex flex-1 items-center justify-center p-4">
+        <section class="panel login-card stack w-full max-w-sm p-7">
+          <h1 class="row"><img src="/mark.svg" alt="" width="32"/>LatticeVE</h1>
+          <h2>Change your password</h2>
+          <p class="muted text-sm">Signed in as <code class="mono">{session.me.subject}</code>. You must set a new password before continuing.</p>
+          {#if changePasswordError}<p class="error" role="alert">{changePasswordError}</p>{/if}
+          <form class="stack" onsubmit={submitForcedPasswordChange}>
+            <label class="label">Current password
+              <input class="input mt-1" type="password" bind:value={curPassword} required autocomplete="current-password"/>
+            </label>
+            <label class="label">New password (min 12 characters)
+              <input class="input mt-1" type="password" bind:value={newPassword} required minlength="12" maxlength="128" autocomplete="new-password"/>
+            </label>
+            <label class="label">Confirm new password
+              <input class="input mt-1" type="password" bind:value={confirmNewPassword} required minlength="12" maxlength="128" autocomplete="new-password"/>
+            </label>
+            <button class="btn primary" disabled={changingPassword}>{changingPassword ? 'Updating…' : 'Update password'}</button>
+            <button class="btn" type="button" onclick={() => void signOut()}>Sign out</button>
+          </form>
+        </section>
+      </main>
+      <ConsoleFooter />
+    </div>
+  {:else}
+    {@render children(session)}
+  {/if}
 {:else if busy}
   <div class="auth-shell">
     <div class="flex flex-1 items-center justify-center muted gap-3" role="status"><LoaderCircle class="animate-spin" size={20}/>{busy}</div>
@@ -300,22 +466,27 @@
           {@render codeForm(true, true)}
         {:else}
           {#if providersError}<p class="error" role="alert">{providersError}</p>{/if}
+          {#if setup?.local_password_enabled}
+            {@render passwordSignIn(!providers.length)}
+          {/if}
           {#if providers.length}
             <div class="providers">
               {#each providers as provider (provider)}
-                <a class={['btn provider', {primary: providers.length === 1}]} data-sveltekit-reload href={'/auth/login?'+new URLSearchParams({ provider, redirect: location.pathname + location.search + location.hash })}><LogIn size={15}/><span>Sign in with {provider}</span></a>
+                <a class={['btn provider', {primary: !setup?.local_password_enabled && providers.length === 1}]} data-sveltekit-reload href={'/auth/login?'+new URLSearchParams({ provider, redirect: location.pathname + location.search + location.hash })}><LogIn size={15}/><span>Sign in with {provider}</span></a>
               {/each}
             </div>
-            {#if setup?.local_sign_in}
+          {/if}
+          {#if setup?.local_sign_in}
+            {#if providers.length || setup?.local_password_enabled}
               <details class="alternate" open={triedLocalCode}>
                 <summary>Use a controller code</summary>
                 <div class="stack">{@render controllerSignIn(false)}</div>
               </details>
+            {:else}
+              {@render controllerSignIn(true)}
             {/if}
-          {:else if setup?.local_sign_in}
-            {@render controllerSignIn(true)}
           {/if}
-          {#if providers.length || setup?.local_sign_in}
+          {#if providers.length || setup?.local_sign_in || setup?.local_password_enabled}
             <details class="alternate" open={triedBearer}>
               <summary>Advanced: OAuth2 access token</summary>
               <div class="stack">{@render bearerSignIn(false)}</div>

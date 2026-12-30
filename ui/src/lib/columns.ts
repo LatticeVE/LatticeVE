@@ -12,7 +12,7 @@ type Resources = {
   'provider-networks': 'ProviderNetwork';
   'network-offerings': 'NetworkOffering'; 'storage-pools': 'StoragePool';
   accounts: 'Account'; projects: 'Project';
-  members: 'Member'; invites: 'Invite'; roles: 'Member'; 'api-keys': 'APIKey'; 'oidc-providers': 'OIDCProvider'; smtp: 'SMTPSettings';
+  members: 'Member'; invites: 'Invite'; roles: 'Member'; 'api-keys': 'APIKey'; 'oidc-providers': 'OIDCProvider'; 'local-users': 'LocalUser'; smtp: 'SMTPSettings';
   zones: 'Zone'; 'agent-ca': 'AgentCARecord'; jobs: 'Job'; events: 'Event'; alerts: 'Alert';
 };
 
@@ -173,6 +173,9 @@ export const columns: Record<Kind, Field[]> = {
   'oidc-providers': [{ key: 'display_name', label: 'Provider' }, { key: 'preset', label: 'Preset', format: 'enum' },
     { key: 'issuer', label: 'Issuer', format: 'address' }, { key: 'client_id', label: 'Client ID', format: 'mono' },
     { key: 'enabled', label: 'Enabled', format: 'boolean' }, updated],
+  'local-users': [{ key: 'username', label: 'Username', format: 'mono' }, { key: 'display_name', label: 'Name' },
+    { key: 'email', label: 'Email' }, { key: 'system_role', label: 'System role', format: 'role' }, state,
+    { key: 'last_login_at', label: 'Last login', format: 'date' }, created],
   smtp: [],
   zones: [name, state, { key: 'description', label: 'Description' }, created],
   'agent-ca': [{ key: 'fingerprint', label: 'Fingerprint', format: 'id' }, state,

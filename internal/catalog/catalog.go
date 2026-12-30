@@ -1748,6 +1748,51 @@ type ObservabilityStore interface {
 	ResolveAlertsByKey(ctx context.Context, category, resourceType, resourceID string) error
 }
 
+type LocalUser struct {
+	ID                 string     `json:"id"`
+	PrincipalID        string     `json:"principal_id"`
+	Username           string     `json:"username"`
+	Email              string     `json:"email,omitempty"`
+	DisplayName        string     `json:"display_name,omitempty"`
+	State              string     `json:"state"`
+	SystemRole         string     `json:"system_role,omitempty"`
+	MustChangePassword bool       `json:"must_change_password"`
+	FailedAttempts     int        `json:"failed_attempts"`
+	LockedUntil        *time.Time `json:"locked_until,omitempty"`
+	PasswordUpdatedAt  time.Time  `json:"password_updated_at"`
+	LastLoginAt        *time.Time `json:"last_login_at,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+}
+
+type LocalUserCreateSpec struct {
+	Username           string
+	Password           string
+	Email              string
+	DisplayName        string
+	SystemRole         string
+	MustChangePassword bool
+}
+
+type LocalUserUpdateSpec struct {
+	Email              *string
+	DisplayName        *string
+	State              *string
+	SystemRole         *string
+	Password           *string
+	MustChangePassword *bool
+	Unlock             bool
+}
+
+type LocalUsers interface {
+	ListLocalUsers(ctx context.Context) ([]LocalUser, error)
+	GetLocalUserBySubject(ctx context.Context, subject string) (LocalUser, error)
+	CreateLocalUser(ctx context.Context, spec LocalUserCreateSpec) (LocalUser, error)
+	UpdateLocalUser(ctx context.Context, userID string, spec LocalUserUpdateSpec) (LocalUser, error)
+	DeleteLocalUser(ctx context.Context, userID string) error
+	ChangeLocalUserPassword(ctx context.Context, username, currentPassword, newPassword string, keepSessionHash []byte) error
+}
+
 // ValidUUID reports whether value is a canonical 36-character hexadecimal UUID string.
 func ValidUUID(value string) bool {
 	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {

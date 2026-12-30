@@ -52,6 +52,7 @@ type HandlerOptions struct {
 	MaxTemplateBytes   int64
 	Sessions           SessionStore
 	LocalAccess        LocalAccessStore // Also provides the session store when enabled.
+	LocalUsers         catalog.LocalUsers
 	OIDC               OIDCAuthenticator
 	SessionTTL         time.Duration
 	NetworkPorts       catalog.NetworkPorts

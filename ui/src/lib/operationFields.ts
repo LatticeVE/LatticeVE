@@ -297,6 +297,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
     case 'agent-ca': return form('Stage agent CA', 'Add the public CA certificate for rotation. Do not paste a private key.', schemas.stageAgentCA);
     case 'zones': return form('Create zone', 'Create a zone in inventory. This does not provision hosts.', schemas.createZone);
     case 'oidc-providers': return form('Add SSO / OIDC provider', 'Use the SSO / OIDC settings page to configure providers.', schemas.createOIDCProvider);
+    case 'local-users': return { title: 'Local users', description: 'Use the Local users settings page to manage local accounts.', steps: [] };
     case 'smtp': return { title: 'Email / SMTP', description: 'Use the Email / SMTP settings page to configure SMTP delivery.', steps: [] };
     case 'api-keys': return form('Create API key', 'Generate a long-lived API key for automation and CLI access. The secret is shown only once.', schemas.createAPIKey);
     case 'alerts': return form('Create alert', 'Publish an operational alert for system administrators.', schemas.createAlert);

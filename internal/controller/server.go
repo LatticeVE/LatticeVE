@@ -360,16 +360,41 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			mux.Handle("DELETE /api/v1/projects/{projectID}/members/{memberID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, revokeMembership(memberships, "project")))
 		}
 	}
+	localUsers := opts.LocalUsers
+	if localUsers == nil && opts.LocalAccess != nil {
+		if u, ok := opts.LocalAccess.(catalog.LocalUsers); ok {
+			localUsers = u
+		}
+	}
+	var localPasswordLoginStore LocalPasswordLoginStore
+	if opts.LocalAccess != nil {
+		if s, ok := opts.LocalAccess.(LocalPasswordLoginStore); ok {
+			localPasswordLoginStore = s
+		}
+	}
+	if localPasswordLoginStore == nil && localUsers != nil {
+		if s, ok := localUsers.(LocalPasswordLoginStore); ok {
+			localPasswordLoginStore = s
+		}
+	}
 	authLimiter := newIPRateLimiter(authRateLimitPerMinute, time.Minute)
 	mux.HandleFunc("GET /auth/providers", listAuthProviders(opts.OIDC))
 	mux.HandleFunc("GET /auth/setup", localAccessStatus(opts.LocalAccess))
 	mux.HandleFunc("POST /auth/setup", authLimiter.wrap(redeemLocalAccess(opts.LocalAccess, authn.LocalAccessSetup, opts.SessionTTL)))
 	mux.HandleFunc("POST /auth/local-login", authLimiter.wrap(redeemLocalAccess(opts.LocalAccess, authn.LocalAccessLogin, opts.SessionTTL)))
+	mux.HandleFunc("POST /auth/password-login", authLimiter.wrap(localPasswordLogin(localPasswordLoginStore, opts.SessionTTL)))
+	mux.HandleFunc("POST /auth/change-password", authLimiter.wrap(requireAuthenticationWithSessions(authenticator, sessions, changeLocalPassword(localUsers)).ServeHTTP))
 	mux.HandleFunc("GET /auth/login", authLimiter.wrap(beginOIDCLogin(opts.OIDC)))
 	mux.HandleFunc("GET /auth/callback", authLimiter.wrap(completeOIDCCallback(opts.OIDC, sessions, opts.SessionTTL)))
-	mux.HandleFunc("GET /auth/me", currentPrincipal(authenticator, sessions, authorizer))
+	mux.HandleFunc("GET /auth/me", currentPrincipal(authenticator, sessions, authorizer, localUsers))
 	mux.HandleFunc("POST /auth/session", authLimiter.wrap(createTokenSession(authenticator, sessions, authorizer, opts.SessionTTL)))
 	mux.HandleFunc("POST /auth/logout", logoutSession(sessions))
+	if localUsers != nil {
+		mux.Handle("GET /api/v1/local-users", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listLocalUsers(localUsers)))
+		mux.Handle("POST /api/v1/local-users", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createLocalUser(localUsers)))
+		mux.Handle("PATCH /api/v1/local-users/{userID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateLocalUser(localUsers)))
+		mux.Handle("DELETE /api/v1/local-users/{userID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteLocalUser(localUsers)))
+	}
 	if opts.SetupReadiness != nil {
 		mux.Handle("GET /api/v1/setup/readiness", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, getSetupReadiness(opts.SetupReadiness, opts.PublicURL)))
 	}
@@ -528,7 +553,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if opts.UI != nil {
 		mux.Handle("/", uiHandler(opts.UI))
 	}
-	return securityHeadersMiddleware(auditMiddleware(opts.Ops, mux))
+	return securityHeadersMiddleware(withLocalPasswordPolicy(localUsers, auditMiddleware(opts.Ops, mux)))
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {
@@ -2041,6 +2066,9 @@ func authenticateRequest(w http.ResponseWriter, r *http.Request, authenticator T
 	}
 	if err != nil {
 		writeProblem(w, "authentication provider unavailable", http.StatusServiceUnavailable)
+		return authn.Principal{}, false
+	}
+	if !enforceLocalPasswordPolicy(w, r, principal) {
 		return authn.Principal{}, false
 	}
 	return principal, true

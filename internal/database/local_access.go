@@ -27,9 +27,20 @@ func localAccessStatus(ctx context.Context, q interface {
 			JOIN latticeve.system_role_bindings r ON r.principal_id = p.id AND r.role = 'system_admin'
 			WHERE p.id = l.local_principal_id AND p.issuer = $1 AND p.subject = $2
 				AND p.principal_type = 'user' AND p.state = 'active'
+		),
+		EXISTS (
+			SELECT 1 FROM latticeve.local_users u
+			JOIN latticeve.principals p ON p.id = u.principal_id
+			WHERE p.state = 'active'
+		),
+		EXISTS (
+			SELECT 1 FROM latticeve.local_users u
+			JOIN latticeve.principals p ON p.id = u.principal_id
+			JOIN latticeve.system_role_bindings r ON r.principal_id = p.id AND r.role = 'system_admin'
+			WHERE p.state = 'active' AND (u.locked_until IS NULL OR u.locked_until <= clock_timestamp())
 		)
 		FROM latticeve.local_access l WHERE l.singleton`, authn.LocalAdminIssuer, authn.LocalAdminSubject).
-		Scan(&status.SetupRequired, &status.LocalSignIn)
+		Scan(&status.SetupRequired, &status.LocalSignIn, &status.LocalPasswordEnabled, &status.LocalAdminPasswordEnabled)
 	return status, err
 }
 
@@ -157,4 +168,83 @@ func createLocalAdmin(ctx context.Context, tx pgx.Tx) error {
 	}
 	_, err = tx.Exec(ctx, `UPDATE latticeve.local_access SET local_principal_id = $1 WHERE singleton`, id)
 	return err
+}
+
+// RedeemLocalSetupWithPassword consumes the one-time setup code, initializes
+// break-glass local admin recovery, creates the initial local password admin
+// user, and opens a browser session as that user.
+func (c *Catalog) RedeemLocalSetupWithPassword(ctx context.Context, codeHash []byte, username, password, displayName, email string, sessionHash []byte, csrfToken string, expiresAt time.Time) (authn.BrowserSession, catalog.LocalUser, error) {
+	if !validLocalAccessCode(authn.LocalAccessSetup, codeHash) || len(sessionHash) != sha256.Size || len(csrfToken) < 32 || len(csrfToken) > 128 || expiresAt.IsZero() {
+		return authn.BrowserSession{}, catalog.LocalUser{}, catalog.ErrInvalidSpecification
+	}
+	normUser, err := authn.ValidateUsername(username)
+	if err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, catalog.ErrInvalidSpecification
+	}
+	normDisplay, normEmail, err := normalizeLocalUserProfile(displayName, email)
+	if err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	pwHash, err := authn.HashPassword(password)
+	if err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, catalog.ErrInvalidSpecification
+	}
+
+	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	defer tx.Rollback(context.Background())
+	if err := lockLocalAccess(ctx, tx, authn.LocalAccessSetup); err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	var valid bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.local_access
+		WHERE singleton AND code_hash = $1 AND code_expires_at > clock_timestamp()
+	)`, codeHash).Scan(&valid); err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	if !valid {
+		return authn.BrowserSession{}, catalog.LocalUser{}, catalog.ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE latticeve.system_role_bindings IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	status, err := localAccessStatus(ctx, tx)
+	if err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	if !status.SetupRequired {
+		return authn.BrowserSession{}, catalog.LocalUser{}, catalog.ErrConflict
+	}
+	tag, err := tx.Exec(ctx, `UPDATE latticeve.local_access SET code_hash = NULL, code_expires_at = NULL
+		WHERE singleton AND code_hash = $1 AND code_expires_at > clock_timestamp()`, codeHash)
+	if err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return authn.BrowserSession{}, catalog.LocalUser{}, catalog.ErrNotFound
+	}
+	if err := createLocalAdmin(ctx, tx); err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	user, err := insertLocalUserTx(ctx, tx, normUser, pwHash, normDisplay, normEmail, "system_admin", false)
+	if err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	session := authn.BrowserSession{
+		Issuer:        authn.LocalAdminIssuer,
+		Subject:       user.Username,
+		PrincipalType: "user",
+		CSRFToken:     csrfToken,
+		ExpiresAt:     expiresAt,
+	}
+	if err := insertBrowserSession(ctx, tx, sessionHash, session); err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return authn.BrowserSession{}, catalog.LocalUser{}, err
+	}
+	return session, user, nil
 }
