@@ -295,19 +295,12 @@ func (e *VMExecutor) storageVolumeClone(ctx context.Context, task catalog.HostSt
 	if runner == nil {
 		runner = SystemCmdRunner{}
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(dst), ".latticeve-clone-*")
+	workDir, err := os.MkdirTemp(filepath.Dir(dst), ".latticeve-clone-*")
 	if err != nil {
 		return err
 	}
-	tmpName := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Remove(tmpName); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	defer os.Remove(tmpName)
+	defer os.RemoveAll(workDir)
+	tmpName := filepath.Join(workDir, "clone."+format)
 	if srcFormat == format {
 		if err := copyFileAtomic(ctx, src, tmpName); err != nil {
 			return err

@@ -2,6 +2,8 @@ package hostagent
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -421,12 +423,33 @@ func RunBootstrap(ctx context.Context, opts BootstrapOptions) error {
 	return nil
 }
 
+// VerifyControllerCAFingerprint checks that at least one certificate in pemData
+// matches the pinned SHA-256 fingerprint using a constant-time comparison.
+func VerifyControllerCAFingerprint(pemData []byte, want [32]byte) error {
+	certificates, err := parseCertificatePEMCerts(pemData)
+	if err != nil {
+		return err
+	}
+	for _, cert := range certificates {
+		sum := sha256.Sum256(cert.Raw)
+		if subtle.ConstantTimeCompare(sum[:], want[:]) == 1 {
+			return nil
+		}
+	}
+	return errors.New("controller CA certificate does not match pinned SHA-256 fingerprint")
+}
+
 func resolveBootstrapControllerCA(ctx context.Context, base string, opts BootstrapOptions, fingerprint [32]byte, hasFingerprint bool) (string, *x509.CertPool, string, error) {
 	controllerCAFile := strings.TrimSpace(opts.ControllerCAFile)
 	if strings.TrimSpace(opts.ControllerCAPEM) != "" {
 		certificates, err := parseCertificatePEMCerts([]byte(opts.ControllerCAPEM))
 		if err != nil {
 			return "", nil, "", fmt.Errorf("provided controller CA PEM is invalid: %w", err)
+		}
+		if hasFingerprint {
+			if err := VerifyControllerCAFingerprint([]byte(opts.ControllerCAPEM), fingerprint); err != nil {
+				return "", nil, "", fmt.Errorf("provided controller CA PEM failed fingerprint pin: %w", err)
+			}
 		}
 		if controllerCAFile == "" {
 			return "", nil, "", errors.New("controller CA file path is required when controller CA PEM is provided")
@@ -449,6 +472,11 @@ func resolveBootstrapControllerCA(ctx context.Context, base string, opts Bootstr
 		certificates, err := parseCertificatePEMCerts(data)
 		if err != nil {
 			return "", nil, "", fmt.Errorf("controller CA file %s is invalid: %w", controllerCAFile, err)
+		}
+		if hasFingerprint {
+			if err := VerifyControllerCAFingerprint(data, fingerprint); err != nil {
+				return "", nil, "", fmt.Errorf("controller CA file %s failed fingerprint pin: %w", controllerCAFile, err)
+			}
 		}
 		return controllerCAFile, certPoolFromCertificates(certificates), "", nil
 	}

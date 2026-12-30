@@ -64,10 +64,11 @@ func TestStageInspectAndExecuteFirecracker(t *testing.T) {
 	var putPaths []string
 	runner := &fakeCmdRunner{}
 	fcMgr := &FirecrackerManager{
-		BinaryPath: "/usr/local/bin/firecracker",
-		KernelPath: "/var/lib/latticeve/firecracker/vmlinux",
-		RunDir:     t.TempDir(),
-		Runner:     runner,
+		BinaryPath:         "/usr/local/bin/firecracker",
+		KernelPath:         "/var/lib/latticeve/firecracker/vmlinux",
+		ConsoleWrapperPath: "/usr/bin/latticeve-agent",
+		RunDir:             t.TempDir(),
+		Runner:             runner,
 		HTTPClientFactory: func(string) *http.Client {
 			return &http.Client{
 				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -295,10 +296,11 @@ func TestStartMicroVMRestartsActiveUnitWithIncompleteConfig(t *testing.T) {
 
 	newManager := func(runner CmdRunner, rt *fcConfigRoundTripper) *FirecrackerManager {
 		mgr := &FirecrackerManager{
-			BinaryPath:    "/usr/bin/firecracker",
-			KernelPath:    "/var/lib/latticeve/firecracker/vmlinux",
-			RunDir:        runDir,
-			Runner:        runner,
+			BinaryPath:         "/usr/bin/firecracker",
+			KernelPath:         "/var/lib/latticeve/firecracker/vmlinux",
+			ConsoleWrapperPath: "/usr/bin/latticeve-agent",
+			RunDir:             runDir,
+			Runner:             runner,
 			WaitForSocket: func(context.Context, string) error { return nil },
 			HTTPClientFactory: func(string) *http.Client {
 				return &http.Client{Transport: rt}
@@ -362,10 +364,11 @@ func TestStartMicroVMCleanupUsesFreshContext(t *testing.T) {
 	vmID := "00000000-0000-4000-8000-0000000000dd"
 	runner := &fcCtxRunner{}
 	mgr := &FirecrackerManager{
-		BinaryPath: "/usr/bin/firecracker",
-		KernelPath: "/vmlinux",
-		RunDir:     t.TempDir(),
-		Runner:     runner,
+		BinaryPath:         "/usr/bin/firecracker",
+		KernelPath:         "/vmlinux",
+		ConsoleWrapperPath: "/usr/bin/latticeve-agent",
+		RunDir:             t.TempDir(),
+		Runner:             runner,
 		PrepareJail: func(context.Context, FirecrackerSpec, int, int) error {
 			return errors.New("jail setup failed")
 		},
@@ -429,12 +432,13 @@ func TestDeterministicJailUIDAndJailedLifecycle(t *testing.T) {
 	cleaned := false
 
 	fcMgr := &FirecrackerManager{
-		BinaryPath:    "/usr/local/bin/firecracker",
-		JailerPath:    "/usr/local/bin/jailer",
-		ChrootBaseDir: chrootBase,
-		KernelPath:    "/var/lib/latticeve/firecracker/vmlinux",
-		RunDir:        t.TempDir(),
-		Runner:        runner,
+		BinaryPath:         "/usr/local/bin/firecracker",
+		JailerPath:         "/usr/local/bin/jailer",
+		ChrootBaseDir:      chrootBase,
+		KernelPath:         "/var/lib/latticeve/firecracker/vmlinux",
+		ConsoleWrapperPath: "/usr/bin/latticeve-agent",
+		RunDir:             t.TempDir(),
+		Runner:             runner,
 		WaitForSocket: func(context.Context, string) error { return nil },
 		PrepareJail: func(_ context.Context, _ FirecrackerSpec, uid, gid int) error {
 			preparedUID, preparedGID = uid, gid
@@ -529,12 +533,13 @@ func TestDeterministicJailUIDAndJailedLifecycle(t *testing.T) {
 	// Verify PrepareJail failure cleans up created TAP/OVS ports.
 	failRunner := &fakeCmdRunner{}
 	failMgr := &FirecrackerManager{
-		BinaryPath:    "/usr/local/bin/firecracker",
-		JailerPath:    "/usr/local/bin/jailer",
-		ChrootBaseDir: chrootBase,
-		KernelPath:    "/var/lib/latticeve/firecracker/vmlinux",
-		RunDir:        t.TempDir(),
-		Runner:        failRunner,
+		BinaryPath:         "/usr/local/bin/firecracker",
+		JailerPath:         "/usr/local/bin/jailer",
+		ChrootBaseDir:      chrootBase,
+		KernelPath:         "/var/lib/latticeve/firecracker/vmlinux",
+		ConsoleWrapperPath: "/usr/bin/latticeve-agent",
+		RunDir:             t.TempDir(),
+		Runner:             failRunner,
 		PrepareJail:   func(context.Context, FirecrackerSpec, int, int) error { return errors.New("jail setup failed") },
 		CleanupJail:   func(context.Context, string) error { return nil },
 	}
@@ -600,5 +605,23 @@ func TestVerifyRunningConfigRejectsNotStartedAndExtraDrive(t *testing.T) {
 	rt.config = []byte(`{"boot-source":{"kernel_image_path":"/vmlinux"},"machine-config":{"vcpu_count":2,"mem_size_mib":512},"drives":[{"drive_id":"rootfs","path_on_host":"/rootfs.ext4","is_root_device":true,"is_read_only":false},{"drive_id":"vdb","path_on_host":"/extra.raw","is_root_device":false,"is_read_only":false}],"network-interfaces":[]}`)
 	if err := mgr.verifyRunningConfig(context.Background(), spec); err == nil {
 		t.Fatal("expected extra drive to fail verifyRunningConfig")
+	}
+}
+
+func TestStartMicroVMRequiresConsoleWrapperForDiskLock(t *testing.T) {
+	mgr := &FirecrackerManager{
+		BinaryPath: "/usr/bin/firecracker",
+		KernelPath: "/vmlinux",
+		RunDir:     t.TempDir(),
+		Runner:     &fakeCmdRunner{},
+	}
+	err := mgr.StartMicroVM(context.Background(), FirecrackerSpec{
+		VMID:        "00000000-0000-4000-8000-0000000000ee",
+		CPUs:        1,
+		MemoryBytes: 256 << 20,
+		RootfsPath:  filepath.Join(t.TempDir(), "rootfs.ext4"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "console wrapper") {
+		t.Fatalf("expected missing console wrapper error, got %v", err)
 	}
 }

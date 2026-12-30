@@ -106,7 +106,7 @@ func (h *SerialConsoleHub) ServeUnix(ctx context.Context, sockPath string, guest
 	if strings.TrimSpace(sockPath) == "" || !filepath.IsAbs(sockPath) {
 		return errors.New("serial console socket path must be absolute")
 	}
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
 		return err
 	}
 	_ = os.Remove(sockPath)
@@ -114,7 +114,11 @@ func (h *SerialConsoleHub) ServeUnix(ctx context.Context, sockPath string, guest
 	if err != nil {
 		return fmt.Errorf("listen serial console socket %s: %w", sockPath, err)
 	}
-	_ = os.Chmod(sockPath, 0600)
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return fmt.Errorf("restrict serial console socket %s: %w", sockPath, err)
+	}
 	defer func() {
 		_ = ln.Close()
 		_ = os.Remove(sockPath)
@@ -175,9 +179,22 @@ func RunFirecrackerConsoleWrapperWithLock(ctx context.Context, sockPath, lockPat
 		return errors.New("fc-console requires a command to execute")
 	}
 	if strings.TrimSpace(lockPath) != "" {
-		lockFile, err := AcquireExclusiveVMLock(lockPath)
-		if err != nil {
-			return err
+		var lockFile *os.File
+		var err error
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			lockFile, err = AcquireExclusiveVMLock(lockPath)
+			if err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(25 * time.Millisecond):
+			}
 		}
 		defer lockFile.Close()
 	}

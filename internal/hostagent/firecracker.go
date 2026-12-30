@@ -577,29 +577,38 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 		}
 	}
 
+	if strings.TrimSpace(m.ConsoleWrapperPath) == "" && m.AcquireLock == nil {
+		return errors.New("firecracker console wrapper path is required to hold exclusive VM disk lock")
+	}
 	lockPath := m.VMLockPath(spec.RootfsPath)
+	var lockFile *os.File
+	releaseLock := func() {
+		if lockFile != nil {
+			_ = lockFile.Close()
+			lockFile = nil
+		}
+	}
 	if m.AcquireLock != nil {
 		f, err := m.AcquireLock(lockPath)
 		if err != nil {
 			return err
 		}
-		if f != nil {
-			_ = f.Close()
-		}
+		lockFile = f
 	} else if _, statErr := os.Stat(filepath.Dir(spec.RootfsPath)); statErr == nil {
 		f, err := AcquireExclusiveVMLock(lockPath)
 		if err != nil {
 			return err
 		}
-		_ = f.Close()
+		lockFile = f
 	}
+	defer releaseLock()
 
 	jailed := m.UseJailer()
 	uid, gid := 0, 0
 	if jailed {
 		uid, gid = DeterministicJailUID(spec.VMID)
 	}
-	if err := os.MkdirAll(m.RunDir, 0o755); err != nil {
+	if err := os.MkdirAll(m.RunDir, 0o700); err != nil {
 		return err
 	}
 	sockPath := m.SocketPath(spec.VMID)
@@ -673,9 +682,13 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 		"--property=KillMode=control-group",
 	}, childCmd...)
 	if out, err := m.cmdRunner().Run(ctx, "systemd-run", runArgs...); err != nil {
+		releaseLock()
 		cleanupOnErr()
 		return fmt.Errorf("start firecracker unit %s: %w (%s)", unit, err, strings.TrimSpace(string(out)))
 	}
+	// Release the parent setup lock so the fc-console wrapper can immediately
+	// acquire and hold it for the lifetime of the microVM.
+	releaseLock()
 
 	waitFn := m.WaitForSocket
 	if waitFn == nil {

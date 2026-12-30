@@ -59,6 +59,11 @@ func runEnrollCommand(args []string, stdout, stderr io.Writer) error {
 
 	var controllerRoots *x509.CertPool
 	if inline := strings.TrimSpace(*controllerCAPEM); inline != "" {
+		if hasFingerprint {
+			if err := hostagent.VerifyControllerCAFingerprint([]byte(*controllerCAPEM), fingerprint); err != nil {
+				return fmt.Errorf("provided controller CA PEM failed fingerprint pin: %w", err)
+			}
+		}
 		roots := x509.NewCertPool()
 		if !roots.AppendCertsFromPEM([]byte(*controllerCAPEM)) {
 			return errors.New("provided controller CA PEM contains no certificates")
@@ -68,6 +73,11 @@ func runEnrollCommand(args []string, stdout, stderr io.Writer) error {
 		}
 		controllerRoots = roots
 	} else if contents, err := os.ReadFile(controllerCAPath); err == nil {
+		if hasFingerprint {
+			if err := hostagent.VerifyControllerCAFingerprint(contents, fingerprint); err != nil {
+				return fmt.Errorf("controller CA file failed fingerprint pin: %w", err)
+			}
+		}
 		roots := x509.NewCertPool()
 		if !roots.AppendCertsFromPEM(contents) {
 			return errors.New("controller CA file contains no certificates")
