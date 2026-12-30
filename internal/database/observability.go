@@ -252,6 +252,19 @@ func (c *Catalog) RecordAlertWebhookDelivery(ctx context.Context, id string, sta
 	return err
 }
 
+func alertSeverityRank(sev string) int {
+	switch sev {
+	case "critical":
+		return 3
+	case "warning":
+		return 2
+	case "info":
+		return 1
+	default:
+		return 0
+	}
+}
+
 func (c *Catalog) EnsureOpenAlert(ctx context.Context, spec catalog.AlertSpec) (catalog.Alert, bool, error) {
 	title, category, zoneID, err := normalizeAlertSpec(spec)
 	if err != nil {
@@ -280,10 +293,33 @@ func (c *Catalog) EnsureOpenAlert(ctx context.Context, spec catalog.AlertSpec) (
 			&existing.Message, &existing.ResourceType, &existing.ResourceID, &existing.State,
 			&existing.AcknowledgedBy, &existing.CreatedAt, &existing.UpdatedAt)
 	if err == nil {
+		if existing.Severity == spec.Severity && existing.Title == title && existing.Message == spec.Message {
+			if err := tx.Commit(ctx); err != nil {
+				return catalog.Alert{}, false, err
+			}
+			return existing, false, nil
+		}
+		var updated catalog.Alert
+		err = tx.QueryRow(ctx, `UPDATE latticeve.alerts
+			SET severity = $2, title = $3, message = $4, updated_at = clock_timestamp()
+			WHERE id = $1
+			RETURNING id, COALESCE(zone_id::text, ''), severity, category, title, message,
+				resource_type, resource_id, state, acknowledged_by, created_at, updated_at`,
+			existing.ID, spec.Severity, title, spec.Message).
+			Scan(&updated.ID, &updated.ZoneID, &updated.Severity, &updated.Category, &updated.Title,
+				&updated.Message, &updated.ResourceType, &updated.ResourceID, &updated.State,
+				&updated.AcknowledgedBy, &updated.CreatedAt, &updated.UpdatedAt)
+		if err != nil {
+			return catalog.Alert{}, false, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return catalog.Alert{}, false, err
 		}
-		return existing, false, nil
+		escalated := alertSeverityRank(updated.Severity) > alertSeverityRank(existing.Severity)
+		if escalated && c.onAlert != nil {
+			c.onAlert(updated)
+		}
+		return updated, escalated, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Alert{}, false, err

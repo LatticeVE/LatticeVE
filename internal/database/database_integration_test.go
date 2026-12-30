@@ -1512,19 +1512,19 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || !pol.Enabled {
 		t.Fatalf("CreateSnapshotPolicy: %#v err=%v", pol, err)
 	}
-	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
-		t.Fatalf("ExecuteSnapshotPolicy 1: %v", err)
+	if _, err := storageCatalog.RunSnapshotPolicyNow(ctx, vmProjectID, pol.ID); err != nil {
+		t.Fatalf("RunSnapshotPolicyNow 1: %v", err)
 	}
 	completeStorageTask("vm_snapshot_create")
 	time.Sleep(1100 * time.Millisecond)
-	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
-		t.Fatalf("ExecuteSnapshotPolicy 2: %v", err)
+	if _, err := storageCatalog.RunSnapshotPolicyNow(ctx, vmProjectID, pol.ID); err != nil {
+		t.Fatalf("RunSnapshotPolicyNow 2: %v", err)
 	}
 	completeStorageTask("vm_snapshot_create")
 	// Snapshot #1 is kept until snapshot #2 is ready; the next run prunes #1 (retention_count=1).
 	time.Sleep(1100 * time.Millisecond)
-	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
-		t.Fatalf("ExecuteSnapshotPolicy 3: %v", err)
+	if _, err := storageCatalog.RunSnapshotPolicyNow(ctx, vmProjectID, pol.ID); err != nil {
+		t.Fatalf("RunSnapshotPolicyNow 3: %v", err)
 	}
 	completeStorageTask("vm_snapshot_create")
 	completeStorageTask("vm_snapshot_delete")
@@ -1664,9 +1664,28 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.volumes WHERE id=$1`, failedClone.ID).Scan(&failedCloneState); err != nil || failedCloneState != "error" {
 		t.Fatalf("failed clone volume state = %q err=%v, want error", failedCloneState, err)
 	}
+	completeVolumeDelete := func(volID string) {
+		t.Helper()
+		var assignedHost string
+		if err := pool.QueryRow(ctx, `SELECT host_id::text FROM latticeve.jobs WHERE resource_id = $1 AND action = 'volume_delete' AND status = 'queued'`, volID).Scan(&assignedHost); err != nil {
+			t.Fatalf("lookup queued volume_delete job for %s: %v", volID, err)
+		}
+		targetHost, targetFP := host.ID, renewedFingerprint[:]
+		if strings.EqualFold(assignedHost, migHost.ID) {
+			targetHost, targetFP = migHost.ID, migHostFP[:]
+		}
+		delTask, ok, err := storageCatalog.ClaimHostVMTask(ctx, targetHost, targetFP, time.Minute)
+		if err != nil || !ok || delTask.Storage == nil || delTask.Action != "volume_delete" {
+			t.Fatalf("claim volume_delete on %s = %#v ok=%t err=%v", targetHost, delTask, ok, err)
+		}
+		if err := storageCatalog.CompleteHostVMTask(ctx, targetHost, targetFP, delTask.JobID, delTask.FencingToken); err != nil {
+			t.Fatalf("complete volume_delete on %s: %v", targetHost, err)
+		}
+	}
 	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, failedClone.ID); err != nil {
 		t.Fatalf("delete failed clone error volume: %v", err)
 	}
+	completeVolumeDelete(failedClone.ID)
 	if err := storageCatalog.DeleteVolumeSnapshot(ctx, vmProjectID, volSnap.ID); err != nil {
 		t.Fatalf("delete volume snapshot after clone failure: %v", err)
 	}
@@ -1674,9 +1693,11 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, vol1.ID); err != nil {
 		t.Fatalf("delete source volume: %v", err)
 	}
+	completeVolumeDelete(vol1.ID)
 	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, vol2.ID); err != nil {
 		t.Fatalf("delete clone volume: %v", err)
 	}
+	completeVolumeDelete(vol2.ID)
 
 	// Storage quota counts data volumes in every non-deleted state and serializes concurrent allocations.
 	storageQuotaProjectID, err := newUUID()
@@ -1724,6 +1745,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := storageCatalog.DeleteVolume(ctx, storageQuotaProjectID, quotaVolume.ID); err != nil {
 		t.Fatalf("delete quota race volume: %v", err)
 	}
+	completeVolumeDelete(quotaVolume.ID)
 	if _, err := pool.Exec(ctx, `UPDATE latticeve.project_quotas SET hard_limit=$2 WHERE project_id=$1 AND resource='storage_bytes'`, storageQuotaProjectID, 2<<30); err != nil {
 		t.Fatal("raise storage quota:", err)
 	}
@@ -1750,6 +1772,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := storageCatalog.DeleteVolume(ctx, storageQuotaProjectID, quotaResizeVol.ID); err != nil {
 		t.Fatalf("delete quota resize volume: %v", err)
 	}
+	completeVolumeDelete(quotaResizeVol.ID)
 
 	// A disabled intent pool must not block later jobs on the host; the blocked create eventually fails and releases its reservation.
 	var poisonBaselineReserved int64
@@ -3782,6 +3805,16 @@ func testRemainingFeaturesPostgres(
 	if err := catalogStore.DeleteVolume(ctx, projID, attachedVol.ID); err != nil {
 		t.Fatalf("DeleteVolume after VM delete: %v", err)
 	}
+	if tag, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET host_id = $2 WHERE resource_id = $1 AND action = 'volume_delete' AND status = 'queued'`, attachedVol.ID, hostID); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("expected 1 queued volume_delete job for %s, rows=%d err=%v", attachedVol.ID, tag.RowsAffected(), err)
+	}
+	delVolTask, ok, err := catalogStore.ClaimHostVMTask(ctx, hostID, hostFP, time.Minute)
+	if err != nil || !ok || delVolTask.Action != "volume_delete" {
+		t.Fatalf("ClaimHostVMTask(volume_delete) = (%#v, %t, %v)", delVolTask, ok, err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, hostID, hostFP, delVolTask.JobID, delVolTask.FencingToken); err != nil {
+		t.Fatalf("CompleteHostVMTask(volume_delete): %v", err)
+	}
 
 	// Verify unreferenced templates can be deleted while referenced/mismatched
 	// templates are rejected, allowing provider create-failure cleanup.
@@ -4216,5 +4249,129 @@ func testRemainingFeaturesPostgres(
 	}
 	if _, _, err := catalogStore.CreateAPIKey(ctx, w2Invitee, catalog.APIKeySpec{Name: "k-25"}); !errors.Is(err, catalog.ErrQuotaExceeded) {
 		t.Fatalf("26th CreateAPIKey err = %v, want ErrQuotaExceeded", err)
+	}
+
+	// Wave 3 hardening invariants:
+	// #18: Online volume resize reserves pending_size_bytes against storage_bytes quota.
+	w3QuotaProj, err := catalogStore.CreateProject(ctx, acctID, "w3-storage-proj", map[string]int64{"storage_bytes": 16 << 30})
+	if err != nil {
+		t.Fatalf("CreateProject w3QuotaProj: %v", err)
+	}
+	w3Vol, err := catalogStore.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: w3QuotaProj.ID, ZoneID: zoneID, StoragePoolID: poolID, Name: "w3-resize-vol", SizeBytes: 2 << 30, Format: "raw",
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume w3Vol: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.volumes SET state = 'resizing', pending_size_bytes = $2 WHERE id = $1`, w3Vol.ID, int64(10<<30)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: w3QuotaProj.ID, ZoneID: zoneID, StoragePoolID: poolID, Name: "w3-over-quota-vol", SizeBytes: 8 << 30, Format: "raw",
+	}); !errors.Is(err, catalog.ErrQuotaExceeded) {
+		t.Fatalf("volume create ignoring pending_size_bytes err = %v, want ErrQuotaExceeded", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.volumes SET state = 'available', pending_size_bytes = 0 WHERE id = $1`, w3Vol.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// #20: AttachVolume rejects cross-zone volume for stopped VM.
+	w3OtherZone, err := catalogStore.CreateZone(ctx, "w3-other-zone", "")
+	if err != nil {
+		t.Fatalf("CreateZone w3OtherZone: %v", err)
+	}
+	w3CrossVol, err := catalogStore.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: w3QuotaProj.ID, ZoneID: w3OtherZone.ID, Name: "w3-cross-zone", SizeBytes: 1 << 30, Format: "raw",
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume w3CrossVol: %v", err)
+	}
+	w3VMID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, runtime, state, host_id, storage_pool_id, cpus, memory_bytes, root_disk_bytes)
+		VALUES ($1, $2, 'w3-stopped-vm', $3, $4, 'libvirt', 'stopped', $5, $6, 1, 1073741824, 1073741824)`,
+		w3VMID, w3QuotaProj.ID, vmTemplateID, vmOfferingID, hostID, poolID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.AttachVolume(ctx, w3QuotaProj.ID, w3CrossVol.ID, w3VMID, "vdb"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("AttachVolume cross-zone err = %v, want ErrConflict", err)
+	}
+
+	// #21: Project-private template/offerings do not permanently block DeleteProject.
+	w3DelProj, err := catalogStore.CreateProject(ctx, acctID, "w3-del-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject w3DelProj: %v", err)
+	}
+	w3Tpl, err := catalogStore.CreateProjectTemplate(ctx, catalog.TemplateSpec{
+		ProjectID: w3DelProj.ID, Name: "w3-priv-tpl", ImageRef: "https://example.invalid/w3.raw", OSType: "linux", Format: "raw",
+		MinimumCPUs: 1, MinimumMemoryBytes: 512 << 20,
+	})
+	if err != nil {
+		t.Fatalf("CreateProjectTemplate w3Tpl: %v", err)
+	}
+	if _, err := catalogStore.CreateProjectVMOffering(ctx, catalog.VMOfferingSpec{
+		ProjectID: w3DelProj.ID, Name: "w3-priv-vmoff", CPUs: 1, MemoryBytes: 1 << 30, RootDiskBytes: 10 << 30,
+	}); err != nil {
+		t.Fatalf("CreateProjectVMOffering: %v", err)
+	}
+	if _, err := catalogStore.CreateProjectNetworkOffering(ctx, catalog.NetworkOfferingSpec{
+		ProjectID: w3DelProj.ID, Name: "w3-priv-netoff", Topology: "l2", IPv4Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateProjectNetworkOffering: %v", err)
+	}
+	w3SoftDelVMID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes)
+		VALUES ($1, $2, 'w3-soft-del-vm', $3, $4, 'libvirt', 'deleted', 1, 1073741824, 1073741824)`,
+		w3SoftDelVMID, w3DelProj.ID, w3Tpl.ID, vmOfferingID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.DeleteTemplate(ctx, w3DelProj.ID, w3Tpl.ID); err != nil {
+		t.Fatalf("DeleteTemplate with only soft-deleted VM err = %v", err)
+	}
+	if err := catalogStore.DeleteProject(ctx, w3DelProj.ID); err != nil {
+		t.Fatalf("DeleteProject with project-private offerings err = %v", err)
+	}
+
+	// #23: EnsureOpenAlert escalates severity and fires onAlert callback.
+	var escalatedAlerts []catalog.Alert
+	prevOnAlert := catalogStore.onAlert
+	catalogStore.SetOnAlert(func(a catalog.Alert) {
+		escalatedAlerts = append(escalatedAlerts, a)
+	})
+	defer catalogStore.SetOnAlert(prevOnAlert)
+	alertKey := "w3-quota-" + w3QuotaProj.ID
+	if _, created, err := catalogStore.EnsureOpenAlert(ctx, catalog.AlertSpec{
+		Severity: "warning", Category: "quota", Title: "Quota at 85%", Message: "85%", ResourceType: "project_quota", ResourceID: alertKey,
+	}); err != nil || !created {
+		t.Fatalf("EnsureOpenAlert warning = (created=%v, err=%v)", created, err)
+	}
+	if updated, escalated, err := catalogStore.EnsureOpenAlert(ctx, catalog.AlertSpec{
+		Severity: "critical", Category: "quota", Title: "Quota at 96%", Message: "96%", ResourceType: "project_quota", ResourceID: alertKey,
+	}); err != nil || !escalated || updated.Severity != "critical" {
+		t.Fatalf("EnsureOpenAlert escalation = (%+v, escalated=%v, err=%v)", updated, escalated, err)
+	}
+	if len(escalatedAlerts) != 2 || escalatedAlerts[1].Severity != "critical" {
+		t.Fatalf("expected onAlert fired for creation and escalation, got %+v", escalatedAlerts)
+	}
+
+	// #25: Calling ExecuteSnapshotPolicy on a non-due policy skips duplicate execution.
+	w3Enabled := true
+	w3Pol, err := catalogStore.CreateSnapshotPolicy(ctx, catalog.SnapshotPolicySpec{
+		ProjectID: w3QuotaProj.ID, TargetType: "volume", TargetID: w3Vol.ID, Name: "w3-pol",
+		IntervalMinutes: 60, RetentionCount: 3, Enabled: &w3Enabled,
+	})
+	if err != nil {
+		t.Fatalf("CreateSnapshotPolicy w3Pol: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.snapshot_policies SET next_run_at = clock_timestamp() + interval '1 hour' WHERE id = $1`, w3Pol.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.ExecuteSnapshotPolicy(ctx, w3Pol.ID); err != nil {
+		t.Fatalf("ExecuteSnapshotPolicy not-due err = %v", err)
+	}
+	var w3SnapCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.volume_snapshots WHERE policy_id = $1`, w3Pol.ID).Scan(&w3SnapCount); err != nil || w3SnapCount != 0 {
+		t.Fatalf("non-due ExecuteSnapshotPolicy should not create snapshot, count=%d err=%v", w3SnapCount, err)
 	}
 }
