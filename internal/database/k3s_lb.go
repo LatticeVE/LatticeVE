@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/k3s"
 )
@@ -197,6 +198,35 @@ func (c *Catalog) SyncK3sClusterLoadBalancerPort(ctx context.Context, clusterID,
 		return catalog.LoadBalancer{}, err
 	}
 
+	var providerNetworkID string
+	if err := tx.QueryRow(ctx, `SELECT coalesce(b.provider_network_id::text, '')
+		FROM latticeve.networks n
+		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
+		WHERE n.id = $1`, networkID).Scan(&providerNetworkID); err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	var pnStart, pnEnd netip.Addr
+	var hasPNRange bool
+	if providerNetworkID != "" {
+		var pnState string
+		var startText, endText pgtype.Text
+		if err := tx.QueryRow(ctx, `SELECT state, host(ipv4_allocation_start), host(ipv4_allocation_end)
+			FROM latticeve.provider_networks WHERE id = $1 FOR UPDATE`, providerNetworkID).
+			Scan(&pnState, &startText, &endText); err != nil {
+			return catalog.LoadBalancer{}, err
+		}
+		if pnState != "enabled" {
+			return catalog.LoadBalancer{}, catalog.ErrOfferingUnavailable
+		}
+		if startText.Valid && endText.Valid {
+			s, err1 := netip.ParseAddr(startText.String)
+			e, err2 := netip.ParseAddr(endText.String)
+			if err1 == nil && err2 == nil && s.Is4() && e.Is4() && s.Compare(e) <= 0 {
+				pnStart, pnEnd, hasPNRange = s.Unmap(), e.Unmap(), true
+			}
+		}
+	}
+
 	var zoneID, vpcID, netCIDR, netGateway string
 	if err := tx.QueryRow(ctx, `SELECT zone_id::text, coalesce(vpc_id::text, ''), coalesce(ipv4_cidr::text, ''), coalesce(host(ipv4_gateway), '')
 		FROM latticeve.networks WHERE id = $1 FOR UPDATE`, networkID).
@@ -218,6 +248,15 @@ func (c *Catalog) SyncK3sClusterLoadBalancerPort(ctx context.Context, clusterID,
 			return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
 		}
 		used := make(map[string]struct{})
+		if providerNetworkID != "" {
+			provUsed := make(map[netip.Addr]struct{})
+			if err := collectProviderNetworkUsedIPv4(ctx, tx, providerNetworkID, provUsed); err != nil {
+				return catalog.LoadBalancer{}, err
+			}
+			for addr := range provUsed {
+				used[addr.String()] = struct{}{}
+			}
+		}
 		ipRows, err := tx.Query(ctx, `SELECT host(address)
 			FROM latticeve.ip_allocations
 			WHERE network_id = $1 AND family(address) = 4`, networkID)
@@ -239,7 +278,7 @@ func (c *Catalog) SyncK3sClusterLoadBalancerPort(ctx context.Context, clusterID,
 		ipRows.Close()
 
 		lbRows, err := tx.Query(ctx, `SELECT host(vip) FROM latticeve.load_balancers
-			WHERE state <> 'deleting' AND (network_id = $1 OR ($2 <> '' AND vpc_id = $2::uuid))`,
+			WHERE network_id = $1 OR ($2 <> '' AND vpc_id = $2::uuid)`,
 			networkID, vpcID)
 		if err != nil {
 			return catalog.LoadBalancer{}, err
@@ -258,9 +297,27 @@ func (c *Catalog) SyncK3sClusterLoadBalancerPort(ctx context.Context, clusterID,
 		}
 		lbRows.Close()
 
-		vipAddr, err := nextFreeLoadBalancerVIP(prefix, netGateway, used)
-		if err != nil {
-			return catalog.LoadBalancer{}, err
+		var vipAddr netip.Addr
+		if hasPNRange {
+			if gw, gwErr := netip.ParseAddr(strings.TrimSpace(netGateway)); gwErr == nil && gw.Is4() {
+				used[gw.String()] = struct{}{}
+			}
+			for cur := pnStart; cur.IsValid() && cur.Compare(pnEnd) <= 0; cur = cur.Next() {
+				if prefix.Contains(cur) && usableLoadBalancerVIP(cur, prefix) {
+					if _, taken := used[cur.String()]; !taken {
+						vipAddr = cur
+						break
+					}
+				}
+			}
+			if !vipAddr.IsValid() {
+				return catalog.LoadBalancer{}, catalog.ErrConflict
+			}
+		} else {
+			vipAddr, err = nextFreeLoadBalancerVIP(prefix, netGateway, used)
+			if err != nil {
+				return catalog.LoadBalancer{}, err
+			}
 		}
 		vipStr = vipAddr.String()
 	}

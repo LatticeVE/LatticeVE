@@ -308,6 +308,19 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 			)`, vmID, projectID); err != nil {
 			return catalog.VM{}, "", err
 		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.floating_ips
+			SET port_id = NULL, fixed_ip = NULL,
+				state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'pending' END,
+				desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+			WHERE project_id = $2 AND port_id IN (
+				SELECT id FROM latticeve.network_ports
+				WHERE project_id = $2 AND (
+					(owner_type = 'vm' AND owner_id = $1)
+					OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
+				)
+			)`, vmID, projectID); err != nil {
+			return catalog.VM{}, "", err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes SET port_id = NULL, updated_at = clock_timestamp()
 			WHERE project_id = $2 AND vm_id = $1 AND port_id IS NOT NULL`, vmID, projectID); err != nil {
 			return catalog.VM{}, "", err

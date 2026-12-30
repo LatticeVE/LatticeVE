@@ -603,7 +603,12 @@ func (s *Store) AllocateAddress(ctx context.Context, portID, addressText, alloca
 		}
 	} else if address.Is4() {
 		var lbInUse bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.load_balancers WHERE network_id = $1 AND vip = $2::inet AND state <> 'deleting')`, networkID, address.String()).Scan(&lbInUse); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM latticeve.load_balancers lb
+			LEFT JOIN latticeve.networks n ON n.id = $1
+			WHERE lb.vip = $2::inet
+				AND (lb.network_id = $1 OR (n.vpc_id IS NOT NULL AND lb.vpc_id = n.vpc_id))
+		)`, networkID, address.String()).Scan(&lbInUse); err != nil {
 			return Allocation{}, err
 		}
 		if lbInUse {
@@ -782,11 +787,11 @@ func publicIPv4InUse(ctx context.Context, tx pgx.Tx, providerNetworkID string, a
 			JOIN latticeve.network_provider_bindings b ON b.network_id = a.network_id
 			WHERE b.provider_network_id = $1 AND a.allocation_type = 'public' AND a.address = $2::inet)
 		OR EXISTS (SELECT 1 FROM latticeve.floating_ips WHERE provider_network_id = $1 AND address = $2::inet)
-		OR EXISTS (SELECT 1 FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip = $2::inet AND state <> 'deleting')
-		OR EXISTS (SELECT 1 FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip = $2::inet AND state <> 'deleting')
+		OR EXISTS (SELECT 1 FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip = $2::inet)
+		OR EXISTS (SELECT 1 FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip = $2::inet)
 		OR EXISTS (SELECT 1 FROM latticeve.load_balancers lb
 			JOIN latticeve.network_provider_bindings b ON b.network_id = lb.network_id
-			WHERE b.provider_network_id = $1 AND lb.vip = $2::inet AND lb.state <> 'deleting')`,
+			WHERE b.provider_network_id = $1 AND lb.vip = $2::inet)`,
 		providerNetworkID, address.String()).Scan(&inUse)
 	return inUse, err
 }
@@ -795,13 +800,13 @@ func collectProviderNetworkUsedIPv4(ctx context.Context, tx pgx.Tx, providerNetw
 	for _, q := range []string{
 		`SELECT host(a.address) FROM latticeve.ip_allocations a
 			JOIN latticeve.network_provider_bindings b ON b.network_id = a.network_id
-			WHERE b.provider_network_id = $1 AND a.allocation_type = 'public'`,
+			WHERE b.provider_network_id = $1 AND a.allocation_type = 'public' AND family(a.address) = 4`,
 		`SELECT host(address) FROM latticeve.floating_ips WHERE provider_network_id = $1`,
-		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
+		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL`,
+		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL`,
 		`SELECT host(lb.vip) FROM latticeve.load_balancers lb
 			JOIN latticeve.network_provider_bindings b ON b.network_id = lb.network_id
-			WHERE b.provider_network_id = $1 AND lb.vip IS NOT NULL AND lb.state <> 'deleting'`,
+			WHERE b.provider_network_id = $1 AND lb.vip IS NOT NULL AND family(lb.vip) = 4`,
 	} {
 		rows, err := tx.Query(ctx, q, providerNetworkID)
 		if err != nil {
@@ -963,34 +968,8 @@ func allocateExternalSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, p
 		return netip.Addr{}, err
 	}
 	used := make(map[netip.Addr]struct{})
-	for _, q := range []string{
-		`SELECT host(a.address) FROM latticeve.ip_allocations a JOIN latticeve.network_provider_bindings b ON b.network_id = a.network_id WHERE b.provider_network_id = $1 AND a.allocation_type = 'public'`,
-		`SELECT host(address) FROM latticeve.floating_ips WHERE provider_network_id = $1`,
-		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-		`SELECT host(lb.vip) FROM latticeve.load_balancers lb
-			JOIN latticeve.network_provider_bindings b ON b.network_id = lb.network_id
-			WHERE b.provider_network_id = $1 AND lb.vip IS NOT NULL AND lb.state <> 'deleting'`,
-	} {
-		rows, err := tx.Query(ctx, q, providerID)
-		if err != nil {
-			return netip.Addr{}, err
-		}
-		for rows.Next() {
-			var s string
-			if err := rows.Scan(&s); err != nil {
-				rows.Close()
-				return netip.Addr{}, err
-			}
-			if addr, err := netip.ParseAddr(s); err == nil {
-				used[addr.Unmap()] = struct{}{}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return netip.Addr{}, err
-		}
-		rows.Close()
+	if err := collectProviderNetworkUsedIPv4(ctx, tx, providerID, used); err != nil {
+		return netip.Addr{}, err
 	}
 	if startAddr.Compare(endAddr) > 0 {
 		return netip.Addr{}, ErrProviderUnavailable

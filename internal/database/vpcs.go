@@ -200,31 +200,8 @@ func allocateVPCSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, provid
 		return netip.Addr{}, err
 	}
 	used := make(map[netip.Addr]struct{})
-	for _, q := range []string{
-		`SELECT host(a.address) FROM latticeve.ip_allocations a JOIN latticeve.network_provider_bindings b ON b.network_id = a.network_id WHERE b.provider_network_id = $1 AND a.allocation_type = 'public'`,
-		`SELECT host(address) FROM latticeve.floating_ips WHERE provider_network_id = $1`,
-		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-	} {
-		rows, err := tx.Query(ctx, q, providerID)
-		if err != nil {
-			return netip.Addr{}, err
-		}
-		for rows.Next() {
-			var s string
-			if err := rows.Scan(&s); err != nil {
-				rows.Close()
-				return netip.Addr{}, err
-			}
-			if addr, err := netip.ParseAddr(s); err == nil {
-				used[addr.Unmap()] = struct{}{}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return netip.Addr{}, err
-		}
-		rows.Close()
+	if err := collectProviderNetworkUsedIPv4(ctx, tx, providerID, used); err != nil {
+		return netip.Addr{}, err
 	}
 	for cur := startAddr; cur.IsValid() && cur.Compare(endAddr) <= 0; cur = cur.Next() {
 		if _, busy := used[cur]; !busy {
@@ -312,20 +289,33 @@ func (c *Catalog) AddVPCRoute(ctx context.Context, spec catalog.VPCRouteSpec) (c
 		err != nil || dest != dest.Masked() || !dest.Addr().Is4() || nhErr != nil || !nh.Is4() {
 		return catalog.VPCRoute{}, catalog.ErrInvalidSpecification
 	}
+	nh = nh.Unmap()
+	if nh.IsUnspecified() || nh.IsLoopback() || nh.IsMulticast() || nh.IsLinkLocalUnicast() || nh.IsLinkLocalMulticast() ||
+		nh == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return catalog.VPCRoute{}, catalog.ErrInvalidSpecification
+	}
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
 		return catalog.VPCRoute{}, err
 	}
 	defer tx.Rollback(context.Background())
 
-	var vpcState string
-	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.vpcs WHERE id = $1 AND project_id = $2 FOR UPDATE`, spec.VPCID, spec.ProjectID).Scan(&vpcState); errors.Is(err, pgx.ErrNoRows) {
+	var vpcState, vpcCIDR, extGW string
+	if err := tx.QueryRow(ctx, `SELECT v.state, v.cidr::text, coalesce(host(epn.ipv4_gateway), '')
+		FROM latticeve.vpcs v
+		LEFT JOIN latticeve.provider_networks epn ON epn.id = v.external_provider_network_id
+		WHERE v.id = $1 AND v.project_id = $2
+		FOR UPDATE OF v`, spec.VPCID, spec.ProjectID).Scan(&vpcState, &vpcCIDR, &extGW); errors.Is(err, pgx.ErrNoRows) {
 		return catalog.VPCRoute{}, catalog.ErrNotFound
 	} else if err != nil {
 		return catalog.VPCRoute{}, err
 	}
 	if vpcState == "deleting" {
 		return catalog.VPCRoute{}, catalog.ErrConflict
+	}
+	vpcPrefix, err := netip.ParsePrefix(vpcCIDR)
+	if err != nil || (!usableLoadBalancerVIP(nh, vpcPrefix) && (extGW == "" || nh.String() != extGW)) {
+		return catalog.VPCRoute{}, catalog.ErrInvalidSpecification
 	}
 
 	id, err := newUUID()
@@ -617,6 +607,43 @@ func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalan
 	prefix, err := netip.ParsePrefix(vpcCIDR)
 	if err != nil || !usableLoadBalancerVIP(vip, prefix) {
 		return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+	}
+	subRows, err := tx.Query(ctx, `SELECT ipv4_cidr::text, coalesce(host(ipv4_gateway), '')
+		FROM latticeve.networks
+		WHERE vpc_id = $1 AND state <> 'deleting' AND ipv4_cidr IS NOT NULL`, spec.VPCID)
+	if err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	for subRows.Next() {
+		var subCIDR, subGW string
+		if err := subRows.Scan(&subCIDR, &subGW); err != nil {
+			subRows.Close()
+			return catalog.LoadBalancer{}, err
+		}
+		if subGW != "" && vip.String() == subGW {
+			subRows.Close()
+			return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+		}
+		if subPrefix, pErr := netip.ParsePrefix(subCIDR); pErr == nil && subPrefix.Contains(vip) && !usableLoadBalancerVIP(vip, subPrefix) {
+			subRows.Close()
+			return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+		}
+	}
+	if err := subRows.Err(); err != nil {
+		subRows.Close()
+		return catalog.LoadBalancer{}, err
+	}
+	subRows.Close()
+	var addrAllocated bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.ip_allocations a
+		JOIN latticeve.networks n ON n.id = a.network_id
+		WHERE n.vpc_id = $1 AND a.address = $2::inet
+	)`, spec.VPCID, vip.String()).Scan(&addrAllocated); err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	if addrAllocated {
+		return catalog.LoadBalancer{}, catalog.ErrConflict
 	}
 	var conflict bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.load_balancers

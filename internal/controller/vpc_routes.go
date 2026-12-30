@@ -300,7 +300,7 @@ func addVPCRoute(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Request, aut
 			NextHop:         nextHop.String(),
 		})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "valid destination_cidr and next_hop IPv4 address are required", http.StatusBadRequest)
+			writeProblem(w, "valid destination_cidr and next_hop IPv4 address within the VPC CIDR or its external gateway are required", http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {

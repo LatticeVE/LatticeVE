@@ -93,31 +93,8 @@ func (c *Catalog) CreateFloatingIP(ctx context.Context, spec catalog.FloatingIPC
 	}
 
 	used := make(map[netip.Addr]struct{})
-	for _, q := range []string{
-		`SELECT host(a.address) FROM latticeve.ip_allocations a JOIN latticeve.network_provider_bindings b ON b.network_id = a.network_id WHERE b.provider_network_id = $1 AND a.allocation_type = 'public'`,
-		`SELECT host(address) FROM latticeve.floating_ips WHERE provider_network_id = $1`,
-		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-	} {
-		rows, err := tx.Query(ctx, q, spec.ProviderNetworkID)
-		if err != nil {
-			return catalog.FloatingIP{}, err
-		}
-		for rows.Next() {
-			var s string
-			if err := rows.Scan(&s); err != nil {
-				rows.Close()
-				return catalog.FloatingIP{}, err
-			}
-			if addr, err := netip.ParseAddr(s); err == nil {
-				used[addr.Unmap()] = struct{}{}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return catalog.FloatingIP{}, err
-		}
-		rows.Close()
+	if err := collectProviderNetworkUsedIPv4(ctx, tx, spec.ProviderNetworkID, used); err != nil {
+		return catalog.FloatingIP{}, err
 	}
 
 	var chosen netip.Addr
@@ -238,6 +215,11 @@ func (c *Catalog) AssociateFloatingIP(ctx context.Context, projectID, fipID, por
 	if err != nil {
 		return catalog.FloatingIP{}, mapConflict(err)
 	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.port_forwarding_rules
+		SET state = 'pending', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE floating_ip_id = $1 AND state <> 'deleting'`, fipID); err != nil {
+		return catalog.FloatingIP{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.FloatingIP{}, err
 	}
@@ -248,7 +230,12 @@ func (c *Catalog) DisassociateFloatingIP(ctx context.Context, projectID, fipID s
 	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(fipID) {
 		return catalog.FloatingIP{}, catalog.ErrInvalidSpecification
 	}
-	item, err := scanFloatingIP(c.pool.QueryRow(ctx, `UPDATE latticeve.floating_ips
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.FloatingIP{}, err
+	}
+	defer tx.Rollback(context.Background())
+	item, err := scanFloatingIP(tx.QueryRow(ctx, `UPDATE latticeve.floating_ips
 		SET port_id = NULL, fixed_ip = NULL, state = 'pending',
 			desired_generation = desired_generation + 1, updated_at = clock_timestamp()
 		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'
@@ -256,19 +243,46 @@ func (c *Catalog) DisassociateFloatingIP(ctx context.Context, projectID, fipID s
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.FloatingIP{}, catalog.ErrNotFound
 	}
-	return item, err
+	if err != nil {
+		return catalog.FloatingIP{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.port_forwarding_rules
+		SET state = 'pending', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE floating_ip_id = $1 AND state <> 'deleting'`, fipID); err != nil {
+		return catalog.FloatingIP{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.FloatingIP{}, err
+	}
+	return item, nil
 }
 
 func (c *Catalog) DeleteFloatingIP(ctx context.Context, projectID, fipID string) (catalog.FloatingIP, error) {
 	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(fipID) {
 		return catalog.FloatingIP{}, catalog.ErrInvalidSpecification
 	}
-	item, err := scanFloatingIP(c.pool.QueryRow(ctx, `UPDATE latticeve.floating_ips
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.FloatingIP{}, err
+	}
+	defer tx.Rollback(context.Background())
+	item, err := scanFloatingIP(tx.QueryRow(ctx, `UPDATE latticeve.floating_ips
 		SET state = 'deleting', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
 		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'
 		RETURNING `+floatingIPColumns, fipID, projectID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.FloatingIP{}, catalog.ErrNotFound
 	}
-	return item, err
+	if err != nil {
+		return catalog.FloatingIP{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.port_forwarding_rules
+		SET state = 'deleting', desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+		WHERE floating_ip_id = $1 AND state <> 'deleting'`, fipID); err != nil {
+		return catalog.FloatingIP{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.FloatingIP{}, err
+	}
+	return item, nil
 }
