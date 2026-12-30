@@ -81,7 +81,8 @@ func TestStageInspectAndExecuteFirecracker(t *testing.T) {
 				}),
 			}
 		},
-		WaitForSocket: func(context.Context, string) error { return nil },
+		WaitForLockReady: func(context.Context, string) error { return nil },
+		WaitForSocket:    func(context.Context, string) error { return nil },
 	}
 
 	exec := &VMExecutor{
@@ -301,7 +302,8 @@ func TestStartMicroVMRestartsActiveUnitWithIncompleteConfig(t *testing.T) {
 			ConsoleWrapperPath: "/usr/bin/latticeve-agent",
 			RunDir:             runDir,
 			Runner:             runner,
-			WaitForSocket: func(context.Context, string) error { return nil },
+			WaitForLockReady:   func(context.Context, string) error { return nil },
+			WaitForSocket:      func(context.Context, string) error { return nil },
 			HTTPClientFactory: func(string) *http.Client {
 				return &http.Client{Transport: rt}
 			},
@@ -439,7 +441,8 @@ func TestDeterministicJailUIDAndJailedLifecycle(t *testing.T) {
 		ConsoleWrapperPath: "/usr/bin/latticeve-agent",
 		RunDir:             t.TempDir(),
 		Runner:             runner,
-		WaitForSocket: func(context.Context, string) error { return nil },
+		WaitForLockReady:   func(context.Context, string) error { return nil },
+		WaitForSocket:      func(context.Context, string) error { return nil },
 		PrepareJail: func(_ context.Context, _ FirecrackerSpec, uid, gid int) error {
 			preparedUID, preparedGID = uid, gid
 			return nil

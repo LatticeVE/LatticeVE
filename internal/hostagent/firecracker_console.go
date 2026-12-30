@@ -175,6 +175,13 @@ func RunFirecrackerConsoleWrapper(ctx context.Context, sockPath string, command 
 // RunFirecrackerConsoleWrapperWithLock optionally holds an exclusive POSIX/NFSv4
 // write lock on lockPath for the lifetime of the child Firecracker process.
 func RunFirecrackerConsoleWrapperWithLock(ctx context.Context, sockPath, lockPath string, command []string) error {
+	return RunFirecrackerConsoleWrapperWithLockReady(ctx, sockPath, lockPath, "", command)
+}
+
+// RunFirecrackerConsoleWrapperWithLockReady acquires lockPath for the lifetime
+// of command and, if lockReadyPath is non-empty, writes its PID to lockReadyPath
+// after acquiring the lock and before spawning command.
+func RunFirecrackerConsoleWrapperWithLockReady(ctx context.Context, sockPath, lockPath, lockReadyPath string, command []string) error {
 	if len(command) == 0 || strings.TrimSpace(command[0]) == "" {
 		return errors.New("fc-console requires a command to execute")
 	}
@@ -197,6 +204,20 @@ func RunFirecrackerConsoleWrapperWithLock(ctx context.Context, sockPath, lockPat
 			}
 		}
 		defer lockFile.Close()
+		if readyPath := strings.TrimSpace(lockReadyPath); readyPath != "" {
+			if err := os.MkdirAll(filepath.Dir(readyPath), 0o700); err != nil {
+				return err
+			}
+			tmp := fmt.Sprintf("%s.%d.tmp", readyPath, os.Getpid())
+			if err := os.WriteFile(tmp, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o600); err != nil {
+				return err
+			}
+			if err := os.Rename(tmp, readyPath); err != nil {
+				_ = os.Remove(tmp)
+				return err
+			}
+			defer os.Remove(readyPath)
+		}
 	}
 	cmd := exec.Command(command[0], command[1:]...)
 	stdinW, err := cmd.StdinPipe()
@@ -277,6 +298,27 @@ func RunFirecrackerConsoleWrapperWithLock(ctx context.Context, sockPath, lockPat
 
 func (m *FirecrackerManager) ConsoleSocketPath(vmID string) string {
 	return filepath.Join(m.RunDir, strings.ToLower(vmID)+".console.sock")
+}
+
+func (m *FirecrackerManager) LockReadyPath(vmID string) string {
+	return filepath.Join(m.RunDir, strings.ToLower(vmID)+".lock-ready")
+}
+
+func waitForLockReady(ctx context.Context, path string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for lock acknowledgment file %s", path)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(15 * time.Millisecond):
+		}
+	}
 }
 
 // OpenConsole connects to a running Firecracker microVM's serial console socket.

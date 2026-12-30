@@ -52,22 +52,37 @@ func runCLI(args []string, stdout, stderr io.Writer) error {
 		return runBootstrapCommand(args[1:], stdout, stderr)
 	case "fc-console":
 		sub := args[1:]
-		if len(sub) >= 4 && sub[0] == "--socket" && sub[2] == "--" {
-			return runFCConsole(sub[1], "", sub[3:])
+		var sockPath, lockPath, lockReadyPath string
+		i := 0
+		for i < len(sub) && sub[i] != "--" {
+			if i+1 >= len(sub) {
+				return errors.New(agentUsage)
+			}
+			switch sub[i] {
+			case "--socket":
+				sockPath = sub[i+1]
+			case "--lock":
+				lockPath = sub[i+1]
+			case "--lock-ready":
+				lockReadyPath = sub[i+1]
+			default:
+				return errors.New(agentUsage)
+			}
+			i += 2
 		}
-		if len(sub) >= 6 && sub[0] == "--socket" && sub[2] == "--lock" && sub[4] == "--" {
-			return runFCConsole(sub[1], sub[3], sub[5:])
+		if sockPath == "" || i >= len(sub) || sub[i] != "--" || i+1 >= len(sub) {
+			return errors.New(agentUsage)
 		}
-		return errors.New(agentUsage)
+		return runFCConsole(sockPath, lockPath, lockReadyPath, sub[i+1:])
 	default:
 		return errors.New(agentUsage)
 	}
 }
 
-func runFCConsole(sockPath, lockPath string, command []string) error {
+func runFCConsole(sockPath, lockPath, lockReadyPath string, command []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	return hostagent.RunFirecrackerConsoleWrapperWithLock(ctx, sockPath, lockPath, command)
+	return hostagent.RunFirecrackerConsoleWrapperWithLockReady(ctx, sockPath, lockPath, lockReadyPath, command)
 }
 
 func enroll() error {

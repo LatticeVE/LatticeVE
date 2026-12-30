@@ -160,7 +160,8 @@ func TestVMExecutorPerProjectStorageAndLegacyFallback(t *testing.T) {
 		KernelPath:         "/var/lib/latticeve/firecracker/vmlinux",
 		ConsoleWrapperPath: "/usr/bin/latticeve-agent",
 		RunDir:             t.TempDir(),
-		Runner:             &fakeCmdRunner{},
+		Runner:           &fakeCmdRunner{},
+		WaitForLockReady: func(context.Context, string) error { return nil },
 		WaitForSocket: func(context.Context, string) error {
 			return nil
 		},

@@ -171,6 +171,7 @@ func TestStartMicroVMWrapsCommandWithConsoleWrapper(t *testing.T) {
 	mgr := NewFirecrackerManager("/usr/bin/firecracker", "/var/lib/latticeve/vmlinux", dir)
 	mgr.ConsoleWrapperPath = "/usr/local/bin/latticeve-agent"
 	mgr.Runner = runner
+	mgr.WaitForLockReady = func(context.Context, string) error { return nil }
 	mgr.WaitForSocket = func(context.Context, string) error { return nil }
 	mgr.HTTPClientFactory = func(string) *http.Client { return &http.Client{Transport: okRoundTripper{}} }
 
@@ -186,12 +187,91 @@ func TestStartMicroVMWrapsCommandWithConsoleWrapper(t *testing.T) {
 			found = strings.Join(call, " ")
 		}
 	}
-	wantSubstr := "/usr/local/bin/latticeve-agent fc-console --socket " + mgr.ConsoleSocketPath(vmID) + " --lock " + mgr.VMLockPath("/pool/rootfs.ext4") + " -- /usr/bin/firecracker --api-sock"
+	wantSubstr := "/usr/local/bin/latticeve-agent fc-console --socket " + mgr.ConsoleSocketPath(vmID) + " --lock " + mgr.VMLockPath("/pool/rootfs.ext4") + " --lock-ready " + mgr.LockReadyPath(vmID) + " -- /usr/bin/firecracker --api-sock"
 	if !strings.Contains(found, wantSubstr) {
 		t.Fatalf("systemd-run call = %q, want substring %q", found, wantSubstr)
 	}
 	if !strings.Contains(found, "--property=KillMode=control-group") {
 		t.Fatalf("systemd-run call = %q, want --property=KillMode=control-group", found)
+	}
+}
+
+func TestStartMicroVMRejectsAcquireLockWithoutConsoleWrapper(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewFirecrackerManager("/usr/bin/firecracker", "/var/lib/latticeve/vmlinux", dir)
+	mgr.ConsoleWrapperPath = ""
+	mgr.Runner = &consoleTestRunner{}
+	mgr.AcquireLock = func(path string) (*os.File, error) {
+		return os.CreateTemp(dir, "lock-*")
+	}
+	err := mgr.StartMicroVM(context.Background(), FirecrackerSpec{
+		VMID: "33333333-3333-4333-8333-333333333333", CPUs: 1, MemoryBytes: 256 << 20, RootfsPath: filepath.Join(dir, "rootfs.ext4"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "console wrapper path is required") {
+		t.Fatalf("expected missing wrapper error even with AcquireLock, got %v", err)
+	}
+}
+
+func TestConsoleWrapperWritesLockReadyAndCleansUp(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "fc-ready-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	sockPath := filepath.Join(dir, "console.sock")
+	lockPath := filepath.Join(dir, "disk.lock")
+	readyPath := filepath.Join(dir, "disk.lock-ready")
+	// Child checks that readyPath already exists when it executes.
+	if err := RunFirecrackerConsoleWrapperWithLockReady(context.Background(), sockPath, lockPath, readyPath, []string{"/bin/sh", "-c", "test -f " + readyPath}); err != nil {
+		t.Fatalf("RunFirecrackerConsoleWrapperWithLockReady: %v", err)
+	}
+	if _, err := os.Stat(readyPath); !os.IsNotExist(err) {
+		t.Fatalf("expected lockReadyPath to be removed on exit, stat err=%v", err)
+	}
+}
+
+type lockReadyRunner struct {
+	createReady string
+}
+
+func (r *lockReadyRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	if name == "systemctl" && len(args) > 0 && args[0] == "is-active" {
+		return []byte("inactive\n"), os.ErrNotExist
+	}
+	if name == "systemd-run" && r.createReady != "" {
+		if err := os.MkdirAll(filepath.Dir(r.createReady), 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(r.createReady, []byte("1234\n"), 0o600); err != nil {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+func TestStartMicroVMRequiresLockReadyWithDefaultConstructor(t *testing.T) {
+	dir := t.TempDir()
+	vmID := "44444444-4444-4444-8444-444444444444"
+	mgr := NewFirecrackerManager("/usr/bin/firecracker", "/var/lib/latticeve/vmlinux", dir)
+	mgr.ConsoleWrapperPath = "/usr/local/bin/latticeve-agent"
+	mgr.Runner = &lockReadyRunner{}
+	mgr.WaitForSocket = func(context.Context, string) error { return nil }
+	mgr.HTTPClientFactory = func(string) *http.Client { return &http.Client{Transport: okRoundTripper{}} }
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	err := mgr.StartMicroVM(shortCtx, FirecrackerSpec{
+		VMID: vmID, CPUs: 1, MemoryBytes: 256 << 20, RootfsPath: filepath.Join(dir, "rootfs.ext4"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "did not confirm VM lock acquisition") {
+		t.Fatalf("expected unconditional lock-ready failure even with custom WaitForSocket, got %v", err)
+	}
+
+	mgr.Runner = &lockReadyRunner{createReady: mgr.LockReadyPath(vmID)}
+	if err := mgr.StartMicroVM(context.Background(), FirecrackerSpec{
+		VMID: vmID, CPUs: 1, MemoryBytes: 256 << 20, RootfsPath: filepath.Join(dir, "rootfs.ext4"),
+	}); err != nil {
+		t.Fatalf("expected StartMicroVM to succeed once lockReadyPath is written: %v", err)
 	}
 }
 
