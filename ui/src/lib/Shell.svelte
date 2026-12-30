@@ -1,7 +1,8 @@
 <script lang="ts">
   import { afterNavigate, goto } from '$app/navigation';
   import { untrack } from 'svelte';
-  import { ArrowLeft, ChevronRight, Home, List, LoaderCircle, Pencil, Plus, RefreshCw, Trash2, Waypoints, X } from '@lucide/svelte';
+  import { ArrowLeft, ChevronRight, Home, LoaderCircle, Plus, RefreshCw, X } from '@lucide/svelte';
+  import VpcHeader from './VpcHeader.svelte';
   import type { Client, Principal } from './api';
   import type { ConsoleClient } from './consoleClient';
   import type { Catalog } from './catalog.svelte';
@@ -37,11 +38,13 @@
   let timer: ReturnType<typeof setTimeout>;
   let detailTick = $state(0);
   let openOIDCCreate = $state(false);
-  let vpcViewMode = $state<'topology' | 'list'>('topology');
-  let selectedVPCID = $state('');
-  const activeVPC = $derived(
-    catalog.data.vpcs.find(v => v.id === selectedVPCID) ?? catalog.data.vpcs[0]
-  );
+  const activeRow = $derived(current && resourceID ? catalog.data[current].find(r => keyOf(r) === resourceID) : undefined);
+  const vpcInventory = $derived(current === 'vpcs' && !resourceID && initialTab === 'List');
+  const activeVPC = $derived(current === 'vpcs' && !vpcInventory
+    ? resourceID ? activeRow : catalog.data.vpcs.find(v => v.zone_id === catalog.scope.zoneID) ?? catalog.data.vpcs[0]
+    : undefined);
+  const vpcBlocked = $derived(activeVPC?.state === 'deleting' ? 'VPC deletion is in progress.'
+    : catalog.stale.vpcs ? 'Refresh VPCs before making changes.' : undefined);
   const inventories = new Map<string, InventoryMemory>();
   const scopedOfferings: Kind[] = ['templates', 'vm-offerings', 'network-offerings'];
 
@@ -89,7 +92,6 @@
     catalog.data.zones.length === 0 && !welcomeDismissed
   );
   const focusedMode = $derived(setup || showWelcome);
-  const activeRow = $derived(current && resourceID ? catalog.data[current].find(r => keyOf(r) === resourceID) : undefined);
   const healthy = $derived(catalog.health.controller === '' && catalog.health.database === '');
   const healthLabel = $derived(
     catalog.health.controller === undefined ? 'Checking controller…'
@@ -151,7 +153,7 @@
   function selectScope(next: Partial<Scope>) {
     void catalog.selectScope(next);
     const path = current
-      ? (resourceID ? `/${current}/${encodeURIComponent(resourceID)}` : `/${current}`)
+      ? (resourceID && current !== 'vpcs' ? `/${current}/${encodeURIComponent(resourceID)}` : `/${current}`)
       : '/';
     void goto(scopedHref(path, { ...catalog.scope, ...next }, initialTab), {
       replace: true, reset: false
@@ -234,7 +236,7 @@
       <DeployInstanceWizard {catalog} {client} scope={catalog.scope} back={() => goto(scopedHref('/vms', catalog.scope))} track={(id: string) => catalog.track(catalog.scope.projectID, id)} {notify}/>
     {:else if current === 'clusters' && resourceID === 'new'}
       <DeployClusterWizard {catalog} {client} scope={catalog.scope} back={() => goto(scopedHref('/clusters', catalog.scope))} {notify}/>
-    {:else if current && resourceID}
+    {:else if current && resourceID && (current !== 'vpcs' || !activeVPC)}
       {#if activeRow}
         <Detail
           kind={current}
@@ -268,6 +270,12 @@
         </div>
       {/if}
     {:else}
+      {#if current === 'vpcs'}
+        <VpcHeader {catalog} active={activeVPC} inventory={vpcInventory} {request} blocked={vpcBlocked}
+          select={vpc => inspect('vpcs', vpc)}
+          refresh={() => { detailTick++; void catalog.refresh(); }}
+        />
+      {:else}
       <div class={['heading', 'panel', { 'dashboard-heading': !current }]}>
         <div class="heading-left">
           {#if current}
@@ -313,44 +321,6 @@
             {#if !me.capabilities || me.capabilities.system_admin}
               <button class="btn primary" onclick={()=>request('create')}><Plus size={16}/>{views.alerts[2]}</button>
             {/if}
-          {:else if current === 'vpcs'}
-            <div class="vpc-mode-toggle" role="group" aria-label="VPCs view mode">
-              <button
-                type="button"
-                class={['vpc-mode-btn', { active: vpcViewMode === 'topology' }]}
-                aria-pressed={vpcViewMode === 'topology'}
-                onclick={() => vpcViewMode = 'topology'}
-              ><Waypoints size={14}/>Topology</button>
-              <button
-                type="button"
-                class={['vpc-mode-btn', { active: vpcViewMode === 'list' }]}
-                aria-pressed={vpcViewMode === 'list'}
-                onclick={() => vpcViewMode = 'list'}
-              ><List size={14}/>List</button>
-            </div>
-            {#if vpcViewMode === 'topology' && activeVPC}
-              <select
-                class="input scope-select"
-                aria-label="Select VPC"
-                value={activeVPC.id}
-                onchange={e => selectedVPCID = e.currentTarget.value}
-              >
-                {#each catalog.data.vpcs as v (v.id)}
-                  <option value={v.id}>{v.name}</option>
-                {/each}
-              </select>
-              <button class="btn" disabled={!!unavailable} onclick={() => request('create')}><Plus size={15}/>Create VPC</button>
-              <button
-                class="btn primary"
-                onclick={() => requestKind('networks', 'create', [], { zone_id: activeVPC.zone_id, vpc_id: activeVPC.id })}
-              ><Plus size={16}/>Create network</button>
-              {#if activeVPC.state !== 'deleting'}
-                <button class="btn" type="button" onclick={() => request('edit', [activeVPC])}><Pencil size={14}/>Rename</button>
-                <button class="btn danger-outline" type="button" onclick={() => request('delete', [activeVPC])}><Trash2 size={14}/>Delete</button>
-              {/if}
-            {:else}
-              <button class="btn primary" disabled={!!unavailable} onclick={() => request('create')}><Plus size={16}/>Create VPC</button>
-            {/if}
           {:else if !current || current === 'vms'}
             <button class="btn primary" disabled={current ? !!unavailable : !catalog.project} onclick={() => goto(scopedHref('/vms/new', catalog.scope))}><Plus size={16}/>{views.vms[2]}</button>
           {:else if current === 'clusters'}
@@ -360,6 +330,7 @@
           {/if}
         </div>
       </div>
+      {/if}
       {#if !current}
         {#if !healthy && catalog.health.controller !== undefined}
           <div class="error mb-4" role="alert">{catalog.health.controller ? `Controller liveness (/healthz) failed: ${catalog.health.controller}` : `Controller is reachable, but database readiness (/readyz) failed: ${catalog.health.database}`}</div>
@@ -370,7 +341,7 @@
       {:else if current === 'smtp'}
         <SMTPSettings {client} {me} {notify}/>
         <WebhookSettings {client} {me} {notify}/>
-      {:else if current === 'vpcs' && vpcViewMode === 'topology'}
+      {:else if current === 'vpcs' && !vpcInventory}
         {#if !catalog.project}
           <div class="panel p-8 text-center muted">Select a project to view VPCs.</div>
         {:else if catalog.errors.vpcs && !catalog.data.vpcs.length}
@@ -381,13 +352,14 @@
           <div class="panel p-8 text-center stack justify-items-center">
             <p class="font-medium">No VPCs in this project yet</p>
             <p class="text-xs muted">Create a VPC and attach routed subnets to visualize routing, load balancers, security groups, and instances.</p>
-            <button class="btn primary" type="button" onclick={() => request('create')}><Plus size={15}/>Create VPC</button>
           </div>
         {:else}
           <Detail
             kind="vpcs"
             row={activeVPC}
             embedded
+            {initialTab}
+            mutationBlocked={vpcBlocked}
             refreshTick={detailTick}
             {canViewSystem}
             {catalog}
@@ -396,7 +368,7 @@
             request={(action, rows, prefill) => requestKind('vpcs', action, rows, prefill)}
             createResource={(targetKind, prefill) => requestKind(targetKind, 'create', [], prefill)}
             {notify}
-            back={() => { vpcViewMode = 'list'; }}
+            back={() => goto(scopedHref('/vpcs', catalog.scope, 'List'))}
           />
         {/if}
       {:else}
@@ -511,12 +483,6 @@
   .refresh{padding:0;width:34px;background:var(--panel);color:var(--soft)}
   .dashboard-heading .refresh{width:auto;padding:0 12px;gap:7px}
   .scope-select{min-height:36px;padding-block:4px;font-size:13px;max-width:min(15rem,65vw)}
-  .vpc-mode-toggle{display:inline-flex;align-items:center;padding:2px;border-radius:8px;border:1px solid var(--line);background:var(--raised);gap:2px}
-  .vpc-mode-btn{display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:4px 11px;border-radius:6px;font-size:12.5px;font-weight:520;color:var(--muted);background:transparent}
-  .vpc-mode-btn:hover{color:var(--fg)}
-  .vpc-mode-btn.active{background:var(--primary);color:#fff}
-  .danger-outline{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 35%,var(--border-strong))}
-  .danger-outline:enabled:hover{background:color-mix(in srgb,var(--danger) 12%,var(--raised));border-color:var(--danger);color:var(--danger)}
   .access-tabs{display:flex;align-items:center;gap:4px;border-bottom:1px solid var(--line);margin-bottom:14px}
   .access-tab{display:inline-flex;align-items:center;gap:7px;padding:9px 14px;color:var(--muted);font-weight:520;border-bottom:2px solid transparent;margin-bottom:-1px}
   .access-tab:hover{color:var(--fg)}

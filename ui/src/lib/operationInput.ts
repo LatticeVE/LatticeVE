@@ -1,4 +1,5 @@
 import ipaddr from 'ipaddr.js';
+  import { validateSubnet } from './vpcAddressing';
   import { bytes, title, type Action, type Data, type Kind, type Row } from './model';
   import { schemas } from './operationSchemas';
   import { roleLabel } from './roles';
@@ -43,7 +44,7 @@ export function choices(field: Field, kind: Kind, data: Data, values: Values): C
       if (data.accounts.length) return data.accounts.map(a => ({ value: a.id, label: `${a.name} · ${a.state}` }));
       return [...new Set<string>(data.projects.map(p => p.account_id))].map(value => ({ value, label: value }));
     case 'ssh_key_id': rows = data['ssh-keys']; break;
-    case 'floating_ip_id': rows = data['floating-ips']; break;
+    case 'floating_ip_id': return data['floating-ips'].map(row => ({ value: row.id, label: `${row.name ?? row.address} · ${row.state}` }));
     case 'volume_id': rows = data.volumes; break;
     case 'vm_id': rows = data.vms; break;
     case 'source_snapshot_id': rows = data['volume-snapshots']; break;
@@ -57,11 +58,20 @@ export function choices(field: Field, kind: Kind, data: Data, values: Values): C
     case 'network_id': rows = data.networks; break;
     case 'template_id': rows = data.templates; break;
     case 'offering_id': case 'control_plane_offering_id': case 'worker_offering_id':
-      rows = data[kind === 'networks' ? 'network-offerings' : 'vm-offerings']; break;
+      rows = data[kind === 'networks' ? 'network-offerings' : 'vm-offerings'];
+      if (kind === 'networks' && values.vpc_id) {
+        rows = rows.filter(o => o.topology === 'routed' && o.ipv4_enabled && o.state === 'enabled');
+      }
+      break;
     case 'provider_network_id':
     case 'external_provider_network_id': rows = data['provider-networks'].filter(row => row.zone_id === values.zone_id); break;
     case 'security_group_id': rows = data['security-groups'].filter(row => row.state === 'enabled'); break;
-    case 'port_id': return data.ports.map(row => ({ value: row.id, label: `${row.mac_address} · ${row.owner_type} · ${row.state}` }));
+    case 'port_id': return data.ports.map(row => {
+      const vm = row.owner_type === 'vm' ? data.vms.find(v => v.id === row.owner_id) : undefined;
+      const ip = row.ip_addresses?.[0]?.split('/')[0];
+      const who = vm ? vm.name : row.owner_type;
+      return { value: row.id, label: `${who}${ip ? ` (${ip})` : ''} · ${row.mac_address} · ${row.state}` };
+    });
     case 'owner_id': rows = values.owner_type === 'vm' ? data.vms : []; break;
     default: return;
   }
@@ -70,7 +80,9 @@ export function choices(field: Field, kind: Kind, data: Data, values: Values): C
     if (row.minimum_cpus) detail = `${row.format} · ${row.state}`;
     else if (row.topology) detail = `${row.topology} · ${row.state}`;
     else if (field.key.endsWith('offering_id')) detail = `${row.cpus} vCPU · ${bytes(row.memory_bytes)} · ${bytes(row.root_disk_bytes)} disk${row.state === 'enabled' ? '' : ' · ' + row.state}`;
+    else if (row.ipv4_allocation_start && row.ipv4_allocation_end) detail = `pool ${row.ipv4_allocation_start}–${row.ipv4_allocation_end} · ${row.state}`;
     else if (row.ipv4_cidr) detail = `${row.ipv4_cidr} · ${row.state}`;
+    else if (row.cidr) detail = `${row.cidr} · ${row.state}`;
     return { value: row.id, label: `${row.name} · ${detail}` };
   });
 }
@@ -197,6 +209,10 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
       const [, bits] = ipaddr.IPv4.parseCIDR(value);
       const canonical = `${ipaddr.IPv4.networkAddressFromCIDR(value).toString()}/${bits}`;
       if (canonical !== value) return `CIDR has host bits set — use ${canonical}.`;
+      if (kind === 'networks' && values.vpc_id) {
+        const vpc = data.vpcs.find(v => v.id === values.vpc_id);
+        if (vpc) return validateSubnet(value, vpc.cidr, data.networks.filter(s => s.vpc_id === vpc.id));
+      }
       break;
     }
     case 'next_hop':

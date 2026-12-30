@@ -124,7 +124,29 @@ export function allNetworkRuleWarning(values: Values): string | undefined {
   return `Unrestricted source: this rule allows matching traffic from any ${family} address (${cidr}), including the public internet where reachable. Use a narrower CIDR unless this is intentional.`;
 }
 
-export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope): Plan {
+export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, prefill?: Values): Plan {
+  if (kind === 'networks' && action === 'create' && prefill?.vpc_id) {
+    const plan = form('Add subnet', 'Connect a routed network to this VPC. Review the suggested IPv4 range before creating it.', {
+      ...schemas.createProjectNetwork,
+      ipv4_cidr: { ...schemas.createProjectNetwork.ipv4_cidr, required: true }
+    }, {
+      Subnet: ['name', 'zone_id', 'vpc_id', 'offering_id'], Addressing: addressing
+    });
+    for (const field of plan.steps[0].fields) field.locked = field.key === 'zone_id' || field.key === 'vpc_id';
+    return plan;
+  }
+  if (kind === 'port-forwarding' && action === 'create' && prefill?.floating_ip_id) {
+    const plan = form('Add port forwarding rule', 'Forward a TCP or UDP port from this Floating IP to a private instance IP.', schemas.createPortForwardingRule);
+    for (const field of plan.steps[0].fields) field.locked = field.key === 'floating_ip_id';
+    return plan;
+  }
+  if ((kind === 'vpn-tunnels' || kind === 'bgp-peers') && action === 'create' && prefill?.vpc_id) {
+    const plan = kind === 'vpn-tunnels'
+      ? form('Create site-to-site VPN tunnel', 'Connect this VPC to a remote gateway over IPsec or WireGuard.', schemas.createVPNTunnel)
+      : form('Add BGP peer', 'Configure an eBGP/iBGP neighbor for dynamic route exchange on this VPC.', schemas.createBGPPeer);
+    for (const field of plan.steps[0].fields) field.locked = field.key === 'vpc_id';
+    return plan;
+  }
   const target = rows[0];
   switch (action) {
     case 'account': return form('Create account', 'Save the returned account ID to create projects and manage membership.', schemas.createAccount);
@@ -133,6 +155,11 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope):
       if (kind === 'zones') return form('Rename zone', 'Update this zone name or description.', schemas.updateZone);
       if (kind === 'projects') return form('Rename project', 'Update this project name.', schemas.updateProject);
       if (kind === 'vpcs') return form('Rename VPC', 'Update this VPC name.', schemas.updateVPC);
+      if (kind === 'provider-networks') return form(
+        'Edit IPv4 allocation pool',
+        `Update the start and end IPv4 addresses used for Floating IPs and VPC SNAT inside ${target?.ipv4_cidr || 'this provider network'}${target?.ipv4_gateway ? ` (excluding gateway ${target.ipv4_gateway})` : ''}. Currently allocated IPs must remain inside the new range.`,
+        schemas.updateProviderNetwork
+      );
       return memberForm(scope, true);
     case 'join': return form('Join host', 'Register this host and issue a one-time enrollment token. The agent must still enroll and report capacity.', schemas.joinHostToZone);
     case 'enrollment': return {
@@ -250,7 +277,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope):
     case 'bgp-peers': return form('Add BGP peer', 'Configure an eBGP/iBGP neighbor for dynamic route exchange on a VPC.', schemas.createBGPPeer);
     case 'usage': return form('Capture usage snapshot', 'Record a point-in-time metering snapshot of active project resources.');
     case 'security-groups': return form('Create security group', 'Define an OVN port-group firewall for project ports.', schemas.createSecurityGroup);
-    case 'floating-ips': return form('Allocate floating IP', 'Allocate a public IP from an enabled provider network. Optionally associate it immediately.', schemas.createFloatingIP);
+    case 'floating-ips': return form('Allocate floating IP', 'Allocate a public IP from a provider network’s IPv4 allocation pool (configured under Infrastructure → Provider networks). Optionally associate it 1:1 immediately.', schemas.createFloatingIP);
     case 'provider-networks': return form('Register provider network', 'New mappings start disabled. Verify connectivity before enabling.', schemas.registerProviderNetwork, {
       Mapping: ['name', 'physical_network', 'vlan_id', 'mtu'],
       Addressing: ['ipv4_cidr', 'ipv4_gateway', 'ipv4_allocation_start', 'ipv4_allocation_end', 'ipv6_prefix', 'ipv6_gateway']

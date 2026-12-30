@@ -5,8 +5,8 @@
   import type { ConsoleClient } from './consoleClient';
   import { consoleUnavailable } from './consoleAvailability';
   import {
-    ArrowLeft, ArrowRight, ArrowUpCircle, ArrowUpRight, Boxes, ChevronDown, ChevronRight, Download, FileText, KeyRound, Link2, Pencil,
-    Play, Plus, RefreshCw, RotateCw, Shield, Square, SquareTerminal, Trash2, Unlink
+    ArrowLeft, ArrowRight, ArrowUpCircle, ArrowUpRight, Boxes, Cable, ChevronDown, ChevronRight, Download, FileText, Info, KeyRound, Link2, Pencil,
+    Play, Plus, RefreshCw, RotateCw, Server, Share2, Shield, Square, SquareTerminal, Trash2, Unlink, Braces, Waypoints
   } from '@lucide/svelte';
   import K3sPodLogsModal from './K3sPodLogsModal.svelte';
   import K3sUpgradeModal from './K3sUpgradeModal.svelte';
@@ -124,12 +124,14 @@
     return t;
   };
   const tabs = $derived([
-    ...(kind === 'vpcs' ? ['Topology', 'Details'] : ['Details']),
+    ...(kind === 'vpcs' ? ['Topology'] : ['Details']),
     ...(kind === 'vms' ? ['Networking', 'Security groups', 'Storage', 'Snapshots', 'Events / Jobs', consoleTabLabel]
       : kind === 'clusters' ? ['Nodes', 'Pods', 'Workloads', 'Services', 'Backups', 'Events']
       : kind === 'instance-groups' || kind === 'affinity-groups' ? ['Instances']
       : kind === 'security-groups' ? ['Rules', 'Ports']
-      : kind === 'vpcs' ? ['Subnets', 'Routes', 'Peerings', 'Load balancers']
+      : kind === 'networks' ? ['Ports']
+      : kind === 'floating-ips' ? ['Port forwarding']
+      : kind === 'vpcs' ? ['Subnets', 'Routes', 'Peerings', 'Load balancers', 'VPN', 'BGP', 'Details']
       : kind === 'projects' ? ['Members', 'Invites', 'Quotas']
       : kind === 'accounts' ? ['Projects', 'Members', 'Invites']
       : []),
@@ -142,8 +144,7 @@
     return mapped && tabs.includes(mapped) ? mapped : defaultTab(kind);
   }));
   const isConsoleTab = $derived(kind === 'vms' && tab === consoleTabLabel);
-  const isTopologyTab = $derived(kind === 'vpcs' && tab === 'Topology');
-  const hideInfoCard = $derived(isConsoleTab || isTopologyTab);
+  const hideInfoCard = $derived(isConsoleTab || (kind === 'vpcs' && tab !== 'Details'));
   let lastResource = untrack(() => `${kind}:${keyOf(row)}:${initialTab ?? ''}`);
   $effect(() => {
     const marker = `${kind}:${keyOf(row)}:${initialTab ?? ''}`;
@@ -651,10 +652,146 @@
           Subnets: vpcDetailData.subnets?.length ?? 0,
           Routes: vpcDetailData.routes?.length ?? 0,
           Peerings: vpcDetailData.peerings?.length ?? 0,
-          'Load balancers': vpcDetailData.load_balancers?.length ?? 0
+          'Load balancers': vpcDetailData.load_balancers?.length ?? 0,
+          VPN: catalog.data['vpn-tunnels'].filter(t => t.vpc_id === row.id).length,
+          BGP: catalog.data['bgp-peers'].filter(p => p.vpc_id === row.id).length
         }
       : {}
   );
+
+  let netPortsData = $state<Port[] | undefined>(undefined);
+  let netPortsLoading = $state(false);
+  let netPortsError = $state('');
+  let netPortsSeq = 0;
+  let netSGByPortID = $state<Record<string, { id: string; name: string }[]>>({});
+  let netSGSeq = 0;
+
+  $effect(() => {
+    tick;
+    if (kind !== 'networks') {
+      netPortsData = undefined;
+      netPortsLoading = false;
+      netPortsError = '';
+      netSGByPortID = {};
+      return;
+    }
+    const projectID = row.project_id;
+    const networkID = row.id;
+    const seq = ++netPortsSeq;
+    netPortsLoading = true;
+    netPortsError = '';
+    networkPorts(projectID, networkID)
+      .then(list => {
+        if (seq !== netPortsSeq) return;
+        netPortsData = list;
+        netPortsLoading = false;
+      })
+      .catch(err => {
+        if (seq !== netPortsSeq) return;
+        netPortsData = undefined;
+        netPortsError = message(err);
+        netPortsLoading = false;
+      });
+  });
+
+  $effect(() => {
+    tick;
+    const portsList = netPortsData ?? [];
+    if (kind !== 'networks' || !portsList.length) {
+      netSGByPortID = {};
+      return;
+    }
+    const projectID = row.project_id;
+    const sgs = (catalog.data['security-groups'] ?? []).filter(s => s.project_id === projectID);
+    const seq = ++netSGSeq;
+    const portSet = new Set(portsList.map(p => p.id));
+    Promise.allSettled(
+      sgs.map(async s => {
+        const res = await unwrap(client.GET('/api/v1/projects/{projectID}/security-groups/{securityGroupID}', {
+          params: { path: { projectID, securityGroupID: s.id } }
+        }));
+        return res.security_group;
+      })
+    ).then(results => {
+      if (seq !== netSGSeq) return;
+      const next: Record<string, { id: string; name: string }[]> = {};
+      for (const r of results) {
+        if (r.status !== 'fulfilled') continue;
+        const sg = r.value;
+        for (const pid of sg.port_ids ?? []) {
+          if (!portSet.has(pid)) continue;
+          (next[pid] ??= []).push({ id: sg.id, name: sg.name });
+        }
+      }
+      netSGByPortID = next;
+    });
+  });
+
+  const fipForwardingRules = $derived(
+    kind === 'floating-ips' ? catalog.data['port-forwarding'].filter(r => r.floating_ip_id === row.id) : []
+  );
+  const fipMode = $derived(
+    kind !== 'floating-ips' ? '' : row.port_id ? '1:1 NAT' : fipForwardingRules.length ? 'Port forwarding' : 'Unassigned'
+  );
+  const fipBoundVM = $derived(
+    kind === 'floating-ips' && row.fixed_ip
+      ? catalog.data.vms.find(v => (v.ip_addresses ?? []).includes(row.fixed_ip))
+      : undefined
+  );
+  const vpcVPNS = $derived(kind === 'vpcs' ? catalog.data['vpn-tunnels'].filter(t => t.vpc_id === row.id) : []);
+  const vpcBGPs = $derived(kind === 'vpcs' ? catalog.data['bgp-peers'].filter(p => p.vpc_id === row.id) : []);
+  const parentVPC = $derived(
+    kind === 'networks' && row.vpc_id ? catalog.data.vpcs.find(v => v.id === row.vpc_id) : undefined
+  );
+
+  function tabCount(label: string): number | undefined {
+    if (kind === 'vpcs') return vpcTabCounts[label];
+    if (kind === 'networks' && label === 'Ports') return netPortsData?.length;
+    if (kind === 'floating-ips' && label === 'Port forwarding') return fipForwardingRules.length;
+    return undefined;
+  }
+
+  async function removeForwardingRule(ruleID: string) {
+    if (mutationBlocked) return;
+    vpcBusy = true;
+    try {
+      await unwrap(client.DELETE('/api/v1/projects/{projectID}/port-forwarding/{ruleID}', {
+        params: { path: { projectID: row.project_id, ruleID } }
+      }));
+      localTick++;
+      void catalog.refresh();
+      notify('Port forwarding rule deleted');
+    } catch (e) { notify(message(e)); }
+    finally { vpcBusy = false; }
+  }
+
+  async function removeVPNTunnel(tunnelID: string) {
+    if (mutationBlocked) return;
+    vpcBusy = true;
+    try {
+      await unwrap(client.DELETE('/api/v1/projects/{projectID}/vpn-tunnels/{tunnelID}', {
+        params: { path: { projectID: row.project_id, tunnelID } }
+      }));
+      localTick++;
+      void catalog.refresh();
+      notify('VPN tunnel deleted');
+    } catch (e) { notify(message(e)); }
+    finally { vpcBusy = false; }
+  }
+
+  async function removeBGPPeer(peerID: string) {
+    if (mutationBlocked) return;
+    vpcBusy = true;
+    try {
+      await unwrap(client.DELETE('/api/v1/projects/{projectID}/bgp-peers/{peerID}', {
+        params: { path: { projectID: row.project_id, peerID } }
+      }));
+      localTick++;
+      void catalog.refresh();
+      notify('BGP peer deleted');
+    } catch (e) { notify(message(e)); }
+    finally { vpcBusy = false; }
+  }
 
   async function removeVPCRoute(routeID: string) {
     if (mutationBlocked) return;
@@ -865,8 +1002,11 @@
       {const targetKind = $derived(mapping[key])}
       {const foreign = $derived(targetKind && catalog.data[targetKind].find(r => r.id === value))}
       {const href = $derived(linkable(targetKind, value, foreign || undefined))}
+      {const text = $derived(value == null || value === '' ? '' : Array.isArray(value) ? value.join(', ') : String(value))}
+      {const displayName = $derived(foreign ? nameOf(foreign) : (key === 'k3s_cluster_id' && row.k3s_cluster_name ? String(row.k3s_cluster_name) : ''))}
+      {const rawLabel = $derived(title(key.replace(/_bytes$/, '')).replace(/\b(id|ids|ip|mac|cidr|kvm|cni|mtu|api|vlan|os|ca|sha256|vm|vms|vpc|vpcs|bgp|vpn|iso|isos|ssh|dns|nat|ovn|lb|url|uuid|cpu|k3s)\b/gi, s => s.toLowerCase() === 'ids' ? 'IDs' : s.toLowerCase() === 'k3s' ? 'K3s' : s.toUpperCase()).replace(/cpus/i,'CPUs').replace(/ipv([46])/i,'IPv$1'))}
       <div class="property">
-        <dt>{title(key.replace(/_bytes$/, '')).replace(/\b(id|ids|ip|mac|cidr|kvm|cni|mtu|api|vlan|os|ca|sha256|vm|vms|vpc|vpcs|bgp|vpn|iso|isos|ssh|dns|nat|ovn|lb|url|uuid|cpu|k3s)\b/gi, s => s.toLowerCase() === 'ids' ? 'IDs' : s.toLowerCase() === 'k3s' ? 'K3s' : s.toUpperCase()).replace(/cpus/i,'CPUs').replace(/ipv([46])/i,'IPv$1')}</dt>
+        <dt>{displayName ? rawLabel.replace(/ ID$/, '') : rawLabel}</dt>
         <dd>
           {#if key === 'state' || key === 'status'}<Badge value={String(value)}/>
           {:else if value == null || value === ''}<span class="muted">—</span>
@@ -876,14 +1016,9 @@
           {:else if key.endsWith('_at')}<span class="mono" title={String(value)}>{time(String(value))}</span>
           {:else if key.endsWith('_pem')}<pre>{value}</pre>
           {:else if key === 'backends' && Array.isArray(value)}<span class="mono">{value.map((b: { ip: string; port: number }) => `${b.ip}:${b.port}`).join(', ') || '—'}</span>
+          {:else if displayName}
+            {#if href}<a class="link" {href} title={text}>{displayName}</a>{:else}<span title={text}>{displayName}</span>{/if}
           {:else}
-            {const text = $derived(Array.isArray(value) ? value.join(', ') : String(value))}
-            {const displayName = $derived(foreign ? nameOf(foreign) : (key === 'k3s_cluster_id' && row.k3s_cluster_name ? String(row.k3s_cluster_name) : ''))}
-            {#if displayName}
-              <p class="mb-1">
-                {#if href}<a class="link" {href}>{displayName}</a>{:else}{displayName}{/if}
-              </p>
-            {/if}
             <div class="copy-value">
               <span class="mono">{text || '—'}</span>
               {#if text && copyable(key)}<Copy value={text}/>{/if}
@@ -910,6 +1045,14 @@
           {#if kind === 'vms'}
             <span class={['pill text-xs font-medium', isFirecracker ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300' : 'border-primary/30 bg-primary/10 text-primary']}>
               {isFirecracker ? 'Firecracker microVM' : 'KVM / libvirt'}
+            </span>
+          {:else if kind === 'networks' && parentVPC}
+            <a href={resourceHref('vpcs', parentVPC.id, parentVPC)} class="pill text-xs font-medium border-primary/30 bg-primary/10 text-primary hover:underline">
+              VPC subnet · {parentVPC.name}
+            </a>
+          {:else if kind === 'floating-ips' && fipMode}
+            <span class={['pill text-xs font-medium', fipMode === 'Unassigned' ? 'border-border bg-(--raised) text-(--muted)' : 'border-primary/30 bg-primary/10 text-primary']}>
+              {fipMode === 'Port forwarding' ? `Port forwarding · ${fipForwardingRules.length} ${fipForwardingRules.length === 1 ? 'rule' : 'rules'}` : fipMode === '1:1 NAT' ? `1:1 NAT · ${fipBoundVM ? nameOf(fipBoundVM) : (row.fixed_ip ?? 'attached')}` : 'Unassigned'}
             </span>
           {/if}
         </div>
@@ -962,31 +1105,12 @@
         <button class="btn primary" type="button" onclick={() => request('add-rule', [row])}><Plus size={14}/>Add rule</button>
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'floating-ips' && row.state !== 'deleting'}
-        {#if !row.port_id}<button class="btn primary" type="button" onclick={() => request('associate', [row])}><Link2 size={14}/>Associate to port</button>
+        {#if !row.port_id}<button class={['btn', { primary: !fipForwardingRules.length }]} type="button" onclick={() => request('associate', [row])}><Link2 size={14}/>Associate 1:1 to port</button>
         {:else}<button class="btn" type="button" onclick={() => request('disassociate', [row])}><Unlink size={14}/>Disassociate</button>{/if}
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Release</button>
       {:else if kind === 'networks'}
-        <a href={scopedHref('/ports', { projectID: row.project_id, zoneID: row.zone_id, networkID: row.id })} class="btn">View ports <ArrowRight size={14}/></a>
+        <a href={scopedHref('/vms/new', { ...catalog.scope, projectID: row.project_id, zoneID: row.zone_id, networkID: row.id })} class="btn primary"><Plus size={14}/>Launch instance</a>
         {#if row.state !== 'deleting'}<button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>{/if}
-      {:else if kind === 'vpcs' && row.state !== 'deleting'}
-        {#if catalog.data.vpcs.length > 1}
-          <select
-            class="input vpc-switcher"
-            aria-label="Switch VPC"
-            value={row.id}
-            onchange={e => { location.hash = resourceHref('vpcs', e.currentTarget.value); }}
-          >
-            {#each catalog.data.vpcs as v (v.id)}
-              <option value={v.id}>{v.name}</option>
-            {/each}
-          </select>
-        {/if}
-        <button class="btn" type="button" onclick={() => request('edit', [row])}><Pencil size={14}/>Rename</button>
-        <button class="btn" type="button" onclick={() => request('add-route', [row])}><Plus size={14}/>Add route</button>
-        {#if createResource}
-          <button class="btn primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('networks', { zone_id: row.zone_id, vpc_id: row.id })}><Plus size={14}/>Create network</button>
-        {/if}
-        <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if (kind === 'vpc-peerings' || kind === 'port-forwarding' || kind === 'vpn-tunnels' || kind === 'bgp-peers') && row.state !== 'deleting'}
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'load-balancers' && row.state !== 'deleting'}
@@ -1036,6 +1160,7 @@
         {#if row.state === 'open'}<button class="btn" type="button" onclick={() => request('acknowledge', [row])}>Acknowledge</button>{/if}
         {#if row.state !== 'resolved'}<button class="btn primary" type="button" onclick={() => request('resolve', [row])}>Resolve</button>{/if}
       {:else if kind === 'provider-networks'}
+        <button class="btn" type="button" disabled={!row.ipv4_cidr} title={!row.ipv4_cidr ? 'Provider network has no IPv4 CIDR' : undefined} onclick={() => request('edit', [row])}><Pencil size={14}/>Edit pool range</button>
         {#if row.state !== 'enabled'}<button class="btn primary" type="button" onclick={() => request('enable', [row])}>Enable</button>{/if}
         {#if row.state !== 'disabled'}<button class="btn" type="button" onclick={() => request('disable', [row])}>Disable</button>{/if}
       {:else if kind === 'accounts'}
@@ -1091,11 +1216,11 @@
                   {:else}
                     <div class="copy-value">
                       {#if href && refRow}
-                        <a class="link" {href}>{nameOf(refRow)}</a>
+                        <a class="link" {href} title={String(raw)}>{nameOf(refRow)}</a>
                       {:else}
                         <span class={{ mono: !!f.format && f.format !== 'boolean' && f.format !== 'enum' }}>{f.format === 'id' ? raw : display(f, row)}</span>
                       {/if}
-                      {#if copyable(f.key)}<Copy value={Array.isArray(raw) ? raw.join(', ') : String(raw)}/>{/if}
+                      {#if copyable(f.key) && !(href && refRow)}<Copy value={Array.isArray(raw) ? raw.join(', ') : String(raw)}/>{/if}
                     </div>
                   {/if}
                 </div>
@@ -1108,10 +1233,12 @@
 
     <section class="panel detail-main">
       <Tabs.Root bind:value={tab} class="flex flex-col min-h-0 flex-1">
-        <Tabs.List class="row overflow-x-auto border-b border-border px-5 shrink-0" aria-label="Resource details">
+        <Tabs.List class={['row overflow-x-auto border-b border-border px-5 shrink-0', {'vpc-tabs': kind === 'vpcs' || kind === 'networks' || kind === 'floating-ips'}]} aria-label="Resource details">
           {#each tabs as label}
-            <Tabs.Trigger class="detail-tab" value={label}>
-              {label}{#if kind === 'vpcs' && vpcTabCounts[label] !== undefined}<span class="tab-badge mono">{vpcTabCounts[label]}</span>{/if}
+            {const count = $derived(tabCount(label))}
+            <Tabs.Trigger class={['detail-tab', {'json-tab': (kind === 'vpcs' || kind === 'networks' || kind === 'floating-ips') && label === 'Raw JSON'}]} value={label}>
+              {#if kind==='vpcs' && label==='Topology'}<Waypoints size={15}/>{:else if kind==='networks' && label==='Ports'}<Cable size={14}/>{:else if kind==='floating-ips' && label==='Port forwarding'}<Share2 size={14}/>{:else if (kind === 'vpcs' || kind === 'networks' || kind === 'floating-ips') && label==='Raw JSON'}<Braces size={14}/>{/if}
+              {label}{#if count !== undefined}<span class="tab-badge mono">{count}</span>{/if}
             </Tabs.Trigger>
           {/each}
         </Tabs.List>
@@ -1477,7 +1604,7 @@
                 onChanged={() => { localTick++; void catalog.refresh(); }}
               />
             {:else if label === 'Raw JSON'}
-              <pre>{JSON.stringify(row, null, 2)}</pre>
+              <pre>{JSON.stringify(kind === 'vpcs' && vpcDetailData?.vpc.id === row.id ? vpcDetailData : row, null, 2)}</pre>
             {:else if label === 'Storage'}
               <div class="row mb-2">
                 <h3 class="text-sm font-semibold">{isFirecracker ? 'Rootfs (firecracker_ext4)' : 'Root Disk'}</h3>
@@ -2553,6 +2680,7 @@
                   {mutationBlocked}
                   flush
                   {resourceHref}
+                  onRename={() => request('edit', [row])}
                   onAddRoute={() => request('add-route', [row])}
                   onCreate={createResource}
                   onSelectTab={next => { tab = next; }}
@@ -2589,7 +2717,7 @@
               <div class="row mb-4">
                 <span class="text-xs muted">Static routes for VPC traffic steering</span>
                 <span class="spacer"></span>
-                <button class="btn small primary" type="button" onclick={() => request('add-route', [row])}><Plus size={13}/>Add route</button>
+                <button class="btn small primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => request('add-route', [row])}><Plus size={13}/>Add static route</button>
               </div>
               {#if vpcDetailError}
                 <p class="error">{vpcDetailError}</p>
@@ -2635,6 +2763,188 @@
                   </tbody>
                 </table>
               {:else}<p class="muted">No VPC peerings attached.</p>{/if}
+            {:else if label === 'Ports' && kind === 'networks'}
+              <div class="row mb-4">
+                <span class="text-xs muted">Virtual network interfaces (NICs) attached to <strong>{row.name}</strong></span>
+                <span class="spacer"></span>
+                {#if createResource}
+                  <button class="btn small" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('ports', { network_id: row.id })}><Plus size={13}/>Create port</button>
+                {/if}
+              </div>
+              {#if netPortsError}
+                <p class="error">{netPortsError}</p>
+              {:else if netPortsLoading && !netPortsData}
+                <p class="muted">Loading ports…</p>
+              {:else if netPortsData?.length}
+                <table class="sub-table">
+                  <thead><tr><th>Instance / Owner</th><th>Private IP</th><th>MAC address</th><th>Floating IP</th><th>Security groups</th><th>State</th></tr></thead>
+                  <tbody>
+                    {#each netPortsData as port (port.id)}
+                      {const ownerVM = $derived(port.owner_type === 'vm' ? catalog.data.vms.find(v => v.id === port.owner_id) : undefined)}
+                      {const matchedFip = $derived(catalog.data['floating-ips'].find(f => f.port_id === port.id))}
+                      {const attachedSGs = $derived(netSGByPortID[port.id] ?? [])}
+                      <tr>
+                        <td>
+                          <div class="net-owner-cell">
+                            <span class="net-owner-ico"><Server size={13}/></span>
+                            <div class="grid">
+                              {#if ownerVM}
+                                <a class="link font-medium" href={resourceHref('vms', ownerVM.id, ownerVM)}>{ownerVM.name}</a>
+                                <span class="text-xs muted">{ownerVM.runtime === 'firecracker' ? 'VM · Firecracker' : 'VM · KVM'}</span>
+                              {:else}
+                                <span class="font-medium">{title(port.owner_type)}</span>
+                                <span class="mono text-xs muted">{shortKey(port.owner_id)}</span>
+                              {/if}
+                            </div>
+                          </div>
+                        </td>
+                        <td class="mono">{port.ip_addresses?.map(ip => ip.split('/')[0]).join(', ') || '—'}</td>
+                        <td><a class="link mono" href={resourceHref('ports', port.id, port)}>{port.mac_address}</a></td>
+                        <td>
+                          {#if matchedFip}
+                            <a class="link mono" href={resourceHref('floating-ips', matchedFip.id, matchedFip)}>{matchedFip.address}</a>
+                          {:else if port.floating_ip}
+                            <span class="mono">{port.floating_ip}</span>
+                          {:else}
+                            <span class="muted">—</span>
+                          {/if}
+                        </td>
+                        <td>
+                          {#if attachedSGs.length}
+                            <div class="row flex-wrap gap-1.5">
+                              {#each attachedSGs as sg (sg.id)}
+                                <a class="sg-pill" href={resourceHref('security-groups', sg.id)}><Shield size={11}/>{sg.name}</a>
+                              {/each}
+                            </div>
+                          {:else}<span class="muted">—</span>{/if}
+                        </td>
+                        <td><Badge value={port.state}/></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No ports attached to this network yet.</p>{/if}
+              <div class="tip-note mt-4">
+                <Info size={15}/>
+                <span>Ports are created automatically when launching instances into this network. Click an instance to manage its NICs or firewall rules directly.</span>
+              </div>
+            {:else if label === 'Port forwarding' && kind === 'floating-ips'}
+              <div class="fip-callout mb-4">
+                <Info size={16}/>
+                {#if row.port_id}
+                  <span>This Floating IP is currently associated <strong>1:1 NAT</strong> to <span class="mono">{row.fixed_ip ?? 'an attached port'}</span>. Disassociate it above if you want to share it across multiple instances via port forwarding rules instead.</span>
+                {:else}
+                  <span>This Floating IP forwards specific TCP/UDP ports to private instances. To route all traffic 1:1 to a single instance instead, use <strong>Associate 1:1 to port</strong> above.</span>
+                {/if}
+              </div>
+              <div class="row mb-4">
+                <span class="text-xs muted">Forward TCP/UDP ports from <strong class="mono">{row.address}</strong> to private instance IPs</span>
+                <span class="spacer"></span>
+                {#if createResource}
+                  <button class="btn small primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('port-forwarding', { floating_ip_id: row.id })}><Plus size={13}/>Add forwarding rule</button>
+                {/if}
+              </div>
+              {#if fipForwardingRules.length}
+                <table class="sub-table">
+                  <thead><tr><th>Rule</th><th>Protocol</th><th>Public port</th><th>Target instance / IP</th><th>Private port</th><th>State</th><th></th></tr></thead>
+                  <tbody>
+                    {#each fipForwardingRules as r (r.id)}
+                      {const targetVM = $derived(catalog.data.vms.find(v => (v.ip_addresses ?? []).includes(r.target_ip)))}
+                      <tr>
+                        <td class="font-medium">{r.name}</td>
+                        <td><span class="proto-badge">{String(r.protocol).toUpperCase()}</span></td>
+                        <td class="mono font-medium">:{r.public_port}</td>
+                        <td>
+                          {#if targetVM}
+                            <div class="grid">
+                              <a class="link font-medium" href={resourceHref('vms', targetVM.id, targetVM)}>{targetVM.name}</a>
+                              <span class="mono text-xs muted">{r.target_ip}</span>
+                            </div>
+                          {:else}
+                            <span class="mono">{r.target_ip}</span>
+                          {/if}
+                        </td>
+                        <td class="mono">:{r.private_port}</td>
+                        <td><Badge value={r.state}/></td>
+                        <td class="text-right">
+                          <button class="icon" type="button" disabled={vpcBusy || !!mutationBlocked} aria-label="Delete forwarding rule" title={mutationBlocked || 'Delete rule'} onclick={() => removeForwardingRule(r.id)}><Trash2 size={14}/></button>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No port forwarding rules configured on this Floating IP.</p>{/if}
+              <div class="mode-hint-grid mt-5">
+                <div class={['mode-card', { 'active-mode': !row.port_id && fipForwardingRules.length > 0 }]}>
+                  <div class="mode-card-head">
+                    <span>Port forwarding</span>
+                    {#if !row.port_id && fipForwardingRules.length > 0}<span class="pill-active">Active</span>{/if}
+                  </div>
+                  <p>Share this single public IP across multiple private VMs and services by TCP/UDP port number.</p>
+                </div>
+                <div class={['mode-card', { 'active-mode': !!row.port_id }]}>
+                  <div class="mode-card-head">
+                    <span>1:1 NAT (Static association)</span>
+                    {#if row.port_id}<span class="pill-active">Active</span>{/if}
+                  </div>
+                  <p>Bind this entire public IP directly to one VM’s network interface (all ports, filtered by Security Groups).</p>
+                </div>
+              </div>
+            {:else if label === 'VPN' && kind === 'vpcs'}
+              {#if createResource}
+                <div class="row mb-4">
+                  <span class="text-xs muted">Site-to-site IPsec and WireGuard tunnels attached to this VPC</span>
+                  <span class="spacer"></span>
+                  <button class="btn small primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('vpn-tunnels', { vpc_id: row.id })}><Plus size={13}/>Create VPN tunnel</button>
+                </div>
+              {/if}
+              {#if vpcVPNS.length}
+                <table class="sub-table">
+                  <thead><tr><th>Name</th><th>Protocol</th><th>Peer gateway</th><th>Peer CIDR</th><th>State</th><th></th></tr></thead>
+                  <tbody>
+                    {#each vpcVPNS as t (t.id)}
+                      <tr>
+                        <td><a class="link font-medium" href={resourceHref('vpn-tunnels', t.id, t)}>{t.name}</a></td>
+                        <td><span class="proto-badge">{String(t.protocol).toUpperCase()}</span></td>
+                        <td class="mono">{t.peer_gateway_ip}</td>
+                        <td class="mono muted">{t.peer_cidr}</td>
+                        <td><Badge value={t.state}/></td>
+                        <td class="text-right">
+                          <button class="icon" type="button" disabled={vpcBusy || !!mutationBlocked} aria-label="Delete VPN tunnel" title={mutationBlocked || 'Delete VPN tunnel'} onclick={() => removeVPNTunnel(t.id)}><Trash2 size={14}/></button>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No site-to-site VPN tunnels configured for this VPC.</p>{/if}
+            {:else if label === 'BGP' && kind === 'vpcs'}
+              {#if createResource}
+                <div class="row mb-4">
+                  <span class="text-xs muted">eBGP/iBGP neighbors for dynamic route exchange on this VPC</span>
+                  <span class="spacer"></span>
+                  <button class="btn small primary" type="button" disabled={!!mutationBlocked} title={mutationBlocked} onclick={() => createResource('bgp-peers', { vpc_id: row.id })}><Plus size={13}/>Add BGP peer</button>
+                </div>
+              {/if}
+              {#if vpcBGPs.length}
+                <table class="sub-table">
+                  <thead><tr><th>Name</th><th>Peer IP</th><th>Peer ASN</th><th>Local ASN</th><th>Hold time</th><th>State</th><th></th></tr></thead>
+                  <tbody>
+                    {#each vpcBGPs as p (p.id)}
+                      <tr>
+                        <td><a class="link font-medium" href={resourceHref('bgp-peers', p.id, p)}>{p.name}</a></td>
+                        <td class="mono">{p.peer_ip}</td>
+                        <td class="mono">{p.peer_asn}</td>
+                        <td class="mono">{p.local_asn}</td>
+                        <td class="mono muted">{p.hold_time_seconds}s</td>
+                        <td><Badge value={p.state}/></td>
+                        <td class="text-right">
+                          <button class="icon" type="button" disabled={vpcBusy || !!mutationBlocked} aria-label="Delete BGP peer" title={mutationBlocked || 'Delete BGP peer'} onclick={() => removeBGPPeer(p.id)}><Trash2 size={14}/></button>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              {:else}<p class="muted">No BGP peers configured for this VPC.</p>{/if}
             {:else if label === 'Load balancers'}
               {#if createResource}
                 <div class="row mb-4">
@@ -2823,10 +3133,13 @@
   .cluster-link { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; }
 
   .detail-main { container: detail-panel / inline-size; min-width: 0; overflow: hidden; }
-  .vpc-switcher { min-height: 34px; padding-block: 4px; font-size: 13px; max-width: 14rem; }
   .detail-main :global(.detail-tab) { flex: none; display: inline-flex; align-items: center; gap: 6px; padding: 12px 6px; color: var(--muted); font-weight: 500; border-bottom: 2px solid transparent; white-space: nowrap; }
   .detail-main :global(.detail-tab[data-state=active]) { color: var(--fg); border-color: var(--accent); }
   .detail-main :global(.detail-tab:focus-visible) { outline-offset: -2px; }
+  .detail-main :global(.vpc-tabs) { gap:clamp(16px,2vw,26px); }
+  .detail-main :global(.vpc-tabs .detail-tab) { height:48px; padding:0; color:var(--soft); }
+  .detail-main :global(.vpc-tabs .detail-tab[data-state=active]) { color:var(--accent); font-weight:560; }
+  .detail-main :global(.vpc-tabs .json-tab) { margin-left:auto; font-size:12px; }
   .detail-main :global(.tab-badge) { font-size: 10.5px; line-height: 16px; padding: 0 5px; border-radius: 999px; background: var(--raised); border: 1px solid var(--line); color: var(--muted); }
   .detail-main :global(.detail-content) { padding: 24px; }
   .detail-main :global(.topology-wrap) { padding: 0; overflow: hidden; }
@@ -2848,6 +3161,20 @@
   .node-pods-btn:hover { border-color: var(--accent); color: var(--accent); }
   .node-pods-row > td { padding: 0 10px 12px; background: color-mix(in srgb, var(--raised) 55%, transparent); }
   .node-pods-panel { padding: 12px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); margin-top: 6px; }
+  .net-owner-cell { display: inline-flex; align-items: center; gap: 9px; }
+  .net-owner-ico { width: 26px; height: 26px; border-radius: 6px; border: 1px solid var(--line); background: var(--raised); color: var(--soft); display: grid; place-items: center; flex: none; }
+  .sg-pill { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; font-weight: 500; padding: 2px 7px; border-radius: 5px; color: #ad6800; background: color-mix(in srgb, #faad14 14%, var(--panel)); border: 1px solid color-mix(in srgb, #faad14 40%, transparent); }
+  .sg-pill:hover { border-color: #d48806; }
+  .proto-badge { display: inline-block; font: 600 11.5px/18px var(--mono); padding: 0 7px; border-radius: 4px; background: var(--raised); border: 1px solid var(--border-strong); color: var(--soft); }
+  .tip-note { display: flex; align-items: center; gap: 8px; padding: 11px 14px; border-radius: 6px; background: var(--raised); border: 1px solid var(--line); font-size: 12px; color: var(--soft); }
+  .fip-callout { display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: 6px; background: color-mix(in srgb, var(--primary) 7%, var(--panel)); border: 1px solid color-mix(in srgb, var(--primary) 30%, var(--line)); color: var(--accent); font-size: 12.5px; line-height: 1.5; }
+  .fip-callout :global(svg) { flex: none; margin-top: 2px; }
+  .mode-hint-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .mode-card { padding: 12px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--raised); display: grid; gap: 4px; }
+  .mode-card.active-mode { border-color: color-mix(in srgb, var(--primary) 50%, var(--line)); background: color-mix(in srgb, var(--primary) 5%, var(--panel)); }
+  .mode-card-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; }
+  .mode-card p { font-size: 12px; color: var(--muted); line-height: 1.45; }
+  .pill-active { margin-left: auto; font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 4px; background: var(--primary); color: #fff; }
   @container detail (max-width: 34rem) {
     .detail-title { flex: 1 1 100%; align-items: flex-start; flex-wrap: wrap; }
     .detail-heading { flex: 1 1 10rem; }

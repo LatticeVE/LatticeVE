@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
   import {
-    ArrowRight, Boxes, ChevronDown, ChevronRight, ChevronUp, Cloud, Globe,
-    List, Maximize2, Minus, Network, Plus, Route, Server, Share2, Shield, Waypoints
+    ArrowLeft, ArrowRight, Boxes, ChevronDown, ChevronRight, ChevronUp, Cloud, ExternalLink, Globe,
+    List, Maximize2, Minimize2, Minus, Network, Plus, Scan, Server, Share2, Shield, Waypoints
   } from '@lucide/svelte';
+  import VpcRouterPanel from './VpcRouterPanel.svelte';
   import { unwrap, type Client } from './api';
   import type { Catalog } from './catalog.svelte';
   import type { Kind, Row } from './model';
@@ -28,7 +28,7 @@
 
   let {
     detail, catalog, client, refreshTick = 0, mutationBlocked, flush = false,
-    resourceHref, onAddRoute, onCreate, onSelectTab
+    resourceHref, onRename, onAddRoute, onCreate, onSelectTab
   }: {
     detail: VPCDetail;
     catalog: Catalog;
@@ -37,6 +37,7 @@
     mutationBlocked?: string;
     flush?: boolean;
     resourceHref: (target: Kind, id: string, resource?: Row) => string;
+    onRename: () => void;
     onAddRoute: () => void;
     onCreate?: (kind: Kind, prefill?: Record<string, string>) => void;
     onSelectTab: (tab: string) => void;
@@ -78,7 +79,15 @@
   let zoom = $state(1);
   let expandedSubnets = $state<Record<string, boolean>>({});
   let selection = $state<Selection>({ type: 'vpc' });
-  let selectionInitializedFor = '';
+  let enlarged = $state(false);
+  $effect(() => {
+    vpc.id;
+    selection = { type: 'vpc' };
+  });
+  const provider = $derived(providerNet && {
+    name: providerNet.name,
+    href: resourceHref('provider-networks', providerNet.id, providerNet)
+  });
 
   let portsBySubnet = $state<Record<string, Port[]>>({});
   let sgDetails = $state<Record<string, SecurityGroup>>({});
@@ -96,9 +105,9 @@
     refreshTick;
     const projectID = vpc.project_id;
     const subnetIDs = subnets.map(s => s.id);
-    const sgIDs = (catalog.data['security-groups'] ?? [])
+    const sgIDs = subnetIDs.length ? (catalog.data['security-groups'] ?? [])
       .filter(s => s.project_id === projectID)
-      .map(s => s.id);
+      .map(s => s.id) : [];
 
     const seq = ++fetchSeq;
     portsLoading = subnetIDs.length > 0;
@@ -204,24 +213,6 @@
     return map;
   });
 
-  // Default selection when switching VPCs: first attached SG if present, else VPC root.
-  $effect(() => {
-    const vpcID = vpc.id;
-    const loading = portsLoading;
-    const firstSG = vpcSGs[0];
-    untrack(() => {
-      if (selectionInitializedFor !== vpcID) {
-        if (firstSG) {
-          selection = { type: 'sg', id: firstSG.id, subnetID: subnets.find(s => (sgsBySubnetID.get(s.id) ?? []).some(g => g.id === firstSG.id))?.id };
-          selectionInitializedFor = vpcID;
-        } else if (!loading) {
-          selection = { type: 'vpc' };
-          selectionInitializedFor = vpcID;
-        }
-      }
-    });
-  });
-
   function stateTone(state: string) {
     if (state === 'ready' || state === 'running' || state === 'enabled' || state === 'active') return 'ready';
     if (state === 'error' || state === 'failed' || state === 'unreachable') return 'error';
@@ -257,12 +248,12 @@
   }
 
   function zoomIn() { zoom = Math.min(1.4, Math.round((zoom + 0.1) * 10) / 10); }
-  function zoomOut() { zoom = Math.max(0.6, Math.round((zoom - 0.1) * 10) / 10); }
+  function zoomOut() { zoom = Math.max(0.1, Math.round((zoom - 0.1) * 10) / 10); }
   function fitZoom() {
     if (!canvasEl || !stageWidth) { zoom = 1; return; }
-    const avail = Math.max(320, canvasEl.clientWidth - 24);
-    const next = Math.min(1, Math.max(0.6, Math.floor((avail / stageWidth) * 20) / 20));
-    zoom = next;
+    const ratio = Math.min((canvasEl.clientWidth - 32) / stageWidth, (canvasEl.clientHeight - 32) / stageHeight);
+    zoom = Math.min(1, Math.max(0.1, Math.floor(ratio * 100) / 100));
+    canvasEl.scrollTo(0, 0);
   }
 
   function computeEdges() {
@@ -272,8 +263,8 @@
     }
     const stageRect = stageEl.getBoundingClientRect();
     const scale = zoom || 1;
-    stageWidth = stageEl.scrollWidth;
-    stageHeight = stageEl.scrollHeight;
+    stageWidth = stageEl.offsetWidth;
+    stageHeight = stageEl.offsetHeight;
 
     const box = (key: string) => {
       const el = stageEl!.querySelector<HTMLElement>(`[data-node-key="${CSS.escape(key)}"]`);
@@ -428,8 +419,9 @@
   });
 </script>
 
-<div class={['topo-shell', { flush }]}>
-  <!-- Toolbar -->
+<svelte:window onkeydown={e => { if (e.key === 'Escape' && enlarged && !document.querySelector('[role=\"dialog\"]')) enlarged = false; }}/>
+<div class={['topo-shell', { flush, enlarged }]}>
+  <div class="topo-workspace">
   <div class="topo-toolbar">
     <div class="row flex-wrap gap-3">
       <div class="view-toggle" role="group" aria-label="Topology view mode">
@@ -440,26 +432,27 @@
           <List size={14}/>List
         </button>
       </div>
-      {#if viewMode === 'map'}
+      {#if viewMode === 'map' && (subnets.length || loadBalancers.length)}
         <div class="legend" aria-hidden="true">
           <span class="legend-item"><span class="line-solid"></span>Membership</span>
-          <span class="legend-item"><span class="line-dashed"></span>Backend</span>
+          {#if edges.some(edge => edge.kind === 'backend')}<span class="legend-item"><span class="line-dashed"></span>Backend</span>{/if}
         </div>
       {/if}
     </div>
 
-    {#if viewMode === 'map'}
-      <div class="zoom-controls" aria-label="Zoom controls">
-        <button class="icon small" type="button" aria-label="Zoom out" disabled={zoom <= 0.6} onclick={zoomOut}><Minus size={14}/></button>
-        <span class="zoom-readout mono">{Math.round(zoom * 100)}%</span>
-        <button class="icon small" type="button" aria-label="Zoom in" disabled={zoom >= 1.4} onclick={zoomIn}><Plus size={14}/></button>
-        <button class="icon small" type="button" aria-label="Fit to view" title="Fit to view" onclick={fitZoom}><Maximize2 size={13}/></button>
-      </div>
-    {/if}
+    <div class="zoom-controls" role="group" aria-label="Topology controls">
+      {#if viewMode === 'map'}
+        <button class="icon small" type="button" aria-label="Zoom out" disabled={zoom <= 0.1} onclick={zoomOut}><Minus size={15}/></button>
+        <button class="zoom-readout mono" type="button" aria-label="Reset zoom" title="Reset zoom" onclick={() => zoom=1}>{Math.round(zoom * 100)}%</button>
+        <button class="icon small" type="button" aria-label="Zoom in" disabled={zoom >= 1.4} onclick={zoomIn}><Plus size={15}/></button>
+        <span class="divider"></span>
+        <button class="icon small" type="button" aria-label="Fit to view" title="Fit to view" onclick={fitZoom}><Scan size={16}/></button>
+      {/if}
+      <button class="icon small" type="button" aria-label={enlarged?'Restore topology':'Expand topology'} title={enlarged?'Restore topology':'Expand topology'} onclick={() => enlarged=!enlarged}>
+        {#if enlarged}<Minimize2 size={16}/>{:else}<Maximize2 size={16}/>{/if}
+      </button>
+    </div>
   </div>
-
-  <!-- Main Workspace: Map/List + Right Inspector -->
-  <div class="topo-workspace">
     {#if viewMode === 'map'}
       <div class="map-viewport" bind:this={canvasEl}>
         <div
@@ -480,20 +473,39 @@
 
             <!-- Top Row: VPC Root + Load Balancers -->
             <div class="top-row">
-              <button
-                type="button"
-                data-node-key="vpc"
-                class={['topo-node vpc-node', { selected: isSelected({ type: 'vpc' }) }]}
-                onclick={() => selection = { type: 'vpc' }}
-              >
-                <span class="node-icon blue"><Cloud size={17}/></span>
-                <span class="node-text">
-                  <span class="node-title">{vpc.name}</span>
-                  <span class="node-sub mono">{vpc.cidr}</span>
+              <div class="router-column">
+                {#if vpc.external_provider_network_id}
+                  {#snippet providerNode()}
+                    <span class="node-icon uplink"><Globe size={21}/></span>
+                    <span class="node-text">
+                      <span class="node-title">{provider?.name ?? 'Provider network'}</span>
+                      <span class="node-sub">{provider ? 'Provider network' : 'External uplink'}</span>
+                    </span>
+                  {/snippet}
+                  {#if provider}
+                    <a href={provider.href} class="topo-node provider-node">{@render providerNode()}<ExternalLink size={14} class="muted"/></a>
+                  {:else}
+                    <div class="topo-node provider-node">{@render providerNode()}</div>
+                  {/if}
+                  <div class="uplink-wire">
+                    <span>SNAT <span class="mono">{vpc.snat_ip || 'Pending'}</span></span>
+                  </div>
+                {/if}
+                <button
+                  type="button"
+                  data-node-key="vpc"
+                  class={['topo-node vpc-node', { selected: isSelected({ type: 'vpc' }) }]}
+                  onclick={() => selection = { type: 'vpc' }}
+                >
+                  <span class="node-icon blue"><Cloud size={21}/></span>
+                  <span class="node-text">
+                    <span class="node-title" title={vpc.name}>{vpc.name}</span>
+                    <span class="node-sub mono">{vpc.cidr}</span>
+                  </span>
                   <span class="node-type-tag">VPC</span>
-                </span>
-                <span class={['state-dot', `dot-${stateTone(vpc.state)}`]} title={vpc.state}></span>
-              </button>
+                  <span class={['state-dot', `dot-${stateTone(vpc.state)}`]} title={vpc.state}></span>
+                </button>
+              </div>
 
               {#each loadBalancers as lb (lb.id)}
                 <button
@@ -607,16 +619,16 @@
               </div>
             {:else}
               <div class="empty-map">
-                <p class="font-medium">No subnets in this VPC yet</p>
-                <p class="text-xs muted">Create a routed subnet inside <span class="mono">{vpc.cidr}</span> to connect security groups, instances, and load balancer backends.</p>
+                <h3>Add your first subnet</h3>
+                <p>Choose a range within <span class="mono">{vpc.cidr}</span> to connect instances and load balancers to this VPC.</p>
                 {#if onCreate}
                   <button
-                    class="btn small primary"
+                    class="btn primary"
                     type="button"
                     disabled={!!mutationBlocked}
                     title={mutationBlocked}
                     onclick={() => onCreate('networks', { zone_id: vpc.zone_id, vpc_id: vpc.id })}
-                  ><Plus size={13}/>Add first subnet</button>
+                  ><Plus size={16}/>Add subnet</button>
                 {/if}
               </div>
             {/if}
@@ -722,6 +734,9 @@
 
     <!-- Right-side Inspector Panel -->
     <aside class="inspector" aria-label="Topology inspector">
+      {#if selection.type !== 'vpc'}
+        <button type="button" class="link return-router" onclick={() => selection = { type: 'vpc' }}><ArrowLeft size={14}/>VPC router</button>
+      {/if}
       {#if selection.type === 'sg' && selectedSG}
         {const ingressRules = $derived((selectedSG.rules ?? []).filter(r => r.direction === 'ingress').sort((a, b) => a.priority - b.priority))}
         {const egressRules = $derived((selectedSG.rules ?? []).filter(r => r.direction === 'egress').sort((a, b) => a.priority - b.priority))}
@@ -861,7 +876,7 @@
         <div class="inspector-section stack-tight">
           <a class="btn small primary justify-center" href={scopedHref('/vms/new', { ...catalog.scope, projectID: vpc.project_id, zoneID: vpc.zone_id, networkID: selectedSubnet.id })}><Plus size={13}/>Launch instance</a>
           <div class="row gap-2">
-            <a class="btn small flex-1 justify-center" href={scopedHref('/ports', { ...catalog.scope, projectID: vpc.project_id, zoneID: vpc.zone_id, networkID: selectedSubnet.id })}>Ports</a>
+            <a class="btn small flex-1 justify-center" href={scopedHref('/networks/' + encodeURIComponent(selectedSubnet.id), { ...catalog.scope, projectID: vpc.project_id, zoneID: vpc.zone_id }, 'Ports')}>Ports</a>
             <a class="btn small flex-1 justify-center" href={resourceHref('networks', selectedSubnet.id, selectedSubnet)}>Inspect</a>
           </div>
         </div>
@@ -907,49 +922,8 @@
         </div>
 
       {:else}
-        <!-- VPC Root Inspector -->
-        <div class="inspector-head">
-          <div class="row justify-between gap-2">
-            <span class="inspector-eyebrow">VPC Router</span>
-            <Badge value={vpc.state}/>
-          </div>
-          <h3>{vpc.name}</h3>
-          <p class="mono text-xs muted">{vpc.cidr}</p>
-        </div>
-
-        <div class="inspector-section kv-list">
-          <div class="kv-row">
-            <span class="muted">External SNAT</span>
-            {#if vpc.external_provider_network_id}
-              <span class="mono">{vpc.snat_ip || 'Pending'}</span>
-            {:else}
-              <span class="muted">Internal only</span>
-            {/if}
-          </div>
-          {#if providerNet}
-            <div class="kv-row">
-              <span class="muted">Provider</span>
-              <a class="link" href={resourceHref('provider-networks', providerNet.id, providerNet)}>{providerNet.name}</a>
-            </div>
-          {/if}
-          <div class="kv-row"><span class="muted">Subnets</span><span class="mono">{subnets.length}</span></div>
-          <div class="kv-row"><span class="muted">Load balancers</span><span class="mono">{loadBalancers.length}</span></div>
-          <div class="kv-row"><span class="muted">Peerings</span><span class="mono">{peerings.length}</span></div>
-          <div class="kv-row"><span class="muted">Static routes</span><span class="mono">{routes.length}</span></div>
-        </div>
-
-        <div class="inspector-section stack-tight">
-          {#if onCreate}
-            <button class="btn small primary justify-center" type="button" disabled={!!mutationBlocked} onclick={() => onCreate('networks', { zone_id: vpc.zone_id, vpc_id: vpc.id })}><Plus size={13}/>Add subnet</button>
-          {/if}
-          <div class="row flex-wrap gap-2">
-            <button class="btn small flex-1 justify-center" type="button" disabled={!!mutationBlocked} onclick={onAddRoute}><Plus size={12}/>Route</button>
-            {#if onCreate}
-              <button class="btn small flex-1 justify-center" type="button" disabled={!!mutationBlocked} onclick={() => onCreate('load-balancers', { vpc_id: vpc.id })}><Plus size={12}/>LB</button>
-              <button class="btn small flex-1 justify-center" type="button" disabled={!!mutationBlocked} onclick={() => onCreate('vpc-peerings', { zone_id: vpc.zone_id, vpc_a_id: vpc.id })}><Plus size={12}/>Peering</button>
-            {/if}
-          </div>
-        </div>
+        <VpcRouterPanel {detail} {provider} {onRename} {onAddRoute} {onCreate} blocked={mutationBlocked}
+          showAddSubnet={viewMode === 'map' && subnets.length > 0}/>
 
         {#if routes.length}
           <div class="inspector-section">
@@ -989,87 +963,49 @@
 </div>
 
 <style>
-  .topo-shell {
-    border: 1px solid var(--line);
-    border-radius: 12px;
-    background: var(--panel);
-    overflow: hidden;
-    display: grid;
-  }
-  .topo-shell.flush {
-    border: 0;
-    border-radius: 0;
-  }
-
+  .topo-shell { border:1px solid var(--line); border-radius:6px; background:var(--panel); overflow:hidden; }
+  .topo-shell.flush { border:0; border-radius:0; }
+  .topo-shell.enlarged { position:fixed; inset:12px; z-index:55; border-radius:6px; box-shadow:0 0 0 100vmax #0305099c; }
+  :global(body:has(.topo-shell.enlarged)) { overflow:hidden; }
   .topo-toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 10px 14px;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--line);
-    background: var(--panel);
+    display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0;
+    padding:0 16px; border-bottom:1px solid var(--line); background:var(--panel);
   }
-
-  .view-toggle {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px;
-    border-radius: 8px;
-    border: 1px solid var(--line);
-    background: var(--raised);
-    gap: 2px;
-  }
+  .view-toggle { display:inline-flex; border:1px solid var(--border-strong); border-radius:4px; overflow:hidden; }
   .toggle-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: 6px;
-    font-size: 12.5px;
-    font-weight: 500;
-    color: var(--muted);
-    background: transparent;
+    display:inline-flex; align-items:center; gap:6px; padding:0 11px;
+    height:27px; font-size:12px; font-weight:500; color:var(--soft);
   }
-  .toggle-btn:hover { color: var(--fg); }
-  .toggle-btn.active {
-    background: var(--panel);
-    color: var(--accent);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
-  }
-
+  .toggle-btn + .toggle-btn { border-left:1px solid var(--line); }
+  .toggle-btn:hover { color:var(--fg); }
+  .toggle-btn.active { background:var(--active); color:var(--accent); }
   .legend { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--muted); }
   .legend-item { display: inline-flex; align-items: center; gap: 6px; }
   .line-solid { width: 18px; height: 0; border-top: 1.5px solid var(--border-strong); }
   .line-dashed { width: 18px; height: 0; border-top: 1.5px dashed var(--primary); }
 
-  .zoom-controls { display: inline-flex; align-items: center; gap: 4px; }
-  .zoom-readout { font-size: 12px; min-width: 44px; text-align: center; color: var(--soft); }
-
+  .zoom-controls { display:inline-flex; align-items:center; gap:2px; }
+  .zoom-controls .icon { color:var(--soft); }
+  .divider { height:20px; border-left:1px solid var(--line); margin:0 5px; }
+  .zoom-readout { font-size:12px; min-width:39px; color:var(--soft); }
   .topo-workspace {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 320px;
-    min-height: 480px;
+    display:grid;
+    grid-template-columns:minmax(0,1fr) clamp(300px,25%,342px);
+    grid-template-rows:48px minmax(0,1fr);
+    height:clamp(540px,calc(100dvh - 250px),900px);
   }
-
+  .enlarged .topo-workspace { height:100%; }
   .map-viewport {
-    overflow: auto;
-    padding: 28px 24px 36px;
-    background-color: color-mix(in srgb, var(--raised) 50%, var(--panel));
-    background-image: radial-gradient(color-mix(in srgb, var(--border-strong) 45%, transparent) 1px, transparent 1px);
-    background-size: 16px 16px;
-    position: relative;
+    display:flex; overflow:auto; padding:16px; position:relative;
+    background-color:color-mix(in srgb,var(--primary) 1.4%,var(--panel));
+    background-image:radial-gradient(color-mix(in srgb,var(--primary) 17%,var(--line)) .8px,transparent .95px);
+    background-size:17px 17px;
   }
-  .map-scaler { min-width: max-content; }
+  .map-scaler { flex:none; margin:auto; overflow:clip; }
   .map-stage {
-    position: relative;
-    display: inline-grid;
-    gap: 48px;
-    padding: 4px 12px 12px 26px;
-    transform-origin: top left;
+    width:max-content; position:relative; display:grid; justify-items:center;
+    gap:46px; padding:5px; transform-origin:top left;
   }
-
   .edge-layer {
     position: absolute;
     inset: 0;
@@ -1092,7 +1028,7 @@
     position: relative;
     z-index: 1;
     display: flex;
-    align-items: center;
+    align-items: flex-end;
     justify-content: center;
     flex-wrap: nowrap;
     gap: 28px;
@@ -1128,7 +1064,7 @@
     gap: 10px;
     text-align: left;
     padding: 9px 11px;
-    border-radius: 10px;
+    border-radius: 6px;
     border: 1px solid var(--line);
     background: var(--panel);
     color: var(--fg);
@@ -1147,8 +1083,21 @@
     background: color-mix(in srgb, var(--active) 65%, var(--panel));
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 22%, transparent);
   }
-  .vpc-node, .lb-node { min-width: 212px; border-top: 3px solid var(--primary); padding-top: 8px; }
-  .lb-node { border-top-color: #6366f1; }
+  .lb-node { width:212px; border-top:3px solid #6366f1; }
+  .router-column { display:grid; width:264px; }
+  .router-column .topo-node { padding:13px 15px; min-height:68px; gap:12px; }
+  .router-column .node-icon { height:36px; width:36px; border-radius:6px; }
+  .router-column .node-icon.uplink { background:var(--active); color:var(--drawing); }
+  .router-column .node-title { font-size:14px; }
+  .router-column .node-sub { color:var(--soft); font-size:12px; }
+  .router-column .node-type-tag { margin:0; color:var(--accent); background:var(--panel); border-color:var(--facet); font-size:11px; }
+  .provider-node { border-color:var(--border-strong); }
+  div.provider-node { cursor:default; }
+  .uplink-wire { height:68px; display:grid; place-items:center; position:relative; color:var(--soft); }
+  .uplink-wire::before,.empty-map::before { content:''; position:absolute; left:50%; top:0; height:100%; border-left:1.5px solid color-mix(in srgb,var(--soft) 40%,var(--facet)); }
+  .uplink-wire::after,.empty-map::after { content:''; position:absolute; left:calc(50% - 3px); top:-3px; width:7px; height:7px; border:1px solid var(--muted); border-radius:50%; background:var(--panel); }
+  .uplink-wire>span { position:relative; padding:3px 9px; border:1px solid var(--line); background:var(--panel); border-radius:4px; font-size:11px; }
+  .uplink-wire .mono { margin-left:5px; color:var(--fg); font-size:11.5px; }
   .subnet-node { width: 100%; border-top: 3px solid var(--primary); padding-top: 8px; }
   .node-type-tag {
     justify-self: start;
@@ -1224,17 +1173,16 @@
   }
 
   .empty-map {
-    padding: 36px 24px;
-    border: 1px dashed var(--border-strong);
-    border-radius: 12px;
-    background: var(--panel);
-    text-align: center;
-    display: grid;
-    gap: 8px;
-    justify-items: center;
-    max-width: 440px;
-    margin: 0 auto;
+    width:min(382px,calc(100vw - 90px)); position:relative; padding:20px;
+    border:1px dashed color-mix(in srgb,var(--accent) 50%,var(--panel)); border-radius:6px;
+    background:var(--panel); text-align:center; display:grid; gap:5px; justify-items:center;
   }
+  .empty-map::before { top:-47px; height:46px; border-color:var(--accent); border-left-style:dashed; }
+  .empty-map::after { top:-51px; border-color:var(--accent); }
+  .empty-map h3 { font-weight:600; font-size:15px; }
+  .empty-map p { color:var(--soft); font-size:12.5px; line-height:1.65; }
+  .empty-map .mono { font-size:12px; }
+  .empty-map button { margin-top:9px; }
 
   .list-pane {
     padding: 16px;
@@ -1250,7 +1198,9 @@
   .selectable-row:hover { background: var(--hover); }
   .selectable-row.selected { background: color-mix(in srgb, var(--active) 70%, transparent); }
 
+  .return-router { padding:12px 16px; border-bottom:1px solid var(--line); }
   .inspector {
+    grid-column:2; grid-row:1 / 3; grid-template-columns:minmax(0,1fr);
     border-left: 1px solid var(--line);
     background: var(--panel);
     display: grid;
@@ -1357,8 +1307,23 @@
   }
   .sg-chip:hover { border-color: #d97706; }
 
-  @media (max-width: 1050px) {
-    .topo-workspace { grid-template-columns: minmax(0, 1fr); }
-    .inspector { border-left: 0; border-top: 1px solid var(--line); }
+  @container detail-panel (width < 1020px) {
+    .legend {display:none}
+  }
+  @container detail-panel (width < 850px) {
+    .topo-workspace { height:auto; grid-template-columns:minmax(0,1fr); grid-template-rows:48px minmax(420px,60dvh) auto; }
+    .inspector { grid-column:1; grid-row:3; border-left:0; border-top:1px solid var(--line); overflow:visible; }
+    .enlarged { overflow:auto; }
+    .enlarged .topo-workspace { height:auto; }
+    .map-viewport { padding:10px; }
+  }
+  @container detail-panel (width < 440px) {
+    .topo-toolbar {padding:0 7px;gap:4px}
+    .toggle-btn {padding:0 7px;gap:4px}
+    .zoom-controls .icon {width:25px}
+    .zoom-controls .divider {display:none}
+    .zoom-readout {min-width:34px;font-size:11px}
+    .router-column {width:min(264px,calc(100vw - 80px))}
+    .empty-map {padding:14px}
   }
 </style>
