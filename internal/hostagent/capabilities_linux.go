@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
-	"time"
 )
 
 const kvmGetAPIVersion = 0xAE00
@@ -19,6 +18,7 @@ var (
 	hasPrevCPU   bool
 	prevCPUTotal uint64
 	prevCPUIdle  uint64
+	libvirtCache libvirtVersionCache
 )
 
 func probeCapabilities(ctx context.Context) (Capabilities, error) {
@@ -36,11 +36,10 @@ func probeCapabilities(ctx context.Context) (Capabilities, error) {
 		caps.Load1m = load1m
 	}
 	caps.KVMAvailable = probeKVM()
-	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, getLibvirtProbeTimeout())
 	defer cancel()
-	if output, err := exec.CommandContext(probeCtx, "virsh", "-c", "qemu:///system", "version").Output(); err == nil {
-		caps.LibvirtVersion = libvirtVersion(string(output))
-	}
+	output, err := exec.CommandContext(probeCtx, "virsh", "-c", "qemu:///system", "version").Output()
+	caps.LibvirtVersion = libvirtCache.record(string(output), err)
 	return caps, nil
 }
 
