@@ -57,8 +57,23 @@ func TestParseImageManifestNormalizesDefaults(t *testing.T) {
 		t.Fatalf("ParseImageManifest: %v", err)
 	}
 	got := manifest.Images[0]
-	if got.Name != "almalinux10-k3s-v1.37.4-k3s1-amd64" || got.OSType != "almalinux-10-k3s" || got.MinimumCPUs != 1 || got.MinimumMemoryBytes != 512<<20 {
+	if got.Name != "almalinux10-k3s-v1.37.4-k3s1-amd64" || got.OSType != "linux" || got.MinimumCPUs != 1 || got.MinimumMemoryBytes != 512<<20 {
 		t.Fatalf("normalized entry = %#v", got)
+	}
+}
+
+func TestParseImageManifestAllowsMultiArch(t *testing.T) {
+	amd := validImageEntry()
+	arm := validImageEntry()
+	arm.Arch = "arm64"
+	arm.Name = ""
+	arm.OSType = ""
+	manifest, err := ParseImageManifest(marshalManifest(t, ImageManifest{Schema: 1, Images: []ImageManifestEntry{amd, arm}}))
+	if err != nil {
+		t.Fatalf("ParseImageManifest multi-arch: %v", err)
+	}
+	if len(manifest.Images) != 2 || manifest.Images[1].Arch != "arm64" || manifest.Images[1].Name != "almalinux10-k3s-v1.37.4-k3s1-arm64" || manifest.Images[1].OSType != "linux" {
+		t.Fatalf("unexpected multi-arch manifest: %#v", manifest.Images)
 	}
 }
 
@@ -70,7 +85,7 @@ func TestParseImageManifestRejectsInvalid(t *testing.T) {
 		{name: "schema", mutate: func(m *ImageManifest) { m.Schema = 2 }},
 		{name: "empty", mutate: func(m *ImageManifest) { m.Images = nil }},
 		{name: "version", mutate: func(m *ImageManifest) { m.Images[0].K3sVersion = "1.37.4" }},
-		{name: "arch", mutate: func(m *ImageManifest) { m.Images[0].Arch = "arm64" }},
+		{name: "arch", mutate: func(m *ImageManifest) { m.Images[0].Arch = "riscv64" }},
 		{name: "format", mutate: func(m *ImageManifest) { m.Images[0].Format = "raw" }},
 		{name: "rootfs-url", mutate: func(m *ImageManifest) { m.Images[0].Rootfs.URL = "http://example.com/rootfs.ext4" }},
 		{name: "rootfs-sha", mutate: func(m *ImageManifest) { m.Images[0].Rootfs.SHA256 = "not-a-sha" }},

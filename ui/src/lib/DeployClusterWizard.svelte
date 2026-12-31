@@ -190,6 +190,7 @@
         network_id: selectedNetwork.id,
         ...(storagePoolID ? { storage_pool_id: storagePoolID } : {}),
         runtime,
+        ...(selectedTemplate.architecture ? { architecture: selectedTemplate.architecture } : {}),
         cni,
         k3s_version: k3sVersion.trim(),
         template_id: selectedTemplate.id,
@@ -365,7 +366,8 @@
                   {const selected = $derived(templateID === t.id)}
                   <button type="button" class={['pick-card', { selected }]} onclick={() => templateID = t.id}>
                     <div class="row justify-between gap-2"><span class="row font-medium truncate"><Disc3 size={14} class="muted"/>{t.name}</span>{#if selected}<Check size={15} color="var(--accent)"/>{/if}</div>
-                    <div class="row gap-1.5 text-xs muted mt-1">
+                    <div class="row gap-1.5 text-xs muted mt-1 flex-wrap">
+                      <span class="pill mono">{t.architecture ?? 'amd64'}</span>
                       <span class="pill mono">{t.format}</span>
                       {#if t.official_k3s}<span class="pill">Official</span>{/if}
                       {#if t.k3s_version}<span class="mono">{t.k3s_version}</span>{/if}

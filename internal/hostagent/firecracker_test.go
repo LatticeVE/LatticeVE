@@ -628,3 +628,62 @@ func TestStartMicroVMRequiresConsoleWrapperForDiskLock(t *testing.T) {
 		t.Fatalf("expected missing console wrapper error, got %v", err)
 	}
 }
+
+type fakeKernelDownloader struct {
+	data  []byte
+	calls int
+}
+
+func (f *fakeKernelDownloader) OpenRawTemplate(context.Context, string) (io.ReadCloser, error) {
+	return nil, errors.New("unused")
+}
+
+func (f *fakeKernelDownloader) OpenTemplateKernel(context.Context, string) (io.ReadCloser, error) {
+	f.calls++
+	return io.NopCloser(bytes.NewReader(f.data)), nil
+}
+
+func TestFirecrackerMultiArchBootArgsAndKernelCache(t *testing.T) {
+	if got := defaultFirecrackerBootArgs("amd64"); !strings.Contains(got, "console=ttyS0") {
+		t.Fatalf("amd64 boot args = %q", got)
+	}
+	if got := defaultFirecrackerBootArgs("arm64"); !strings.Contains(got, "console=ttyAMA0") || strings.Contains(got, "reboot=k") {
+		t.Fatalf("arm64 boot args = %q", got)
+	}
+
+	kernelData := []byte("fake-arm64-Image-kernel-bytes")
+	sum := sha256.Sum256(kernelData)
+	shaHex := hex.EncodeToString(sum[:])
+	dl := &fakeKernelDownloader{data: kernelData}
+	cacheDir := filepath.Join(t.TempDir(), "kernels")
+	exec := &VMExecutor{
+		KernelCacheDir: cacheDir,
+		Templates:      dl,
+	}
+	task := catalog.HostVMTask{
+		TemplateID:   "00000000-0000-4000-8000-0000000000aa",
+		KernelSHA256: shaHex,
+	}
+
+	// First call downloads and caches kernel.
+	p1, err := exec.ensureFirecrackerKernel(context.Background(), task)
+	if err != nil {
+		t.Fatalf("ensureFirecrackerKernel first call: %v", err)
+	}
+	if dl.calls != 1 || p1 != filepath.Join(cacheDir, shaHex+".vmlinux") {
+		t.Fatalf("first call path=%q calls=%d", p1, dl.calls)
+	}
+	// Second call hits cache without downloading again.
+	p2, err := exec.ensureFirecrackerKernel(context.Background(), task)
+	if err != nil || p2 != p1 || dl.calls != 1 {
+		t.Fatalf("second call path=%q calls=%d err=%v", p2, dl.calls, err)
+	}
+	// Mismatched checksum fails.
+	badTask := catalog.HostVMTask{
+		TemplateID:   "00000000-0000-4000-8000-0000000000aa",
+		KernelSHA256: strings.Repeat("f", 64),
+	}
+	if _, err := exec.ensureFirecrackerKernel(context.Background(), badTask); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("expected SHA-256 mismatch, got %v", err)
+	}
+}

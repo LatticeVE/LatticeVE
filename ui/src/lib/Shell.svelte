@@ -26,6 +26,7 @@
   import SetupWizard from './SetupWizard.svelte';
   import OIDCSettings from './OIDCSettings.svelte';
   import LocalUsersSettings from './LocalUsersSettings.svelte';
+  import K3sCatalogDrawer from './K3sCatalogDrawer.svelte';
   import ProfileSettings from './ProfileSettings.svelte';
   import SMTPSettings from './SMTPSettings.svelte';
   import WebhookSettings from './WebhookSettings.svelte';
@@ -47,21 +48,7 @@
   let detailTick = $state(0);
   let openOIDCCreate = $state(false);
   let openLocalUserCreate = $state(false);
-  let syncingK3sImages = $state(false);
-
-  async function triggerK3sImageSync() {
-    if (syncingK3sImages) return;
-    syncingK3sImages = true;
-    try {
-      const res = await unwrap(client.POST('/api/v1/cluster/k3s-images/sync'));
-      notify(res.synced > 0 ? `Synced ${res.synced} official K3s image(s)` : 'Official K3s image catalog is up to date');
-      void catalog.refresh();
-    } catch (err) {
-      notify(message(err));
-    } finally {
-      syncingK3sImages = false;
-    }
-  }
+  let k3sCatalogOpen = $state(false);
   let changePWOpen = $state(false);
   let changePWCurrent = $state('');
   let changePWNew = $state('');
@@ -410,10 +397,9 @@
           {#if current==='hosts'}<button class="btn" disabled={!!unavailable} onclick={()=>request('join')}>Join host</button>{/if}
           {#if current==='projects' && (!me.capabilities || me.capabilities.system_admin)}<button class="btn" onclick={()=>request('account')}>Create account</button>{/if}
           {#if current==='invites'}<button class="btn" onclick={()=>request('accept-invite')}>Accept invite</button>{/if}
-          {#if current==='templates' && (!me.capabilities || me.capabilities.system_admin)}
-            <button class="btn" disabled={syncingK3sImages} onclick={() => void triggerK3sImageSync()}>
-              <RefreshCw size={14} class={syncingK3sImages ? 'animate-spin' : ''}/>
-              {syncingK3sImages ? 'Syncing K3s images…' : 'Sync K3s images'}
+          {#if current==='templates' && canViewSystem}
+            <button class="btn" onclick={() => k3sCatalogOpen = true}>
+              Official K3s catalog
             </button>
           {/if}
           {#if current && scopedOfferings.includes(current) && catalog.project && (!me.capabilities || me.capabilities.system_admin)}
@@ -668,6 +654,13 @@
   <Operation {...operation} data={catalog.data} {client} {upload} issuer={me.issuer} close={()=>operation=undefined} refresh={handleOperationRefresh} track={(id,job)=>catalog.track(target,id,job)} {notify}/>
 {/if}
 {#if toast}<div class="floating toast row" role="status">{toast}<button class="icon" aria-label="Dismiss notification" onclick={()=>toast=''}><X size={15}/></button></div>{/if}
+<K3sCatalogDrawer
+  bind:open={k3sCatalogOpen}
+  {client}
+  canImport={!me.capabilities || me.capabilities.system_admin}
+  {notify}
+  onImported={() => void catalog.refresh()}
+/>
 <Dialog.Root bind:open={changePWOpen}>
   <Dialog.Portal>
     <Dialog.Overlay class="overlay"/>

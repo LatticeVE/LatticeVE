@@ -80,6 +80,7 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 			NetworkID              string   `json:"network_id"`
 			StoragePoolID          string   `json:"storage_pool_id"`
 			Runtime                string   `json:"runtime"`
+			Architecture           string   `json:"architecture"`
 			CNI                    string   `json:"cni"`
 			K3sVersion             string   `json:"k3s_version"`
 			TemplateID             string   `json:"template_id"`
@@ -106,12 +107,14 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 			input.ControlPlaneCount = 1
 		}
 		input.Runtime = strings.TrimSpace(input.Runtime)
+		input.Architecture = strings.TrimSpace(input.Architecture)
 		input.CNI = strings.TrimSpace(input.CNI)
 		input.UpgradeChannel = strings.TrimSpace(input.UpgradeChannel)
 		if !ok || !catalog.ValidUUID(input.NetworkID) || (input.TemplateID != "" && !catalog.ValidUUID(input.TemplateID)) ||
 			(input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID)) ||
 			!catalog.ValidUUID(input.ControlPlaneOfferingID) || !catalog.ValidUUID(input.WorkerOfferingID) ||
 			(input.Runtime != "" && input.Runtime != "libvirt" && input.Runtime != "firecracker") ||
+			(input.Architecture != "" && input.Architecture != "amd64" && input.Architecture != "arm64") ||
 			(input.CNI != "" && input.CNI != "cilium" && input.CNI != "flannel") ||
 			(input.UpgradeChannel != "" && !k3s.ValidUpgradeChannel(input.UpgradeChannel)) ||
 			!k3s.ValidK3sVersion(strings.TrimSpace(input.K3sVersion)) ||
@@ -140,6 +143,7 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 				StoragePoolID:          input.StoragePoolID,
 				Name:                   name,
 				Runtime:                input.Runtime,
+				Architecture:           input.Architecture,
 				CNI:                    input.CNI,
 				K3sVersion:             strings.TrimSpace(input.K3sVersion),
 				TemplateID:             input.TemplateID,

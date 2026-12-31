@@ -1011,11 +1011,11 @@ func (c *Catalog) ListProjectTemplates(ctx context.Context, projectID string) ([
 		FROM latticeve.templates WHERE project_id IS NULL OR project_id = $1::uuid ORDER BY (project_id IS NULL), name, id`, projectID)
 }
 
-const templateColumns = `id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, official_k3s, k3s_version, kernel_version, cilium_version, created_at, updated_at, source_url, source_sha256, kernel_url, kernel_sha256`
+const templateColumns = `id::text, coalesce(project_id::text, ''), name, image_ref, os_type, format, architecture, minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), coalesce(encode(raw_sha256, 'hex'), ''), import_error, state, official_k3s, k3s_version, kernel_version, cilium_version, created_at, updated_at, source_url, source_sha256, kernel_url, kernel_sha256`
 
 func scanTemplate(row interface{ Scan(...any) error }) (catalog.Template, error) {
 	var item catalog.Template
-	err := row.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format,
+	err := row.Scan(&item.ID, &item.ProjectID, &item.Name, &item.ImageRef, &item.OSType, &item.Format, &item.Architecture,
 		&item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.ImportError,
 		&item.State, &item.OfficialK3s, &item.K3sVersion, &item.KernelVersion, &item.CiliumVersion,
 		&item.CreatedAt, &item.UpdatedAt, &item.SourceURL, &item.SourceSHA256, &item.KernelURL, &item.KernelSHA256)
@@ -1075,7 +1075,11 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 	if spec.Format == "" {
 		spec.Format = "raw"
 	}
-	if spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.ImageRef == "" || len(spec.ImageRef) > 2048 || spec.OSType == "" || len([]rune(spec.OSType)) > 128 || (spec.Format != "raw" && spec.Format != "firecracker_ext4") || spec.MinimumCPUs <= 0 || spec.MinimumMemoryBytes <= 0 {
+	spec.Architecture = strings.TrimSpace(spec.Architecture)
+	if spec.Architecture == "" {
+		spec.Architecture = "amd64"
+	}
+	if spec.Name == "" || len([]rune(spec.Name)) > 128 || spec.ImageRef == "" || len(spec.ImageRef) > 2048 || spec.OSType == "" || len([]rune(spec.OSType)) > 128 || (spec.Format != "raw" && spec.Format != "firecracker_ext4") || (spec.Architecture != "amd64" && spec.Architecture != "arm64") || spec.MinimumCPUs <= 0 || spec.MinimumMemoryBytes <= 0 {
 		return catalog.Template{}, errors.New("invalid template specification")
 	}
 	spec.SourceURL = strings.TrimSpace(spec.SourceURL)
@@ -1087,8 +1091,8 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 	if err != nil {
 		return catalog.Template{}, err
 	}
-	const insertTemplate = `INSERT INTO latticeve.templates (id, project_id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state, source_url, source_sha256)
-		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, 'preparing', $9, $10)
+	const insertTemplate = `INSERT INTO latticeve.templates (id, project_id, name, image_ref, os_type, format, architecture, minimum_cpus, minimum_memory_bytes, state, source_url, source_sha256)
+		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, 'preparing', $10, $11)
 		RETURNING ` + templateColumns
 	if spec.ProjectID != "" {
 		tx, err := c.pool.Begin(ctx)
@@ -1112,7 +1116,7 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 			return catalog.Template{}, catalog.ErrQuotaExceeded
 		}
 		item, err := scanInsertedTemplate(tx.QueryRow(ctx, insertTemplate,
-			id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes, spec.SourceURL, spec.SourceSHA256))
+			id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.Architecture, spec.MinimumCPUs, spec.MinimumMemoryBytes, spec.SourceURL, spec.SourceSHA256))
 		if err != nil {
 			return catalog.Template{}, mapConflict(err)
 		}
@@ -1122,7 +1126,7 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 		return item, nil
 	}
 	item, err := scanInsertedTemplate(c.pool.QueryRow(ctx, insertTemplate,
-		id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes, spec.SourceURL, spec.SourceSHA256))
+		id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.Architecture, spec.MinimumCPUs, spec.MinimumMemoryBytes, spec.SourceURL, spec.SourceSHA256))
 	if err != nil {
 		return catalog.Template{}, mapConflict(err)
 	}

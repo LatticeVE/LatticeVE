@@ -2361,10 +2361,40 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		return tpl
 	}
 	official134, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.4+k3s1", "official-k3s-v1.31.4", "almalinux10-k3s-v1.31.4-k3s1-amd64.ext4"))
-	if err != nil || !official134.OfficialK3s || official134.State != "preparing" {
+	if err != nil || !official134.OfficialK3s || official134.State != "preparing" || official134.Architecture != "amd64" {
 		t.Fatalf("UpsertOfficialK3sTemplate v1.31.4 = %#v err=%v", official134, err)
 	}
 	official134 = makeOfficialReady(official134)
+	// Same K3s version can coexist for arm64 alongside amd64.
+	armSpec134 := officialSpec("v1.31.4+k3s1", "official-k3s-v1.31.4-arm64", "almalinux10-k3s-v1.31.4-k3s1-arm64.ext4")
+	armSpec134.Architecture = "arm64"
+	armSpec134.OSType = "linux"
+	official134Arm, err := catalogStore.UpsertOfficialK3sTemplate(ctx, armSpec134)
+	if err != nil || !official134Arm.OfficialK3s || official134Arm.Architecture != "arm64" || official134Arm.ID == official134.ID {
+		t.Fatalf("UpsertOfficialK3sTemplate arm64 v1.31.4 = %#v err=%v", official134Arm, err)
+	}
+	official134Arm = makeOfficialReady(official134Arm)
+	// Verify an arm64 VM is NOT claimed by an amd64 host.
+	armVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, projectID, catalog.VMCreateSpec{
+		Name:           "arm64-sched-test",
+		TemplateID:     official134Arm.ID,
+		OfferingID:     vmOfferingID,
+		IdempotencyKey: "arm64-sched-test-1",
+	})
+	if err != nil {
+		t.Fatalf("CreateVM arm64: %v", err)
+	}
+	if claimedTask, ok, err := catalogStore.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute); err != nil {
+		t.Fatalf("ClaimHostVMTask amd64 host for arm64 VM: %v", err)
+	} else if ok && claimedTask.VMID == armVM.ID {
+		t.Fatalf("amd64 host unexpectedly claimed arm64 VM %s", armVM.ID)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.jobs WHERE resource_id = $1`, armVM.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.virtual_machines WHERE id = $1`, armVM.ID); err != nil {
+		t.Fatal(err)
+	}
 	official134Again, err := catalogStore.UpsertOfficialK3sTemplate(ctx, officialSpec("v1.31.4+k3s1", "official-k3s-v1.31.4", "almalinux10-k3s-v1.31.4-k3s1-amd64.ext4"))
 	if err != nil || official134Again.State != "ready" || official134Again.RawSizeBytes != officialRawBytes || official134Again.ID != official134.ID {
 		t.Fatalf("idempotent official upsert = %#v err=%v", official134Again, err)
