@@ -53,7 +53,7 @@ flowchart LR
 - **Live Cluster Inspection:** Read-only, controller-proxied `GET .../live-nodes` and `GET .../pods` endpoints (project `View` RBAC) with `metrics-server` CPU/memory usage, graceful degradation when `metrics-server` is absent, and expandable per-node pod views in the console.
 
 ### Software-Defined Networking (OVN)
-- **Tenant VPCs & Subnets:** Isolated OVN logical routers (including per-network routers for non-VPC routed networks), dual-stack IPv4/IPv6 tenant networks, **SNAT** gateways, **Floating IPs** (1:1 NAT), and **VPC peering**.
+- **Tenant VPCs & Subnets:** Isolated OVN logical routers per VPC (all routed networks are created as VPC subnets), dual-stack IPv4/IPv6 tenant networks, **SNAT** gateways on VPCs, **Floating IPs** (1:1 NAT), and **VPC peering**.
 - **Edge & Security Services:** OVN **L4 Load Balancers**, **Port Forwarding**, and default-deny **Security Group** ACLs (automatic project `default` group with reserved egress priorities `2–3` and user rules `4–32767`). Site-to-Site VPN and BGP peer dataplanes are currently feature-gated (`501 Not Implemented`).
 - **Provider Networks:** Explicit VLAN / flat `localnet` physical bridge mappings with single-project L2 isolation, unified provider IPAM reservations, and transactional `public_ipv4` quota enforcement.
 

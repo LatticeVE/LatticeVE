@@ -1075,7 +1075,13 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 		}
 		item, err := projects.CreateNetwork(r.Context(), catalog.NetworkSpec{ProjectID: r.PathValue("projectID"), ZoneID: input.ZoneID, OfferingID: input.OfferingID, VPCID: input.VPCID, Name: input.Name, IPv4CIDR: input.IPv4CIDR, IPv4Gateway: input.IPv4Gateway, IPv6Prefix: input.IPv6Prefix, IPv6Gateway: input.IPv6Gateway, ProviderNetworkID: input.ProviderNetworkID, ExternalProviderNetworkID: input.ExternalProviderNetworkID})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "network specification is invalid", http.StatusBadRequest)
+			detail := strings.TrimPrefix(err.Error(), catalog.ErrInvalidSpecification.Error()+": ")
+			if detail == "" || detail == err.Error() {
+				detail = "network specification is invalid"
+			} else {
+				detail = "network specification is invalid: " + detail
+			}
+			writeProblem(w, detail, http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrQuotaExceeded) {

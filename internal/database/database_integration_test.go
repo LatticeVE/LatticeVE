@@ -772,14 +772,27 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	networkStore := networking.NewStore(pool)
-	networkSpec := networking.NetworkSpec{ID: networkID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: offeringID,
+	// Routed networks must belong to a VPC.
+	if _, err := networkStore.CreateNetwork(ctx, networking.NetworkSpec{ID: networkID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: offeringID,
+		Name: "no-vpc-routed", IPv4CIDR: "10.20.0.0/16", IPv4Gateway: "10.20.0.1"}); !errors.Is(err, networking.ErrInvalidSpecification) {
+		t.Fatalf("routed network without VPC error = %v, want ErrInvalidSpecification", err)
+	}
+	tenantVPC, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{ProjectID: projectID, ZoneID: zone.ID, Name: "tenant-vpc-main", CIDR: "10.20.0.0/16"})
+	if err != nil {
+		t.Fatal("create tenant VPC:", err)
+	}
+	apiVPC, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{ProjectID: projectID, ZoneID: zone.ID, Name: "tenant-vpc-api", CIDR: "10.30.0.0/16"})
+	if err != nil {
+		t.Fatal("create api VPC:", err)
+	}
+	networkSpec := networking.NetworkSpec{ID: networkID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: offeringID, VPCID: tenantVPC.ID,
 		Name: "tenant-dual-stack", IPv4CIDR: "10.20.0.0/16", IPv4Gateway: "10.20.0.1",
 		IPv6Prefix: "fd12:3456:789a:1::/64", IPv6Gateway: "fd12:3456:789a:1::1"}
 	createdNetwork, err := networkStore.CreateNetwork(ctx, networkSpec)
 	if err != nil || createdNetwork.State != "pending" {
 		t.Fatalf("create tenant network: %#v, %v", createdNetwork, err)
 	}
-	apiNetwork, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{ProjectID: projectID, ZoneID: zone.ID, OfferingID: offeringID,
+	apiNetwork, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{ProjectID: projectID, ZoneID: zone.ID, OfferingID: offeringID, VPCID: apiVPC.ID,
 		Name: "api-network", IPv4CIDR: "10.30.0.0/16", IPv4Gateway: "10.30.0.1"})
 	if err != nil || apiNetwork.State != "pending" || apiNetwork.ProjectID != projectID {
 		t.Fatalf("create network through catalog API: %#v, %v", apiNetwork, err)
@@ -807,8 +820,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	providerOverlap := networkSpec
 	providerOverlap.ID, providerOverlap.Name, providerOverlap.IPv4CIDR, providerOverlap.IPv4Gateway = providerOverlapID, "provider-overlap", "198.51.100.0/24", "198.51.100.1"
 	providerOverlap.IPv6Prefix, providerOverlap.IPv6Gateway = "", ""
-	if _, err := networkStore.CreateNetwork(ctx, providerOverlap); err != networking.ErrCIDROverlap {
-		t.Fatalf("provider subnet overlap error = %v", err)
+	if _, err := networkStore.CreateNetwork(ctx, providerOverlap); !errors.Is(err, networking.ErrInvalidSpecification) {
+		t.Fatalf("out-of-VPC subnet error = %v, want ErrInvalidSpecification", err)
 	}
 	portStore := networking.NewStore(pool)
 	createPortOwner := func(projectID, name string) string {
@@ -2149,12 +2162,18 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal("CreateNetworkOffering dual-dhcp-ra:", err)
 	}
+	dualVPC, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: projectID, ZoneID: zone.ID, Name: "dual-dhcp-vpc", CIDR: "10.91.0.0/16",
+	})
+	if err != nil {
+		t.Fatal("CreateVPC dual-dhcp-vpc:", err)
+	}
 	dualNetID, err := newUUID()
 	if err != nil {
 		t.Fatal(err)
 	}
 	dualNet, err := networkStore.CreateNetwork(ctx, networking.NetworkSpec{
-		ID: dualNetID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: dualOffer.ID,
+		ID: dualNetID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: dualOffer.ID, VPCID: dualVPC.ID,
 		Name: "dual-dhcp-net", IPv4CIDR: "10.91.0.0/24", IPv4Gateway: "10.91.0.1",
 		IPv6Prefix: "2001:db8:91::/64", IPv6Gateway: "2001:db8:91::1",
 	})
@@ -2191,7 +2210,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	slaacNet, err := networkStore.CreateNetwork(ctx, networking.NetworkSpec{
-		ID: slaacNetID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: slaacOffer.ID,
+		ID: slaacNetID, ProjectID: projectID, ZoneID: zone.ID, OfferingID: slaacOffer.ID, VPCID: dualVPC.ID,
 		Name: "slaac-net", IPv6Prefix: "2001:db8:92::/64", IPv6Gateway: "2001:db8:92::1",
 	})
 	if err != nil {
@@ -3506,8 +3525,8 @@ func testRemainingFeaturesPostgres(
 		ID: quotaNetID, ProjectID: quotaProject.ID, ZoneID: zoneID, OfferingID: quotaOfferingID,
 		Name: "quota-ext-net", IPv4CIDR: "10.241.0.0/24", IPv4Gateway: "10.241.0.1",
 		ExternalProviderNetworkID: providerNetID,
-	}); !errors.Is(err, networking.ErrQuotaExceeded) {
-		t.Fatalf("zero public_ipv4 CreateNetwork external SNAT error = %v, want ErrQuotaExceeded", err)
+	}); !errors.Is(err, networking.ErrInvalidSpecification) {
+		t.Fatalf("CreateNetwork external SNAT error = %v, want ErrInvalidSpecification", err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE latticeve.project_quotas SET hard_limit = 1 WHERE project_id = $1 AND resource = 'public_ipv4'`, quotaProject.ID); err != nil {
 		t.Fatalf("set public_ipv4 quota to 1: %v", err)
@@ -4610,9 +4629,15 @@ func testRemainingFeaturesPostgres(
 	}
 
 	// #14: WithIncludeDeleting exposes deleting rows while default context hides them.
+	delVPC, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: l2SharedProjA.ID, ZoneID: w1Zone.ID, Name: "inc-del-vpc", CIDR: "10.223.0.0/16",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	delNetID, _ := newUUID()
 	if _, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
-		ID: delNetID, ProjectID: l2SharedProjA.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID,
+		ID: delNetID, ProjectID: l2SharedProjA.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID, VPCID: delVPC.ID,
 		Name: "inc-del-net", IPv4CIDR: "10.223.1.0/24", IPv4Gateway: "10.223.1.1",
 	}); err != nil {
 		t.Fatal(err)
@@ -4670,22 +4695,34 @@ func testRemainingFeaturesPostgres(
 		t.Fatalf("TemplateUploadLimit = %d, want %d (must subtract pending_size_bytes)", uploadLimit, int64(3<<30))
 	}
 
-	// #24: Port-forwarding rule on non-VPC FIP must scope target_ip strictly to the FIP's network.
+	// #24: Port-forwarding rule on a FIP must scope target_ip strictly to the FIP's VPC/network.
 	pfProj, err := catalogStore.CreateProject(ctx, acctID, "pf-scope-proj", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfVPCA, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: pfProj.ID, ZoneID: w1Zone.ID, Name: "pf-vpc-a", CIDR: "10.224.0.0/20",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfVPCB, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: pfProj.ID, ZoneID: w1Zone.ID, Name: "pf-vpc-b", CIDR: "10.225.0.0/20",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	pfNetAID, _ := newUUID()
 	pfNetBID, _ := newUUID()
 	if _, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
-		ID: pfNetAID, ProjectID: pfProj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID,
+		ID: pfNetAID, ProjectID: pfProj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID, VPCID: pfVPCA.ID,
 		Name: "pf-net-a", IPv4CIDR: "10.224.1.0/24", IPv4Gateway: "10.224.1.1",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
-		ID: pfNetBID, ProjectID: pfProj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID,
-		Name: "pf-net-b", IPv4CIDR: "10.224.2.0/24", IPv4Gateway: "10.224.2.1",
+		ID: pfNetBID, ProjectID: pfProj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID, VPCID: pfVPCB.ID,
+		Name: "pf-net-b", IPv4CIDR: "10.225.2.0/24", IPv4Gateway: "10.225.2.1",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -4698,9 +4735,9 @@ func testRemainingFeaturesPostgres(
 	}
 	if _, err := catalogStore.CreatePortForwardingRule(ctx, catalog.PortForwardingRuleSpec{
 		ProjectID: pfProj.ID, FloatingIPID: pfFIPID, Name: "pf-cross-net", Protocol: "tcp",
-		PublicPort: 8080, TargetIP: "10.224.2.10", PrivatePort: 80,
+		PublicPort: 8080, TargetIP: "10.225.2.10", PrivatePort: 80,
 	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
-		t.Fatalf("CreatePortForwardingRule cross-network non-VPC target err = %v, want ErrInvalidSpecification", err)
+		t.Fatalf("CreatePortForwardingRule cross-VPC target err = %v, want ErrInvalidSpecification", err)
 	}
 	if _, err := catalogStore.CreatePortForwardingRule(ctx, catalog.PortForwardingRuleSpec{
 		ProjectID: pfProj.ID, FloatingIPID: pfFIPID, Name: "pf-same-net", Protocol: "tcp",
@@ -5011,9 +5048,15 @@ func testRemainingFeaturesPostgres(
 	if err != nil {
 		t.Fatal(err)
 	}
+	bfVPC, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: bfProj.ID, ZoneID: w1Zone.ID, Name: "v55-bf-vpc", CIDR: "10.220.0.0/16",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	bfNetID, _ := newUUID()
 	bfNet, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
-		ID: bfNetID, ProjectID: bfProj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID,
+		ID: bfNetID, ProjectID: bfProj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID, VPCID: bfVPC.ID,
 		Name: "v55-bf-net", IPv4CIDR: "10.220.0.0/24", IPv4Gateway: "10.220.0.1",
 	})
 	if err != nil {

@@ -2243,7 +2243,7 @@ paths:
       tags: [Tenancy]
       operationId: createProjectNetwork
       summary: Create a desired project network
-      description: Requires project_operator or higher. The network remains pending until a networking agent realizes it.
+      description: Requires project_operator or higher. Routed networks must belong to a VPC (vpc_id is required); L2 networks (provider-bound or isolated) remain standalone without a VPC. The network remains pending until a networking agent realizes it.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -6765,14 +6765,14 @@ components:
       properties:
         zone_id: { type: string, format: uuid }
         offering_id: { type: string, format: uuid }
-        vpc_id: { type: string, format: uuid }
+        vpc_id: { type: string, format: uuid, description: Parent VPC UUID. Required for routed network offerings; forbidden for L2 network offerings. }
         name: { type: string, minLength: 1, maxLength: 128 }
         ipv4_cidr: { type: string, format: ipv4-cidr }
         ipv4_gateway: { type: string, format: ipv4 }
         ipv6_prefix: { type: string, description: Canonical IPv6 /64 prefix }
         ipv6_gateway: { type: string, format: ipv6 }
-        provider_network_id: { type: string, format: uuid }
-        external_provider_network_id: { type: string, format: uuid }
+        provider_network_id: { type: string, format: uuid, description: Provider network UUID for direct L2 bridge networks (L2 offerings only; cannot be combined with vpc_id). }
+        external_provider_network_id: { type: string, format: uuid, deprecated: true, description: Deprecated — configure external_provider_network_id on the parent VPC instead. Rejected for new networks. }
     Network:
       type: object
       required: [id, project_id, zone_id, offering_id, name, state, desired_generation, created_at]
