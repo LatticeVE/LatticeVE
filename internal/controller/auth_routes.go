@@ -164,7 +164,7 @@ func completeOIDCCallback(oidc OIDCAuthenticator, sessions SessionStore, session
 	}
 }
 
-func writePrincipalResponse(w http.ResponseWriter, ctx context.Context, principal authn.Principal, session *authn.BrowserSession, authorizer SystemAuthorizer) {
+func writePrincipalResponse(w http.ResponseWriter, ctx context.Context, principal authn.Principal, session *authn.BrowserSession, authorizer SystemAuthorizer, localUsers ...catalog.LocalUsers) {
 	type capabilities struct {
 		SystemView  bool `json:"system_view"`
 		SystemAdmin bool `json:"system_admin"`
@@ -179,18 +179,26 @@ func writePrincipalResponse(w http.ResponseWriter, ctx context.Context, principa
 		}
 	}
 	type response struct {
-		Issuer        string       `json:"issuer"`
-		Subject       string       `json:"subject"`
-		PrincipalType string       `json:"principal_type"`
-		Capabilities  capabilities `json:"capabilities"`
-		CSRFToken     string       `json:"csrf_token,omitempty"`
-		ExpiresAt     *time.Time   `json:"expires_at,omitempty"`
+		Issuer             string       `json:"issuer"`
+		Subject            string       `json:"subject"`
+		PrincipalType      string       `json:"principal_type"`
+		Capabilities       capabilities `json:"capabilities"`
+		LocalUser          bool         `json:"local_user,omitempty"`
+		MustChangePassword bool         `json:"must_change_password,omitempty"`
+		CSRFToken          string       `json:"csrf_token,omitempty"`
+		ExpiresAt          *time.Time   `json:"expires_at,omitempty"`
 	}
 	out := response{
 		Issuer:        principal.Issuer,
 		Subject:       principal.Subject,
 		PrincipalType: principal.Type,
 		Capabilities:  caps,
+	}
+	if len(localUsers) > 0 && localUsers[0] != nil && principal.Issuer == authn.LocalAdminIssuer && principal.Subject != authn.LocalAdminSubject {
+		if u, err := localUsers[0].GetLocalUserBySubject(ctx, principal.Subject); err == nil {
+			out.LocalUser = true
+			out.MustChangePassword = u.MustChangePassword
+		}
 	}
 	if session != nil {
 		out.CSRFToken = session.CSRFToken
@@ -199,7 +207,7 @@ func writePrincipalResponse(w http.ResponseWriter, ctx context.Context, principa
 	writeJSON(w, http.StatusOK, out)
 }
 
-func currentPrincipal(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer) http.HandlerFunc {
+func currentPrincipal(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer, localUsers ...catalog.LocalUsers) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -208,11 +216,11 @@ func currentPrincipal(authenticator TokenAuthenticator, sessions SessionStore, a
 		if !ok {
 			return
 		}
-		writePrincipalResponse(w, ctx, principal, session, authorizer)
+		writePrincipalResponse(w, ctx, principal, session, authorizer, localUsers...)
 	}
 }
 
-func createTokenSession(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer, sessionTTL time.Duration) http.HandlerFunc {
+func createTokenSession(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer, localUsers catalog.LocalUsers, sessionTTL time.Duration) http.HandlerFunc {
 	if sessionTTL <= 0 {
 		sessionTTL = defaultSessionTTL
 	}
@@ -256,7 +264,7 @@ func createTokenSession(authenticator TokenAuthenticator, sessions SessionStore,
 			return
 		}
 		setBrowserSessionCookie(w, r, sessionToken, sessionTTL)
-		writePrincipalResponse(w, ctx, principal, &session, authorizer)
+		writePrincipalResponse(w, ctx, principal, &session, authorizer, localUsers)
 	}
 }
 
@@ -355,6 +363,9 @@ func authenticateHTTPRequest(w http.ResponseWriter, r *http.Request, authenticat
 				}
 			}
 			principal := authn.Principal{Issuer: session.Issuer, Subject: session.Subject, Type: session.PrincipalType}
+			if !enforceLocalPasswordPolicy(w, r, principal) {
+				return authn.Principal{}, nil, false
+			}
 			setAuditPrincipal(r.Context(), principal)
 			return principal, &session, true
 		}

@@ -258,8 +258,19 @@ func (c *Catalog) UpdateAlertState(ctx context.Context, alertID, state, actor st
 	return item, nil
 }
 
+const maxActiveAPIKeysPerPrincipal = 25
+
+func (c *Catalog) requireProvisionedActivePrincipal(ctx context.Context, issuer, subject string) (bool, error) {
+	var active bool
+	err := c.pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.principals
+		WHERE issuer = $1 AND subject = $2 AND state = 'active'
+	)`, issuer, subject).Scan(&active)
+	return active, err
+}
+
 func (c *Catalog) ListAPIKeys(ctx context.Context, issuer, subject string) ([]catalog.APIKey, error) {
-	active, err := c.PrincipalActive(ctx, issuer, subject)
+	active, err := c.requireProvisionedActivePrincipal(ctx, issuer, subject)
 	if err != nil {
 		return nil, err
 	}
@@ -291,15 +302,31 @@ func (c *Catalog) CreateAPIKey(ctx context.Context, principal catalog.Principal,
 	if name == "" || len(name) > 128 || principal.Issuer == "" || principal.Subject == "" {
 		return catalog.APIKey{}, "", catalog.ErrInvalidSpecification
 	}
-	active, err := c.PrincipalActive(ctx, principal.Issuer, principal.Subject)
+	if spec.ExpiresInDays < 0 || spec.ExpiresInDays > 3650 {
+		return catalog.APIKey{}, "", catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
 	if err != nil {
 		return catalog.APIKey{}, "", err
 	}
-	if !active {
+	defer tx.Rollback(context.Background())
+	var state string
+	err = tx.QueryRow(ctx, `SELECT state FROM latticeve.principals WHERE issuer = $1 AND subject = $2 FOR UPDATE`,
+		principal.Issuer, principal.Subject).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && state != "active") {
 		return catalog.APIKey{}, "", catalog.ErrForbidden
 	}
-	if spec.ExpiresInDays < 0 || spec.ExpiresInDays > 3650 {
-		return catalog.APIKey{}, "", catalog.ErrInvalidSpecification
+	if err != nil {
+		return catalog.APIKey{}, "", err
+	}
+	var activeCount int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM latticeve.api_keys
+		WHERE issuer = $1 AND subject = $2 AND state = 'active' AND (expires_at IS NULL OR expires_at > now())`,
+		principal.Issuer, principal.Subject).Scan(&activeCount); err != nil {
+		return catalog.APIKey{}, "", err
+	}
+	if activeCount >= maxActiveAPIKeysPerPrincipal {
+		return catalog.APIKey{}, "", catalog.ErrQuotaExceeded
 	}
 	var expiresAt *time.Time
 	if spec.ExpiresInDays > 0 {
@@ -322,7 +349,7 @@ func (c *Catalog) CreateAPIKey(ctx context.Context, principal catalog.Principal,
 		pType = "service"
 	}
 	var item catalog.APIKey
-	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.api_keys
+	err = tx.QueryRow(ctx, `INSERT INTO latticeve.api_keys
 		(id, name, key_prefix, secret_hash, issuer, subject, principal_type, expires_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		RETURNING id, name, key_prefix, issuer, subject, principal_type, state, expires_at, last_used_at, created_at`,
@@ -332,6 +359,9 @@ func (c *Catalog) CreateAPIKey(ctx context.Context, principal catalog.Principal,
 	if err != nil {
 		return catalog.APIKey{}, "", err
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.APIKey{}, "", err
+	}
 	return item, secret, nil
 }
 
@@ -339,7 +369,7 @@ func (c *Catalog) RevokeAPIKey(ctx context.Context, issuer, subject, keyID strin
 	if !catalog.ValidUUID(keyID) {
 		return catalog.ErrInvalidSpecification
 	}
-	active, err := c.PrincipalActive(ctx, issuer, subject)
+	active, err := c.requireProvisionedActivePrincipal(ctx, issuer, subject)
 	if err != nil {
 		return err
 	}
@@ -376,9 +406,9 @@ func (c *Catalog) AuthenticateAPIKey(ctx context.Context, rawKey string) (catalo
 	err := c.pool.QueryRow(ctx, `UPDATE latticeve.api_keys
 		SET last_used_at = now()
 		WHERE secret_hash = $1 AND state = 'active' AND (expires_at IS NULL OR expires_at > now())
-			AND NOT EXISTS (
+			AND EXISTS (
 				SELECT 1 FROM latticeve.principals p
-				WHERE p.issuer = api_keys.issuer AND p.subject = api_keys.subject AND p.state <> 'active'
+				WHERE p.issuer = api_keys.issuer AND p.subject = api_keys.subject AND p.state = 'active'
 			)
 		RETURNING issuer, subject, principal_type`, sum[:]).
 		Scan(&p.Issuer, &p.Subject, &p.Type)

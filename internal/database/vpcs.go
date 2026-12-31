@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/ovn"
 )
 
 const vpcColumns = `id::text, project_id::text, zone_id::text, name, cidr::text,
@@ -31,7 +32,7 @@ func (c *Catalog) ListVPCs(ctx context.Context, projectID string) ([]catalog.VPC
 		return nil, catalog.ErrInvalidSpecification
 	}
 	rows, err := c.pool.Query(ctx, `SELECT `+vpcColumns+` FROM latticeve.vpcs
-		WHERE project_id = $1 AND state <> 'deleting' ORDER BY name, id`, projectID)
+		WHERE project_id = $1 AND ($2::bool OR state <> 'deleting') ORDER BY name, id`, projectID, catalog.IncludeDeleting(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +53,7 @@ func (c *Catalog) GetVPC(ctx context.Context, projectID, vpcID string) (catalog.
 		return catalog.VPCDetail{}, catalog.ErrInvalidSpecification
 	}
 	vpc, err := scanVPC(c.pool.QueryRow(ctx, `SELECT `+vpcColumns+` FROM latticeve.vpcs
-		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'`, vpcID, projectID))
+		WHERE id = $1 AND project_id = $2 AND ($3::bool OR state <> 'deleting')`, vpcID, projectID, catalog.IncludeDeleting(ctx)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.VPCDetail{}, catalog.ErrNotFound
 	}
@@ -124,6 +125,12 @@ func (c *Catalog) CreateVPC(ctx context.Context, spec catalog.VPCSpec) (catalog.
 		(spec.ExternalProviderNetworkID != "" && !catalog.ValidUUID(spec.ExternalProviderNetworkID)) {
 		return catalog.VPC{}, catalog.ErrInvalidSpecification
 	}
+	for _, reserved := range []string{"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"} {
+		rp := netip.MustParsePrefix(reserved)
+		if prefix.Overlaps(rp) {
+			return catalog.VPC{}, catalog.ErrInvalidSpecification
+		}
+	}
 
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
@@ -144,6 +151,16 @@ func (c *Catalog) CreateVPC(ctx context.Context, spec catalog.VPCSpec) (catalog.
 	projOK = err == nil && projState == "enabled" && acctState == "enabled"
 	if !zoneOK || !projOK {
 		return catalog.VPC{}, catalog.ErrNotFound
+	}
+	var overlapsProvider bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.provider_networks
+		WHERE zone_id = $1 AND state = 'enabled' AND ipv4_cidr IS NOT NULL AND ipv4_cidr && $2::cidr
+	)`, spec.ZoneID, prefix.String()).Scan(&overlapsProvider); err != nil {
+		return catalog.VPC{}, err
+	}
+	if overlapsProvider {
+		return catalog.VPC{}, fmt.Errorf("%w: VPC CIDR overlaps a provider network in this zone", catalog.ErrConflict)
 	}
 
 	var snatIPText any
@@ -200,31 +217,8 @@ func allocateVPCSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, provid
 		return netip.Addr{}, err
 	}
 	used := make(map[netip.Addr]struct{})
-	for _, q := range []string{
-		`SELECT host(a.address) FROM latticeve.ip_allocations a JOIN latticeve.network_provider_bindings b ON b.network_id = a.network_id WHERE b.provider_network_id = $1 AND a.allocation_type = 'public'`,
-		`SELECT host(address) FROM latticeve.floating_ips WHERE provider_network_id = $1`,
-		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-	} {
-		rows, err := tx.Query(ctx, q, providerID)
-		if err != nil {
-			return netip.Addr{}, err
-		}
-		for rows.Next() {
-			var s string
-			if err := rows.Scan(&s); err != nil {
-				rows.Close()
-				return netip.Addr{}, err
-			}
-			if addr, err := netip.ParseAddr(s); err == nil {
-				used[addr.Unmap()] = struct{}{}
-			}
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return netip.Addr{}, err
-		}
-		rows.Close()
+	if err := collectProviderNetworkUsedIPv4(ctx, tx, providerID, used); err != nil {
+		return netip.Addr{}, err
 	}
 	for cur := startAddr; cur.IsValid() && cur.Compare(endAddr) <= 0; cur = cur.Next() {
 		if _, busy := used[cur]; !busy {
@@ -312,20 +306,46 @@ func (c *Catalog) AddVPCRoute(ctx context.Context, spec catalog.VPCRouteSpec) (c
 		err != nil || dest != dest.Masked() || !dest.Addr().Is4() || nhErr != nil || !nh.Is4() {
 		return catalog.VPCRoute{}, catalog.ErrInvalidSpecification
 	}
+	nh = nh.Unmap()
+	if nh.IsUnspecified() || nh.IsLoopback() || nh.IsMulticast() || nh.IsLinkLocalUnicast() || nh.IsLinkLocalMulticast() ||
+		nh == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return catalog.VPCRoute{}, catalog.ErrInvalidSpecification
+	}
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
 		return catalog.VPCRoute{}, err
 	}
 	defer tx.Rollback(context.Background())
 
-	var vpcState string
-	if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.vpcs WHERE id = $1 AND project_id = $2 FOR UPDATE`, spec.VPCID, spec.ProjectID).Scan(&vpcState); errors.Is(err, pgx.ErrNoRows) {
+	var vpcZoneID, vpcState, vpcCIDR, extGW string
+	if err := tx.QueryRow(ctx, `SELECT v.zone_id::text, v.state, v.cidr::text, coalesce(host(epn.ipv4_gateway), '')
+		FROM latticeve.vpcs v
+		LEFT JOIN latticeve.provider_networks epn ON epn.id = v.external_provider_network_id
+		WHERE v.id = $1 AND v.project_id = $2
+		FOR UPDATE OF v`, spec.VPCID, spec.ProjectID).Scan(&vpcZoneID, &vpcState, &vpcCIDR, &extGW); errors.Is(err, pgx.ErrNoRows) {
 		return catalog.VPCRoute{}, catalog.ErrNotFound
 	} else if err != nil {
 		return catalog.VPCRoute{}, err
 	}
 	if vpcState == "deleting" {
 		return catalog.VPCRoute{}, catalog.ErrConflict
+	}
+	vpcPrefix, err := netip.ParsePrefix(vpcCIDR)
+	isExtGW := extGW != "" && nh.String() == extGW
+	if err != nil || (!usableLoadBalancerVIP(nh, vpcPrefix) && !isExtGW) {
+		return catalog.VPCRoute{}, catalog.ErrInvalidSpecification
+	}
+	if !isExtGW {
+		var inProvider bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM latticeve.provider_networks
+			WHERE zone_id = $1 AND state = 'enabled' AND ipv4_cidr IS NOT NULL AND $2::inet << ipv4_cidr
+		)`, vpcZoneID, nh.String()).Scan(&inProvider); err != nil {
+			return catalog.VPCRoute{}, err
+		}
+		if inProvider {
+			return catalog.VPCRoute{}, catalog.ErrInvalidSpecification
+		}
 	}
 
 	id, err := newUUID()
@@ -394,7 +414,7 @@ func (c *Catalog) ListVPCPeerings(ctx context.Context, projectID string) ([]cata
 		return nil, catalog.ErrInvalidSpecification
 	}
 	rows, err := c.pool.Query(ctx, `SELECT `+peeringColumns+` FROM latticeve.vpc_peerings
-		WHERE project_id = $1 AND state <> 'deleting' ORDER BY name, id`, projectID)
+		WHERE project_id = $1 AND ($2::bool OR state <> 'deleting') ORDER BY name, id`, projectID, catalog.IncludeDeleting(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -548,7 +568,7 @@ func (c *Catalog) ListLoadBalancers(ctx context.Context, projectID string) ([]ca
 		return nil, catalog.ErrInvalidSpecification
 	}
 	rows, err := c.pool.Query(ctx, `SELECT `+lbColumns+` FROM latticeve.load_balancers
-		WHERE project_id = $1 AND state <> 'deleting' ORDER BY name, id`, projectID)
+		WHERE project_id = $1 AND ($2::bool OR state <> 'deleting') ORDER BY name, id`, projectID, catalog.IncludeDeleting(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -617,6 +637,53 @@ func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalan
 	prefix, err := netip.ParsePrefix(vpcCIDR)
 	if err != nil || !usableLoadBalancerVIP(vip, prefix) {
 		return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+	}
+	subRows, err := tx.Query(ctx, `SELECT n.ipv4_cidr::text, coalesce(host(n.ipv4_gateway), ''), o.dhcp4_enabled
+		FROM latticeve.networks n
+		JOIN latticeve.network_offerings o ON o.id = n.offering_id
+		WHERE n.vpc_id = $1 AND n.state <> 'deleting' AND n.ipv4_cidr IS NOT NULL
+		ORDER BY n.id
+		FOR UPDATE OF n`, spec.VPCID)
+	if err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	for subRows.Next() {
+		var subCIDR, subGW string
+		var subDHCP4 bool
+		if err := subRows.Scan(&subCIDR, &subGW, &subDHCP4); err != nil {
+			subRows.Close()
+			return catalog.LoadBalancer{}, err
+		}
+		if subGW != "" && vip.String() == subGW {
+			subRows.Close()
+			return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+		}
+		if subPrefix, pErr := netip.ParsePrefix(subCIDR); pErr == nil && subPrefix.Contains(vip) {
+			if !usableLoadBalancerVIP(vip, subPrefix) {
+				subRows.Close()
+				return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+			}
+			if dhcpIP, ok := ovn.DHCPv4ReservedServerIP(subPrefix, subGW, subDHCP4); ok && vip == dhcpIP {
+				subRows.Close()
+				return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+			}
+		}
+	}
+	if err := subRows.Err(); err != nil {
+		subRows.Close()
+		return catalog.LoadBalancer{}, err
+	}
+	subRows.Close()
+	var addrAllocated bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.ip_allocations a
+		JOIN latticeve.networks n ON n.id = a.network_id
+		WHERE n.vpc_id = $1 AND a.address = $2::inet
+	)`, spec.VPCID, vip.String()).Scan(&addrAllocated); err != nil {
+		return catalog.LoadBalancer{}, err
+	}
+	if addrAllocated {
+		return catalog.LoadBalancer{}, catalog.ErrConflict
 	}
 	var conflict bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.load_balancers

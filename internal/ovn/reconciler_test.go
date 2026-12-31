@@ -693,6 +693,35 @@ func TestEUI64IPv6AndLastUsableIPv4(t *testing.T) {
 	}
 }
 
+func TestDHCPv4ReservedServerIP(t *testing.T) {
+	cases := []struct {
+		name         string
+		cidr         string
+		gateway      string
+		dhcp4Enabled bool
+		wantAddr     string
+		wantOK       bool
+	}{
+		{"gatewayless /24 dhcp4 on", "10.20.0.0/24", "", true, "10.20.0.254", true},
+		{"gatewayless /30 dhcp4 on", "10.20.0.0/30", "", true, "10.20.0.2", true},
+		{"gatewayless /31 dhcp4 on", "10.20.0.0/31", "", true, "10.20.0.1", true},
+		{"gateway set dhcp4 on", "10.20.0.0/24", "10.20.0.1", true, "", false},
+		{"gatewayless dhcp4 off", "10.20.0.0/24", "", false, "", false},
+		{"ipv6 prefix", "2001:db8::/64", "", true, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := DHCPv4ReservedServerIP(netip.MustParsePrefix(tc.cidr), tc.gateway, tc.dhcp4Enabled)
+			if ok != tc.wantOK {
+				t.Fatalf("DHCPv4ReservedServerIP ok = %t, want %t (addr=%v)", ok, tc.wantOK, got)
+			}
+			if tc.wantOK && got.String() != tc.wantAddr {
+				t.Fatalf("DHCPv4ReservedServerIP addr = %s, want %s", got, tc.wantAddr)
+			}
+		})
+	}
+}
+
 func TestReconcileDualStackDHCPAndRA(t *testing.T) {
 	runner := newDHCPFakeRunner()
 	client, err := NewClient(runner)
@@ -879,5 +908,214 @@ func TestEnsurePortMissingDHCPv4OptionsAndIPv4OnlyPortOnDualStack(t *testing.T) 
 	if !runner.hasCallContaining("lsp-set-dhcpv4-options "+portID+" dhcp-uuid-1") ||
 		!runner.hasCallContaining("clear Logical_Switch_Port "+portID+" dhcpv6_options") {
 		t.Fatalf("expected v4 bound and v6 cleared, calls=%v", runner.calls)
+	}
+}
+
+func TestEnsurePortDefaultDenyFallbackACLs(t *testing.T) {
+	runner := newDHCPFakeRunner()
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	netID := "00000000-0000-4000-8000-000000000451"
+	portID := "00000000-0000-4000-8000-000000000452"
+	ls := SwitchName(netID)
+	lsp := PortName(portID)
+
+	if err := client.EnsurePort(context.Background(), PortDesiredState{
+		ID: portID, NetworkID: netID, MAC: "02:00:00:00:00:45", Addresses: []string{"10.45.0.10"},
+	}); err != nil {
+		t.Fatalf("EnsurePort ungrouped: %v", err)
+	}
+	if !runner.hasCallContaining(`--may-exist acl-add `+ls+` from-lport 0 inport == "`+lsp+`" && ip4 drop`) ||
+		!runner.hasCallContaining(`--may-exist acl-add `+ls+` to-lport 0 outport == "`+lsp+`" && ip4 drop`) ||
+		!runner.hasCallContaining(`--may-exist acl-add `+ls+` from-lport 1 inport == "`+lsp+`" && ip4 && udp.src == 68 && udp.dst == 67 allow`) {
+		t.Fatalf("expected fallback default-deny + DHCP allow ACLs for ungrouped port, calls=%v", runner.calls)
+	}
+
+	runner.calls = nil
+	if err := client.EnsurePort(context.Background(), PortDesiredState{
+		ID: portID, NetworkID: netID, MAC: "02:00:00:00:00:45", Addresses: []string{"10.45.0.10"},
+		SecurityGroupIDs: []string{"00000000-0000-4000-8000-000000000453"},
+	}); err != nil {
+		t.Fatalf("EnsurePort with SG: %v", err)
+	}
+	if !runner.hasCallContaining(`--may-exist acl-add `+ls+` from-lport 0 inport == "`+lsp+`" && ip4 drop`) ||
+		!runner.hasCallContaining(`--may-exist acl-add `+ls+` to-lport 0 outport == "`+lsp+`" && ip4 drop`) ||
+		!runner.hasCallContaining(`--may-exist acl-add `+ls+` from-lport 1 inport == "`+lsp+`" && ip4 && udp.src == 68 && udp.dst == 67 allow`) {
+		t.Fatalf("expected fallback ACLs kept installed when SG attached, calls=%v", runner.calls)
+	}
+
+	runner.calls = nil
+	if err := client.DeletePort(context.Background(), PortDesiredState{ID: portID, NetworkID: netID}); err != nil {
+		t.Fatalf("DeletePort: %v", err)
+	}
+	if !runner.hasCallContaining(`--if-exists acl-del `+ls+` from-lport 0 inport == "`+lsp+`" && ip4`) ||
+		!runner.hasCallContaining(`--if-exists lsp-del `+lsp) {
+		t.Fatalf("expected DeletePort to clean fallback ACLs and delete LSP, calls=%v", runner.calls)
+	}
+}
+
+type failingMarkPortStore struct {
+	fakeOVNStore
+	markPortErr error
+	pfRules     []PortForwardingRuleDesiredState
+	reconciledPF []string
+}
+
+func (f *failingMarkPortStore) MarkPortReconciled(_ context.Context, _ string, _ int64, _ bool) error {
+	return f.markPortErr
+}
+
+func (f *failingMarkPortStore) ListPortForwardingRulesToReconcile(context.Context) ([]PortForwardingRuleDesiredState, error) {
+	return f.pfRules, nil
+}
+
+func (f *failingMarkPortStore) MarkPortForwardingRuleReconciled(_ context.Context, id string, _ int64, _ bool) error {
+	f.reconciledPF = append(f.reconciledPF, id)
+	return nil
+}
+
+func (f *failingMarkPortStore) MarkPortForwardingRuleError(context.Context, string, int64, string) error {
+	return nil
+}
+
+func TestWave1HardeningOVNBehaviors(t *testing.T) {
+	zoneID := "00000000-0000-4000-8000-000000000501"
+	netID := "00000000-0000-4000-8000-000000000502"
+	vpcID := "00000000-0000-4000-8000-000000000503"
+	peerID := "00000000-0000-4000-8000-000000000504"
+	fipID := "00000000-0000-4000-8000-000000000505"
+	lbID := "00000000-0000-4000-8000-000000000506"
+	pfID := "00000000-0000-4000-8000-000000000507"
+	portID := "00000000-0000-4000-8000-000000000508"
+
+	// #1: Non-VPC routed network without external provider uses per-network router.
+	r1 := &fakeRunner{}
+	c1, _ := NewClient(r1)
+	if err := c1.EnsureNetwork(context.Background(), NetworkDesiredState{
+		ID: netID, ZoneID: zoneID, Topology: "routed", IPv4CIDR: "10.50.0.0/24", IPv4Gateway: "10.50.0.1",
+	}); err != nil {
+		t.Fatalf("EnsureNetwork err = %v", err)
+	}
+	var sawTenantRouter, sawZoneRouter bool
+	for _, call := range r1.calls {
+		j := strings.Join(call, " ")
+		if strings.Contains(j, TenantRouterName(netID)) {
+			sawTenantRouter = true
+		}
+		if strings.Contains(j, RouterName(zoneID)) {
+			sawZoneRouter = true
+		}
+	}
+	if !sawTenantRouter || sawZoneRouter {
+		t.Fatalf("expected isolated tenant router, sawTenant=%v sawZone=%v calls=%v", sawTenantRouter, sawZoneRouter, r1.calls)
+	}
+
+	// #5: EnsureFloatingIP propagates lr-nat-del error.
+	c5, _ := NewClient(&fakeRunner{errOn: "lr-nat-del"})
+	if err := c5.EnsureFloatingIP(context.Background(), FloatingIPDesiredState{
+		ID: fipID, NetworkID: netID, Address: "203.0.113.10",
+	}); err == nil {
+		t.Fatal("expected EnsureFloatingIP to propagate lr-nat-del error")
+	}
+
+	// #6: DeleteVPCPeering propagates lr-route-del, lrp-del, and invalid transit CIDR errors.
+	c6a, _ := NewClient(&fakeRunner{errOn: "lr-route-del"})
+	if err := c6a.DeleteVPCPeering(context.Background(), VPCPeeringDesiredState{
+		ID: peerID, VPCAID: vpcID, VPCBID: netID, VPCACIDR: "10.1.0.0/16", VPCBCIDR: "10.2.0.0/16", TransitCIDR: "169.254.1.0/30",
+	}); err == nil {
+		t.Fatal("expected DeleteVPCPeering to propagate lr-route-del error")
+	}
+	c6b, _ := NewClient(&fakeRunner{errOn: "lrp-del"})
+	if err := c6b.DeleteVPCPeering(context.Background(), VPCPeeringDesiredState{
+		ID: peerID, VPCAID: vpcID, VPCBID: netID, TransitCIDR: "169.254.1.0/30",
+	}); err == nil {
+		t.Fatal("expected DeleteVPCPeering to propagate lrp-del error")
+	}
+	c6c, _ := NewClient(&fakeRunner{})
+	if err := c6c.DeleteVPCPeering(context.Background(), VPCPeeringDesiredState{
+		ID: peerID, VPCAID: vpcID, VPCBID: netID, TransitCIDR: "invalid",
+	}); err == nil {
+		t.Fatal("expected DeleteVPCPeering to reject invalid transit CIDR")
+	}
+
+	// #7: DeleteVPC and DeleteNetwork propagate teardown errors.
+	c7a, _ := NewClient(&fakeRunner{errOn: "lsp-del"})
+	if err := c7a.DeleteVPC(context.Background(), VPCDesiredState{
+		ID: vpcID, ExternalProviderNetworkID: fipID,
+	}); err == nil {
+		t.Fatal("expected DeleteVPC to propagate lsp-del error")
+	}
+	c7b, _ := NewClient(&fakeRunner{errOn: "lr-del"})
+	if err := c7b.DeleteNetwork(context.Background(), NetworkDesiredState{
+		ID: netID, Topology: "routed",
+	}); err == nil {
+		t.Fatal("expected DeleteNetwork to propagate lr-del error")
+	}
+
+	// #26: EnsureLoadBalancer runs delete, add, and attachments in one transaction.
+	r26 := &fakeRunner{}
+	c26, _ := NewClient(r26)
+	if err := c26.EnsureLoadBalancer(context.Background(), LoadBalancerDesiredState{
+		ID: lbID, VPCID: vpcID, VIP: "10.60.0.10", Protocol: "tcp", VIPPort: 443,
+		Backends: []LoadBalancerBackend{{IP: "10.60.0.20", Port: 8443}}, SubnetIDs: []string{netID},
+	}); err != nil {
+		t.Fatalf("EnsureLoadBalancer err = %v", err)
+	}
+	if len(r26.calls) != 1 {
+		t.Fatalf("expected 1 atomic ovn-nbctl call for EnsureLoadBalancer, got %d: %v", len(r26.calls), r26.calls)
+	}
+
+	// #8 + #24: ReconcileOnce continues past MarkPortReconciled error and reconciles port forwarding.
+	wantErr := errors.New("port fk violation")
+	st := &failingMarkPortStore{
+		fakeOVNStore: fakeOVNStore{
+			ports: []PortDesiredState{{ID: portID, NetworkID: netID, MAC: "02:00:00:00:00:55", State: "deleting", Generation: 1}},
+			fips:  []FloatingIPDesiredState{{ID: fipID, NetworkID: netID, Address: "203.0.113.20", FixedIP: "10.50.0.10", State: "pending", Generation: 1}},
+		},
+		markPortErr: wantErr,
+		pfRules: []PortForwardingRuleDesiredState{{
+			ID: pfID, NetworkID: netID, PublicIP: "203.0.113.20", Protocol: "tcp", PublicPort: 443, TargetIP: "10.50.0.10", PrivatePort: 8443, State: "pending", Generation: 1,
+		}},
+	}
+	r24 := &fakeRunner{}
+	c24, _ := NewClient(r24)
+	rec, _ := NewReconciler(st, c24)
+	if err := rec.ReconcileOnce(context.Background()); !errors.Is(err, wantErr) {
+		t.Fatalf("expected joined error containing %v, got %v", wantErr, err)
+	}
+	if len(st.reconciledFIP) != 1 || len(st.reconciledPF) != 1 {
+		t.Fatalf("expected FIP and PF reconciliation to proceed despite port error: fips=%v pfs=%v", st.reconciledFIP, st.reconciledPF)
+	}
+
+	// Deleting a floating IP with a deleting port-forwarding rule must delete
+	// pf-<id> from OVN before deleting the floating IP row.
+	rDel := &fakeRunner{}
+	cDel, _ := NewClient(rDel)
+	stDel := &failingMarkPortStore{
+		fakeOVNStore: fakeOVNStore{
+			fips: []FloatingIPDesiredState{{ID: fipID, NetworkID: netID, Address: "203.0.113.20", State: "deleting", Generation: 2}},
+		},
+		pfRules: []PortForwardingRuleDesiredState{{
+			ID: pfID, NetworkID: netID, PublicIP: "203.0.113.20", Protocol: "tcp", PublicPort: 443, TargetIP: "10.50.0.10", PrivatePort: 8443, State: "deleting", Generation: 2,
+		}},
+	}
+	recDel, _ := NewReconciler(stDel, cDel)
+	if err := recDel.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("ReconcileOnce delete FIP+PF err = %v", err)
+	}
+	pfDelIdx, fipDelIdx := -1, -1
+	for i, call := range rDel.calls {
+		j := strings.Join(call, " ")
+		if pfDelIdx < 0 && strings.Contains(j, "lb-del "+PortForwardingRuleName(pfID)) {
+			pfDelIdx = i
+		}
+		if fipDelIdx < 0 && strings.Contains(j, "lr-nat-del "+TenantRouterName(netID)+" dnat_and_snat 203.0.113.20") {
+			fipDelIdx = i
+		}
+	}
+	if pfDelIdx < 0 || fipDelIdx < 0 || pfDelIdx >= fipDelIdx {
+		t.Fatalf("expected PF delete before FIP delete: pfDelIdx=%d fipDelIdx=%d calls=%v", pfDelIdx, fipDelIdx, rDel.calls)
 	}
 }

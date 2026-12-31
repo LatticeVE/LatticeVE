@@ -681,6 +681,9 @@ func (c *Catalog) ProvisionAutoScaleMember(ctx context.Context, group autoscale.
 			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, portID, group.ProjectID, group.NetworkID, vmID, portMAC); err != nil {
 			return "", err
 		}
+		if err := ensureProjectDefaultSecurityGroupForPortTx(ctx, tx, group.ProjectID, portID); err != nil {
+			return "", err
+		}
 		alloc, err := allocateAutoPortIPsInTx(ctx, tx, group.ProjectID, group.NetworkID, portID, portMAC)
 		if err != nil {
 			return "", err

@@ -103,7 +103,7 @@ func promoteAgentCA(rotation catalog.AgentCARotation) http.HandlerFunc {
 	}
 }
 
-func retireAgentCA(rotation catalog.AgentCARotation) http.HandlerFunc {
+func retireAgentCA(rotation catalog.AgentCARotation, tasks catalog.HostTasks, hub *ConsoleHub) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if rotation == nil {
 			writeProblem(w, "host-agent CA rotation is not configured", http.StatusServiceUnavailable)
@@ -125,6 +125,9 @@ func retireAgentCA(rotation catalog.AgentCARotation) http.HandlerFunc {
 		if err != nil {
 			writeProblem(w, "host-agent CA could not be retired", http.StatusInternalServerError)
 			return
+		}
+		if hub != nil && tasks != nil {
+			hub.EvictInvalidAgents(r.Context(), tasks.VerifyHostCertificate)
 		}
 		writeJSON(w, http.StatusOK, struct {
 			CA catalog.AgentCARecord `json:"agent_ca"`

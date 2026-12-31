@@ -548,5 +548,7 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       throw new Error('Role definitions are fixed by the API.');
     case 'oidc-providers':
       throw new Error('Use the SSO / OIDC settings view to manage providers.');
+    case 'local-users':
+      throw new Error('Use the Local users settings view to manage local users.');
   }
 }

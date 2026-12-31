@@ -52,14 +52,12 @@ func (SystemCloudInitBuilder) BuildNoCloudISO(ctx context.Context, destPath stri
 	}
 
 	destDir := filepath.Dir(destPath)
-	tmpFile, err := os.CreateTemp(destDir, ".cidata-*.iso")
+	workDir, err := os.MkdirTemp(destDir, ".cidata-work-*")
 	if err != nil {
 		return err
 	}
-	tmpISO := tmpFile.Name()
-	_ = tmpFile.Close()
-	_ = os.Remove(tmpISO)
-	defer os.Remove(tmpISO)
+	defer os.RemoveAll(workDir)
+	tmpISO := filepath.Join(workDir, "cidata.iso")
 
 	var cmd *exec.Cmd
 	if bin, err := exec.LookPath("xorriso"); err == nil {

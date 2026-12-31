@@ -21,7 +21,7 @@ ui:
 	@if [ "$(SKIP_UI)" = "1" ]; then \
 		test -f ui/build/index.html || { echo "SKIP_UI=1 set but ui/build/index.html is missing" >&2; exit 1; }; \
 	else \
-		npm --prefix ui run build; \
+		VITE_LATTICEVE_VERSION="$(VERSION)" npm --prefix ui run build; \
 	fi
 
 build-controller: ui

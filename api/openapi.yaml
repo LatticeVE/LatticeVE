@@ -61,17 +61,45 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [setup_required, local_sign_in]
+                required: [setup_required, local_sign_in, local_password_enabled, local_admin_password_enabled]
                 properties:
                   setup_required: { type: boolean }
                   local_sign_in: { type: boolean }
+                  local_password_enabled: { type: boolean }
+                  local_admin_password_enabled: { type: boolean }
+                  version: { type: string }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
     post:
       tags: [Authentication]
       operationId: completeInstallationSetup
       summary: Redeem the controller-issued setup code to create the first local system administrator
       requestBody:
-        $ref: '#/components/requestBodies/LocalAccessCode'
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{43}$'
+                  writeOnly: true
+                  description: Single-use code generated on the controller, valid for 10 minutes.
+                username:
+                  type: string
+                  minLength: 2
+                  maxLength: 64
+                  description: Optional local admin username to create alongside break-glass recovery.
+                password:
+                  type: string
+                  minLength: 12
+                  maxLength: 128
+                  writeOnly: true
+                  description: Optional local admin password (12-128 characters).
+                display_name: { type: string, maxLength: 128 }
+                email: { type: string, maxLength: 320 }
       responses:
         '204': { description: The first administrator was created and an HttpOnly browser session cookie was set. }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -94,6 +122,66 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /auth/password-login:
+    post:
+      tags: [Authentication]
+      operationId: loginWithLocalPassword
+      summary: Sign in with a local username and password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 2, maxLength: 64 }
+                password: { type: string, minLength: 1, maxLength: 128, writeOnly: true }
+      responses:
+        '200':
+          description: Authenticated and HttpOnly browser session cookie was set.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [username, must_change_password]
+                properties:
+                  username: { type: string }
+                  must_change_password: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429':
+          description: Account temporarily locked or rate limited.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /auth/change-password:
+    post:
+      tags: [Authentication]
+      operationId: changeLocalPassword
+      summary: Change the signed-in local user's password and revoke other sessions
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [current_password, new_password]
+              properties:
+                current_password: { type: string, minLength: 1, maxLength: 128, writeOnly: true }
+                new_password: { type: string, minLength: 12, maxLength: 128, writeOnly: true }
+      responses:
+        '204': { description: Password updated and other browser sessions revoked. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /auth/login:
     get:
@@ -156,6 +244,8 @@ paths:
                     properties:
                       system_view: { type: boolean }
                       system_admin: { type: boolean }
+                  local_user: { type: boolean }
+                  must_change_password: { type: boolean }
                   csrf_token: { type: string }
                   expires_at: { type: string, format: date-time }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -184,6 +274,8 @@ paths:
                     properties:
                       system_view: { type: boolean }
                       system_admin: { type: boolean }
+                  local_user: { type: boolean }
+                  must_change_password: { type: boolean }
                   csrf_token: { type: string }
                   expires_at: { type: string, format: date-time }
         '401': { $ref: '#/components/responses/Unauthorized' }
@@ -2820,6 +2912,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/security-groups/{securityGroupID}/rules:
     parameters:
@@ -2843,7 +2936,7 @@ paths:
               required: [direction, priority, action, protocol, remote_cidr]
               properties:
                 direction: { type: string, enum: [ingress, egress] }
-                priority: { type: integer, minimum: 2, maximum: 32767 }
+                priority: { type: integer, minimum: 4, maximum: 32767 }
                 action: { type: string, enum: [allow, deny] }
                 protocol: { type: string, enum: [any, tcp, udp, icmp, icmpv6] }
                 remote_cidr: { type: string }
@@ -2887,6 +2980,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/ports/{portID}/security-groups:
     parameters:
@@ -2940,6 +3034,7 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/floating-ips:
     parameters:
@@ -5912,6 +6007,117 @@ paths:
                   records:
                     type: array
                     items: { $ref: '#/components/schemas/UsageRecord' }
+  /api/v1/local-users:
+    get:
+      tags: [Authentication]
+      operationId: listLocalUsers
+      summary: List local password users
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Local password users.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [local_users]
+                properties:
+                  local_users:
+                    type: array
+                    items: { $ref: '#/components/schemas/LocalUser' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Authentication]
+      operationId: createLocalUser
+      summary: Create a local password user
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, password]
+              properties:
+                username: { type: string, minLength: 2, maxLength: 64 }
+                password: { type: string, minLength: 12, maxLength: 128, writeOnly: true }
+                email: { type: string, maxLength: 320 }
+                display_name: { type: string, maxLength: 128 }
+                system_role: { type: string, enum: ['', system_admin, system_reader] }
+                must_change_password: { type: boolean }
+      responses:
+        '201':
+          description: Local user created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [local_user]
+                properties:
+                  local_user: { $ref: '#/components/schemas/LocalUser' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/local-users/{userID}:
+    parameters:
+      - name: userID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Authentication]
+      operationId: updateLocalUser
+      summary: Update, unlock, enable/disable, or reset password for a local user
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                email: { type: string, maxLength: 320 }
+                display_name: { type: string, maxLength: 128 }
+                state: { type: string, enum: [active, disabled] }
+                system_role: { type: string, enum: ['', system_admin, system_reader] }
+                password: { type: string, minLength: 12, maxLength: 128, writeOnly: true }
+                must_change_password: { type: boolean }
+                unlock: { type: boolean }
+      responses:
+        '200':
+          description: Local user updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [local_user]
+                properties:
+                  local_user: { $ref: '#/components/schemas/LocalUser' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      tags: [Authentication]
+      operationId: deleteLocalUser
+      summary: Delete a local password user
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Local user deleted and sessions/API keys revoked. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
 components:
   requestBodies:
     LocalAccessCode:
@@ -5960,6 +6166,24 @@ components:
       required: true
       schema: { type: string, format: uuid }
   schemas:
+    LocalUser:
+      type: object
+      required: [id, principal_id, username, state, must_change_password, failed_attempts, password_updated_at, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        principal_id: { type: string, format: uuid }
+        username: { type: string }
+        email: { type: string }
+        display_name: { type: string }
+        state: { type: string, enum: [active, disabled] }
+        system_role: { type: string, enum: ['', system_admin, system_reader] }
+        must_change_password: { type: boolean }
+        failed_attempts: { type: integer }
+        locked_until: { type: string, format: date-time }
+        password_updated_at: { type: string, format: date-time }
+        last_login_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     Problem:
       type: object
       required: [type, title, status, detail]

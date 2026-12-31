@@ -156,10 +156,12 @@ func TestVMExecutorPerProjectStorageAndLegacyFallback(t *testing.T) {
 
 	var startedRootfs []string
 	fcMgr := &FirecrackerManager{
-		BinaryPath: "/usr/local/bin/firecracker",
-		KernelPath: "/var/lib/latticeve/firecracker/vmlinux",
-		RunDir:     t.TempDir(),
-		Runner:     &fakeCmdRunner{},
+		BinaryPath:         "/usr/local/bin/firecracker",
+		KernelPath:         "/var/lib/latticeve/firecracker/vmlinux",
+		ConsoleWrapperPath: "/usr/bin/latticeve-agent",
+		RunDir:             t.TempDir(),
+		Runner:           &fakeCmdRunner{},
+		WaitForLockReady: func(context.Context, string) error { return nil },
 		WaitForSocket: func(context.Context, string) error {
 			return nil
 		},

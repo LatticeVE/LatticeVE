@@ -52,7 +52,17 @@ func (c *Catalog) VerifyHostCertificate(ctx context.Context, hostID string, fing
 	var state string
 	err := c.pool.QueryRow(ctx, `SELECT h.state FROM latticeve.hosts h
 		JOIN latticeve.host_agent_certificates c ON c.host_id = h.id
-		WHERE h.id = $1 AND c.fingerprint = $2 AND c.revoked_at IS NULL AND c.not_after > clock_timestamp()`,
+		WHERE h.id = $1 AND c.fingerprint = $2 AND c.revoked_at IS NULL AND c.not_after > clock_timestamp()
+			AND (
+				(c.issuer_ca_fingerprint IS NOT NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
+				))
+				OR (c.issuer_ca_fingerprint IS NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.state = 'retired'
+				))
+			)`,
 		hostID, fingerprint).Scan(&state)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrNotFound
@@ -81,8 +91,18 @@ func verifyHostInTx(ctx context.Context, tx pgx.Tx, hostID string, fingerprint [
 		return "", "", catalog.ErrConflict
 	}
 	var certActive bool
-	err = tx.QueryRow(ctx, `SELECT revoked_at IS NULL AND not_after > clock_timestamp()
-		FROM latticeve.host_agent_certificates WHERE host_id = $1 AND fingerprint = $2 FOR SHARE`, hostID, fingerprint).Scan(&certActive)
+	err = tx.QueryRow(ctx, `SELECT c.revoked_at IS NULL AND c.not_after > clock_timestamp()
+			AND (
+				(c.issuer_ca_fingerprint IS NOT NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.fingerprint = c.issuer_ca_fingerprint AND ca.state = 'retired'
+				))
+				OR (c.issuer_ca_fingerprint IS NULL AND NOT EXISTS (
+					SELECT 1 FROM latticeve.installation_ca_certificates ca
+					WHERE ca.state = 'retired'
+				))
+			)
+		FROM latticeve.host_agent_certificates c WHERE c.host_id = $1 AND c.fingerprint = $2 FOR SHARE`, hostID, fingerprint).Scan(&certActive)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !certActive) {
 		return "", "", catalog.ErrNotFound
 	}
@@ -730,7 +750,14 @@ func (c *Catalog) RenewHostVMTask(ctx context.Context, hostID string, fingerprin
 }
 
 func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerprint []byte, jobID string, fencingToken int64) error {
+	return c.CompleteHostVMTaskWithResult(ctx, hostID, fingerprint, jobID, fencingToken, "")
+}
+
+func (c *Catalog) CompleteHostVMTaskWithResult(ctx context.Context, hostID string, fingerprint []byte, jobID string, fencingToken int64, resultVMState string) error {
 	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || !catalog.ValidUUID(jobID) || fencingToken <= 0 {
+		return catalog.ErrInvalidSpecification
+	}
+	if resultVMState != "" && resultVMState != "running" && resultVMState != "stopped" {
 		return catalog.ErrInvalidSpecification
 	}
 	tx, err := c.pool.Begin(ctx)
@@ -761,7 +788,7 @@ func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerp
 		if err := json.Unmarshal(requestRaw, &storageTask); err != nil {
 			return catalog.ErrInvalidSpecification
 		}
-		if err := completeStorageTaskTx(ctx, tx, projectID, action, storageTask); err != nil {
+		if err := completeStorageTaskTxWithState(ctx, tx, projectID, action, storageTask, resultVMState); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
@@ -837,6 +864,19 @@ func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerp
 			WHERE project_id = $2 AND state <> 'deleting' AND (
 				(owner_type = 'vm' AND owner_id = $1)
 				OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
+			)`, vmID, projectID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.floating_ips
+			SET port_id = NULL, fixed_ip = NULL,
+				state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'pending' END,
+				desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+			WHERE project_id = $2 AND port_id IN (
+				SELECT id FROM latticeve.network_ports
+				WHERE project_id = $2 AND (
+					(owner_type = 'vm' AND owner_id = $1)
+					OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
+				)
 			)`, vmID, projectID); err != nil {
 			return err
 		}

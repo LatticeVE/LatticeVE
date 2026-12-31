@@ -116,6 +116,11 @@ func auditMiddleware(ops catalog.OpsStore, next http.Handler) http.Handler {
 		if projectID != "" && projectID != holder.projectID {
 			projectID = ""
 		}
+		// Successful project deletion removes the project row; keep the deleted
+		// ID in resource_id without referencing the deleted row as a foreign key.
+		if r.Method == http.MethodDelete && resourceType == "projects" && rec.status >= 200 && rec.status < 300 {
+			projectID = ""
+		}
 		level := "info"
 		if rec.status >= 500 {
 			level = "error"
@@ -135,12 +140,16 @@ func auditMiddleware(ops catalog.OpsStore, next http.Handler) http.Handler {
 			Level:        level,
 			Message:      r.Method + " " + r.URL.Path + " -> " + strconv.Itoa(rec.status),
 		}
+		var auditErr error
 		if recorder, ok := ops.(interface {
 			RecordAuditEvent(context.Context, catalog.EventSpec) error
 		}); ok {
-			_ = recorder.RecordAuditEvent(writeCtx, event)
+			auditErr = recorder.RecordAuditEvent(writeCtx, event)
 		} else {
-			_ = ops.RecordEvent(writeCtx, event)
+			auditErr = ops.RecordEvent(writeCtx, event)
+		}
+		if auditErr != nil {
+			log.Printf("audit event persistence failed for %s %s: %v", r.Method, r.URL.Path, auditErr)
 		}
 	})
 }
@@ -361,7 +370,7 @@ func listAPIKeys(ops catalog.OpsStore) func(http.ResponseWriter, *http.Request, 
 		}
 		items, err := ops.ListAPIKeys(r.Context(), principal.Issuer, principal.Subject)
 		if errors.Is(err, catalog.ErrForbidden) {
-			writeProblem(w, "principal is disabled", http.StatusForbidden)
+			writeProblem(w, "active local principal required for API keys", http.StatusForbidden)
 			return
 		}
 		if err != nil {
@@ -405,7 +414,11 @@ func createAPIKey(ops catalog.OpsStore) func(http.ResponseWriter, *http.Request,
 			return
 		}
 		if errors.Is(err, catalog.ErrForbidden) {
-			writeProblem(w, "principal is disabled", http.StatusForbidden)
+			writeProblem(w, "active local principal required for API keys", http.StatusForbidden)
+			return
+		}
+		if errors.Is(err, catalog.ErrQuotaExceeded) {
+			writeProblem(w, "active API key limit reached", http.StatusTooManyRequests)
 			return
 		}
 		if err != nil {
@@ -432,7 +445,7 @@ func revokeAPIKey(ops catalog.OpsStore) func(http.ResponseWriter, *http.Request,
 			return
 		}
 		if errors.Is(err, catalog.ErrForbidden) {
-			writeProblem(w, "principal is disabled", http.StatusForbidden)
+			writeProblem(w, "active local principal required for API keys", http.StatusForbidden)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {

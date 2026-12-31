@@ -58,24 +58,33 @@ type consoleTicket struct {
 // ConsoleHub holds short-lived single-use console tickets and the outbound
 // console channels opened by host agents. State is process-local: tickets are
 // bound to this controller instance and are never persisted.
+type idleAgentConn struct {
+	conn        *websocket.Conn
+	fingerprint [sha256.Size]byte
+	hasFP       bool
+}
+
 type ConsoleHub struct {
-	mu        sync.Mutex
-	now       func() time.Time
-	agentWait time.Duration
-	tickets   map[[sha256.Size]byte]consoleTicket
-	idle      map[string][]*websocket.Conn
-	sessions  map[*consoleSession]struct{}
-	notify    chan struct{}
-	done      chan struct{}
-	closed    bool
+	mu           sync.Mutex
+	now          func() time.Time
+	agentWait    time.Duration
+	hostVerifier func(context.Context, string, []byte) error
+	tickets      map[[sha256.Size]byte]consoleTicket
+	idle         map[string][]idleAgentConn
+	sessions     map[*consoleSession]struct{}
+	notify       chan struct{}
+	done         chan struct{}
+	closed       bool
 }
 
 type consoleSession struct {
-	browser      *websocket.Conn
-	agent        *websocket.Conn
-	principalKey string
-	projectID    string
-	hostID       string
+	browser          *websocket.Conn
+	agent            *websocket.Conn
+	agentFingerprint [sha256.Size]byte
+	hasAgentFP       bool
+	principalKey     string
+	projectID        string
+	hostID           string
 }
 
 func NewConsoleHub() *ConsoleHub {
@@ -83,11 +92,20 @@ func NewConsoleHub() *ConsoleHub {
 		now:       time.Now,
 		agentWait: consoleAgentWait,
 		tickets:   make(map[[sha256.Size]byte]consoleTicket),
-		idle:      make(map[string][]*websocket.Conn),
+		idle:      make(map[string][]idleAgentConn),
 		sessions:  make(map[*consoleSession]struct{}),
 		notify:    make(chan struct{}, 1),
 		done:      make(chan struct{}),
 	}
+}
+
+func (h *ConsoleHub) SetHostVerifier(verify func(context.Context, string, []byte) error) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.hostVerifier = verify
+	h.mu.Unlock()
 }
 
 // Close stops accepting tickets and releases every idle agent channel and
@@ -105,7 +123,9 @@ func (h *ConsoleHub) Close() {
 	close(h.done)
 	var idle []*websocket.Conn
 	for host, list := range h.idle {
-		idle = append(idle, list...)
+		for _, entry := range list {
+			idle = append(idle, entry.conn)
+		}
 		delete(h.idle, host)
 	}
 	type closingPair struct {
@@ -223,11 +243,16 @@ func (h *ConsoleHub) RedeemTicket(token, projectID, vmID string) (consoleTicket,
 }
 
 // RegisterAgent stores an idle outbound console channel for a host.
-func (h *ConsoleHub) RegisterAgent(hostID string, conn *websocket.Conn) {
+func (h *ConsoleHub) RegisterAgent(hostID string, conn *websocket.Conn, fingerprint ...[]byte) {
 	if h == nil || conn == nil {
 		return
 	}
 	hostID = strings.ToLower(hostID)
+	entry := idleAgentConn{conn: conn}
+	if len(fingerprint) > 0 && len(fingerprint[0]) == sha256.Size {
+		copy(entry.fingerprint[:], fingerprint[0])
+		entry.hasFP = true
+	}
 	var overflow []*websocket.Conn
 	h.mu.Lock()
 	if h.closed {
@@ -235,9 +260,9 @@ func (h *ConsoleHub) RegisterAgent(hostID string, conn *websocket.Conn) {
 		_ = conn.Close(websocket.StatusGoingAway, "controller shutting down")
 		return
 	}
-	list := append(h.idle[hostID], conn)
+	list := append(h.idle[hostID], entry)
 	for len(list) > consoleIdlePerHost {
-		overflow = append(overflow, list[0])
+		overflow = append(overflow, list[0].conn)
 		list = list[1:]
 	}
 	h.idle[hostID] = list
@@ -251,21 +276,103 @@ func (h *ConsoleHub) RegisterAgent(hostID string, conn *websocket.Conn) {
 	}
 }
 
-func (h *ConsoleHub) popIdle(hostID string) *websocket.Conn {
+// EvictInvalidAgents disconnects any idle agent channels and active console
+// sessions whose host certificate fails verification (for example after CA retirement).
+func (h *ConsoleHub) EvictInvalidAgents(ctx context.Context, verify func(context.Context, string, []byte) error) {
+	if h == nil || verify == nil {
+		return
+	}
+	type idleCandidate struct {
+		hostID string
+		entry  idleAgentConn
+	}
+	type sessionCandidate struct {
+		session *consoleSession
+		hostID  string
+		fp      [sha256.Size]byte
+		agent   *websocket.Conn
+		browser *websocket.Conn
+	}
+	h.mu.Lock()
+	var idles []idleCandidate
+	for hostID, list := range h.idle {
+		for _, entry := range list {
+			if entry.hasFP {
+				idles = append(idles, idleCandidate{hostID: hostID, entry: entry})
+			}
+		}
+	}
+	var sessions []sessionCandidate
+	for s := range h.sessions {
+		if s.hasAgentFP && s.agent != nil {
+			sessions = append(sessions, sessionCandidate{
+				session: s,
+				hostID:  s.hostID,
+				fp:      s.agentFingerprint,
+				agent:   s.agent,
+				browser: s.browser,
+			})
+		}
+	}
+	h.mu.Unlock()
+
+	var toCloseIdle []*websocket.Conn
+	for _, cand := range idles {
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := verify(checkCtx, cand.hostID, cand.entry.fingerprint[:])
+		cancel()
+		if err == nil {
+			continue
+		}
+		h.mu.Lock()
+		list := h.idle[cand.hostID]
+		filtered := list[:0]
+		for _, entry := range list {
+			if entry.conn == cand.entry.conn {
+				toCloseIdle = append(toCloseIdle, entry.conn)
+				continue
+			}
+			filtered = append(filtered, entry)
+		}
+		if len(filtered) == 0 {
+			delete(h.idle, cand.hostID)
+		} else {
+			h.idle[cand.hostID] = filtered
+		}
+		h.mu.Unlock()
+	}
+	for _, conn := range toCloseIdle {
+		_ = conn.Close(websocket.StatusPolicyViolation, "host certificate revoked")
+	}
+	for _, cand := range sessions {
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := verify(checkCtx, cand.hostID, cand.fp[:])
+		cancel()
+		if err == nil {
+			continue
+		}
+		_ = cand.agent.Close(websocket.StatusPolicyViolation, "host certificate revoked")
+		if cand.browser != nil {
+			_ = cand.browser.Close(websocket.StatusGoingAway, "host certificate revoked")
+		}
+	}
+}
+
+func (h *ConsoleHub) popIdle(hostID string) (idleAgentConn, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	list := h.idle[hostID]
 	if len(list) == 0 {
-		return nil
+		return idleAgentConn{}, false
 	}
-	conn := list[0]
+	entry := list[0]
 	list = list[1:]
 	if len(list) == 0 {
 		delete(h.idle, hostID)
 	} else {
 		h.idle[hostID] = list
 	}
-	return conn
+	return entry, true
 }
 
 func (h *ConsoleHub) reserveSession(projectID, principalKey, hostID string) (*consoleSession, error) {
@@ -307,9 +414,11 @@ func (h *ConsoleHub) setSessionBrowser(session *consoleSession, conn *websocket.
 	h.mu.Unlock()
 }
 
-func (h *ConsoleHub) setSessionAgent(session *consoleSession, conn *websocket.Conn) {
+func (h *ConsoleHub) setSessionAgent(session *consoleSession, entry idleAgentConn) {
 	h.mu.Lock()
-	session.agent = conn
+	session.agent = entry.conn
+	session.agentFingerprint = entry.fingerprint
+	session.hasAgentFP = entry.hasFP
 	h.mu.Unlock()
 }
 
@@ -322,7 +431,7 @@ func (h *ConsoleHub) removeSession(session *consoleSession) {
 // openAgentSession assigns vmID to an idle agent channel and waits for its
 // ready acknowledgement, waiting up to consoleAgentWait for a channel to
 // become available.
-func (h *ConsoleHub) openAgentSession(hostID, vmID string) (*websocket.Conn, websocket.StatusCode, error) {
+func (h *ConsoleHub) openAgentSession(hostID, vmID string) (idleAgentConn, websocket.StatusCode, error) {
 	hostID = strings.ToLower(hostID)
 	wait := h.agentWait
 	if wait <= 0 {
@@ -334,14 +443,27 @@ func (h *ConsoleHub) openAgentSession(hostID, vmID string) (*websocket.Conn, web
 	for {
 		select {
 		case <-h.done:
-			return nil, websocket.StatusGoingAway, errConsoleHubClosed
+			return idleAgentConn{}, websocket.StatusGoingAway, errConsoleHubClosed
 		default:
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return nil, websocket.StatusInternalError, errConsoleNoAgent
+			return idleAgentConn{}, websocket.StatusInternalError, errConsoleNoAgent
 		}
-		if conn := h.popIdle(hostID); conn != nil {
+		if entry, ok := h.popIdle(hostID); ok {
+			conn := entry.conn
+			h.mu.Lock()
+			verifier := h.hostVerifier
+			h.mu.Unlock()
+			if verifier != nil && entry.hasFP {
+				checkCtx, cancel := context.WithTimeout(context.Background(), min(consoleAssignTimeout, remaining))
+				err := verifier(checkCtx, hostID, entry.fingerprint[:])
+				cancel()
+				if err != nil {
+					_ = conn.Close(websocket.StatusPolicyViolation, "host certificate revoked")
+					continue
+				}
+			}
 			assignTimeout := min(consoleAssignTimeout, remaining)
 			if err := consoleWriteMessage(conn, websocket.MessageText, []byte(vmID), assignTimeout); err != nil {
 				_ = conn.CloseNow()
@@ -359,18 +481,18 @@ func (h *ConsoleHub) openAgentSession(hostID, vmID string) (*websocket.Conn, web
 			if remaining <= 0 {
 				close(stopWatch)
 				_ = conn.CloseNow()
-				return nil, websocket.StatusInternalError, errConsoleNoAgent
+				return idleAgentConn{}, websocket.StatusInternalError, errConsoleNoAgent
 			}
 			typ, data, err := consoleReadMessage(conn, min(consoleReadyTimeout, remaining))
 			close(stopWatch)
 			if err == nil && typ == websocket.MessageText && string(data) == "ready" {
-				return conn, 0, nil
+				return entry, 0, nil
 			}
 			_ = conn.CloseNow()
 			if err != nil {
 				status := websocket.CloseStatus(err)
 				if status == websocket.StatusInternalError || status == websocket.StatusPolicyViolation {
-					return nil, status, errConsoleNoAgent
+					return idleAgentConn{}, status, errConsoleNoAgent
 				}
 			}
 			continue
@@ -378,9 +500,9 @@ func (h *ConsoleHub) openAgentSession(hostID, vmID string) (*websocket.Conn, web
 		select {
 		case <-h.notify:
 		case <-h.done:
-			return nil, websocket.StatusGoingAway, errConsoleHubClosed
+			return idleAgentConn{}, websocket.StatusGoingAway, errConsoleHubClosed
 		case <-waitTimer.C:
-			return nil, websocket.StatusInternalError, errConsoleNoAgent
+			return idleAgentConn{}, websocket.StatusInternalError, errConsoleNoAgent
 		}
 	}
 }
@@ -604,7 +726,7 @@ func consoleWebSocket(projects catalog.Projects, authorizer AccountAuthorizer, h
 		}
 		conn.SetReadLimit(consoleMaxMessageBytes)
 		hub.setSessionBrowser(session, conn)
-		agent, code, err := hub.openAgentSession(vm.HostID, vm.ID)
+		agentEntry, code, err := hub.openAgentSession(vm.HostID, vm.ID)
 		if err != nil {
 			if code == 0 {
 				code = websocket.StatusInternalError
@@ -612,8 +734,8 @@ func consoleWebSocket(projects catalog.Projects, authorizer AccountAuthorizer, h
 			_ = conn.Close(code, "display unavailable")
 			return
 		}
-		hub.setSessionAgent(session, agent)
-		proxyConsole(conn, agent)
+		hub.setSessionAgent(session, agentEntry)
+		proxyConsole(conn, agentEntry.conn)
 	}
 }
 
@@ -706,6 +828,6 @@ func consoleAgentWebSocket(tasks catalog.HostTasks, hub *ConsoleHub) http.Handle
 			return
 		}
 		conn.SetReadLimit(consoleMaxMessageBytes)
-		hub.RegisterAgent(hostID, conn)
+		hub.RegisterAgent(hostID, conn, fingerprint)
 	}
 }

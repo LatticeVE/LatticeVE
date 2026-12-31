@@ -2,6 +2,8 @@ package database
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -36,14 +38,19 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		!utf8.ValidString(spec.IdempotencyKey) || strings.ContainsRune(spec.IdempotencyKey, '\x00') || strings.TrimSpace(spec.IdempotencyKey) == "" || len([]rune(spec.IdempotencyKey)) > 200 {
 		return catalog.VM{}, "", errors.New("invalid VM identity, project, template, offering, or name")
 	}
+	var cloudInitHash string
+	if spec.CloudInitUserData != "" {
+		sum := sha256.Sum256([]byte(spec.CloudInitUserData))
+		cloudInitHash = hex.EncodeToString(sum[:])
+	}
 	request, err := json.Marshal(struct {
-		Name              string `json:"name"`
-		TemplateID        string `json:"template_id"`
-		OfferingID        string `json:"offering_id"`
-		NetworkID         string `json:"network_id,omitempty"`
-		StoragePoolID     string `json:"storage_pool_id,omitempty"`
-		CloudInitUserData string `json:"cloud_init_user_data,omitempty"`
-	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, spec.NetworkID, spec.StoragePoolID, spec.CloudInitUserData})
+		Name            string `json:"name"`
+		TemplateID      string `json:"template_id"`
+		OfferingID      string `json:"offering_id"`
+		NetworkID       string `json:"network_id,omitempty"`
+		StoragePoolID   string `json:"storage_pool_id,omitempty"`
+		CloudInitSHA256 string `json:"cloud_init_sha256,omitempty"`
+	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, spec.NetworkID, spec.StoragePoolID, cloudInitHash})
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
@@ -179,14 +186,22 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		}
 		userData = injectCloudInitSSHKeys(userData, pubKeys)
 	}
+	cloudInitEncrypted := false
+	if userData != "" {
+		userData, err = encryptScopedText("k3s_vm_bootstrap", "virtual_machines:cloud_init_user_data:"+vmID, userData)
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		cloudInitEncrypted = true
+	}
 	runtime := "libvirt"
 	if tplFormat == "firecracker_ext4" {
 		runtime = "firecracker"
 	}
 	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
-		(id,project_id,name,template_id,offering_id,runtime,cpus,memory_bytes,root_disk_bytes,preferred_storage_pool_id,cloud_init_user_data,cloud_init_network_config)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING `+vmColumns,
-		vmID, projectID, strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, runtime, cpus, memoryBytes, diskBytes, preferredPool, userData, netConfig))
+		(id,project_id,name,template_id,offering_id,runtime,cpus,memory_bytes,root_disk_bytes,preferred_storage_pool_id,cloud_init_user_data,cloud_init_encrypted,cloud_init_network_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING `+vmColumns,
+		vmID, projectID, strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, runtime, cpus, memoryBytes, diskBytes, preferredPool, userData, cloudInitEncrypted, netConfig))
 	if err != nil {
 		return catalog.VM{}, "", mapConflict(err)
 	}
@@ -194,6 +209,9 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address)
 			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, portID, projectID, spec.NetworkID, vmID, portMAC); err != nil {
 			return catalog.VM{}, "", mapConflict(err)
+		}
+		if err := ensureProjectDefaultSecurityGroupForPortTx(ctx, tx, projectID, portID); err != nil {
+			return catalog.VM{}, "", err
 		}
 		alloc, err := allocateAutoPortIPsInTx(ctx, tx, projectID, spec.NetworkID, portID, portMAC)
 		if err != nil {
@@ -305,6 +323,19 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 			WHERE project_id = $2 AND state <> 'deleting' AND (
 				(owner_type = 'vm' AND owner_id = $1)
 				OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
+			)`, vmID, projectID); err != nil {
+			return catalog.VM{}, "", err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.floating_ips
+			SET port_id = NULL, fixed_ip = NULL,
+				state = CASE WHEN state = 'deleting' THEN 'deleting' ELSE 'pending' END,
+				desired_generation = desired_generation + 1, updated_at = clock_timestamp()
+			WHERE project_id = $2 AND port_id IN (
+				SELECT id FROM latticeve.network_ports
+				WHERE project_id = $2 AND (
+					(owner_type = 'vm' AND owner_id = $1)
+					OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
+				)
 			)`, vmID, projectID); err != nil {
 			return catalog.VM{}, "", err
 		}
@@ -570,4 +601,60 @@ func authorizeVMCreate(ctx context.Context, tx pgx.Tx, actor catalog.Principal, 
 func quotaExceeded(limits map[string]int64, resource string, used, requested int64) bool {
 	limit, constrained := limits[resource]
 	return constrained && (used > limit || requested > limit-used)
+}
+
+// MigratePlaintextCloudInit encrypts any legacy unencrypted VM cloud-init /
+// MMDS payloads in place and removes plaintext cloud_init_user_data from
+// historical VM job requests.
+func (c *Catalog) MigratePlaintextCloudInit(ctx context.Context) error {
+	if _, err := c.pool.Exec(ctx, `UPDATE latticeve.jobs
+		SET request = request - 'cloud_init_user_data'
+		WHERE resource_type = 'vm' AND request ? 'cloud_init_user_data'`); err != nil {
+		return err
+	}
+	rows, err := c.pool.Query(ctx, `SELECT id::text, cloud_init_user_data, mmds_json
+		FROM latticeve.virtual_machines
+		WHERE cloud_init_encrypted = false AND (cloud_init_user_data <> '' OR mmds_json <> '')`)
+	if err != nil {
+		return err
+	}
+	type legacyRow struct {
+		id, userData, mmds string
+	}
+	var legacy []legacyRow
+	for rows.Next() {
+		var r legacyRow
+		if err := rows.Scan(&r.id, &r.userData, &r.mmds); err != nil {
+			rows.Close()
+			return err
+		}
+		legacy = append(legacy, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, r := range legacy {
+		encUD := r.userData
+		if encUD != "" {
+			encUD, err = encryptScopedText("k3s_vm_bootstrap", "virtual_machines:cloud_init_user_data:"+r.id, encUD)
+			if err != nil {
+				return err
+			}
+		}
+		encMMDS := r.mmds
+		if encMMDS != "" {
+			encMMDS, err = encryptScopedText("k3s_vm_bootstrap", "virtual_machines:mmds_json:"+r.id, encMMDS)
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := c.pool.Exec(ctx, `UPDATE latticeve.virtual_machines
+			SET cloud_init_user_data = $2, mmds_json = $3, cloud_init_encrypted = true
+			WHERE id = $1 AND cloud_init_encrypted = false`, r.id, encUD, encMMDS); err != nil {
+			return err
+		}
+	}
+	return nil
 }

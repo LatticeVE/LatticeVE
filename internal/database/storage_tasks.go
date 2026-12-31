@@ -133,6 +133,10 @@ func failExpiredStorageJobsTx(ctx context.Context, tx pgx.Tx) error {
 }
 
 func completeStorageTaskTx(ctx context.Context, tx pgx.Tx, projectID, action string, task catalog.HostStorageTask) error {
+	return completeStorageTaskTxWithState(ctx, tx, projectID, action, task, "")
+}
+
+func completeStorageTaskTxWithState(ctx context.Context, tx pgx.Tx, projectID, action string, task catalog.HostStorageTask, resultVMState string) error {
 	var query string
 	var args []any
 	switch action {
@@ -145,9 +149,13 @@ func completeStorageTaskTx(ctx context.Context, tx pgx.Tx, projectID, action str
 			WHERE id = $1 AND project_id = $2 AND state = 'detaching'`
 		args = []any{task.VolumeID, projectID}
 	case "volume_resize":
-		query = `UPDATE latticeve.volumes SET state = 'attached', size_bytes = $3, updated_at = now()
+		query = `UPDATE latticeve.volumes SET state = 'attached', size_bytes = $3, pending_size_bytes = 0, updated_at = now()
 			WHERE id = $1 AND project_id = $2 AND state = 'resizing'`
 		args = []any{task.VolumeID, projectID, task.SizeBytes}
+	case "volume_delete":
+		query = `UPDATE latticeve.volumes SET state = 'deleted', pending_size_bytes = 0, updated_at = now()
+			WHERE id = $1 AND project_id = $2 AND state = 'deleting'`
+		args = []any{task.VolumeID, projectID}
 	case "volume_snapshot_create":
 		query = `UPDATE latticeve.volume_snapshots SET state = 'ready', error = ''
 			WHERE id = $1 AND project_id = $2 AND state = 'creating'`
@@ -190,7 +198,9 @@ func completeStorageTaskTx(ctx context.Context, tx pgx.Tx, projectID, action str
 			}
 		}
 		targetState := "stopped"
-		if task.WasRunning {
+		if resultVMState == "running" || resultVMState == "stopped" {
+			targetState = resultVMState
+		} else if task.WasRunning {
 			targetState = "running"
 		}
 		query = `UPDATE latticeve.virtual_machines SET state = $3,
@@ -233,8 +243,12 @@ func markStorageResourceFailedTx(ctx context.Context, tx pgx.Tx, projectID, acti
 			WHERE id = $1 AND project_id = $2 AND state = 'detaching'`
 		args = []any{task.VolumeID, projectID}
 	case "volume_resize":
-		query = `UPDATE latticeve.volumes SET state = 'attached', updated_at = now()
+		query = `UPDATE latticeve.volumes SET state = 'attached', pending_size_bytes = 0, updated_at = now()
 			WHERE id = $1 AND project_id = $2 AND state = 'resizing'`
+		args = []any{task.VolumeID, projectID}
+	case "volume_delete":
+		query = `UPDATE latticeve.volumes SET state = 'error', updated_at = now()
+			WHERE id = $1 AND project_id = $2 AND state = 'deleting'`
 		args = []any{task.VolumeID, projectID}
 	case "volume_clone":
 		query = `UPDATE latticeve.volumes SET state = 'error', updated_at = now()

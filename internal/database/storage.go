@@ -26,7 +26,7 @@ func storageUsedBytesTx(ctx context.Context, tx pgx.Tx, projectID string) (int64
 	var used int64
 	err := tx.QueryRow(ctx, `SELECT
 		COALESCE((SELECT sum(root_disk_bytes) FROM latticeve.virtual_machines WHERE project_id = $1 AND state <> 'deleted'), 0)
-		+ COALESCE((SELECT sum(size_bytes) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'), 0)
+		+ COALESCE((SELECT sum(GREATEST(size_bytes, pending_size_bytes)) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'), 0)
 		+ COALESCE((SELECT sum(raw_size_bytes) FROM latticeve.templates WHERE project_id = $1 AND raw_size_bytes IS NOT NULL), 0)`, projectID).Scan(&used)
 	return used, err
 }
@@ -284,9 +284,9 @@ func (c *Catalog) AttachVolume(ctx context.Context, projectID, volumeID, vmID, d
 	}
 	defer tx.Rollback(context.Background())
 
-	var volState, volFormat, volPoolID string
+	var volState, volFormat, volZoneID, volPoolID string
 	var volSize int64
-	err = tx.QueryRow(ctx, `SELECT state, format, COALESCE(storage_pool_id::text, ''), size_bytes FROM latticeve.volumes WHERE id = $1 AND project_id = $2 AND state <> 'deleted' FOR UPDATE`, volumeID, projectID).Scan(&volState, &volFormat, &volPoolID, &volSize)
+	err = tx.QueryRow(ctx, `SELECT state, format, zone_id::text, COALESCE(storage_pool_id::text, ''), size_bytes FROM latticeve.volumes WHERE id = $1 AND project_id = $2 AND state <> 'deleted' FOR UPDATE`, volumeID, projectID).Scan(&volState, &volFormat, &volZoneID, &volPoolID, &volSize)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Volume{}, catalog.ErrNotFound
 	}
@@ -297,13 +297,20 @@ func (c *Catalog) AttachVolume(ctx context.Context, projectID, volumeID, vmID, d
 		return catalog.Volume{}, catalog.ErrConflict
 	}
 
-	var vmState, vmRuntime, vmPoolID, vmHostID, vmName string
-	err = tx.QueryRow(ctx, `SELECT state, runtime, COALESCE(storage_pool_id::text, ''), COALESCE(host_id::text, ''), name FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 AND state NOT IN ('deleting', 'deleted') FOR UPDATE`, vmID, projectID).Scan(&vmState, &vmRuntime, &vmPoolID, &vmHostID, &vmName)
+	var vmState, vmRuntime, vmPoolID, vmHostID, vmHostZoneID, vmName string
+	err = tx.QueryRow(ctx, `SELECT vm.state, vm.runtime, COALESCE(vm.storage_pool_id::text, ''), COALESCE(vm.host_id::text, ''), COALESCE(h.zone_id::text, ''), vm.name
+		FROM latticeve.virtual_machines vm
+		LEFT JOIN latticeve.hosts h ON h.id = vm.host_id
+		WHERE vm.id = $1 AND vm.project_id = $2 AND vm.state NOT IN ('deleting', 'deleted')
+		FOR UPDATE OF vm`, vmID, projectID).Scan(&vmState, &vmRuntime, &vmPoolID, &vmHostID, &vmHostZoneID, &vmName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Volume{}, catalog.ErrNotFound
 	}
 	if err != nil {
 		return catalog.Volume{}, err
+	}
+	if vmHostZoneID != "" && !strings.EqualFold(volZoneID, vmHostZoneID) {
+		return catalog.Volume{}, catalog.ErrConflict
 	}
 	if vmRuntime == "firecracker" && volFormat != "raw" {
 		return catalog.Volume{}, catalog.ErrInvalidSpecification
@@ -372,6 +379,19 @@ func (c *Catalog) AttachVolume(ctx context.Context, projectID, volumeID, vmID, d
 	if poolID == "" {
 		poolID = vmPoolID
 	}
+	var resolvedPoolPath string
+	if poolID != "" {
+		if catalog.ValidUUID(vmHostID) {
+			resolvedPoolPath, err = hostPoolPathTx(ctx, tx, vmHostID, poolID)
+			if err != nil {
+				return catalog.Volume{}, err
+			}
+		} else {
+			if _, err := selectHostForStoragePool(ctx, tx, "", volZoneID, poolID); err != nil {
+				return catalog.Volume{}, err
+			}
+		}
+	}
 	var item catalog.Volume
 	err = tx.QueryRow(ctx, `UPDATE latticeve.volumes
 		SET state = $5, attached_vm_id = $3, device_name = $4, storage_pool_id = COALESCE(NULLIF($6::text, '')::uuid, storage_pool_id), updated_at = now()
@@ -388,9 +408,11 @@ func (c *Catalog) AttachVolume(ctx context.Context, projectID, volumeID, vmID, d
 		if !catalog.ValidUUID(poolID) || !catalog.ValidUUID(vmHostID) {
 			return catalog.Volume{}, catalog.ErrConflict
 		}
-		poolPath, err := hostPoolPathTx(ctx, tx, vmHostID, poolID)
-		if err != nil {
-			return catalog.Volume{}, err
+		if resolvedPoolPath == "" {
+			resolvedPoolPath, err = hostPoolPathTx(ctx, tx, vmHostID, poolID)
+			if err != nil {
+				return catalog.Volume{}, err
+			}
 		}
 		if err := submitStorageJobTx(ctx, tx, projectID, vmHostID, volumeID, "volume_attach", catalog.HostStorageTask{
 			ProjectID:     projectID,
@@ -402,7 +424,7 @@ func (c *Catalog) AttachVolume(ctx context.Context, projectID, volumeID, vmID, d
 			Format:        volFormat,
 			SizeBytes:     volSize,
 			StoragePoolID: poolID,
-			PoolPath:      poolPath,
+			PoolPath:      resolvedPoolPath,
 		}); err != nil {
 			return catalog.Volume{}, err
 		}
@@ -590,10 +612,10 @@ func (c *Catalog) ResizeVolume(ctx context.Context, projectID, volumeID string, 
 		}
 		var item catalog.Volume
 		err = tx.QueryRow(ctx, `UPDATE latticeve.volumes
-			SET state = 'resizing', updated_at = now()
+			SET state = 'resizing', pending_size_bytes = $3, updated_at = now()
 			WHERE id = $1 AND project_id = $2
 			RETURNING id, project_id, zone_id, COALESCE(storage_pool_id::text, ''), name, size_bytes, format, state, COALESCE(attached_vm_id::text, ''), device_name, created_at, updated_at`,
-			volumeID, projectID).
+			volumeID, projectID, sizeBytes).
 			Scan(&item.ID, &item.ProjectID, &item.ZoneID, &item.StoragePoolID, &item.Name,
 				&item.SizeBytes, &item.Format, &item.State, &item.AttachedVMID, &item.DeviceName,
 				&item.CreatedAt, &item.UpdatedAt)
@@ -647,8 +669,10 @@ func (c *Catalog) DeleteVolume(ctx context.Context, projectID, volumeID string) 
 	}
 	defer tx.Rollback(context.Background())
 
-	var state, attachedVMID string
-	err = tx.QueryRow(ctx, `SELECT state, COALESCE(attached_vm_id::text, '') FROM latticeve.volumes WHERE id = $1 AND project_id = $2 AND state <> 'deleted' FOR UPDATE`, volumeID, projectID).Scan(&state, &attachedVMID)
+	var state, format, volZoneID, volPoolID, attachedVMID string
+	err = tx.QueryRow(ctx, `SELECT state, format, zone_id::text, COALESCE(storage_pool_id::text, ''), COALESCE(attached_vm_id::text, '')
+		FROM latticeve.volumes WHERE id = $1 AND project_id = $2 AND state <> 'deleted' FOR UPDATE`, volumeID, projectID).
+		Scan(&state, &format, &volZoneID, &volPoolID, &attachedVMID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrNotFound
 	}
@@ -677,7 +701,31 @@ func (c *Catalog) DeleteVolume(ctx context.Context, projectID, volumeID string) 
 		return catalog.ErrConflict
 	}
 
-	if _, err := tx.Exec(ctx, `UPDATE latticeve.volumes SET state = 'deleted', updated_at = now() WHERE id = $1`, volumeID); err != nil {
+	if volPoolID != "" {
+		hostID, err := selectHostForStoragePool(ctx, tx, "", volZoneID, volPoolID)
+		if err != nil {
+			return err
+		}
+		poolPath, err := hostPoolPathTx(ctx, tx, hostID, volPoolID)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.volumes SET state = 'deleting', pending_size_bytes = 0, updated_at = now() WHERE id = $1`, volumeID); err != nil {
+			return err
+		}
+		if err := submitStorageJobTx(ctx, tx, projectID, hostID, volumeID, "volume_delete", catalog.HostStorageTask{
+			ProjectID:     projectID,
+			VolumeID:      volumeID,
+			Format:        format,
+			StoragePoolID: volPoolID,
+			PoolPath:      poolPath,
+		}); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.volumes SET state = 'deleted', pending_size_bytes = 0, updated_at = now() WHERE id = $1`, volumeID); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -793,6 +841,28 @@ func (c *Catalog) CreateVolumeSnapshot(ctx context.Context, spec catalog.VolumeS
 		}
 		if volPoolID == "" {
 			volPoolID = vmPoolID
+		}
+		hostReady := false
+		if catalog.ValidUUID(hostID) {
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.hosts WHERE id = $1 AND state = 'enabled' AND last_heartbeat_at IS NOT NULL)`, hostID).Scan(&hostReady); err != nil {
+				return catalog.VolumeSnapshot{}, err
+			}
+		}
+		if !hostReady {
+			if vmState == "running" || !catalog.ValidUUID(volPoolID) {
+				return catalog.VolumeSnapshot{}, catalog.ErrConflict
+			}
+			var shared bool
+			if err := tx.QueryRow(ctx, `SELECT shared FROM latticeve.storage_pools WHERE id = $1`, volPoolID).Scan(&shared); err != nil {
+				return catalog.VolumeSnapshot{}, err
+			}
+			if !shared {
+				return catalog.VolumeSnapshot{}, catalog.ErrConflict
+			}
+			hostID, err = selectHostForStoragePool(ctx, tx, "", volZoneID, volPoolID)
+			if err != nil {
+				return catalog.VolumeSnapshot{}, err
+			}
 		}
 	} else {
 		hostID, err = selectHostForStoragePool(ctx, tx, "", volZoneID, volPoolID)

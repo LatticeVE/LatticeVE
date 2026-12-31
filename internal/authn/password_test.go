@@ -1,0 +1,86 @@
+package authn
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestHashAndVerifyPasswordUniqueSalt(t *testing.T) {
+	pw := "correct-horse-battery-staple"
+	h1, err := HashPassword(pw)
+	if err != nil {
+		t.Fatalf("HashPassword 1: %v", err)
+	}
+	h2, err := HashPassword(pw)
+	if err != nil {
+		t.Fatalf("HashPassword 2: %v", err)
+	}
+	if h1 == h2 {
+		t.Fatalf("expected unique salts per hash, got identical hashes: %s", h1)
+	}
+	if !strings.HasPrefix(h1, "$argon2id$v=19$m=65536,t=3,p=1$") {
+		t.Fatalf("unexpected PHC format: %s", h1)
+	}
+	if !VerifyPassword(pw, h1) || !VerifyPassword(pw, h2) {
+		t.Fatalf("VerifyPassword failed for valid password")
+	}
+	if VerifyPassword("wrong-password-1234", h1) {
+		t.Fatalf("VerifyPassword accepted wrong password")
+	}
+	// Tampered hash must be rejected.
+	tampered := h1[:len(h1)-1] + "A"
+	if tampered == h1 {
+		tampered = h1[:len(h1)-1] + "B"
+	}
+	if VerifyPassword(pw, tampered) {
+		t.Fatalf("VerifyPassword accepted tampered hash")
+	}
+}
+
+func TestPasswordValidationBounds(t *testing.T) {
+	for _, bad := range []string{
+		"",
+		"short-11-ch",
+		strings.Repeat("a", MaxPasswordBytes+1),
+		"valid-length-\x00-nul",
+	} {
+		if _, err := HashPassword(bad); err == nil {
+			t.Fatalf("expected HashPassword(%q) to fail", bad)
+		}
+	}
+	for _, badHash := range []string{
+		"",
+		"$bcrypt$...",
+		"$argon2id$v=18$m=65536,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"$argon2id$v=19$m=9999999,t=3,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		"$argon2id$v=19$m=65536,t=3,p=1$short$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+	} {
+		if VerifyPassword("correct-horse-battery-staple", badHash) {
+			t.Fatalf("VerifyPassword accepted malformed hash %q", badHash)
+		}
+	}
+	DummyVerifyPassword("anything")
+}
+
+func TestValidateUsername(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"Alice", "alice", true},
+		{"ops.admin-1_2", "ops.admin-1_2", true},
+		{"ab", "ab", true},
+		{"a", "", false},
+		{"-bad", "", false},
+		{"bad.", "", false},
+		{"bad space", "", false},
+		{"installation-admin", "", false},
+		{"INSTALLATION-ADMIN", "", false},
+	} {
+		got, err := ValidateUsername(tc.in)
+		if (err == nil) != tc.ok || (tc.ok && got != tc.want) {
+			t.Fatalf("ValidateUsername(%q) = (%q, %v), want (%q, ok=%t)", tc.in, got, err, tc.want, tc.ok)
+		}
+	}
+}

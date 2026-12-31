@@ -11,7 +11,7 @@ export LATTICEVE_METRICS_TOKEN="$(openssl rand -hex 24)"
 `GET /metrics` exposes Prometheus text exposition metrics covering:
 
 - **Controller & Jobs**: `latticeve_up`, `latticeve_build_info`, `latticeve_jobs_total{status}`, `latticeve_alerts_open{severity}`
-- **Host Agents & Storage Pools**: `latticeve_hosts_total{state}`, `latticeve_host_cpus_total`, `latticeve_host_memory_bytes_total`, `latticeve_host_heartbeat_age_seconds`, `latticeve_storage_pool_capacity_bytes`, `latticeve_storage_pool_reserved_bytes`
+- **Host Agents & Storage Pools**: `latticeve_hosts_total{state}`, `latticeve_host_cpus_total`, `latticeve_host_memory_bytes_total`, `latticeve_host_cpu_percent`, `latticeve_host_memory_used_bytes`, `latticeve_host_load1`, `latticeve_host_heartbeat_age_seconds`, `latticeve_storage_pool_capacity_bytes`, `latticeve_storage_pool_reserved_bytes`
 - **OVN SDN**: `latticeve_ovn_networks_total{state}`, `latticeve_ovn_load_balancers_total{state}`, `latticeve_ovn_security_groups_total{state}`, `latticeve_ovn_ports_total{state}`
 - **VMs & K3s**: `latticeve_vms_total{runtime,state}`, `latticeve_vm_cpu_percent`, `latticeve_vm_memory_used_bytes`, `latticeve_k3s_clusters_total{state}`
 

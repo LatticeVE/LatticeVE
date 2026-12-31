@@ -52,6 +52,7 @@ type HandlerOptions struct {
 	MaxTemplateBytes   int64
 	Sessions           SessionStore
 	LocalAccess        LocalAccessStore // Also provides the session store when enabled.
+	LocalUsers         catalog.LocalUsers
 	OIDC               OIDCAuthenticator
 	SessionTTL         time.Duration
 	NetworkPorts       catalog.NetworkPorts
@@ -69,9 +70,10 @@ type HandlerOptions struct {
 	Ops                catalog.OpsStore
 	Storage            catalog.StorageStore
 	VMStorageMaturity  catalog.VMStorageMaturityStore
-	ComputeGroups      catalog.ComputeGroupsStore
-	AdvancedNet        catalog.AdvancedNetworkStore
-	OIDCProviders      catalog.OIDCProviders
+	ComputeGroups            catalog.ComputeGroupsStore
+	AdvancedNet              catalog.AdvancedNetworkStore
+	EnableExperimentalVPNBGP bool
+	OIDCProviders            catalog.OIDCProviders
 	OnOIDCChange       func(context.Context) error
 	SMTP               catalog.SMTPStore
 	Mailer             MailSender
@@ -341,7 +343,8 @@ func completeHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
 			return
 		}
 		var input struct {
-			FencingToken int64 `json:"fencing_token"`
+			FencingToken int64  `json:"fencing_token"`
+			VMState      string `json:"vm_state,omitempty"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -350,7 +353,18 @@ func completeHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
 			writeProblem(w, "fencing_token must be positive", http.StatusBadRequest)
 			return
 		}
-		err := tasks.CompleteHostVMTask(r.Context(), hostID, fingerprint, jobID, input.FencingToken)
+		if input.VMState != "" && input.VMState != "running" && input.VMState != "stopped" {
+			writeProblem(w, "vm_state must be running or stopped", http.StatusBadRequest)
+			return
+		}
+		var err error
+		if withResult, ok := tasks.(interface {
+			CompleteHostVMTaskWithResult(context.Context, string, []byte, string, int64, string) error
+		}); ok && input.VMState != "" {
+			err = withResult.CompleteHostVMTaskWithResult(r.Context(), hostID, fingerprint, jobID, input.FencingToken, input.VMState)
+		} else {
+			err = tasks.CompleteHostVMTask(r.Context(), hostID, fingerprint, jobID, input.FencingToken)
+		}
 		if mapHostTaskError(w, err) {
 			return
 		}

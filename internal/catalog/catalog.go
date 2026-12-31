@@ -21,6 +21,20 @@ var ErrTemplateTooLarge = errors.New("raw template exceeds size limit")
 var ErrTemplateVersionMismatch = errors.New("template does not match requested k3s version")
 var ErrK3sImageUnavailable = errors.New("no ready official k3s image is available")
 
+type includeDeletingKey struct{}
+
+// WithIncludeDeleting marks a read context as opting into resources currently
+// in the asynchronous 'deleting' state (used by delete completion waiters).
+func WithIncludeDeleting(ctx context.Context) context.Context {
+	return context.WithValue(ctx, includeDeletingKey{}, true)
+}
+
+// IncludeDeleting reports whether a read context opted into 'deleting' rows.
+func IncludeDeleting(ctx context.Context) bool {
+	v, _ := ctx.Value(includeDeletingKey{}).(bool)
+	return v
+}
+
 type Zone struct {
 	ID          string    `json:"id"`
 	Name        string    `json:"name"`
@@ -1482,8 +1496,11 @@ type OIDCProviderSpec struct {
 	ClientSecret string
 	RedirectURL  string
 	AuthURL      string
+	AuthURLSet   bool
 	TokenURL     string
+	TokenURLSet  bool
 	JWKSURL      string
+	JWKSURLSet   bool
 	Scopes       []string
 	Enabled      *bool
 }
@@ -1729,6 +1746,51 @@ type ObservabilityStore interface {
 	RecordAlertWebhookDelivery(ctx context.Context, id string, statusCode int, errMsg string) error
 	EnsureOpenAlert(ctx context.Context, spec AlertSpec) (Alert, bool, error)
 	ResolveAlertsByKey(ctx context.Context, category, resourceType, resourceID string) error
+}
+
+type LocalUser struct {
+	ID                 string     `json:"id"`
+	PrincipalID        string     `json:"principal_id"`
+	Username           string     `json:"username"`
+	Email              string     `json:"email,omitempty"`
+	DisplayName        string     `json:"display_name,omitempty"`
+	State              string     `json:"state"`
+	SystemRole         string     `json:"system_role,omitempty"`
+	MustChangePassword bool       `json:"must_change_password"`
+	FailedAttempts     int        `json:"failed_attempts"`
+	LockedUntil        *time.Time `json:"locked_until,omitempty"`
+	PasswordUpdatedAt  time.Time  `json:"password_updated_at"`
+	LastLoginAt        *time.Time `json:"last_login_at,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+}
+
+type LocalUserCreateSpec struct {
+	Username           string
+	Password           string
+	Email              string
+	DisplayName        string
+	SystemRole         string
+	MustChangePassword bool
+}
+
+type LocalUserUpdateSpec struct {
+	Email              *string
+	DisplayName        *string
+	State              *string
+	SystemRole         *string
+	Password           *string
+	MustChangePassword *bool
+	Unlock             bool
+}
+
+type LocalUsers interface {
+	ListLocalUsers(ctx context.Context) ([]LocalUser, error)
+	GetLocalUserBySubject(ctx context.Context, subject string) (LocalUser, error)
+	CreateLocalUser(ctx context.Context, spec LocalUserCreateSpec) (LocalUser, error)
+	UpdateLocalUser(ctx context.Context, userID string, spec LocalUserUpdateSpec) (LocalUser, error)
+	DeleteLocalUser(ctx context.Context, userID string) error
+	ChangeLocalUserPassword(ctx context.Context, username, currentPassword, newPassword string, keepSessionHash []byte) error
 }
 
 // ValidUUID reports whether value is a canonical 36-character hexadecimal UUID string.

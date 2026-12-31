@@ -59,6 +59,9 @@ func run() error {
 	if len(os.Args) >= 2 && os.Args[1] == "doctor" {
 		return runDoctor(os.Args[2:])
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "create-admin" {
+		return runCreateAdmin(os.Args[2:])
+	}
 	if len(os.Args) == 4 && os.Args[1] == "agent-ca" {
 		switch os.Args[2] {
 		case "init":
@@ -68,7 +71,7 @@ func run() error {
 		}
 	}
 	if len(os.Args) != 2 || (os.Args[1] != "serve" && os.Args[1] != "migrate" && os.Args[1] != "setup-token" && os.Args[1] != "login-token") {
-		return errors.New("usage: latticeve version | init [flags] | doctor [flags] | serve | migrate | setup-token | login-token | agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
+		return errors.New("usage: latticeve version | init [flags] | doctor [flags] | create-admin [flags] | serve | migrate | setup-token | login-token | agent-ca init <dir> | stage <cert-file> | promote|retire <fingerprint>")
 	}
 	dsn := os.Getenv("LATTICEVE_DATABASE_URL")
 	if dsn == "" {
@@ -153,6 +156,12 @@ func run() error {
 		return fmt.Errorf("validate installation identity: %w", err)
 	}
 	catalogStore := database.NewCatalog(pool)
+	if err := catalogStore.MigratePlaintextCloudInit(ctx); err != nil {
+		if strings.TrimSpace(os.Getenv("LATTICEVE_SECRET_KEY")) != "" {
+			return fmt.Errorf("migrate plaintext cloud-init: %w", err)
+		}
+		log.Printf("warning: migrate plaintext cloud-init: %v", err)
+	}
 	catalogStore.SetPublicURL(os.Getenv("LATTICEVE_PUBLIC_URL"))
 	catalogStore.SetControllerCAPEM(controllerCAPEM)
 	if rawVis := strings.TrimSpace(os.Getenv("LATTICEVE_DELETED_VISIBILITY")); rawVis != "" {
@@ -205,8 +214,14 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if useTLS && authenticator == nil && len(oidcManager.Providers()) == 0 && !localAdmin {
-		return errors.New("configure OAuth2/OIDC or enable local administrator access before enabling a TLS listener")
+	localStatusCtx, localStatusCancel := context.WithTimeout(ctx, 5*time.Second)
+	localStatus, err := catalogStore.LocalAccessStatus(localStatusCtx)
+	localStatusCancel()
+	if err != nil {
+		return fmt.Errorf("check local access status: %w", err)
+	}
+	if useTLS && authenticator == nil && len(oidcManager.Providers()) == 0 && !localAdmin && !localStatus.LocalAdminPasswordEnabled {
+		return errors.New("configure OAuth2/OIDC, create a local administrator account, or enable local administrator access before enabling a TLS listener")
 	}
 	unreachableAfter, err := hostUnreachableAfter(os.Getenv("LATTICEVE_HOST_UNREACHABLE_AFTER"))
 	if err != nil {
@@ -494,9 +509,8 @@ func run() error {
 		ControllerCA:      controllerCAPEM != "" && controllerCASHA256 != "",
 		TemplateStore:     templateStore != nil,
 	}
-	if authenticator != nil || oidcManager != nil {
-		opts.Sessions = catalogStore
-	}
+	opts.Sessions = catalogStore
+	opts.LocalUsers = catalogStore
 	if localAdmin {
 		opts.LocalAccess = catalogStore
 	}

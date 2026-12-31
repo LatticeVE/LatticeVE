@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 68 {
-		t.Fatalf("LatticeVE schema table count = %d, want 68: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 69 {
+		t.Fatalf("LatticeVE schema table count = %d, want 69: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -892,7 +892,15 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.security_groups (id, project_id, name) VALUES ($1, $2, 'default')", securityGroupID, projectID); err != nil {
+	var defaultSGAttached bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (
+		SELECT 1 FROM latticeve.port_security_groups psg
+		JOIN latticeve.security_groups sg ON sg.id = psg.security_group_id
+		WHERE psg.port_id = $1 AND sg.project_id = $2 AND sg.name = 'default'
+	)`, portID, projectID).Scan(&defaultSGAttached); err != nil || !defaultSGAttached {
+		t.Fatalf("expected CreatePort to auto-attach project default security group, attached=%t err=%v", defaultSGAttached, err)
+	}
+	if _, err := pool.Exec(ctx, "INSERT INTO latticeve.security_groups (id, project_id, name) VALUES ($1, $2, 'custom-ssh')", securityGroupID, projectID); err != nil {
 		t.Fatal("create security group:", err)
 	}
 	ruleID, err := newUUID()
@@ -1512,19 +1520,19 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || !pol.Enabled {
 		t.Fatalf("CreateSnapshotPolicy: %#v err=%v", pol, err)
 	}
-	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
-		t.Fatalf("ExecuteSnapshotPolicy 1: %v", err)
+	if _, err := storageCatalog.RunSnapshotPolicyNow(ctx, vmProjectID, pol.ID); err != nil {
+		t.Fatalf("RunSnapshotPolicyNow 1: %v", err)
 	}
 	completeStorageTask("vm_snapshot_create")
 	time.Sleep(1100 * time.Millisecond)
-	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
-		t.Fatalf("ExecuteSnapshotPolicy 2: %v", err)
+	if _, err := storageCatalog.RunSnapshotPolicyNow(ctx, vmProjectID, pol.ID); err != nil {
+		t.Fatalf("RunSnapshotPolicyNow 2: %v", err)
 	}
 	completeStorageTask("vm_snapshot_create")
 	// Snapshot #1 is kept until snapshot #2 is ready; the next run prunes #1 (retention_count=1).
 	time.Sleep(1100 * time.Millisecond)
-	if _, err := storageCatalog.ExecuteSnapshotPolicy(ctx, pol.ID); err != nil {
-		t.Fatalf("ExecuteSnapshotPolicy 3: %v", err)
+	if _, err := storageCatalog.RunSnapshotPolicyNow(ctx, vmProjectID, pol.ID); err != nil {
+		t.Fatalf("RunSnapshotPolicyNow 3: %v", err)
 	}
 	completeStorageTask("vm_snapshot_create")
 	completeStorageTask("vm_snapshot_delete")
@@ -1664,9 +1672,28 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.volumes WHERE id=$1`, failedClone.ID).Scan(&failedCloneState); err != nil || failedCloneState != "error" {
 		t.Fatalf("failed clone volume state = %q err=%v, want error", failedCloneState, err)
 	}
+	completeVolumeDelete := func(volID string) {
+		t.Helper()
+		var assignedHost string
+		if err := pool.QueryRow(ctx, `SELECT host_id::text FROM latticeve.jobs WHERE resource_id = $1 AND action = 'volume_delete' AND status = 'queued'`, volID).Scan(&assignedHost); err != nil {
+			t.Fatalf("lookup queued volume_delete job for %s: %v", volID, err)
+		}
+		targetHost, targetFP := host.ID, renewedFingerprint[:]
+		if strings.EqualFold(assignedHost, migHost.ID) {
+			targetHost, targetFP = migHost.ID, migHostFP[:]
+		}
+		delTask, ok, err := storageCatalog.ClaimHostVMTask(ctx, targetHost, targetFP, time.Minute)
+		if err != nil || !ok || delTask.Storage == nil || delTask.Action != "volume_delete" {
+			t.Fatalf("claim volume_delete on %s = %#v ok=%t err=%v", targetHost, delTask, ok, err)
+		}
+		if err := storageCatalog.CompleteHostVMTask(ctx, targetHost, targetFP, delTask.JobID, delTask.FencingToken); err != nil {
+			t.Fatalf("complete volume_delete on %s: %v", targetHost, err)
+		}
+	}
 	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, failedClone.ID); err != nil {
 		t.Fatalf("delete failed clone error volume: %v", err)
 	}
+	completeVolumeDelete(failedClone.ID)
 	if err := storageCatalog.DeleteVolumeSnapshot(ctx, vmProjectID, volSnap.ID); err != nil {
 		t.Fatalf("delete volume snapshot after clone failure: %v", err)
 	}
@@ -1674,9 +1701,11 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, vol1.ID); err != nil {
 		t.Fatalf("delete source volume: %v", err)
 	}
+	completeVolumeDelete(vol1.ID)
 	if err := storageCatalog.DeleteVolume(ctx, vmProjectID, vol2.ID); err != nil {
 		t.Fatalf("delete clone volume: %v", err)
 	}
+	completeVolumeDelete(vol2.ID)
 
 	// Storage quota counts data volumes in every non-deleted state and serializes concurrent allocations.
 	storageQuotaProjectID, err := newUUID()
@@ -1724,6 +1753,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := storageCatalog.DeleteVolume(ctx, storageQuotaProjectID, quotaVolume.ID); err != nil {
 		t.Fatalf("delete quota race volume: %v", err)
 	}
+	completeVolumeDelete(quotaVolume.ID)
 	if _, err := pool.Exec(ctx, `UPDATE latticeve.project_quotas SET hard_limit=$2 WHERE project_id=$1 AND resource='storage_bytes'`, storageQuotaProjectID, 2<<30); err != nil {
 		t.Fatal("raise storage quota:", err)
 	}
@@ -1750,6 +1780,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := storageCatalog.DeleteVolume(ctx, storageQuotaProjectID, quotaResizeVol.ID); err != nil {
 		t.Fatalf("delete quota resize volume: %v", err)
 	}
+	completeVolumeDelete(quotaResizeVol.ID)
 
 	// A disabled intent pool must not block later jobs on the host; the blocked create eventually fails and releases its reservation.
 	var poisonBaselineReserved int64
@@ -2263,12 +2294,25 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if _, err := catalogStore.PromoteAgentCA(ctx, newCAFP[:]); err != nil {
 		t.Fatal("PromoteAgentCA:", err)
 	}
+	// Renew the host certificate under the newly promoted active CA before
+	// retiring the old CA so we verify retirement revokes only old-CA certs.
+	postRotationFP := sha256.Sum256([]byte("post-ca-rotation-host-cert"))
+	if err := catalogStore.RegisterRenewedHostCertificate(ctx, host.ID, renewedFingerprint[:], postRotationFP[:], "serial-post-rot", time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatal("RegisterRenewedHostCertificate under new CA:", err)
+	}
 	if _, err := catalogStore.RetireAgentCA(ctx, newCAFP[:]); !errors.Is(err, catalog.ErrConflict) {
 		t.Fatalf("retiring active CA err = %v, want ErrConflict", err)
 	}
 	if retired, err := catalogStore.RetireAgentCA(ctx, agentCAFingerprint[:]); err != nil || retired.State != "retired" {
 		t.Fatalf("RetireAgentCA = %#v err=%v", retired, err)
 	}
+	if err := catalogStore.VerifyHostCertificate(ctx, host.ID, renewedFingerprint[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("old-CA host cert should be revoked on CA retirement, got err=%v", err)
+	}
+	if err := catalogStore.VerifyHostCertificate(ctx, host.ID, postRotationFP[:]); err != nil {
+		t.Fatalf("new-CA host cert should remain valid after old CA retirement, got err=%v", err)
+	}
+	renewedFingerprint = postRotationFP
 
 	// Verify official K3s image catalog upsert and automatic template resolution.
 	officialSpec := func(version, name, artifact string) catalog.OfficialK3sTemplateSpec {
@@ -3538,6 +3582,12 @@ func testRemainingFeaturesPostgres(
 	if _, err := catalogStore.DeleteFloatingIP(ctx, projID, poolFIP.ID); err != nil {
 		t.Fatalf("DeleteFloatingIP for pool edit: %v", err)
 	}
+	if _, err := catalogStore.UpdateProviderNetworkAllocationRange(ctx, zoneID, providerPool.ID, "198.19.0.100", "198.19.0.150"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("move range while FIP is still deleting err = %v, want ErrConflict", err)
+	}
+	if err := catalogStore.MarkFloatingIPReconciled(ctx, poolFIP.ID, poolFIP.DesiredGeneration+1, true); err != nil {
+		t.Fatalf("MarkFloatingIPReconciled deleted: %v", err)
+	}
 	if updated, err := catalogStore.UpdateProviderNetworkAllocationRange(ctx, zoneID, providerPool.ID, "198.19.0.100", "198.19.0.150"); err != nil || updated.IPv4AllocationStart != "198.19.0.100" || updated.IPv4AllocationEnd != "198.19.0.150" {
 		t.Fatalf("move range after deleting FIP = %#v err=%v", updated, err)
 	}
@@ -3644,8 +3694,16 @@ func testRemainingFeaturesPostgres(
 		t.Fatalf("CreateVM with SSHKeyIDs: %v", err)
 	}
 	var cloudInit string
-	if err := pool.QueryRow(ctx, `SELECT cloud_init_user_data FROM latticeve.virtual_machines WHERE id = $1`, sshVM.ID).Scan(&cloudInit); err != nil || !strings.Contains(cloudInit, "ops@example.com") {
-		t.Fatalf("cloud_init_user_data missing injected SSH key: %q err=%v", cloudInit, err)
+	var cloudInitEncrypted bool
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_user_data, cloud_init_encrypted FROM latticeve.virtual_machines WHERE id = $1`, sshVM.ID).Scan(&cloudInit, &cloudInitEncrypted); err != nil {
+		t.Fatalf("query sshVM cloud_init_user_data: %v", err)
+	}
+	if !cloudInitEncrypted || strings.Contains(cloudInit, "ops@example.com") {
+		t.Fatalf("expected encrypted cloud_init_user_data without plaintext, enc=%v val=%q", cloudInitEncrypted, cloudInit)
+	}
+	decryptedCloudInit, err := decryptScopedText("k3s_vm_bootstrap", "virtual_machines:cloud_init_user_data:"+sshVM.ID, cloudInit, true)
+	if err != nil || !strings.Contains(decryptedCloudInit, "ops@example.com") {
+		t.Fatalf("decrypted cloud_init_user_data missing injected SSH key: %q err=%v", decryptedCloudInit, err)
 	}
 	if err := catalogStore.DeleteSSHKey(ctx, projID, sshKey.ID); err != nil {
 		t.Fatalf("DeleteSSHKey: %v", err)
@@ -3754,6 +3812,16 @@ func testRemainingFeaturesPostgres(
 	}
 	if err := catalogStore.DeleteVolume(ctx, projID, attachedVol.ID); err != nil {
 		t.Fatalf("DeleteVolume after VM delete: %v", err)
+	}
+	if tag, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET host_id = $2 WHERE resource_id = $1 AND action = 'volume_delete' AND status = 'queued'`, attachedVol.ID, hostID); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("expected 1 queued volume_delete job for %s, rows=%d err=%v", attachedVol.ID, tag.RowsAffected(), err)
+	}
+	delVolTask, ok, err := catalogStore.ClaimHostVMTask(ctx, hostID, hostFP, time.Minute)
+	if err != nil || !ok || delVolTask.Action != "volume_delete" {
+		t.Fatalf("ClaimHostVMTask(volume_delete) = (%#v, %t, %v)", delVolTask, ok, err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, hostID, hostFP, delVolTask.JobID, delVolTask.FencingToken); err != nil {
+		t.Fatalf("CompleteHostVMTask(volume_delete): %v", err)
 	}
 
 	// Verify unreferenced templates can be deleted while referenced/mismatched
@@ -3896,5 +3964,1182 @@ func testRemainingFeaturesPostgres(
 	}
 	if err := catalogStore.DeleteZone(ctx, emptyZone.ID); err != nil {
 		t.Fatalf("DeleteZone emptyZone after cleanup: %v", err)
+	}
+
+	// Wave 1 hardening invariants: VPC route next-hop validation, LB VIP vs subnet GW/IPAM,
+	// port deletion with associated FIP + port-forwarding rule, and honest VPN/BGP states.
+	w1Zone, err := catalogStore.CreateZone(ctx, "wave1-zone", "")
+	if err != nil {
+		t.Fatalf("CreateZone wave1: %v", err)
+	}
+	w1Proj, err := catalogStore.CreateProject(ctx, acctID, "wave1-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject wave1: %v", err)
+	}
+	w1Prov, err := catalogStore.CreateProviderNetwork(ctx, catalog.ProviderNetworkSpec{
+		ZoneID: w1Zone.ID, Name: "w1-ext", PhysicalNetwork: "physw1", MTU: 1500,
+		IPv4CIDR: "198.18.10.0/24", IPv4Gateway: "198.18.10.1",
+		IPv4AllocationStart: "198.18.10.10", IPv4AllocationEnd: "198.18.10.20",
+	})
+	if err != nil {
+		t.Fatalf("CreateProviderNetwork w1: %v", err)
+	}
+	if _, err := catalogStore.SetProviderNetworkState(ctx, w1Zone.ID, w1Prov.ID, "enabled"); err != nil {
+		t.Fatalf("SetProviderNetworkState w1: %v", err)
+	}
+	w1VPC, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: w1Proj.ID, ZoneID: w1Zone.ID, Name: "w1-vpc", CIDR: "10.220.0.0/16",
+		ExternalProviderNetworkID: w1Prov.ID,
+	})
+	if err != nil {
+		t.Fatalf("CreateVPC w1: %v", err)
+	}
+	if _, err := catalogStore.AddVPCRoute(ctx, catalog.VPCRouteSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, DestinationCIDR: "172.30.0.0/16", NextHop: "169.254.1.2",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("AddVPCRoute link-local next_hop err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, err := catalogStore.AddVPCRoute(ctx, catalog.VPCRouteSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, DestinationCIDR: "172.30.0.0/16", NextHop: "198.51.100.99",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("AddVPCRoute foreign next_hop err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, err := catalogStore.AddVPCRoute(ctx, catalog.VPCRouteSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, DestinationCIDR: "172.30.0.0/16", NextHop: "10.220.1.254",
+	}); err != nil {
+		t.Fatalf("AddVPCRoute in-VPC next_hop err = %v", err)
+	}
+	w1Off, err := catalogStore.CreateNetworkOffering(ctx, catalog.NetworkOfferingSpec{
+		Name: "w1-routed", Topology: "routed", IPv4Enabled: true, DHCP4Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateNetworkOffering w1: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.network_offerings SET state = 'enabled' WHERE id = $1`, w1Off.ID); err != nil {
+		t.Fatalf("enable network offering w1: %v", err)
+	}
+	w1NetID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1Net, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: w1NetID, ProjectID: w1Proj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID, VPCID: w1VPC.ID,
+		Name: "w1-sub", IPv4CIDR: "10.220.1.0/24", IPv4Gateway: "10.220.1.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork w1: %v", err)
+	}
+	// LB VIP must reject subnet gateway.
+	if _, err := catalogStore.CreateLoadBalancer(ctx, catalog.LoadBalancerSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, Name: "w1-lb-gw", VIP: "10.220.1.1", Protocol: "tcp", VIPPort: 80,
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("CreateLoadBalancer at subnet GW err = %v, want ErrInvalidSpecification", err)
+	}
+	w1PortID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1OwnerID, err := newUUID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes)
+		VALUES ($1, $2, 'w1-vm-1', $3, $4, 'libvirt', 'stopped', 1, 1073741824, 10737418240)`,
+		w1OwnerID, w1Proj.ID, vmTemplateID, vmOfferingID); err != nil {
+		t.Fatalf("insert w1-vm-1: %v", err)
+	}
+	if _, err := portStore.CreatePort(ctx, networking.PortSpec{
+		ID: w1PortID, ProjectID: w1Proj.ID, NetworkID: w1Net.ID, OwnerType: "vm", OwnerID: w1OwnerID, MAC: "02:aa:bb:cc:dd:01",
+	}); err != nil {
+		t.Fatalf("CreatePort w1: %v", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, w1PortID, "10.220.1.10", "private"); err != nil {
+		t.Fatalf("AllocateAddress w1: %v", err)
+	}
+	// LB VIP must reject already-allocated VM IP.
+	if _, err := catalogStore.CreateLoadBalancer(ctx, catalog.LoadBalancerSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, Name: "w1-lb-dup", VIP: "10.220.1.10", Protocol: "tcp", VIPPort: 80,
+	}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("CreateLoadBalancer at allocated IP err = %v, want ErrConflict", err)
+	}
+	// VPC LB VIP must block private IP allocation on the subnet.
+	if _, err := catalogStore.CreateLoadBalancer(ctx, catalog.LoadBalancerSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, Name: "w1-lb-ok", VIP: "10.220.1.50", Protocol: "tcp", VIPPort: 443,
+	}); err != nil {
+		t.Fatalf("CreateLoadBalancer valid: %v", err)
+	}
+	w1Port2ID, _ := newUUID()
+	w1Owner2ID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes)
+		VALUES ($1, $2, 'w1-vm-2', $3, $4, 'libvirt', 'stopped', 1, 1073741824, 10737418240)`,
+		w1Owner2ID, w1Proj.ID, vmTemplateID, vmOfferingID); err != nil {
+		t.Fatalf("insert w1-vm-2: %v", err)
+	}
+	if _, err := portStore.CreatePort(ctx, networking.PortSpec{
+		ID: w1Port2ID, ProjectID: w1Proj.ID, NetworkID: w1Net.ID, OwnerType: "vm", OwnerID: w1Owner2ID, MAC: "02:aa:bb:cc:dd:02",
+	}); err != nil {
+		t.Fatalf("CreatePort w1 2: %v", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, w1Port2ID, "10.220.1.50", "private"); !errors.Is(err, networking.ErrAddressInUse) {
+		t.Fatalf("AllocateAddress at VPC LB VIP err = %v, want ErrAddressInUse", err)
+	}
+	// Port forwarding validates target_ip ownership and starts pending; deleting associated port disassociates FIP cleanly.
+	w1FIP, err := catalogStore.CreateFloatingIP(ctx, catalog.FloatingIPCreateSpec{
+		ProjectID: w1Proj.ID, ZoneID: w1Zone.ID, ProviderNetworkID: w1Prov.ID, PortID: w1PortID,
+	})
+	if err != nil {
+		t.Fatalf("CreateFloatingIP w1: %v", err)
+	}
+	if _, err := catalogStore.CreatePortForwardingRule(ctx, catalog.PortForwardingRuleSpec{
+		ProjectID: w1Proj.ID, FloatingIPID: w1FIP.ID, Name: "bad-target", Protocol: "tcp", PublicPort: 8080, TargetIP: "192.0.2.50", PrivatePort: 80,
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("CreatePortForwardingRule foreign target_ip err = %v, want ErrInvalidSpecification", err)
+	}
+	w1PF, err := catalogStore.CreatePortForwardingRule(ctx, catalog.PortForwardingRuleSpec{
+		ProjectID: w1Proj.ID, FloatingIPID: w1FIP.ID, Name: "ok-target", Protocol: "tcp", PublicPort: 8080, TargetIP: "10.220.1.10", PrivatePort: 80,
+	})
+	if err != nil || w1PF.State != "pending" {
+		t.Fatalf("CreatePortForwardingRule valid = %#v err=%v", w1PF, err)
+	}
+	if err := catalogStore.MarkPortForwardingRuleReconciled(ctx, w1PF.ID, 1, false); err != nil {
+		t.Fatalf("MarkPortForwardingRuleReconciled: %v", err)
+	}
+	if err := portStore.MarkPortDeleting(ctx, w1PortID, "vm", w1OwnerID); err != nil {
+		t.Fatalf("MarkPortDeleting w1: %v", err)
+	}
+	if err := catalogStore.MarkPortReconciled(ctx, w1PortID, 2, true); err != nil {
+		t.Fatalf("MarkPortReconciled deleted with FIP+PF failed: %v", err)
+	}
+	var fipPortCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.floating_ips WHERE id = $1 AND port_id IS NULL AND state = 'pending'`, w1FIP.ID).Scan(&fipPortCount); err != nil || fipPortCount != 1 {
+		t.Fatalf("expected FIP disassociated and pending after port delete, count=%d err=%v", fipPortCount, err)
+	}
+	var pfPendingCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.port_forwarding_rules WHERE id = $1 AND state = 'pending' AND observed_generation < desired_generation`, w1PF.ID).Scan(&pfPendingCount); err != nil || pfPendingCount != 1 {
+		t.Fatalf("expected PF rule re-queued after FIP disassociation, count=%d err=%v", pfPendingCount, err)
+	}
+	// VPN/BGP start pending/disabled rather than falsely claiming ready/active.
+	w1VPN, err := catalogStore.CreateVPNTunnel(ctx, catalog.VPNTunnelSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, Name: "w1-vpn",
+		PeerGatewayIP: "203.0.113.42", PeerCIDR: "10.251.0.0/16", PreSharedKey: "secret-w1-psk",
+	})
+	if err != nil || w1VPN.State != "pending" {
+		t.Fatalf("CreateVPNTunnel w1 = %#v err=%v", w1VPN, err)
+	}
+	w1BGP, err := catalogStore.CreateBGPPeer(ctx, catalog.BGPPeerSpec{
+		ProjectID: w1Proj.ID, VPCID: w1VPC.ID, Name: "w1-bgp",
+		LocalASN: 64512, PeerASN: 64513, PeerIP: "198.51.100.42",
+	})
+	if err != nil || w1BGP.State != "disabled" {
+		t.Fatalf("CreateBGPPeer w1 = %#v err=%v", w1BGP, err)
+	}
+
+	// Wave 2 hardening invariants:
+	// #9: retiring a CA revokes certificates issued by it.
+	var oldCAFP, newCAFP, hostCertFP [32]byte
+	oldCAFP[0], newCAFP[0], hostCertFP[0] = 0x71, 0x72, 0x73
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.installation_ca_certificates (fingerprint, certificate_pem, state, not_after)
+		VALUES ($1, 'old-ca', 'retiring', now() + interval '1 day'), ($2, 'new-ca', 'active', now() + interval '1 day')
+		ON CONFLICT (fingerprint) DO UPDATE SET state = EXCLUDED.state`, oldCAFP[:], newCAFP[:]); err != nil {
+		// Replace any existing active CA row for this isolated test, then restore it.
+		var prevActive []byte
+		_ = pool.QueryRow(ctx, `SELECT fingerprint FROM latticeve.installation_ca_certificates WHERE state = 'active'`).Scan(&prevActive)
+		if _, err := pool.Exec(ctx, `UPDATE latticeve.installation_ca_certificates SET state = 'retiring' WHERE state = 'active'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO latticeve.installation_ca_certificates (fingerprint, certificate_pem, state, not_after)
+			VALUES ($1, 'old-ca', 'retiring', now() + interval '1 day'), ($2, 'new-ca', 'active', now() + interval '1 day')`, oldCAFP[:], newCAFP[:]); err != nil {
+			t.Fatalf("insert wave2 test CAs: %v", err)
+		}
+		defer func() {
+			_, _ = pool.Exec(ctx, `DELETE FROM latticeve.installation_ca_certificates WHERE fingerprint IN ($1, $2)`, oldCAFP[:], newCAFP[:])
+			if len(prevActive) > 0 {
+				_, _ = pool.Exec(ctx, `UPDATE latticeve.installation_ca_certificates SET state = 'active' WHERE fingerprint = $1`, prevActive)
+			}
+		}()
+	} else {
+		defer pool.Exec(ctx, `DELETE FROM latticeve.installation_ca_certificates WHERE fingerprint IN ($1, $2)`, oldCAFP[:], newCAFP[:])
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint, host_id, serial_number, not_after, issuer_ca_fingerprint)
+		VALUES ($1, $2, 'w2-serial-73', now() + interval '1 day', $3)`, hostCertFP[:], hostID, oldCAFP[:]); err != nil {
+		t.Fatalf("insert wave2 host cert: %v", err)
+	}
+	defer pool.Exec(ctx, `DELETE FROM latticeve.host_agent_certificates WHERE fingerprint = $1`, hostCertFP[:])
+	if err := catalogStore.VerifyHostCertificate(ctx, hostID, hostCertFP[:]); err != nil {
+		t.Fatalf("VerifyHostCertificate before CA retire err = %v", err)
+	}
+	if _, err := catalogStore.RetireAgentCA(ctx, oldCAFP[:]); err != nil {
+		t.Fatalf("RetireAgentCA oldCAFP err = %v", err)
+	}
+	if err := catalogStore.VerifyHostCertificate(ctx, hostID, hostCertFP[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("VerifyHostCertificate after CA retire err = %v, want ErrNotFound", err)
+	}
+
+	// #10: CreateVM encrypts cloud_init_user_data and omits plaintext from jobs.request.
+	t.Setenv("LATTICEVE_SECRET_KEY", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+	secretUserData := "#cloud-config\npassword: super-secret-wave2-pw\n"
+	w2VM, w2JobID, err := catalogStore.CreateVM(ctx, adminIdentity, w1Proj.ID, catalog.VMCreateSpec{
+		Name: "w2-cloudinit-vm", TemplateID: vmTemplateID, OfferingID: vmOfferingID,
+		CloudInitUserData: secretUserData, IdempotencyKey: "w2-cloudinit-key-1",
+	})
+	if err != nil {
+		t.Fatalf("CreateVM w2 cloud-init: %v", err)
+	}
+	var storedUD string
+	var isEnc bool
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_user_data, cloud_init_encrypted FROM latticeve.virtual_machines WHERE id = $1`, w2VM.ID).Scan(&storedUD, &isEnc); err != nil {
+		t.Fatalf("query w2 vm cloud-init: %v", err)
+	}
+	if !isEnc || strings.Contains(storedUD, "super-secret-wave2-pw") {
+		t.Fatalf("expected encrypted cloud_init_user_data without plaintext, enc=%v val=%q", isEnc, storedUD)
+	}
+	var jobReqText string
+	if err := pool.QueryRow(ctx, `SELECT request::text FROM latticeve.jobs WHERE id = $1`, w2JobID).Scan(&jobReqText); err != nil {
+		t.Fatalf("query w2 job request: %v", err)
+	}
+	if strings.Contains(jobReqText, "super-secret-wave2-pw") {
+		t.Fatalf("jobs.request leaked plaintext cloud-init user data: %s", jobReqText)
+	}
+
+	// #11: AcceptInvite records authorization_audit and rejects disabled scope.
+	w2InvProj, err := catalogStore.CreateProject(ctx, acctID, "w2-invite-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject w2InvProj: %v", err)
+	}
+	_, w2InvTok, err := catalogStore.CreateInvite(ctx, adminIdentity, catalog.InviteSpec{
+		Scope: "project", ScopeID: w2InvProj.ID, Email: "w2-invitee@example.com", Role: "project_reader",
+	})
+	if err != nil {
+		t.Fatalf("CreateInvite w2: %v", err)
+	}
+	w2Invitee := catalog.Principal{Issuer: issuer, Subject: "w2-invitee-user", Type: "user"}
+	if _, _, err := catalogStore.AcceptInvite(ctx, w2Invitee, w2InvTok); err != nil {
+		t.Fatalf("AcceptInvite w2: %v", err)
+	}
+	var auditCnt int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.authorization_audit a
+		JOIN latticeve.principals p ON p.id = a.target_id
+		WHERE a.scope_type = 'project' AND a.scope_id = $1 AND p.subject = $2 AND a.action = 'grant' AND a.role = 'project_reader'`,
+		w2InvProj.ID, w2Invitee.Subject).Scan(&auditCnt); err != nil || auditCnt != 1 {
+		t.Fatalf("expected 1 authorization_audit row for AcceptInvite, got %d err=%v", auditCnt, err)
+	}
+
+	// #12: Deleting a project preserves events with project_id = NULL.
+	w2EvProj, err := catalogStore.CreateProject(ctx, acctID, "w2-event-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject w2EvProj: %v", err)
+	}
+	w2EvID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.events (id, project_id, actor_issuer, actor_subject, category, action, resource_type, resource_id, level, message)
+		VALUES ($1, $2::uuid, $3, $4, 'iam', 'test', 'projects', $2::text, 'info', 'before delete')`,
+		w2EvID, w2EvProj.ID, adminIdentity.Issuer, adminIdentity.Subject); err != nil {
+		t.Fatalf("insert w2 event: %v", err)
+	}
+	if err := catalogStore.DeleteProject(ctx, w2EvProj.ID); err != nil {
+		t.Fatalf("DeleteProject w2EvProj: %v", err)
+	}
+	var preservedNull bool
+	if err := pool.QueryRow(ctx, `SELECT project_id IS NULL FROM latticeve.events WHERE id = $1`, w2EvID).Scan(&preservedNull); err != nil || !preservedNull {
+		t.Fatalf("expected event preserved with project_id NULL after project delete, preservedNull=%v err=%v", preservedNull, err)
+	}
+
+	// #13: Unprovisioned principal cannot create API keys; provisioned principal is capped at 25.
+	ghost := catalog.Principal{Issuer: issuer, Subject: "w2-ghost-no-principal", Type: "user"}
+	if _, _, err := catalogStore.CreateAPIKey(ctx, ghost, catalog.APIKeySpec{Name: "ghost-key"}); !errors.Is(err, catalog.ErrForbidden) {
+		t.Fatalf("unprovisioned CreateAPIKey err = %v, want ErrForbidden", err)
+	}
+	for i := 0; i < 25; i++ {
+		if _, _, err := catalogStore.CreateAPIKey(ctx, w2Invitee, catalog.APIKeySpec{Name: fmt.Sprintf("k-%d", i)}); err != nil {
+			t.Fatalf("CreateAPIKey %d err = %v", i, err)
+		}
+	}
+	if _, _, err := catalogStore.CreateAPIKey(ctx, w2Invitee, catalog.APIKeySpec{Name: "k-25"}); !errors.Is(err, catalog.ErrQuotaExceeded) {
+		t.Fatalf("26th CreateAPIKey err = %v, want ErrQuotaExceeded", err)
+	}
+
+	// Wave 3 hardening invariants:
+	// #18: Online volume resize reserves pending_size_bytes against storage_bytes quota.
+	w3QuotaProj, err := catalogStore.CreateProject(ctx, acctID, "w3-storage-proj", map[string]int64{"storage_bytes": 16 << 30})
+	if err != nil {
+		t.Fatalf("CreateProject w3QuotaProj: %v", err)
+	}
+	w3Vol, err := catalogStore.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: w3QuotaProj.ID, ZoneID: zoneID, StoragePoolID: poolID, Name: "w3-resize-vol", SizeBytes: 2 << 30, Format: "raw",
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume w3Vol: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.volumes SET state = 'resizing', pending_size_bytes = $2 WHERE id = $1`, w3Vol.ID, int64(10<<30)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: w3QuotaProj.ID, ZoneID: zoneID, StoragePoolID: poolID, Name: "w3-over-quota-vol", SizeBytes: 8 << 30, Format: "raw",
+	}); !errors.Is(err, catalog.ErrQuotaExceeded) {
+		t.Fatalf("volume create ignoring pending_size_bytes err = %v, want ErrQuotaExceeded", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.volumes SET state = 'available', pending_size_bytes = 0 WHERE id = $1`, w3Vol.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// #20: AttachVolume rejects cross-zone volume for stopped VM.
+	w3OtherZone, err := catalogStore.CreateZone(ctx, "w3-other-zone", "")
+	if err != nil {
+		t.Fatalf("CreateZone w3OtherZone: %v", err)
+	}
+	w3CrossVol, err := catalogStore.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: w3QuotaProj.ID, ZoneID: w3OtherZone.ID, Name: "w3-cross-zone", SizeBytes: 1 << 30, Format: "raw",
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume w3CrossVol: %v", err)
+	}
+	w3VMID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, runtime, state, host_id, storage_pool_id, cpus, memory_bytes, root_disk_bytes)
+		VALUES ($1, $2, 'w3-stopped-vm', $3, $4, 'libvirt', 'stopped', $5, $6, 1, 1073741824, 1073741824)`,
+		w3VMID, w3QuotaProj.ID, vmTemplateID, vmOfferingID, hostID, poolID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.AttachVolume(ctx, w3QuotaProj.ID, w3CrossVol.ID, w3VMID, "vdb"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("AttachVolume cross-zone err = %v, want ErrConflict", err)
+	}
+
+	// #21: Project-private template/offerings do not permanently block DeleteProject.
+	w3DelProj, err := catalogStore.CreateProject(ctx, acctID, "w3-del-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject w3DelProj: %v", err)
+	}
+	w3Tpl, err := catalogStore.CreateProjectTemplate(ctx, catalog.TemplateSpec{
+		ProjectID: w3DelProj.ID, Name: "w3-priv-tpl", ImageRef: "https://example.invalid/w3.raw", OSType: "linux", Format: "raw",
+		MinimumCPUs: 1, MinimumMemoryBytes: 512 << 20,
+	})
+	if err != nil {
+		t.Fatalf("CreateProjectTemplate w3Tpl: %v", err)
+	}
+	if _, err := catalogStore.CreateProjectVMOffering(ctx, catalog.VMOfferingSpec{
+		ProjectID: w3DelProj.ID, Name: "w3-priv-vmoff", CPUs: 1, MemoryBytes: 1 << 30, RootDiskBytes: 10 << 30,
+	}); err != nil {
+		t.Fatalf("CreateProjectVMOffering: %v", err)
+	}
+	if _, err := catalogStore.CreateProjectNetworkOffering(ctx, catalog.NetworkOfferingSpec{
+		ProjectID: w3DelProj.ID, Name: "w3-priv-netoff", Topology: "l2", IPv4Enabled: true,
+	}); err != nil {
+		t.Fatalf("CreateProjectNetworkOffering: %v", err)
+	}
+	w3SoftDelVMID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes)
+		VALUES ($1, $2, 'w3-soft-del-vm', $3, $4, 'libvirt', 'deleted', 1, 1073741824, 1073741824)`,
+		w3SoftDelVMID, w3DelProj.ID, w3Tpl.ID, vmOfferingID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.DeleteTemplate(ctx, w3DelProj.ID, w3Tpl.ID); err != nil {
+		t.Fatalf("DeleteTemplate with only soft-deleted VM err = %v", err)
+	}
+	if err := catalogStore.DeleteProject(ctx, w3DelProj.ID); err != nil {
+		t.Fatalf("DeleteProject with project-private offerings err = %v", err)
+	}
+
+	// #23: EnsureOpenAlert escalates severity and fires onAlert callback.
+	var escalatedAlerts []catalog.Alert
+	prevOnAlert := catalogStore.onAlert
+	catalogStore.SetOnAlert(func(a catalog.Alert) {
+		escalatedAlerts = append(escalatedAlerts, a)
+	})
+	defer catalogStore.SetOnAlert(prevOnAlert)
+	alertKey := "w3-quota-" + w3QuotaProj.ID
+	if _, created, err := catalogStore.EnsureOpenAlert(ctx, catalog.AlertSpec{
+		Severity: "warning", Category: "quota", Title: "Quota at 85%", Message: "85%", ResourceType: "project_quota", ResourceID: alertKey,
+	}); err != nil || !created {
+		t.Fatalf("EnsureOpenAlert warning = (created=%v, err=%v)", created, err)
+	}
+	if updated, escalated, err := catalogStore.EnsureOpenAlert(ctx, catalog.AlertSpec{
+		Severity: "critical", Category: "quota", Title: "Quota at 96%", Message: "96%", ResourceType: "project_quota", ResourceID: alertKey,
+	}); err != nil || !escalated || updated.Severity != "critical" {
+		t.Fatalf("EnsureOpenAlert escalation = (%+v, escalated=%v, err=%v)", updated, escalated, err)
+	}
+	if len(escalatedAlerts) != 2 || escalatedAlerts[1].Severity != "critical" {
+		t.Fatalf("expected onAlert fired for creation and escalation, got %+v", escalatedAlerts)
+	}
+
+	// #25: Calling ExecuteSnapshotPolicy on a non-due policy skips duplicate execution.
+	w3Enabled := true
+	w3Pol, err := catalogStore.CreateSnapshotPolicy(ctx, catalog.SnapshotPolicySpec{
+		ProjectID: w3QuotaProj.ID, TargetType: "volume", TargetID: w3Vol.ID, Name: "w3-pol",
+		IntervalMinutes: 60, RetentionCount: 3, Enabled: &w3Enabled,
+	})
+	if err != nil {
+		t.Fatalf("CreateSnapshotPolicy w3Pol: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.snapshot_policies SET next_run_at = clock_timestamp() + interval '1 hour' WHERE id = $1`, w3Pol.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.ExecuteSnapshotPolicy(ctx, w3Pol.ID); err != nil {
+		t.Fatalf("ExecuteSnapshotPolicy not-due err = %v", err)
+	}
+	var w3SnapCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.volume_snapshots WHERE policy_id = $1`, w3Pol.ID).Scan(&w3SnapCount); err != nil || w3SnapCount != 0 {
+		t.Fatalf("non-due ExecuteSnapshotPolicy should not create snapshot, count=%d err=%v", w3SnapCount, err)
+	}
+
+	// #15: Updating OIDC issuer without override fields preserves overrides; explicit empty clears them.
+	oidcP, err := catalogStore.CreateOIDCProvider(ctx, catalog.OIDCProviderSpec{
+		Name: "w4-oidc", DisplayName: "W4 OIDC", Preset: "oidc",
+		Issuer: "https://idp-a.example.com", ClientID: "cid", ClientSecret: "csecret",
+		RedirectURL: "https://ctrl.example.com/auth/callback",
+		AuthURL:     "https://idp-a.example.com/auth", AuthURLSet: true,
+		TokenURL:    "https://idp-a.example.com/token", TokenURLSet: true,
+		JWKSURL:     "https://idp-a.example.com/jwks", JWKSURLSet: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateOIDCProvider w4: %v", err)
+	}
+	oidcP2, err := catalogStore.UpdateOIDCProvider(ctx, oidcP.ID, catalog.OIDCProviderSpec{
+		Issuer: "https://idp-b.example.com",
+	})
+	if err != nil || oidcP2.AuthURL != "https://idp-a.example.com/auth" || oidcP2.TokenURL != "https://idp-a.example.com/token" || oidcP2.JWKSURL != "https://idp-a.example.com/jwks" {
+		t.Fatalf("issuer-only PATCH cleared overrides: %#v err=%v", oidcP2, err)
+	}
+	oidcP3, err := catalogStore.UpdateOIDCProvider(ctx, oidcP.ID, catalog.OIDCProviderSpec{
+		AuthURL: "", AuthURLSet: true,
+		TokenURL: "", TokenURLSet: true,
+		JWKSURL: "", JWKSURLSet: true,
+	})
+	if err != nil || oidcP3.AuthURL != "" || oidcP3.TokenURL != "" || oidcP3.JWKSURL != "" {
+		t.Fatalf("explicit clear OIDC overrides failed: %#v err=%v", oidcP3, err)
+	}
+
+	// Gateway-less L2 DHCPv4 subnet reserves OVN DHCPv4 fallback server_id (last usable IPv4).
+	l2DHCPProj, err := catalogStore.CreateProject(ctx, acctID, "l2-dhcp-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject l2DHCPProj: %v", err)
+	}
+	l2DHCPOff, err := catalogStore.CreateNetworkOffering(ctx, catalog.NetworkOfferingSpec{
+		Name: "l2-dhcp-off", Topology: "l2", IPv4Enabled: true, DHCP4Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateNetworkOffering l2DHCPOff: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.network_offerings SET state = 'enabled' WHERE id = $1`, l2DHCPOff.ID); err != nil {
+		t.Fatalf("enable l2DHCPOff: %v", err)
+	}
+	l2DHCPNetID, _ := newUUID()
+	l2DHCPNet, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: l2DHCPNetID, ProjectID: l2DHCPProj.ID, ZoneID: w1Zone.ID, OfferingID: l2DHCPOff.ID,
+		Name: "l2-dhcp-30", IPv4CIDR: "10.99.0.0/30",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork l2DHCPNet: %v", err)
+	}
+	l2Owner1, _ := newUUID()
+	l2Owner2, _ := newUUID()
+	for idx, ownerID := range []string{l2Owner1, l2Owner2} {
+		if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+			(id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes)
+			VALUES ($1, $2, $3, $4, $5, 'libvirt', 'stopped', 1, 1073741824, 10737418240)`,
+			ownerID, l2DHCPProj.ID, fmt.Sprintf("l2-dhcp-vm-%d", idx+1), vmTemplateID, vmOfferingID); err != nil {
+			t.Fatalf("insert l2-dhcp-vm-%d: %v", idx+1, err)
+		}
+	}
+	l2Port1, _ := newUUID()
+	l2Port2, _ := newUUID()
+	if _, err := portStore.CreatePort(ctx, networking.PortSpec{
+		ID: l2Port1, ProjectID: l2DHCPProj.ID, NetworkID: l2DHCPNet.ID, OwnerType: "vm", OwnerID: l2Owner1, MAC: "02:99:00:00:00:01",
+	}); err != nil {
+		t.Fatalf("CreatePort l2Port1: %v", err)
+	}
+	if _, err := portStore.CreatePort(ctx, networking.PortSpec{
+		ID: l2Port2, ProjectID: l2DHCPProj.ID, NetworkID: l2DHCPNet.ID, OwnerType: "vm", OwnerID: l2Owner2, MAC: "02:99:00:00:00:02",
+	}); err != nil {
+		t.Fatalf("CreatePort l2Port2: %v", err)
+	}
+	if _, err := portStore.AllocateAddress(ctx, l2Port1, "10.99.0.2", "private"); !errors.Is(err, networking.ErrAddressReserved) {
+		t.Fatalf("AllocateAddress at DHCPv4 server_id 10.99.0.2 err = %v, want ErrAddressReserved", err)
+	}
+	tx1, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alloc1, err := allocateAutoPortIPsInTx(ctx, tx1, l2DHCPProj.ID, l2DHCPNet.ID, l2Port1, "02:99:00:00:00:01")
+	if err != nil {
+		tx1.Rollback(ctx)
+		t.Fatalf("allocateAutoPortIPsInTx port1: %v", err)
+	}
+	if err := tx1.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if alloc1.IPv4 != "10.99.0.1" {
+		t.Fatalf("allocateAutoPortIPsInTx port1 got %q, want 10.99.0.1", alloc1.IPv4)
+	}
+	tx2, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := allocateAutoPortIPsInTx(ctx, tx2, l2DHCPProj.ID, l2DHCPNet.ID, l2Port2, "02:99:00:00:00:02"); !errors.Is(err, catalog.ErrConflict) {
+		tx2.Rollback(ctx)
+		t.Fatalf("allocateAutoPortIPsInTx port2 err = %v, want ErrConflict (10.99.0.2 reserved)", err)
+	}
+	tx2.Rollback(ctx)
+
+	// K3s LoadBalancer VIP allocator must also skip reserved DHCPv4 server_id 10.99.0.2.
+	l2ClusterID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_clusters
+		(id, project_id, network_id, name, k3s_version, template_id, control_plane_offering_id, worker_offering_id, control_plane_count, worker_count, join_token_hash, state)
+		VALUES ($1, $2, $3, 'l2-dhcp-k3s', 'v1.32.2+k3s1', $4, $5, $5, 1, 0, decode(repeat('00', 32), 'hex'), 'ready')`,
+		l2ClusterID, l2DHCPProj.ID, l2DHCPNet.ID, vmTemplateID, vmOfferingID); err != nil {
+		t.Fatalf("insert l2-dhcp-k3s cluster: %v", err)
+	}
+	if _, err := catalogStore.SyncK3sClusterLoadBalancerPort(ctx, l2ClusterID, "default", "web", "http", "tcp", 80,
+		[]catalog.LoadBalancerBackend{{IP: "10.99.0.1", Port: 30080}}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("SyncK3sClusterLoadBalancerPort err = %v, want ErrConflict (10.99.0.2 reserved)", err)
+	}
+
+	// --- Verification for partial-fix hardening round (#1, #2, #9, #10, #14, #18, #24) ---
+	// #1: Default SG egress rules attached automatically, DeleteProject allows unused default SG,
+	// and two projects cannot bind L2 networks to the same provider network.
+	var defaultEgressRules int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.security_group_rules r
+		JOIN latticeve.security_groups sg ON sg.id = r.security_group_id
+		WHERE sg.project_id = $1 AND sg.name = 'default' AND r.direction = 'egress' AND r.action = 'allow'`,
+		l2DHCPProj.ID).Scan(&defaultEgressRules); err != nil || defaultEgressRules != 2 {
+		t.Fatalf("expected 2 default SG egress allow rules, got %d err=%v", defaultEgressRules, err)
+	}
+	onlyDefProj, err := catalogStore.CreateProject(ctx, acctID, "only-default-sg-proj", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defOnlySGID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.security_groups (id, project_id, name) VALUES ($1, $2, 'default')`, defOnlySGID, onlyDefProj.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.DeleteProject(ctx, onlyDefProj.ID); err != nil {
+		t.Fatalf("DeleteProject with only unused default SG failed: %v", err)
+	}
+	l2SharedProjA, err := catalogStore.CreateProject(ctx, acctID, "l2-shared-a", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2SharedProjB, err := catalogStore.CreateProject(ctx, acctID, "l2-shared-b", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l2ProvNet, err := catalogStore.CreateProviderNetwork(ctx, catalog.ProviderNetworkSpec{
+		ZoneID: w1Zone.ID, Name: "l2-prov-iso", PhysicalNetwork: "physl2iso", MTU: 1500,
+		IPv4CIDR: "198.18.20.0/24", IPv4Gateway: "198.18.20.1",
+		IPv4AllocationStart: "198.18.20.10", IPv4AllocationEnd: "198.18.20.20",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.SetProviderNetworkState(ctx, w1Zone.ID, l2ProvNet.ID, "enabled"); err != nil {
+		t.Fatal(err)
+	}
+	l2BindA, _ := newUUID()
+	if _, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: l2BindA, ProjectID: l2SharedProjA.ID, ZoneID: w1Zone.ID, OfferingID: l2DHCPOff.ID,
+		Name: "l2-a", IPv4CIDR: "198.18.20.0/24", IPv4Gateway: "198.18.20.1", ProviderNetworkID: l2ProvNet.ID,
+	}); err != nil {
+		t.Fatalf("CreateNetwork l2BindA: %v", err)
+	}
+	l2BindB, _ := newUUID()
+	if _, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: l2BindB, ProjectID: l2SharedProjB.ID, ZoneID: w1Zone.ID, OfferingID: l2DHCPOff.ID,
+		Name: "l2-b", IPv4CIDR: "198.18.20.0/24", IPv4Gateway: "198.18.20.1", ProviderNetworkID: l2ProvNet.ID,
+	}); !errors.Is(err, networking.ErrConflict) {
+		t.Fatalf("cross-project provider L2 bind err = %v, want ErrConflict", err)
+	}
+
+	// #2: CreateVPC rejects link-local and provider-overlapping CIDRs; AddVPCRoute rejects provider-network IP next hop.
+	if _, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: w1Proj.ID, ZoneID: w1Zone.ID, Name: "bad-ll-vpc", CIDR: "169.254.0.0/16",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("CreateVPC link-local err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: w1Proj.ID, ZoneID: w1Zone.ID, Name: "bad-prov-overlap-vpc", CIDR: "198.18.0.0/16",
+	}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("CreateVPC overlapping provider CIDR err = %v, want ErrConflict", err)
+	}
+
+	// #9: Retired CA rejects NULL-issuer legacy host certificate.
+	legacyHost, err := catalogStore.CreateHost(ctx, catalog.HostSpec{ZoneID: w1Zone.ID, Name: "legacy-ca-host", ManagementAddress: "10.0.1.55"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyFP := sha256.Sum256([]byte("legacy-null-issuer-cert"))
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates
+		(host_id, fingerprint, serial_number, not_after, issuer_ca_fingerprint)
+		VALUES ($1, $2, 'legacy01', clock_timestamp() + interval '1 day', NULL)`,
+		legacyHost.ID, legacyFP[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.VerifyHostCertificate(ctx, legacyHost.ID, legacyFP[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("VerifyHostCertificate NULL-issuer with retired CA present err = %v, want ErrNotFound", err)
+	}
+
+	// #10: MigratePlaintextCloudInit scrubs legacy VM rows and historical jobs.request.
+	legVMID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes, cloud_init_user_data, cloud_init_encrypted)
+		VALUES ($1, $2, 'legacy-ci-vm', $3, $4, 'libvirt', 'stopped', 1, 1073741824, 10737418240, '#cloud-config\npassword: legacy-pw\n', false)`,
+		legVMID, w1Proj.ID, vmTemplateID, vmOfferingID); err != nil {
+		t.Fatal(err)
+	}
+	legJobID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.jobs
+		(id, project_id, resource_type, resource_id, action, idempotency_key, request, status)
+		VALUES ($1, $2, 'vm', $3, 'create', $4, '{"cloud_init_user_data":"secret-job-ci"}'::jsonb, 'succeeded')`,
+		legJobID, w1Proj.ID, legVMID, "leg-ci-job-"+legJobID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.MigratePlaintextCloudInit(ctx); err != nil {
+		t.Fatalf("MigratePlaintextCloudInit: %v", err)
+	}
+	var migUD string
+	var migEnc bool
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_user_data, cloud_init_encrypted FROM latticeve.virtual_machines WHERE id = $1`, legVMID).Scan(&migUD, &migEnc); err != nil {
+		t.Fatal(err)
+	}
+	if !migEnc || strings.Contains(migUD, "legacy-pw") {
+		t.Fatalf("expected legacy VM cloud-init encrypted, enc=%t val=%q", migEnc, migUD)
+	}
+	var hasLegacyJobKey bool
+	if err := pool.QueryRow(ctx, `SELECT request ? 'cloud_init_user_data' FROM latticeve.jobs WHERE id = $1`, legJobID).Scan(&hasLegacyJobKey); err != nil || hasLegacyJobKey {
+		t.Fatalf("expected jobs.request cloud_init_user_data scrubbed, has=%t err=%v", hasLegacyJobKey, err)
+	}
+
+	// #14: WithIncludeDeleting exposes deleting rows while default context hides them.
+	delNetID, _ := newUUID()
+	if _, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: delNetID, ProjectID: l2SharedProjA.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID,
+		Name: "inc-del-net", IPv4CIDR: "10.223.1.0/24", IPv4Gateway: "10.223.1.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.networks SET state = 'deleting' WHERE id = $1`, delNetID); err != nil {
+		t.Fatal(err)
+	}
+	hiddenNets, err := portStore.ListNetworks(ctx, l2SharedProjA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range hiddenNets {
+		if n.ID == delNetID {
+			t.Fatalf("default ListNetworks unexpectedly returned deleting network %s", delNetID)
+		}
+	}
+	visNets, err := portStore.ListNetworks(catalog.WithIncludeDeleting(ctx), l2SharedProjA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDelNet := false
+	for _, n := range visNets {
+		if n.ID == delNetID && n.State == "deleting" {
+			foundDelNet = true
+		}
+	}
+	if !foundDelNet {
+		t.Fatalf("WithIncludeDeleting ListNetworks did not return deleting network %s", delNetID)
+	}
+
+	// #18: TemplateUploadLimit accounts for pending_size_bytes during online volume resize.
+	resProj, err := catalogStore.CreateProject(ctx, acctID, "tpl-pending-resize-proj", map[string]int64{"storage_bytes": 10 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resVolID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.volumes
+		(id, project_id, zone_id, name, size_bytes, pending_size_bytes, format, state)
+		VALUES ($1, $2, $3, 'resizing-vol', $4, $5, 'raw', 'resizing')`,
+		resVolID, resProj.ID, w1Zone.ID, int64(2<<30), int64(7<<30)); err != nil {
+		t.Fatal(err)
+	}
+	resTplID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.templates
+		(id, project_id, name, image_ref, os_type, minimum_memory_bytes, format, state)
+		VALUES ($1, $2, 'limit-check-tpl', 'local://limit-check', 'linux', 536870912, 'raw', 'preparing')`,
+		resTplID, resProj.ID); err != nil {
+		t.Fatal(err)
+	}
+	uploadLimit, err := catalogStore.TemplateUploadLimit(ctx, resTplID)
+	if err != nil {
+		t.Fatalf("TemplateUploadLimit: %v", err)
+	}
+	if uploadLimit != 3<<30 {
+		t.Fatalf("TemplateUploadLimit = %d, want %d (must subtract pending_size_bytes)", uploadLimit, int64(3<<30))
+	}
+
+	// #24: Port-forwarding rule on non-VPC FIP must scope target_ip strictly to the FIP's network.
+	pfProj, err := catalogStore.CreateProject(ctx, acctID, "pf-scope-proj", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pfNetAID, _ := newUUID()
+	pfNetBID, _ := newUUID()
+	if _, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: pfNetAID, ProjectID: pfProj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID,
+		Name: "pf-net-a", IPv4CIDR: "10.224.1.0/24", IPv4Gateway: "10.224.1.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: pfNetBID, ProjectID: pfProj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID,
+		Name: "pf-net-b", IPv4CIDR: "10.224.2.0/24", IPv4Gateway: "10.224.2.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pfFIPID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.floating_ips
+		(id, project_id, zone_id, provider_network_id, network_id, address, state)
+		VALUES ($1, $2, $3, $4, $5, '198.18.10.18'::inet, 'ready')`,
+		pfFIPID, pfProj.ID, w1Zone.ID, w1Prov.ID, pfNetAID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.CreatePortForwardingRule(ctx, catalog.PortForwardingRuleSpec{
+		ProjectID: pfProj.ID, FloatingIPID: pfFIPID, Name: "pf-cross-net", Protocol: "tcp",
+		PublicPort: 8080, TargetIP: "10.224.2.10", PrivatePort: 80,
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("CreatePortForwardingRule cross-network non-VPC target err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, err := catalogStore.CreatePortForwardingRule(ctx, catalog.PortForwardingRuleSpec{
+		ProjectID: pfProj.ID, FloatingIPID: pfFIPID, Name: "pf-same-net", Protocol: "tcp",
+		PublicPort: 8080, TargetIP: "10.224.1.10", PrivatePort: 80,
+	}); err != nil {
+		t.Fatalf("CreatePortForwardingRule same-network non-VPC target err = %v", err)
+	}
+
+	// --- Verification for final re-review fixes (Findings 1-3) ---
+	// Default SG cannot be deleted, egress allow rules use reserved priorities 2/3,
+	// user rule priority < 4 is rejected, user deny at priority 10 is accepted,
+	// and deleting a custom SG bumps attached port desired_generation.
+	var defSGID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM latticeve.security_groups WHERE project_id = $1 AND name = 'default'`, l2DHCPProj.ID).Scan(&defSGID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.DeleteSecurityGroup(ctx, l2DHCPProj.ID, defSGID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteSecurityGroup default err = %v, want ErrConflict", err)
+	}
+	var defPrios []int
+	prioRows, err := pool.Query(ctx, `SELECT priority FROM latticeve.security_group_rules WHERE security_group_id = $1 AND direction = 'egress' ORDER BY priority`, defSGID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for prioRows.Next() {
+		var p int
+		if err := prioRows.Scan(&p); err != nil {
+			prioRows.Close()
+			t.Fatal(err)
+		}
+		defPrios = append(defPrios, p)
+	}
+	prioRows.Close()
+	if len(defPrios) != 2 || defPrios[0] != 2 || defPrios[1] != 3 {
+		t.Fatalf("default SG egress rule priorities = %v, want [2 3]", defPrios)
+	}
+	if _, err := catalogStore.AddSecurityGroupRule(ctx, catalog.SecurityGroupRuleSpec{
+		ProjectID: l2DHCPProj.ID, SecurityGroupID: defSGID, Direction: "egress",
+		Priority: 3, Action: "deny", Protocol: "any", RemoteCIDR: "0.0.0.0/0",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("AddSecurityGroupRule priority 3 err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, err := catalogStore.AddSecurityGroupRule(ctx, catalog.SecurityGroupRuleSpec{
+		ProjectID: l2DHCPProj.ID, SecurityGroupID: defSGID, Direction: "egress",
+		Priority: 10, Action: "deny", Protocol: "any", RemoteCIDR: "198.51.100.0/24",
+	}); err != nil {
+		t.Fatalf("AddSecurityGroupRule deny priority 10 on default SG err = %v", err)
+	}
+	custSG, err := catalogStore.CreateSecurityGroup(ctx, catalog.SecurityGroupSpec{
+		ProjectID: l2DHCPProj.ID, Name: "custom-gen-bump",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.AttachPortSecurityGroup(ctx, l2DHCPProj.ID, l2Port1, custSG.ID); err != nil {
+		t.Fatal(err)
+	}
+	var genBefore int64
+	if err := pool.QueryRow(ctx, `SELECT desired_generation FROM latticeve.network_ports WHERE id = $1`, l2Port1).Scan(&genBefore); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.DeleteSecurityGroup(ctx, l2DHCPProj.ID, custSG.ID); err != nil {
+		t.Fatalf("DeleteSecurityGroup custom err = %v", err)
+	}
+	var genAfter int64
+	if err := pool.QueryRow(ctx, `SELECT desired_generation FROM latticeve.network_ports WHERE id = $1`, l2Port1).Scan(&genAfter); err != nil {
+		t.Fatal(err)
+	}
+	if genAfter <= genBefore {
+		t.Fatalf("expected DeleteSecurityGroup to bump attached port generation: before=%d after=%d", genBefore, genAfter)
+	}
+
+	// RegisterRenewedHostCertificate rejects legacy NULL-issuer cert when a retired CA exists.
+	renewedLegacyFP := sha256.Sum256([]byte("legacy-null-issuer-renewed"))
+	if err := catalogStore.RegisterRenewedHostCertificate(ctx, legacyHost.ID, legacyFP[:], renewedLegacyFP[:], "legacy-renew-01", time.Now().Add(24*time.Hour)); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("RegisterRenewedHostCertificate NULL-issuer with retired CA err = %v, want ErrNotFound", err)
+	}
+
+	// --- Conflict-safe v54 default SG upgrade + concurrent SG attach/delete ---
+	migProj, err := catalogStore.CreateProject(ctx, acctID, "v54-conflict-proj", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	migSGID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.security_groups (id, project_id, name) VALUES ($1, $2, 'default')`, migSGID, migProj.ID); err != nil {
+		t.Fatal(err)
+	}
+	rU2, _ := newUUID()
+	rU3, _ := newUUID()
+	rD100, _ := newUUID()
+	rD101, _ := newUUID()
+	for _, r := range []struct {
+		id, action, cidr string
+		prio             int
+	}{
+		{rU2, "deny", "198.51.100.0/24", 2},
+		{rU3, "deny", "2001:db8:dead::/48", 3},
+		{rD100, "allow", "0.0.0.0/0", 100},
+		{rD101, "allow", "::/0", 101},
+	} {
+		if _, err := pool.Exec(ctx, `INSERT INTO latticeve.security_group_rules
+			(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr)
+			VALUES ($1, $2, $3, 'egress', $4, $5, 'any', $6::cidr)`,
+			r.id, migProj.ID, migSGID, r.prio, r.action, r.cidr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Exercise the actual schema-53 -> schema-54 Migrate path with conflicting priority 2/3 rules.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.schema_version SET version = 53 WHERE singleton = true`); err != nil {
+		t.Fatalf("rewind schema_version to 53: %v", err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate(53 -> 54) on conflicting default SG rules: %v", err)
+	}
+	var postMigVer int
+	if err := pool.QueryRow(ctx, `SELECT version FROM latticeve.schema_version WHERE singleton = true`).Scan(&postMigVer); err != nil || postMigVer != schemaVersion {
+		t.Fatalf("post-Migrate schema version = %d, want %d err=%v", postMigVer, schemaVersion, err)
+	}
+	var p2Action, p3Action string
+	if err := pool.QueryRow(ctx, `SELECT action FROM latticeve.security_group_rules WHERE security_group_id = $1 AND direction = 'egress' AND priority = 2`, migSGID).Scan(&p2Action); err != nil || p2Action != "allow" {
+		t.Fatalf("expected priority 2 allow after v54, got %q err=%v", p2Action, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT action FROM latticeve.security_group_rules WHERE security_group_id = $1 AND direction = 'egress' AND priority = 3`, migSGID).Scan(&p3Action); err != nil || p3Action != "allow" {
+		t.Fatalf("expected priority 3 allow after v54, got %q err=%v", p3Action, err)
+	}
+	var relocatedCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.security_group_rules WHERE id IN ($1, $2) AND priority >= 4`, rU2, rU3).Scan(&relocatedCount); err != nil || relocatedCount != 2 {
+		t.Fatalf("expected both conflicting user rules relocated to priority >= 4, got %d err=%v", relocatedCount, err)
+	}
+	var oldLeft int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.security_group_rules WHERE security_group_id = $1 AND priority IN (100, 101)`, migSGID).Scan(&oldLeft); err != nil || oldLeft != 0 {
+		t.Fatalf("expected old 100/101 default rules gone, got %d err=%v", oldLeft, err)
+	}
+
+	// Concurrent AttachPortSecurityGroup + DeleteSecurityGroup must never deadlock (SQLSTATE 40P01).
+	for round := 0; round < 6; round++ {
+		raceSG, err := catalogStore.CreateSecurityGroup(ctx, catalog.SecurityGroupSpec{
+			ProjectID: l2DHCPProj.ID, Name: fmt.Sprintf("race-sg-%d", round),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		errCh := make(chan error, 2)
+		go func() {
+			errCh <- catalogStore.AttachPortSecurityGroup(ctx, l2DHCPProj.ID, l2Port1, raceSG.ID)
+		}()
+		go func() {
+			_, err := catalogStore.DeleteSecurityGroup(ctx, l2DHCPProj.ID, raceSG.ID)
+			errCh <- err
+		}()
+		for i := 0; i < 2; i++ {
+			if err := <-errCh; err != nil && !errors.Is(err, catalog.ErrConflict) && !errors.Is(err, catalog.ErrNotFound) {
+				t.Fatalf("concurrent attach/delete round %d unexpected error (possible deadlock): %v", round, err)
+			}
+		}
+	}
+
+	// --- Local username/password auth (Argon2id + unique salt, lockout, session & API-key revocation) ---
+	sharedPW := "super-secure-password-1234"
+	luAlice, err := catalogStore.CreateLocalUser(ctx, catalog.LocalUserCreateSpec{
+		Username: "Alice", Password: sharedPW, DisplayName: "Alice Local", Email: "alice@example.com",
+		SystemRole: "system_admin", MustChangePassword: true,
+	})
+	if err != nil || luAlice.Username != "alice" || luAlice.SystemRole != "system_admin" || !luAlice.MustChangePassword {
+		t.Fatalf("CreateLocalUser alice = %#v err=%v", luAlice, err)
+	}
+	luBob, err := catalogStore.CreateLocalUser(ctx, catalog.LocalUserCreateSpec{
+		Username: "bob", Password: sharedPW, SystemRole: "system_reader",
+	})
+	if err != nil || luBob.Username != "bob" {
+		t.Fatalf("CreateLocalUser bob = %#v err=%v", luBob, err)
+	}
+	// Duplicate username (case-insensitive) must conflict.
+	if _, err := catalogStore.CreateLocalUser(ctx, catalog.LocalUserCreateSpec{
+		Username: "ALICE", Password: sharedPW,
+	}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("duplicate local user err = %v, want ErrConflict", err)
+	}
+	// Identical passwords MUST produce different Argon2id salts/hashes.
+	var hashAlice, hashBob string
+	if err := pool.QueryRow(ctx, `SELECT password_hash FROM latticeve.local_users WHERE id = $1`, luAlice.ID).Scan(&hashAlice); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT password_hash FROM latticeve.local_users WHERE id = $1`, luBob.ID).Scan(&hashBob); err != nil {
+		t.Fatal(err)
+	}
+	if hashAlice == hashBob || !strings.HasPrefix(hashAlice, "$argon2id$v=19$") {
+		t.Fatalf("expected unique Argon2id hashes, alice=%q bob=%q", hashAlice, hashBob)
+	}
+	laStatus, err := catalogStore.LocalAccessStatus(ctx)
+	if err != nil || !laStatus.LocalPasswordEnabled || !laStatus.LocalAdminPasswordEnabled {
+		t.Fatalf("LocalAccessStatus = %#v err=%v, want LocalPasswordEnabled=true & LocalAdminPasswordEnabled=true", laStatus, err)
+	}
+	// Non-admin or locked local user must NOT satisfy LocalAdminPasswordEnabled.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.local_users SET locked_until = clock_timestamp() + interval '10 minutes' WHERE id = $1`, luAlice.ID); err != nil {
+		t.Fatal(err)
+	}
+	laLockedStatus, err := catalogStore.LocalAccessStatus(ctx)
+	if err != nil || !laLockedStatus.LocalPasswordEnabled || laLockedStatus.LocalAdminPasswordEnabled {
+		t.Fatalf("LocalAccessStatus with locked admin + active reader = %#v err=%v, want LocalPasswordEnabled=true & LocalAdminPasswordEnabled=false", laLockedStatus, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.local_users SET locked_until = NULL WHERE id = $1`, luAlice.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an API key for alice to verify self-service password change revokes API keys.
+	alicePrincipal := catalog.Principal{Issuer: authn.LocalAdminIssuer, Subject: "alice", Type: "user"}
+	_, aliceKeyRaw, err := catalogStore.CreateAPIKey(ctx, alicePrincipal, catalog.APIKeySpec{Name: "alice-pre-change-key"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey alice: %v", err)
+	}
+	if _, err := catalogStore.AuthenticateAPIKey(ctx, aliceKeyRaw); err != nil {
+		t.Fatalf("AuthenticateAPIKey alice before change: %v", err)
+	}
+
+	// Authenticate alice twice (two sessions) then change password and confirm other session & API key are revoked.
+	sessHash1 := sha256.Sum256([]byte("local-sess-1"))
+	sessHash2 := sha256.Sum256([]byte("local-sess-2"))
+	csrf1 := "csrf-token-1-012345678901234567890123456789"
+	csrf2 := "csrf-token-2-012345678901234567890123456789"
+	if _, gotU, err := catalogStore.AuthenticateLocalPassword(ctx, "alice", sharedPW, sessHash1[:], csrf1, time.Now().UTC().Add(time.Hour)); err != nil || gotU.Username != "alice" {
+		t.Fatalf("AuthenticateLocalPassword 1: %#v err=%v", gotU, err)
+	}
+	if _, _, err := catalogStore.AuthenticateLocalPassword(ctx, "alice", sharedPW, sessHash2[:], csrf2, time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatalf("AuthenticateLocalPassword 2: %v", err)
+	}
+	newPW := "rotated-secure-password-5678"
+	if err := catalogStore.ChangeLocalUserPassword(ctx, "alice", "wrong-current-pw", newPW, sessHash1[:]); !errors.Is(err, catalog.ErrForbidden) {
+		t.Fatalf("ChangeLocalUserPassword wrong current err = %v, want ErrForbidden", err)
+	}
+	if err := catalogStore.ChangeLocalUserPassword(ctx, "alice", sharedPW, newPW, sessHash1[:]); err != nil {
+		t.Fatalf("ChangeLocalUserPassword: %v", err)
+	}
+	if _, err := catalogStore.GetBrowserSession(ctx, sessHash1[:]); err != nil {
+		t.Fatalf("expected current session kept after password change: %v", err)
+	}
+	if _, err := catalogStore.GetBrowserSession(ctx, sessHash2[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected other session revoked after password change, err=%v", err)
+	}
+	if _, err := catalogStore.AuthenticateAPIKey(ctx, aliceKeyRaw); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected API key revoked after password change, err=%v", err)
+	}
+	if gotU, err := catalogStore.GetLocalUserBySubject(ctx, "alice"); err != nil || gotU.MustChangePassword {
+		t.Fatalf("expected must_change_password cleared after change, user=%#v err=%v", gotU, err)
+	}
+
+	// Admin password reset and disable must also revoke active API keys (even after re-enable).
+	bobPrincipal := catalog.Principal{Issuer: authn.LocalAdminIssuer, Subject: "bob", Type: "user"}
+	_, bobKey1, err := catalogStore.CreateAPIKey(ctx, bobPrincipal, catalog.APIKeySpec{Name: "bob-reset-key"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey bob 1: %v", err)
+	}
+	resetBobPW := "admin-reset-bob-password-9999"
+	if _, err := catalogStore.UpdateLocalUser(ctx, luBob.ID, catalog.LocalUserUpdateSpec{Password: &resetBobPW}); err != nil {
+		t.Fatalf("UpdateLocalUser reset bob pw: %v", err)
+	}
+	if _, err := catalogStore.AuthenticateAPIKey(ctx, bobKey1); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected bob API key revoked after admin password reset, err=%v", err)
+	}
+	_, bobKey2, err := catalogStore.CreateAPIKey(ctx, bobPrincipal, catalog.APIKeySpec{Name: "bob-disable-key"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey bob 2: %v", err)
+	}
+	disabledState, activeState := "disabled", "active"
+	if _, err := catalogStore.UpdateLocalUser(ctx, luBob.ID, catalog.LocalUserUpdateSpec{State: &disabledState}); err != nil {
+		t.Fatalf("UpdateLocalUser disable bob: %v", err)
+	}
+	if _, err := catalogStore.UpdateLocalUser(ctx, luBob.ID, catalog.LocalUserUpdateSpec{State: &activeState}); err != nil {
+		t.Fatalf("UpdateLocalUser re-enable bob: %v", err)
+	}
+	if _, err := catalogStore.AuthenticateAPIKey(ctx, bobKey2); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected bob API key permanently revoked on disable even after re-enable, err=%v", err)
+	}
+	sharedPW = resetBobPW
+
+	// Lockout after 5 failed attempts on bob, then admin unlock.
+	for i := 1; i <= 5; i++ {
+		badHash := sha256.Sum256([]byte(fmt.Sprintf("bad-sess-%d", i)))
+		_, _, err := catalogStore.AuthenticateLocalPassword(ctx, "bob", "wrong-password-1234", badHash[:], csrf1, time.Now().UTC().Add(time.Hour))
+		if i < 5 && !errors.Is(err, catalog.ErrNotFound) {
+			t.Fatalf("attempt %d err = %v, want ErrNotFound", i, err)
+		}
+		if i == 5 && !errors.Is(err, catalog.ErrRateLimited) {
+			t.Fatalf("attempt 5 err = %v, want ErrRateLimited", err)
+		}
+	}
+	sessHashBob := sha256.Sum256([]byte("local-sess-bob"))
+	if _, _, err := catalogStore.AuthenticateLocalPassword(ctx, "bob", sharedPW, sessHashBob[:], csrf2, time.Now().UTC().Add(time.Hour)); !errors.Is(err, catalog.ErrRateLimited) {
+		t.Fatalf("locked bob login err = %v, want ErrRateLimited", err)
+	}
+	if _, err := catalogStore.UpdateLocalUser(ctx, luBob.ID, catalog.LocalUserUpdateSpec{Unlock: true}); err != nil {
+		t.Fatalf("UpdateLocalUser unlock bob: %v", err)
+	}
+	if _, _, err := catalogStore.AuthenticateLocalPassword(ctx, "bob", sharedPW, sessHashBob[:], csrf2, time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatalf("unlocked bob login err = %v", err)
+	}
+
+	// Delete bob works cleanly and revokes his session.
+	if err := catalogStore.DeleteLocalUser(ctx, luBob.ID); err != nil {
+		t.Fatalf("DeleteLocalUser bob: %v", err)
+	}
+	if _, err := catalogStore.GetBrowserSession(ctx, sessHashBob[:]); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected deleted bob session revoked, err=%v", err)
+	}
+
+	// --- Schema v55 backfill: ungrouped legacy ports get 'default' SG ---
+	bfProj, err := catalogStore.CreateProject(ctx, acctID, "v55-backfill-proj", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bfNetID, _ := newUUID()
+	bfNet, err := portStore.CreateNetwork(ctx, networking.NetworkSpec{
+		ID: bfNetID, ProjectID: bfProj.ID, ZoneID: w1Zone.ID, OfferingID: w1Off.ID,
+		Name: "v55-bf-net", IPv4CIDR: "10.220.0.0/24", IPv4Gateway: "10.220.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bfPortID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, state)
+		VALUES ($1, $2, $3, 'vm', $4, '52:54:00:55:00:01'::macaddr, 'ready')`, bfPortID, bfProj.ID, bfNet.ID, bfPortID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.schema_version SET version = 54 WHERE singleton = true`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate(54 -> 55): %v", err)
+	}
+	var bfSGName string
+	if err := pool.QueryRow(ctx, `SELECT sg.name FROM latticeve.port_security_groups psg
+		JOIN latticeve.security_groups sg ON sg.id = psg.security_group_id
+		WHERE psg.port_id = $1`, bfPortID).Scan(&bfSGName); err != nil || bfSGName != "default" {
+		t.Fatalf("expected v55 backfill to attach 'default' SG to legacy port, got %q err=%v", bfSGName, err)
+	}
+
+	// Managed K3s security group & its generated rules cannot be deleted while the cluster is active.
+	k3sSGClusterID, _ := newUUID()
+	k3sTokHash := sha256.Sum256([]byte("sg-guard-k3s-join-token"))
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_clusters
+		(id, project_id, network_id, template_id, control_plane_offering_id, worker_offering_id, name, k3s_version, join_token_hash, state)
+		VALUES ($1, $2, $3,
+			(SELECT id FROM latticeve.templates LIMIT 1),
+			(SELECT id FROM latticeve.vm_offerings LIMIT 1),
+			(SELECT id FROM latticeve.vm_offerings LIMIT 1),
+			'sg-guard-k3s', 'v1.32.2+k3s1', $4, 'ready')`,
+		k3sSGClusterID, bfProj.ID, bfNet.ID, k3sTokHash[:]); err != nil {
+		t.Fatalf("insert k3s cluster fixture: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.schema_version SET version = 54 WHERE singleton = true`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate(54 -> 55) for k3s cluster: %v", err)
+	}
+	managedSGName := k3sManagedSecurityGroupName(k3sSGClusterID)
+	var managedSGID, managedRuleID string
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM latticeve.security_groups WHERE project_id = $1 AND name = $2`, bfProj.ID, managedSGName).Scan(&managedSGID); err != nil {
+		t.Fatalf("expected v55 to create managed K3s SG %q: %v", managedSGName, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT id::text FROM latticeve.security_group_rules WHERE security_group_id = $1 AND direction = 'ingress' AND priority = 10`, managedSGID).Scan(&managedRuleID); err != nil {
+		t.Fatalf("expected managed K3s TCP 6443 rule: %v", err)
+	}
+	if _, err := catalogStore.DeleteSecurityGroup(ctx, bfProj.ID, managedSGID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteSecurityGroup on active K3s managed SG err = %v, want ErrConflict", err)
+	}
+	if err := catalogStore.DeleteSecurityGroupRule(ctx, bfProj.ID, managedSGID, managedRuleID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteSecurityGroupRule on active K3s managed rule err = %v, want ErrConflict", err)
+	}
+	// A legacy user-created rule in priority 13 on an IPv4-only K3s cluster (managed=false) MUST remain deletable.
+	legacyUserP13ID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.security_group_rules
+		(id, project_id, security_group_id, direction, priority, action, protocol, remote_cidr, port_start, port_end, managed)
+		VALUES ($1, $2, $3, 'ingress', 13, 'allow', 'tcp', '0.0.0.0/0'::cidr, 8080, 8080, false)`,
+		legacyUserP13ID, bfProj.ID, managedSGID); err != nil {
+		t.Fatalf("seed legacy user rule at priority 13: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.schema_version SET version = 55 WHERE singleton = true`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate(55 -> 56): %v", err)
+	}
+	if err := catalogStore.DeleteSecurityGroupRule(ctx, bfProj.ID, managedSGID, legacyUserP13ID); err != nil {
+		t.Fatalf("DeleteSecurityGroupRule on legacy user-created priority-13 rule err = %v, want nil", err)
+	}
+	// User-added rule in reserved K3s managed ingress band (10-13) is rejected, while >=14 works.
+	k3sP80 := 80
+	if _, err := catalogStore.AddSecurityGroupRule(ctx, catalog.SecurityGroupRuleSpec{
+		ProjectID: bfProj.ID, SecurityGroupID: managedSGID, Direction: "ingress",
+		Priority: 13, Action: "allow", Protocol: "tcp", RemoteCIDR: "0.0.0.0/0", PortStart: &k3sP80, PortEnd: &k3sP80,
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("AddSecurityGroupRule in reserved K3s band err = %v, want ErrInvalidSpecification", err)
+	}
+	userK3sRule, err := catalogStore.AddSecurityGroupRule(ctx, catalog.SecurityGroupRuleSpec{
+		ProjectID: bfProj.ID, SecurityGroupID: managedSGID, Direction: "ingress",
+		Priority: 50, Action: "allow", Protocol: "tcp", RemoteCIDR: "0.0.0.0/0", PortStart: &k3sP80, PortEnd: &k3sP80,
+	})
+	if err != nil {
+		t.Fatalf("AddSecurityGroupRule user rule on K3s SG: %v", err)
+	}
+	if err := catalogStore.DeleteSecurityGroupRule(ctx, bfProj.ID, managedSGID, userK3sRule.ID); err != nil {
+		t.Fatalf("DeleteSecurityGroupRule user rule on K3s SG: %v", err)
+	}
+
+	// Detaching the managed K3s SG from an active K3s node port must return ErrConflict and keep the attachment.
+	k3sNodeID, _ := newUUID()
+	k3sNodePortID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, state)
+		VALUES ($1, $2, $3, 'k3s_node', $4, '52:54:00:55:00:02'::macaddr, 'ready')`, k3sNodePortID, bfProj.ID, bfNet.ID, k3sNodeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_nodes (id, cluster_id, project_id, role, ordinal, port_id, k3s_version, state)
+		VALUES ($1, $2, $3, 'server', 0, $4, 'v1.32.2+k3s1', 'ready')`, k3sNodeID, k3sSGClusterID, bfProj.ID, k3sNodePortID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.AttachPortSecurityGroup(ctx, bfProj.ID, k3sNodePortID, managedSGID); err != nil {
+		t.Fatalf("attach managed K3s SG to node port: %v", err)
+	}
+	if err := catalogStore.DetachPortSecurityGroup(ctx, bfProj.ID, k3sNodePortID, managedSGID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DetachPortSecurityGroup on active K3s node port err = %v, want ErrConflict", err)
+	}
+	var stillAttached bool
+	if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.port_security_groups WHERE port_id = $1 AND security_group_id = $2)`, k3sNodePortID, managedSGID).Scan(&stillAttached); err != nil || !stillAttached {
+		t.Fatalf("expected managed K3s SG attachment preserved after rejected detach, stillAttached=%t err=%v", stillAttached, err)
+	}
+
+	// Multibyte UTF-8 K3s cluster name must not fail UTF-8 truncation in ensureK3sClusterSecurityGroupForPortTx.
+	mbClusterID, _ := newUUID()
+	mbClusterName := strings.Repeat("日本語テストクラスター", 24) // 264 runes, 792 bytes (>256 runes & bytes)
+	mbTx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureK3sClusterSecurityGroupForPortTx(ctx, mbTx, bfProj.ID, mbClusterID, mbClusterName, bfNet.ID, bfPortID); err != nil {
+		mbTx.Rollback(ctx)
+		t.Fatalf("ensureK3sClusterSecurityGroupForPortTx multibyte UTF-8 name: %v", err)
+	}
+	if err := mbTx.Commit(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

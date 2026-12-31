@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -693,4 +694,40 @@ func TestMergeStoragePools(t *testing.T) {
 func ExampleMergeStoragePools() {
 	fmt.Println(MergeStoragePools("a=/p1", "b=/p2,a=/p3"))
 	// Output: a=/p3,b=/p2
+}
+
+func TestResolveBootstrapControllerCAVerifiesPin(t *testing.T) {
+	ca, _, _, _ := createTestCA(t)
+	var wrongFP [32]byte
+	wrongFP[0] = 0xAA
+
+	pemBytes := ca.CertificatePEM()
+	caFile := filepath.Join(t.TempDir(), "controller-ca.crt")
+	if _, _, _, err := resolveBootstrapControllerCA(context.Background(), "https://example.invalid", BootstrapOptions{
+		ControllerCAPEM:  string(pemBytes),
+		ControllerCAFile: caFile,
+	}, wrongFP, true); err == nil {
+		t.Fatal("expected inline PEM with mismatched fingerprint pin to fail")
+	}
+	if _, err := os.Stat(caFile); !os.IsNotExist(err) {
+		t.Fatalf("mismatched inline CA PEM must not be written to disk, stat err=%v", err)
+	}
+	if err := os.WriteFile(caFile, pemBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := resolveBootstrapControllerCA(context.Background(), "https://example.invalid", BootstrapOptions{
+		ControllerCAFile: caFile,
+	}, wrongFP, true); err == nil {
+		t.Fatal("expected existing CA file with mismatched fingerprint pin to fail")
+	}
+	certs, err := parseCertificatePEMCerts(pemBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rightFP := sha256.Sum256(certs[0].Raw)
+	if _, _, _, err := resolveBootstrapControllerCA(context.Background(), "https://example.invalid", BootstrapOptions{
+		ControllerCAFile: caFile,
+	}, rightFP, true); err != nil {
+		t.Fatalf("expected matching fingerprint pin to succeed, got %v", err)
+	}
 }

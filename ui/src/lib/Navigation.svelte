@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
     Activity, Bell, ChevronsUpDown, Check, ChevronDown, ChevronRight, FolderKanban, Globe,
-    LayoutDashboard, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Sun, Users, X
+    KeyRound, LayoutDashboard, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Sun, Users, X
   } from '@lucide/svelte';
   import { Dialog, DropdownMenu } from 'bits-ui';
   import { untrack } from 'svelte';
@@ -11,10 +11,11 @@
   import type { Catalog } from './catalog.svelte';
   import type { Principal } from './api';
 
-  let { current, catalog, me, collapsed = false, onToggleCollapsed, onSelectScope, signOut, search }: {
+  let { current, catalog, me, collapsed = false, onToggleCollapsed, onSelectScope, onChangePassword, signOut, search }: {
     current?: Kind; catalog: Catalog; me: Principal;
     collapsed?: boolean; onToggleCollapsed?: () => void;
     onSelectScope?: (next: Partial<Scope>) => void;
+    onChangePassword?: () => void;
     signOut: () => void; search: () => void;
   } = $props();
 
@@ -249,6 +250,9 @@
             <p class="text-xs muted capitalize">{me.principal_type} · {me.issuer}</p>
             {#if me.expires_at}<p class="text-xs muted">Expires {new Date(me.expires_at).toLocaleString()}</p>{/if}
           </div>
+          {#if me.local_user && onChangePassword}
+            <DropdownMenu.Item class="option border-t border-border" onSelect={onChangePassword}><KeyRound size={15}/>Change password</DropdownMenu.Item>
+          {/if}
           <DropdownMenu.Item class="option border-t border-border" onSelect={signOut}><LogOut size={15}/>Sign out</DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Portal>

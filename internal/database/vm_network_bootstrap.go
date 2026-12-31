@@ -42,20 +42,21 @@ func allocateAutoPortIPsInTx(ctx context.Context, tx pgx.Tx, projectID, networkI
 			return portAutoAllocation{}, err
 		}
 	}
-	var ipv4Text, gw4Text, ipv6Text, gw6Text, pnState, pnStartText, pnEndText pgtype.Text
-	var providerBound, dhcp6Enabled, raEnabled bool
+	var ipv4Text, gw4Text, ipv6Text, gw6Text, pnState, pnStartText, pnEndText, vpcIDText pgtype.Text
+	var providerBound, dhcp4Enabled, dhcp6Enabled, raEnabled bool
 	if err := tx.QueryRow(ctx, `SELECT n.ipv4_cidr::text, host(n.ipv4_gateway),
 			n.ipv6_prefix::text, host(n.ipv6_gateway),
-			o.dhcp6_enabled, o.ra_enabled,
+			o.dhcp4_enabled, o.dhcp6_enabled, o.ra_enabled,
 			b.provider_network_id IS NOT NULL, coalesce(b.provider_network_id::text, ''), pn.state,
-			host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end)
+			host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end),
+			n.vpc_id::text
 		FROM latticeve.networks n
 		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
 		WHERE n.id = $1 FOR UPDATE OF n`, networkID).
-		Scan(&ipv4Text, &gw4Text, &ipv6Text, &gw6Text, &dhcp6Enabled, &raEnabled,
-			&providerBound, &providerNetworkID, &pnState, &pnStartText, &pnEndText); err != nil {
+		Scan(&ipv4Text, &gw4Text, &ipv6Text, &gw6Text, &dhcp4Enabled, &dhcp6Enabled, &raEnabled,
+			&providerBound, &providerNetworkID, &pnState, &pnStartText, &pnEndText, &vpcIDText); err != nil {
 		return portAutoAllocation{}, err
 	}
 
@@ -79,7 +80,9 @@ func allocateAutoPortIPsInTx(ctx context.Context, tx pgx.Tx, projectID, networkI
 		}
 		rows, err := tx.Query(ctx, `SELECT host(address) FROM latticeve.ip_allocations WHERE network_id = $1 AND family(address) = 4
 			UNION
-			SELECT host(vip) FROM latticeve.load_balancers WHERE network_id = $1 AND vip IS NOT NULL AND family(vip) = 4 AND state <> 'deleting'`, networkID)
+			SELECT host(vip) FROM latticeve.load_balancers
+				WHERE vip IS NOT NULL AND family(vip) = 4 AND (network_id = $1 OR ($2 <> '' AND vpc_id = $2::uuid))`,
+			networkID, vpcIDText.String)
 		if err != nil {
 			return portAutoAllocation{}, err
 		}
@@ -130,6 +133,14 @@ func allocateAutoPortIPsInTx(ctx context.Context, tx pgx.Tx, projectID, networkI
 			if prefix.Bits() < 31 {
 				start = start.Next()
 			}
+		}
+
+		gw4Str := ""
+		if gw4Text.Valid {
+			gw4Str = gw4Text.String
+		}
+		if dhcpIP, ok := ovn.DHCPv4ReservedServerIP(prefix, gw4Str, dhcp4Enabled); ok {
+			used[dhcpIP] = struct{}{}
 		}
 
 		var chosen netip.Addr
@@ -257,13 +268,18 @@ func checkProjectPublicIPv4QuotaInTx(ctx context.Context, tx pgx.Tx, projectID s
 }
 
 func collectProviderNetworkUsedIPv4(ctx context.Context, tx pgx.Tx, providerNetworkID string, used map[netip.Addr]struct{}) error {
+	// Include deleting rows for floating IPs, SNAT IPs, and load balancers so
+	// no address is reused before OVN confirms teardown.
 	for _, q := range []string{
 		`SELECT host(a.address) FROM latticeve.ip_allocations a
 			JOIN latticeve.network_provider_bindings b ON b.network_id = a.network_id
-			WHERE b.provider_network_id = $1 AND a.allocation_type = 'public'`,
+			WHERE b.provider_network_id = $1 AND a.allocation_type = 'public' AND family(a.address) = 4`,
 		`SELECT host(address) FROM latticeve.floating_ips WHERE provider_network_id = $1`,
-		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
-		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL AND state <> 'deleting'`,
+		`SELECT host(snat_ip) FROM latticeve.networks WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL`,
+		`SELECT host(snat_ip) FROM latticeve.vpcs WHERE external_provider_network_id = $1 AND snat_ip IS NOT NULL`,
+		`SELECT host(lb.vip) FROM latticeve.load_balancers lb
+			JOIN latticeve.network_provider_bindings b ON b.network_id = lb.network_id
+			WHERE b.provider_network_id = $1 AND lb.vip IS NOT NULL AND family(lb.vip) = 4`,
 	} {
 		rows, err := tx.Query(ctx, q, providerNetworkID)
 		if err != nil {

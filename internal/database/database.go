@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const schemaVersion = 48
+const schemaVersion = 56
 
 // Migrate initializes only LatticeVE's namespace and serializes competing
 // migrations. Existing or unknown schema versions are never overwritten.
@@ -317,6 +317,46 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 				return fmt.Errorf("apply schema version 48: %w", err)
 			}
 			version = 48
+		case 48:
+			if _, err = tx.Exec(ctx, hardeningSchemaV49); err != nil {
+				return fmt.Errorf("apply schema version 49: %w", err)
+			}
+			version = 49
+		case 49:
+			if _, err = tx.Exec(ctx, hardeningSchemaV50); err != nil {
+				return fmt.Errorf("apply schema version 50: %w", err)
+			}
+			version = 50
+		case 50:
+			if _, err = tx.Exec(ctx, hardeningSchemaV51); err != nil {
+				return fmt.Errorf("apply schema version 51: %w", err)
+			}
+			version = 51
+		case 51:
+			if _, err = tx.Exec(ctx, hardeningSchemaV52); err != nil {
+				return fmt.Errorf("apply schema version 52: %w", err)
+			}
+			version = 52
+		case 52:
+			if _, err = tx.Exec(ctx, localUsersSchemaV53); err != nil {
+				return fmt.Errorf("apply schema version 53: %w", err)
+			}
+			version = 53
+		case 53:
+			if _, err = tx.Exec(ctx, defaultSGRulesSchemaV54); err != nil {
+				return fmt.Errorf("apply schema version 54: %w", err)
+			}
+			version = 54
+		case 54:
+			if _, err = tx.Exec(ctx, securityGroupBackfillSchemaV55); err != nil {
+				return fmt.Errorf("apply schema version 55: %w", err)
+			}
+			version = 55
+		case 55:
+			if _, err = tx.Exec(ctx, managedSGRulesSchemaV56); err != nil {
+				return fmt.Errorf("apply schema version 56: %w", err)
+			}
+			version = 56
 		default:
 			return fmt.Errorf("no migration path from LatticeVE schema version %d", version)
 		}

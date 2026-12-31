@@ -61,6 +61,7 @@ type FirecrackerManager struct {
 	Runner             CmdRunner
 	AcquireLock        func(string) (*os.File, error)
 	HTTPClientFactory  func(sockPath string) *http.Client
+	WaitForLockReady   func(ctx context.Context, lockReadyPath string) error
 	WaitForSocket      func(ctx context.Context, sockPath string) error
 	PrepareJail        func(ctx context.Context, spec FirecrackerSpec, uid, gid int) error
 	CleanupJail        func(ctx context.Context, vmID string) error
@@ -88,8 +89,13 @@ func NewFirecrackerManager(binaryPath, kernelPath, runDir string) *FirecrackerMa
 				},
 			}
 		},
-		WaitForSocket: defaultWaitForSocket,
+		WaitForLockReady: defaultWaitForLockReady,
+		WaitForSocket:    defaultWaitForSocket,
 	}
+}
+
+func defaultWaitForLockReady(ctx context.Context, path string) error {
+	return waitForLockReady(ctx, path, 5*time.Second)
 }
 
 func defaultWaitForSocket(ctx context.Context, sockPath string) error {
@@ -577,29 +583,47 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 		}
 	}
 
+	if strings.TrimSpace(m.ConsoleWrapperPath) == "" {
+		return errors.New("firecracker console wrapper path is required to hold exclusive VM disk lock")
+	}
 	lockPath := m.VMLockPath(spec.RootfsPath)
+	var startLockFile *os.File
+	if _, statErr := os.Stat(filepath.Dir(spec.RootfsPath)); statErr == nil {
+		sf, err := AcquireExclusiveVMLock(lockPath + ".start")
+		if err != nil {
+			return err
+		}
+		startLockFile = sf
+		defer startLockFile.Close()
+	}
+	var lockFile *os.File
+	releaseLock := func() {
+		if lockFile != nil {
+			_ = lockFile.Close()
+			lockFile = nil
+		}
+	}
 	if m.AcquireLock != nil {
 		f, err := m.AcquireLock(lockPath)
 		if err != nil {
 			return err
 		}
-		if f != nil {
-			_ = f.Close()
-		}
+		lockFile = f
 	} else if _, statErr := os.Stat(filepath.Dir(spec.RootfsPath)); statErr == nil {
 		f, err := AcquireExclusiveVMLock(lockPath)
 		if err != nil {
 			return err
 		}
-		_ = f.Close()
+		lockFile = f
 	}
+	defer releaseLock()
 
 	jailed := m.UseJailer()
 	uid, gid := 0, 0
 	if jailed {
 		uid, gid = DeterministicJailUID(spec.VMID)
 	}
-	if err := os.MkdirAll(m.RunDir, 0o755); err != nil {
+	if err := os.MkdirAll(m.RunDir, 0o700); err != nil {
 		return err
 	}
 	sockPath := m.SocketPath(spec.VMID)
@@ -663,8 +687,10 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 	} else {
 		childCmd = []string{m.BinaryPath, "--api-sock", sockPath}
 	}
+	lockReadyPath := m.LockReadyPath(spec.VMID)
+	_ = os.Remove(lockReadyPath)
 	if wrapper := strings.TrimSpace(m.ConsoleWrapperPath); wrapper != "" {
-		childCmd = append([]string{wrapper, "fc-console", "--socket", m.ConsoleSocketPath(spec.VMID), "--lock", lockPath, "--"}, childCmd...)
+		childCmd = append([]string{wrapper, "fc-console", "--socket", m.ConsoleSocketPath(spec.VMID), "--lock", lockPath, "--lock-ready", lockReadyPath, "--"}, childCmd...)
 	}
 	runArgs := append([]string{
 		"--unit=" + unit,
@@ -673,10 +699,22 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 		"--property=KillMode=control-group",
 	}, childCmd...)
 	if out, err := m.cmdRunner().Run(ctx, "systemd-run", runArgs...); err != nil {
+		releaseLock()
 		cleanupOnErr()
 		return fmt.Errorf("start firecracker unit %s: %w (%s)", unit, err, strings.TrimSpace(string(out)))
 	}
+	// Release the parent setup lock so the fc-console wrapper can immediately
+	// acquire it; startLockFile remains held until lock acquisition is confirmed.
+	releaseLock()
 
+	lockReadyFn := m.WaitForLockReady
+	if lockReadyFn == nil {
+		lockReadyFn = defaultWaitForLockReady
+	}
+	if err := lockReadyFn(ctx, lockReadyPath); err != nil {
+		cleanupOnErr()
+		return fmt.Errorf("firecracker console wrapper did not confirm VM lock acquisition: %w", err)
+	}
 	waitFn := m.WaitForSocket
 	if waitFn == nil {
 		waitFn = defaultWaitForSocket
@@ -852,6 +890,7 @@ func (m *FirecrackerManager) stopMicroVM(ctx context.Context, vmID string, inter
 	}
 	_ = os.Remove(sockPath)
 	_ = os.Remove(m.ConsoleSocketPath(vmID))
+	_ = os.Remove(m.LockReadyPath(vmID))
 	if m.UseJailer() {
 		_ = os.Remove(legacySockPath)
 	}
@@ -1311,6 +1350,7 @@ func (e *VMExecutor) executeFirecracker(ctx context.Context, pool *os.Root, pool
 			_ = dir.Remove("rootfs.ext4")
 			_ = dir.Remove("owner.json")
 			_ = dir.Remove("vm.lock")
+			_ = dir.Remove("vm.lock.start")
 			_ = dir.Close()
 			if err := pool.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err

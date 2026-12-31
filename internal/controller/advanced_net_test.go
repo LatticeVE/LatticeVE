@@ -93,17 +93,24 @@ func (f *fakeAdvancedNetStore) CaptureUsageSnapshot(_ context.Context, projectID
 func TestAdvancedNetRoutes(t *testing.T) {
 	store := &fakeAdvancedNetStore{}
 	auth := allowAllProjectsAuth{}
-	h := HandlerWithOptions(HandlerOptions{
+	hDefault := HandlerWithOptions(HandlerOptions{
 		Authenticator:     auth,
 		Authorizer:        auth,
 		AccountAuthorizer: auth,
 		AdvancedNet:       store,
 	})
+	h := HandlerWithOptions(HandlerOptions{
+		Authenticator:            auth,
+		Authorizer:               auth,
+		AccountAuthorizer:        auth,
+		AdvancedNet:              store,
+		EnableExperimentalVPNBGP: true,
+	})
 	projID := "00000000-0000-4000-8000-000000000101"
 	fipID := "00000000-0000-4000-8000-000000000102"
 	vpcID := "00000000-0000-4000-8000-000000000103"
 
-	do := func(method, path string, body any) *httptest.ResponseRecorder {
+	doWith := func(handler http.Handler, method, path string, body any) *httptest.ResponseRecorder {
 		var buf bytes.Buffer
 		if body != nil {
 			_ = json.NewEncoder(&buf).Encode(body)
@@ -114,8 +121,22 @@ func TestAdvancedNetRoutes(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
+		handler.ServeHTTP(rec, req)
 		return rec
+	}
+	do := func(method, path string, body any) *httptest.ResponseRecorder {
+		return doWith(h, method, path, body)
+	}
+
+	if w := doWith(hDefault, http.MethodPost, "/api/v1/projects/"+projID+"/vpn-tunnels", map[string]any{
+		"vpc_id": vpcID, "name": "hq-vpn", "protocol": "ipsec", "peer_gateway_ip": "203.0.113.5", "peer_cidr": "192.168.50.0/24", "pre_shared_key": "secret123",
+	}); w.Code != http.StatusNotImplemented {
+		t.Fatalf("create vpn default = %d %s, want 501", w.Code, w.Body.String())
+	}
+	if w := doWith(hDefault, http.MethodPost, "/api/v1/projects/"+projID+"/bgp-peers", map[string]any{
+		"vpc_id": vpcID, "name": "tor-1", "local_asn": 65001, "peer_asn": 65002, "peer_ip": "10.255.0.1",
+	}); w.Code != http.StatusNotImplemented {
+		t.Fatalf("create bgp default = %d %s, want 501", w.Code, w.Body.String())
 	}
 
 	if w := do(http.MethodPost, "/api/v1/projects/"+projID+"/port-forwarding", map[string]any{

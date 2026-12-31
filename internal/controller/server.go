@@ -74,11 +74,12 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if opts.LocalAccess != nil {
 		sessions = opts.LocalAccess
 	} else {
+		allowLocalUsers := opts.LocalUsers != nil
 		if sessions != nil {
-			sessions = federatedSessions{sessions}
+			sessions = federatedSessions{SessionStore: sessions, allowLocalUsers: allowLocalUsers}
 		}
 		if authenticator != nil {
-			authenticator = federatedAuthenticator{base: authenticator}
+			authenticator = federatedAuthenticator{base: authenticator, allowLocalUsers: allowLocalUsers}
 		}
 	}
 	if opts.PrincipalStates != nil {
@@ -92,6 +93,9 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	consoleHub := opts.Console
 	if consoleHub == nil {
 		consoleHub = NewConsoleHub()
+	}
+	if opts.HostTasks != nil {
+		consoleHub.SetHostVerifier(opts.HostTasks.VerifyHostCertificate)
 	}
 	k3sInspector := opts.K3sInspector
 	if k3sInspector == nil {
@@ -168,7 +172,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/cluster/agent-ca", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listAgentCAs(opts.AgentCARotation)))
 		mux.Handle("POST /api/v1/cluster/agent-ca/stage", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, stageAgentCA(opts.AgentCARotation)))
 		mux.Handle("POST /api/v1/cluster/agent-ca/promote", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, promoteAgentCA(opts.AgentCARotation)))
-		mux.Handle("POST /api/v1/cluster/agent-ca/retire", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, retireAgentCA(opts.AgentCARotation)))
+		mux.Handle("POST /api/v1/cluster/agent-ca/retire", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, retireAgentCA(opts.AgentCARotation, opts.HostTasks, consoleHub)))
 	}
 	if opts.OIDCProviders != nil {
 		mux.Handle("GET /api/v1/cluster/oidc-providers", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listOIDCProviders(opts.OIDCProviders)))
@@ -310,10 +314,12 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			listProjectVMOfferings(opts.ProjectCatalog)(w, r)
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/vm-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createProjectVMOffering(opts.ProjectCatalog)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/vm-offerings/{offeringID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProjectVMOffering(opts.ProjectCatalog)))
 		mux.Handle("GET /api/v1/projects/{projectID}/network-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listProjectNetworkOfferings(opts.ProjectCatalog)(w, r)
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/network-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createProjectNetworkOffering(opts.ProjectCatalog)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/network-offerings/{offeringID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProjectNetworkOffering(opts.ProjectCatalog)))
 		mux.Handle("GET /api/v1/projects/{projectID}/jobs", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listJobs(projects)(w, r) }))
 		mux.Handle("GET /api/v1/projects/{projectID}/jobs/{jobID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { getJob(projects)(w, r) }))
 		mux.Handle("GET /api/v1/projects/{projectID}/quotas", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
@@ -355,16 +361,41 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			mux.Handle("DELETE /api/v1/projects/{projectID}/members/{memberID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, revokeMembership(memberships, "project")))
 		}
 	}
+	localUsers := opts.LocalUsers
+	if localUsers == nil && opts.LocalAccess != nil {
+		if u, ok := opts.LocalAccess.(catalog.LocalUsers); ok {
+			localUsers = u
+		}
+	}
+	var localPasswordLoginStore LocalPasswordLoginStore
+	if opts.LocalAccess != nil {
+		if s, ok := opts.LocalAccess.(LocalPasswordLoginStore); ok {
+			localPasswordLoginStore = s
+		}
+	}
+	if localPasswordLoginStore == nil && localUsers != nil {
+		if s, ok := localUsers.(LocalPasswordLoginStore); ok {
+			localPasswordLoginStore = s
+		}
+	}
 	authLimiter := newIPRateLimiter(authRateLimitPerMinute, time.Minute)
 	mux.HandleFunc("GET /auth/providers", listAuthProviders(opts.OIDC))
-	mux.HandleFunc("GET /auth/setup", localAccessStatus(opts.LocalAccess))
+	mux.HandleFunc("GET /auth/setup", localAccessStatus(opts.LocalAccess, localUsers))
 	mux.HandleFunc("POST /auth/setup", authLimiter.wrap(redeemLocalAccess(opts.LocalAccess, authn.LocalAccessSetup, opts.SessionTTL)))
 	mux.HandleFunc("POST /auth/local-login", authLimiter.wrap(redeemLocalAccess(opts.LocalAccess, authn.LocalAccessLogin, opts.SessionTTL)))
+	mux.HandleFunc("POST /auth/password-login", authLimiter.wrap(localPasswordLogin(localPasswordLoginStore, opts.SessionTTL)))
+	mux.HandleFunc("POST /auth/change-password", authLimiter.wrap(requireAuthenticationWithSessions(authenticator, sessions, changeLocalPassword(localUsers)).ServeHTTP))
 	mux.HandleFunc("GET /auth/login", authLimiter.wrap(beginOIDCLogin(opts.OIDC)))
 	mux.HandleFunc("GET /auth/callback", authLimiter.wrap(completeOIDCCallback(opts.OIDC, sessions, opts.SessionTTL)))
-	mux.HandleFunc("GET /auth/me", currentPrincipal(authenticator, sessions, authorizer))
-	mux.HandleFunc("POST /auth/session", authLimiter.wrap(createTokenSession(authenticator, sessions, authorizer, opts.SessionTTL)))
+	mux.HandleFunc("GET /auth/me", currentPrincipal(authenticator, sessions, authorizer, localUsers))
+	mux.HandleFunc("POST /auth/session", authLimiter.wrap(createTokenSession(authenticator, sessions, authorizer, localUsers, opts.SessionTTL)))
 	mux.HandleFunc("POST /auth/logout", logoutSession(sessions))
+	if localUsers != nil {
+		mux.Handle("GET /api/v1/local-users", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listLocalUsers(localUsers)))
+		mux.Handle("POST /api/v1/local-users", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createLocalUser(localUsers)))
+		mux.Handle("PATCH /api/v1/local-users/{userID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateLocalUser(localUsers)))
+		mux.Handle("DELETE /api/v1/local-users/{userID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteLocalUser(localUsers)))
+	}
 	if opts.SetupReadiness != nil {
 		mux.Handle("GET /api/v1/setup/readiness", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, getSetupReadiness(opts.SetupReadiness, opts.PublicURL)))
 	}
@@ -401,8 +432,9 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 				listEvents(opts.Ops, true)(w, r)
 			}))
 		}
+		apiKeyLimiter := newIPRateLimiter(20, time.Minute)
 		mux.Handle("GET /api/v1/api-keys", requireAuthenticationWithSessions(authenticator, sessions, listAPIKeys(opts.Ops)))
-		mux.Handle("POST /api/v1/api-keys", requireAuthenticationWithSessions(authenticator, sessions, createAPIKey(opts.Ops)))
+		mux.Handle("POST /api/v1/api-keys", apiKeyLimiter.wrapHandler(requireAuthenticationWithSessions(authenticator, sessions, createAPIKey(opts.Ops))))
 		mux.Handle("DELETE /api/v1/api-keys/{keyID}", requireAuthenticationWithSessions(authenticator, sessions, revokeAPIKey(opts.Ops)))
 	}
 	if opts.SMTP != nil {
@@ -493,13 +525,25 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/vpn-tunnels", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listVPNTunnels(opts.AdvancedNet)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/vpn-tunnels", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVPNTunnel(opts.AdvancedNet)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vpn-tunnels", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, p authn.Principal) {
+			if !opts.EnableExperimentalVPNBGP {
+				writeProblem(w, "VPN tunnel dataplane is not enabled on this controller", http.StatusNotImplemented)
+				return
+			}
+			createVPNTunnel(opts.AdvancedNet)(w, r, p)
+		}))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vpn-tunnels/{tunnelID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPNTunnel(opts.AdvancedNet)))
 
 		mux.Handle("GET /api/v1/projects/{projectID}/bgp-peers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listBGPPeers(opts.AdvancedNet)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/bgp-peers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createBGPPeer(opts.AdvancedNet)))
+		mux.Handle("POST /api/v1/projects/{projectID}/bgp-peers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, p authn.Principal) {
+			if !opts.EnableExperimentalVPNBGP {
+				writeProblem(w, "BGP peering dataplane is not enabled on this controller", http.StatusNotImplemented)
+				return
+			}
+			createBGPPeer(opts.AdvancedNet)(w, r, p)
+		}))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/bgp-peers/{peerID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteBGPPeer(opts.AdvancedNet)))
 
 		mux.Handle("GET /api/v1/projects/{projectID}/usage", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
@@ -510,7 +554,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if opts.UI != nil {
 		mux.Handle("/", uiHandler(opts.UI))
 	}
-	return securityHeadersMiddleware(auditMiddleware(opts.Ops, mux))
+	return securityHeadersMiddleware(withLocalPasswordPolicy(localUsers, auditMiddleware(opts.Ops, mux)))
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {
@@ -521,6 +565,9 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		h.Set("Referrer-Policy", "no-referrer")
 		if r.TLS != nil {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if r.Method == http.MethodGet && r.URL.Query().Get("include_deleting") == "true" {
+			r = r.WithContext(catalog.WithIncludeDeleting(r.Context()))
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -2020,6 +2067,9 @@ func authenticateRequest(w http.ResponseWriter, r *http.Request, authenticator T
 	}
 	if err != nil {
 		writeProblem(w, "authentication provider unavailable", http.StatusServiceUnavailable)
+		return authn.Principal{}, false
+	}
+	if !enforceLocalPasswordPolicy(w, r, principal) {
 		return authn.Principal{}, false
 	}
 	return principal, true

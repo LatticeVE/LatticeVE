@@ -226,35 +226,82 @@ func (c *Catalog) RunSnapshotPolicyNow(ctx context.Context, projectID, policyID 
 	if !exists {
 		return catalog.SnapshotPolicy{}, catalog.ErrNotFound
 	}
-	return c.ExecuteSnapshotPolicy(ctx, policyID)
+	return c.executeSnapshotPolicy(ctx, policyID, false)
 }
 
 func (c *Catalog) ExecuteSnapshotPolicy(ctx context.Context, policyID string) (catalog.SnapshotPolicy, error) {
+	return c.executeSnapshotPolicy(ctx, policyID, true)
+}
+
+func (c *Catalog) executeSnapshotPolicy(ctx context.Context, policyID string, requireDue bool) (catalog.SnapshotPolicy, error) {
 	if !catalog.ValidUUID(policyID) {
 		return catalog.SnapshotPolicy{}, catalog.ErrInvalidSpecification
 	}
-	// Atomically advance next_run_at under row lock before executing so concurrent
-	// scheduler ticks or manual runs cannot double-trigger the same policy.
-	claimTx, err := c.pool.Begin(ctx)
+	// Hold a dedicated session advisory lock for the full snapshot execution so
+	// concurrent HA scheduler ticks and manual runs can never overlap.
+	lockConn, err := c.pool.Acquire(ctx)
 	if err != nil {
 		return catalog.SnapshotPolicy{}, err
 	}
-	defer claimTx.Rollback(context.Background())
-	policy, err := scanSnapshotPolicy(claimTx.QueryRow(ctx, `SELECT `+snapshotPolicyColumns+`
-		FROM latticeve.snapshot_policies WHERE id = $1 FOR UPDATE`, policyID))
-	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.SnapshotPolicy{}, catalog.ErrNotFound
-	}
-	if err != nil {
+	defer lockConn.Release()
+	var locked bool
+	if err := lockConn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtext('snapshot_policy:' || $1))`, policyID).Scan(&locked); err != nil {
 		return catalog.SnapshotPolicy{}, err
 	}
-	if _, err := claimTx.Exec(ctx, `UPDATE latticeve.snapshot_policies
-		SET next_run_at = clock_timestamp() + make_interval(mins => interval_minutes), updated_at = clock_timestamp()
-		WHERE id = $1`, policy.ID); err != nil {
-		return catalog.SnapshotPolicy{}, err
+	if !locked {
+		if !requireDue {
+			return catalog.SnapshotPolicy{}, catalog.ErrConflict
+		}
+		existing, err := scanSnapshotPolicy(lockConn.QueryRow(ctx, `SELECT `+snapshotPolicyColumns+`
+			FROM latticeve.snapshot_policies WHERE id = $1`, policyID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.SnapshotPolicy{}, catalog.ErrNotFound
+		}
+		return existing, err
 	}
-	if err := claimTx.Commit(ctx); err != nil {
-		return catalog.SnapshotPolicy{}, err
+	defer func() {
+		_, _ = lockConn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext('snapshot_policy:' || $1))`, policyID)
+	}()
+
+	var policy catalog.SnapshotPolicy
+	if requireDue {
+		policy, err = scanSnapshotPolicy(lockConn.QueryRow(ctx, `UPDATE latticeve.snapshot_policies
+			SET next_run_at = clock_timestamp() + make_interval(mins => interval_minutes), updated_at = clock_timestamp()
+			WHERE id = $1 AND enabled = true AND (next_run_at IS NULL OR next_run_at <= clock_timestamp())
+			RETURNING `+snapshotPolicyColumns, policyID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			existing, getErr := scanSnapshotPolicy(lockConn.QueryRow(ctx, `SELECT `+snapshotPolicyColumns+`
+				FROM latticeve.snapshot_policies WHERE id = $1`, policyID))
+			if errors.Is(getErr, pgx.ErrNoRows) {
+				return catalog.SnapshotPolicy{}, catalog.ErrNotFound
+			}
+			return existing, getErr
+		}
+		if err != nil {
+			return catalog.SnapshotPolicy{}, err
+		}
+	} else {
+		claimTx, err := c.pool.Begin(ctx)
+		if err != nil {
+			return catalog.SnapshotPolicy{}, err
+		}
+		defer claimTx.Rollback(context.Background())
+		policy, err = scanSnapshotPolicy(claimTx.QueryRow(ctx, `SELECT `+snapshotPolicyColumns+`
+			FROM latticeve.snapshot_policies WHERE id = $1 FOR UPDATE`, policyID))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.SnapshotPolicy{}, catalog.ErrNotFound
+		}
+		if err != nil {
+			return catalog.SnapshotPolicy{}, err
+		}
+		if _, err := claimTx.Exec(ctx, `UPDATE latticeve.snapshot_policies
+			SET next_run_at = clock_timestamp() + make_interval(mins => interval_minutes), updated_at = clock_timestamp()
+			WHERE id = $1`, policy.ID); err != nil {
+			return catalog.SnapshotPolicy{}, err
+		}
+		if err := claimTx.Commit(ctx); err != nil {
+			return catalog.SnapshotPolicy{}, err
+		}
 	}
 
 	snapName := formatPolicySnapshotName(policy.Name, time.Now().UTC())

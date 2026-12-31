@@ -18,15 +18,15 @@ type oidcProviderInput struct {
 	ClientID     string   `json:"client_id"`
 	ClientSecret string   `json:"client_secret"`
 	RedirectURL  string   `json:"redirect_url"`
-	AuthURL      string   `json:"auth_url"`
-	TokenURL     string   `json:"token_url"`
-	JWKSURL      string   `json:"jwks_url"`
+	AuthURL      *string  `json:"auth_url"`
+	TokenURL     *string  `json:"token_url"`
+	JWKSURL      *string  `json:"jwks_url"`
 	Scopes       []string `json:"scopes"`
 	Enabled      *bool    `json:"enabled"`
 }
 
 func (in oidcProviderInput) spec() catalog.OIDCProviderSpec {
-	return catalog.OIDCProviderSpec{
+	s := catalog.OIDCProviderSpec{
 		Name:         in.Name,
 		DisplayName:  in.DisplayName,
 		Preset:       in.Preset,
@@ -34,12 +34,22 @@ func (in oidcProviderInput) spec() catalog.OIDCProviderSpec {
 		ClientID:     in.ClientID,
 		ClientSecret: in.ClientSecret,
 		RedirectURL:  in.RedirectURL,
-		AuthURL:      in.AuthURL,
-		TokenURL:     in.TokenURL,
-		JWKSURL:      in.JWKSURL,
 		Scopes:       in.Scopes,
 		Enabled:      in.Enabled,
 	}
+	if in.AuthURL != nil {
+		s.AuthURL = *in.AuthURL
+		s.AuthURLSet = true
+	}
+	if in.TokenURL != nil {
+		s.TokenURL = *in.TokenURL
+		s.TokenURLSet = true
+	}
+	if in.JWKSURL != nil {
+		s.JWKSURL = *in.JWKSURL
+		s.JWKSURLSet = true
+	}
+	return s
 }
 
 func listOIDCProviders(store catalog.OIDCProviders) http.HandlerFunc {

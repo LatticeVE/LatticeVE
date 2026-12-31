@@ -776,6 +776,12 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 		VALUES ($1, $2, $3, 'k3s_node', $4, $5::macaddr)`, portID, projectID, networkID, nodeID, mac); err != nil {
 		return k3s.NodeState{}, err
 	}
+	if err := ensureProjectDefaultSecurityGroupForPortTx(ctx, tx, projectID, portID); err != nil {
+		return k3s.NodeState{}, err
+	}
+	if err := ensureK3sClusterSecurityGroupForPortTx(ctx, tx, projectID, clusterID, clusterName, networkID, portID); err != nil {
+		return k3s.NodeState{}, err
+	}
 	alloc, err := allocateAutoPortIPsInTx(ctx, tx, projectID, networkID, portID, mac)
 	if err != nil {
 		return k3s.NodeState{}, err
@@ -1120,12 +1126,12 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 	}
 	defer tx.Rollback(context.Background())
 
-	var state, clusterVersion, currentEndpoint, storedKubeconfig string
+	var projectID, state, clusterVersion, currentEndpoint, storedKubeconfig string
 	var cpCount, wCount int
 	var desiredGen, observedGen int64
-	err = tx.QueryRow(ctx, `SELECT state, k3s_version, coalesce(api_endpoint, ''), coalesce(kubeconfig_yaml, ''), control_plane_count, worker_count, desired_generation, observed_generation
+	err = tx.QueryRow(ctx, `SELECT project_id::text, state, k3s_version, coalesce(api_endpoint, ''), coalesce(kubeconfig_yaml, ''), control_plane_count, worker_count, desired_generation, observed_generation
 		FROM latticeve.k3s_clusters WHERE id = $1 FOR UPDATE`, clusterID).
-		Scan(&state, &clusterVersion, &currentEndpoint, &storedKubeconfig, &cpCount, &wCount, &desiredGen, &observedGen)
+		Scan(&projectID, &state, &clusterVersion, &currentEndpoint, &storedKubeconfig, &cpCount, &wCount, &desiredGen, &observedGen)
 	if err != nil {
 		return err
 	}
@@ -1218,6 +1224,9 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 
 	if state == "deleting" {
 		if activeCount == 0 {
+			if err := deleteK3sClusterSecurityGroupTx(ctx, tx, projectID, clusterID); err != nil {
+				return err
+			}
 			if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_clusters
 				SET state = 'deleted', observed_generation = $2, updated_at = clock_timestamp() WHERE id = $1`, clusterID, desiredGen); err != nil {
 				return err
