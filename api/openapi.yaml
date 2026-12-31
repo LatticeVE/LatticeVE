@@ -7177,11 +7177,13 @@ components:
         project_id: { type: string, format: uuid }
         role: { type: string, enum: [server, agent] }
         ordinal: { type: integer }
+        node_name: { type: string }
         vm_id: { type: string, format: uuid }
         port_id: { type: string, format: uuid }
         node_ip: { type: string }
         k3s_version: { type: string }
         state: { type: string, enum: [pending, provisioning, joining, ready, deleting, deleted, error] }
+        vm_state: { type: string, enum: [queued, provisioning, running, stopped, error, deleting, deleted] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     VM:

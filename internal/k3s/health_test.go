@@ -49,8 +49,9 @@ func (f *fakeHealthStore) ReportK3sClusterHealth(_ context.Context, clusterID st
 }
 
 type fakeProbeClient struct {
-	ready     bool
-	liveNodes []NodeHealthStatus
+	ready        bool
+	liveNodes    []NodeHealthStatus
+	deletedNodes []string
 }
 
 func (f *fakeProbeClient) IsNodeReadyAtVersion(context.Context, string, string, string, string) (bool, error) {
@@ -64,6 +65,10 @@ func (f *fakeProbeClient) IsServerAPIReady(context.Context, string, string) (boo
 }
 func (f *fakeProbeClient) ListNodeHealth(context.Context, string) ([]NodeHealthStatus, error) {
 	return f.liveNodes, nil
+}
+func (f *fakeProbeClient) DeleteK8sNode(_ context.Context, _, nodeName string) error {
+	f.deletedNodes = append(f.deletedNodes, nodeName)
+	return nil
 }
 
 func TestK3sHealthProbeThresholdAndRecovery(t *testing.T) {
@@ -156,5 +161,54 @@ func TestK3sHealthProbeDetectsUnjoinedOrErroredWorkerNode(t *testing.T) {
 	}
 	if len(store.reports) != 2 || !store.reports[1].healthy || store.clusters[0].State != "ready" {
 		t.Fatalf("expected recovery after worker joins, got reports=%+v state=%s", store.reports, store.clusters[0].State)
+	}
+}
+
+func TestK3sHealthProbeMatchesByNameFirstAndPrunesDeletedNotReadyNodes(t *testing.T) {
+	now := time.Date(2026, 12, 31, 23, 0, 0, 0, time.UTC)
+	store := &fakeHealthStore{
+		clusters: []HealthClusterState{{
+			ID: "c1", Name: "fc-k3s", State: "degraded", KubeconfigYAML: "fake",
+			Nodes: []HealthNodeState{
+				{ID: "n0", Role: "server", Ordinal: 0, NodeName: "k3s-fc-k3s-server-0-0500aee1", NodeIP: "192.168.1.200", State: "ready", VMState: "running", CreatedAt: now.Add(-30 * time.Minute)},
+				{ID: "n1", Role: "agent", Ordinal: 0, NodeName: "k3s-fc-k3s-agent-0-b53b2ee9", NodeIP: "192.168.1.201", State: "ready", VMState: "running", CreatedAt: now.Add(-30 * time.Minute)},
+			},
+			DeletedNodeNames: []string{
+				"k3s-fc-k3s-agent-0-8a6d54df",
+				"k3s-fc-k3s-agent-0-c8b34036",
+				"k3s-fc-k3s-agent-0-ready-safety",
+			},
+		}},
+	}
+	probe := &fakeProbeClient{
+		ready: true,
+		liveNodes: []NodeHealthStatus{
+			{Name: "k3s-fc-k3s-server-0-0500aee1", InternalIP: "192.168.1.200", Ready: true},
+			// Stale deleted NotReady nodes sharing recycled IP 192.168.1.201 before and after active node alphabetically:
+			{Name: "k3s-fc-k3s-agent-0-8a6d54df", InternalIP: "192.168.1.201", Ready: false},
+			{Name: "k3s-fc-k3s-agent-0-b53b2ee9", InternalIP: "192.168.1.201", Ready: true},
+			{Name: "k3s-fc-k3s-agent-0-c8b34036", InternalIP: "192.168.1.201", Ready: false},
+			// Ready node in DeletedNodeNames must NEVER be pruned as a safety guard:
+			{Name: "k3s-fc-k3s-agent-0-ready-safety", InternalIP: "192.168.1.209", Ready: true},
+		},
+	}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetUpgradeClient(probe)
+	rec.SetHealthFailureThreshold(1)
+	rec.now = func() time.Time { return now }
+
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(probe.deletedNodes) != 2 ||
+		probe.deletedNodes[0] != "k3s-fc-k3s-agent-0-8a6d54df" ||
+		probe.deletedNodes[1] != "k3s-fc-k3s-agent-0-c8b34036" {
+		t.Fatalf("expected exactly the 2 stale NotReady deleted nodes to be pruned, got %v", probe.deletedNodes)
+	}
+	if len(store.reports) != 1 || !store.reports[0].healthy || store.clusters[0].State != "ready" {
+		t.Fatalf("expected cluster recovery when active node is Ready despite recycled IP, got reports=%+v state=%s", store.reports, store.clusters[0].State)
 	}
 }

@@ -279,21 +279,33 @@ func EvaluateUpgradePlan(in UpgradePlanInput) UpgradePlan {
 			})
 		}
 
-		unready := 0
+		var unreadyNames []string
 		cordoned := 0
 		for _, ln := range in.LiveNodes {
 			if !ln.Ready {
-				unready++
+				name := strings.TrimSpace(ln.Name)
+				if name == "" {
+					name = ln.InternalIP
+				}
+				if name != "" {
+					unreadyNames = append(unreadyNames, name)
+				} else {
+					unreadyNames = append(unreadyNames, "unknown")
+				}
 			}
 			if ln.Unschedulable {
 				cordoned++
 			}
 		}
 		switch {
-		case unready > 0:
+		case len(unreadyNames) > 0:
+			summary := strings.Join(unreadyNames, ", ")
+			if len(unreadyNames) > 5 {
+				summary = fmt.Sprintf("%s, and %d more", strings.Join(unreadyNames[:5], ", "), len(unreadyNames)-5)
+			}
 			plan.Checks = append(plan.Checks, UpgradePreflightCheck{
 				Key: "node_readiness", Label: "Node readiness", Status: "fail",
-				Message: fmt.Sprintf("%d live Kubernetes node(s) are NotReady.", unready),
+				Message: fmt.Sprintf("%d live Kubernetes node(s) are NotReady: %s.", len(unreadyNames), summary),
 			})
 		case cordoned > 0:
 			plan.Checks = append(plan.Checks, UpgradePreflightCheck{

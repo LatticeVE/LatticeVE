@@ -17,6 +17,7 @@
   import { columns, display, shortKey } from './columns';
   import type { Kind, Row, RequestAction } from './model';
   import { bytes, time, title, nameOf, keyOf, templateState, views, sectionOf, systemOnlyKinds } from './model';
+  import { k3sNodeDisplayState, matchLiveK3sNode, orphanedLiveK3sNodes } from './k3sNodes';
   import type { Client } from './api';
   import { unwrap } from './api';
   import type { components } from './schema';
@@ -608,11 +609,6 @@
     return live && !('error' in live) ? live : undefined;
   }
 
-  function matchLiveNode(nodes: LiveNode[] | undefined, nodeIP?: string): LiveNode | undefined {
-    if (!nodes?.length || !nodeIP) return undefined;
-    return nodes.find(n => n.internal_ip === nodeIP);
-  }
-
   function filterPods(pods: LivePod[] | undefined, query: string): LivePod[] {
     if (!pods?.length) return [];
     const q = query.trim().toLowerCase();
@@ -1015,7 +1011,13 @@
       {const href = $derived(linkable(targetKind, value, foreign || undefined))}
       {const text = $derived(value == null || value === '' ? '' : Array.isArray(value) ? value.join(', ') : String(value))}
       {const displayName = $derived(foreign ? nameOf(foreign) : (key === 'k3s_cluster_id' && row.k3s_cluster_name ? String(row.k3s_cluster_name) : ''))}
-      {const rawLabel = $derived(title(key.replace(/_bytes$/, '')).replace(/\b(id|ids|ip|mac|cidr|kvm|cni|mtu|api|vlan|os|ca|sha256|vm|vms|vpc|vpcs|bgp|vpn|iso|isos|ssh|dns|nat|ovn|lb|url|uuid|cpu|k3s)\b/gi, s => s.toLowerCase() === 'ids' ? 'IDs' : s.toLowerCase() === 'k3s' ? 'K3s' : s.toUpperCase()).replace(/cpus/i,'CPUs').replace(/ipv([46])/i,'IPv$1'))}
+      {const labelOverride = $derived(
+        key === 'control_plane_offering_id' ? 'Control plane instance type'
+        : key === 'worker_offering_id' ? 'Worker instance type'
+        : key === 'offering_id' ? (kind === 'networks' ? 'Network profile' : 'Instance type')
+        : ''
+      )}
+      {const rawLabel = $derived(labelOverride || title(key.replace(/_bytes$/, '')).replace(/\b(id|ids|ip|mac|cidr|kvm|cni|mtu|api|vlan|os|ca|sha256|vm|vms|vpc|vpcs|bgp|vpn|iso|isos|ssh|dns|nat|ovn|lb|url|uuid|cpu|k3s)\b/gi, s => s.toLowerCase() === 'ids' ? 'IDs' : s.toLowerCase() === 'k3s' ? 'K3s' : s.toUpperCase()).replace(/cpus/i,'CPUs').replace(/ipv([46])/i,'IPv$1'))}
       <div class="property">
         <dt>{displayName ? rawLabel.replace(/ ID$/, '') : rawLabel}</dt>
         <dd>
@@ -2171,22 +2173,24 @@
                     <button class="btn small" type="button" onclick={() => { nodesForceSeq++; localTick++; }}><RefreshCw size={13}/>Refresh</button>
                   {/if}
                 </div>
-                {#if result?.nodes?.length}
+                {#if result?.nodes?.length || liveResponse(live)?.nodes?.length}
+                  {const liveSnap = $derived(liveResponse(live))}
+                  {const orphaned = $derived(orphanedLiveK3sNodes(liveSnap?.nodes, result?.nodes))}
                   <table class="sub-table">
-                    <thead><tr><th>Role</th><th>Ordinal</th><th>Version</th><th>Catalog</th><th>K8s</th><th>Pods</th><th>CPU</th><th>Memory</th><th>Node IP</th><th>VM</th><th>Actions</th></tr></thead>
+                    <thead><tr><th>Role</th><th>Ordinal</th><th>Version</th><th>Status</th><th>Pods</th><th>CPU</th><th>Memory</th><th>Node IP</th><th>VM</th><th>Actions</th></tr></thead>
                     <tbody>
-                      {#each result.nodes as node (node.id)}
-                        {const liveNode = $derived(matchLiveNode(liveResponse(live)?.nodes, node.node_ip))}
+                      {#each result?.nodes ?? [] as node (node.id)}
+                        {const liveNode = $derived(matchLiveK3sNode(liveSnap?.nodes, node))}
+                        {const nodeStatus = $derived(k3sNodeDisplayState(node, liveNode, !!liveSnap))}
                         <tr>
                           <td class="font-medium">{title(node.role)}</td>
                           <td class="mono">{node.ordinal}</td>
                           <td class="mono">{liveNode?.kubelet_version || node.k3s_version || '—'}</td>
-                          <td><Badge value={node.state}/></td>
                           <td>
-                            {#if liveNode}
-                              <Badge value={liveNode.ready ? 'ready' : 'error'}/>
-                              {#if liveNode.unschedulable}<Badge value="cordoned"/>{/if}
-                            {:else}<span class="muted">—</span>{/if}
+                            <div class="row gap-1 flex-wrap">
+                              <Badge value={nodeStatus}/>
+                              {#if liveNode?.unschedulable}<Badge value="cordoned"/>{/if}
+                            </div>
                           </td>
                           <td class="mono">
                             {#if liveNode}
@@ -2232,7 +2236,7 @@
                         </tr>
                         {#if liveNode && expandedNodes[liveNode.name]}
                           <tr class="node-pods-row">
-                            <td colspan="11">
+                            <td colspan="10">
                               <div class="node-pods-panel">
                                 <div class="row mb-2">
                                   <span class="text-xs font-medium">Pods on <span class="mono">{liveNode.name}</span></span>
@@ -2289,6 +2293,30 @@
                             </td>
                           </tr>
                         {/if}
+                      {/each}
+                      {#each orphaned as liveNode (liveNode.name)}
+                        <tr>
+                          <td class="font-medium">
+                            <div class="row gap-1 flex-wrap">
+                              <span>{liveNode.roles?.length ? title(liveNode.roles[0]) : 'Node'}</span>
+                              <Badge value="orphaned"/>
+                            </div>
+                          </td>
+                          <td class="mono muted">—</td>
+                          <td class="mono">{liveNode.kubelet_version || '—'}</td>
+                          <td>
+                            <div class="row gap-1 flex-wrap">
+                              <Badge value={liveNode.ready ? 'ready' : 'not_ready'}/>
+                              {#if liveNode.unschedulable}<Badge value="cordoned"/>{/if}
+                            </div>
+                          </td>
+                          <td class="mono">{liveNode.pod_count ?? '—'}</td>
+                          <td class="mono text-xs">{`${formatMillicores(liveNode.cpu_usage_millicores)} / ${formatMillicores(liveNode.cpu_capacity_millicores)}`}</td>
+                          <td class="mono text-xs">{`${liveNode.memory_usage_bytes != null ? bytes(liveNode.memory_usage_bytes) : '—'} / ${liveNode.memory_capacity_bytes ? bytes(liveNode.memory_capacity_bytes) : '—'}`}</td>
+                          <td class="mono">{liveNode.internal_ip || '—'}</td>
+                          <td class="mono text-xs muted" title={liveNode.name}>{liveNode.name}</td>
+                          <td><span class="muted text-xs">Stale K8s node</span></td>
+                        </tr>
                       {/each}
                     </tbody>
                   </table>

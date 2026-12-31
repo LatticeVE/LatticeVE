@@ -33,7 +33,7 @@ type Plan = {
 type Fields = Record<string, Rule>;
 const labels: Values = {
   account_id: 'Account ID', job_id: 'Job ID', zone_id: 'Zone', network_id: 'Project network',
-  template_id: 'Template', iso_id: 'Boot ISO', offering_id: 'Offering', provider_network_id: 'Provider network',
+  template_id: 'Template', iso_id: 'Boot ISO', offering_id: 'Instance type', provider_network_id: 'Provider network',
   global: 'Share globally (all projects)',
   external_provider_network_id: 'External provider (SNAT)',
   vpc_id: 'VPC', cidr: 'VPC CIDR', destination_cidr: 'Destination CIDR', next_hop: 'Next hop',
@@ -42,7 +42,7 @@ const labels: Values = {
   email: 'Tracking email', expires_in_hours: 'Expires in (hours)',
   security_group_id: 'Security group', port_id: 'Port',
   remote_cidr: 'Remote CIDR', port_start: 'Port start', port_end: 'Port end',
-  control_plane_offering_id: 'Control plane offering', worker_offering_id: 'Worker offering',
+  control_plane_offering_id: 'Control plane instance type', worker_offering_id: 'Worker instance type',
   control_plane_count: 'Control plane nodes', worker_count: 'Worker nodes',
   k3s_version: 'K3s version', cni: 'CNI', ssh_authorized_keys: 'SSH public keys',
   auto_upgrade_enabled: 'Auto-upgrade', upgrade_channel: 'Upgrade channel',

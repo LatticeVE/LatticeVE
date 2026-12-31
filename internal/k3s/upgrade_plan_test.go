@@ -105,6 +105,17 @@ func TestEvaluateUpgradePlanReadyAndChecks(t *testing.T) {
 	if quorumLost.CanUpgrade {
 		t.Fatal("expected CanUpgrade=false when control-plane quorum is lost")
 	}
+	var readinessCheck *UpgradePreflightCheck
+	for i := range quorumLost.Checks {
+		if quorumLost.Checks[i].Key == "node_readiness" {
+			readinessCheck = &quorumLost.Checks[i]
+			break
+		}
+	}
+	if readinessCheck == nil || readinessCheck.Status != "fail" ||
+		readinessCheck.Message != "2 live Kubernetes node(s) are NotReady: cp-1, cp-2." {
+		t.Fatalf("unexpected node_readiness check: %#v", readinessCheck)
+	}
 }
 
 func TestEvaluateUpgradePlanProgressPhases(t *testing.T) {

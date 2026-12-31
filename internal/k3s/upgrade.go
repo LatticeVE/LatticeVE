@@ -95,6 +95,14 @@ func (HTTPUpgradeClient) ListNodeHealth(ctx context.Context, kubeconfigYAML stri
 	return out, nil
 }
 
+func (HTTPUpgradeClient) DeleteK8sNode(ctx context.Context, kubeconfigYAML, nodeName string) error {
+	server, client, token, err := ParseKubeconfigClient(kubeconfigYAML)
+	if err != nil {
+		return err
+	}
+	return k8sDeleteNode(ctx, server, client, token, nodeName)
+}
+
 func (HTTPUpgradeClient) IsNodeReadyAtVersion(ctx context.Context, kubeconfigYAML, nodeIP, nodeName, wantVersion string) (bool, error) {
 	server, client, token, err := ParseKubeconfigClient(kubeconfigYAML)
 	if err != nil {
@@ -213,22 +221,38 @@ func findK8sNode(ctx context.Context, server string, client *http.Client, token,
 		return item.Metadata.Name, isReady, item.Status.NodeInfo.KubeletVersion, true
 	}
 
-	if nodeIP != "" {
-		for _, item := range list.Items {
-			for _, addr := range item.Status.Addresses {
-				if addr.Type == "InternalIP" && addr.Address == nodeIP {
-					n, r, v, ok := match(item)
-					return n, r, v, ok, nil
-				}
-			}
-		}
-	}
 	if nodeName != "" {
 		for _, item := range list.Items {
 			if strings.EqualFold(item.Metadata.Name, nodeName) {
 				n, r, v, ok := match(item)
 				return n, r, v, ok, nil
 			}
+		}
+	}
+	if nodeIP != "" {
+		var fallback *k8sNodeItem
+		for i := range list.Items {
+			item := &list.Items[i]
+			// When we know the expected k3s node name, do not let a stale deleted
+			// k3s-* node sharing a recycled IP shadow the expected node.
+			if nodeName != "" && strings.HasPrefix(strings.ToLower(item.Metadata.Name), "k3s-") && !strings.EqualFold(item.Metadata.Name, nodeName) {
+				continue
+			}
+			for _, addr := range item.Status.Addresses {
+				if addr.Type == "InternalIP" && addr.Address == nodeIP {
+					n, r, v, ok := match(*item)
+					if r {
+						return n, r, v, ok, nil
+					}
+					if fallback == nil {
+						fallback = item
+					}
+				}
+			}
+		}
+		if fallback != nil {
+			n, r, v, ok := match(*fallback)
+			return n, r, v, ok, nil
 		}
 	}
 	return "", false, "", false, nil

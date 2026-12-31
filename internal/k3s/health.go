@@ -17,11 +17,12 @@ type HealthNodeState struct {
 }
 
 type HealthClusterState struct {
-	ID             string
-	Name           string
-	State          string
-	KubeconfigYAML string
-	Nodes          []HealthNodeState
+	ID               string
+	Name             string
+	State            string
+	KubeconfigYAML   string
+	Nodes            []HealthNodeState
+	DeletedNodeNames []string
 }
 
 type NodeHealthStatus struct {
@@ -34,6 +35,12 @@ type NodeHealthStatus struct {
 // Kubernetes node readiness in a single API call during cluster health checks.
 type NodeHealthLister interface {
 	ListNodeHealth(ctx context.Context, kubeconfigYAML string) ([]NodeHealthStatus, error)
+}
+
+// NodeDeleter is optionally implemented by UpgradeClient to prune orphaned
+// NotReady Kubernetes Node objects whose backing VMs have already been deleted.
+type NodeDeleter interface {
+	DeleteK8sNode(ctx context.Context, kubeconfigYAML, nodeName string) error
 }
 
 type HealthStore interface {
