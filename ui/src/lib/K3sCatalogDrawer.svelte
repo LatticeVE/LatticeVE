@@ -32,6 +32,10 @@
   let archFilter = $state<'all' | 'amd64' | 'arm64'>('all');
   let importingNames = $state<Record<string, boolean>>({});
 
+  function imageKey(img: CatalogImage) {
+    return `${img.k3s_version}/${img.architecture}/${img.name}`;
+  }
+
   async function load(refresh = false) {
     loading = true;
     error = '';
@@ -51,8 +55,9 @@
   }
 
   async function importImage(img: CatalogImage) {
-    if (importingNames[img.name]) return;
-    importingNames = { ...importingNames, [img.name]: true };
+    const key = imageKey(img);
+    if (importingNames[key]) return;
+    importingNames = { ...importingNames, [key]: true };
     error = '';
     try {
       await unwrap(client.POST('/api/v1/cluster/k3s-images/import', {
@@ -65,7 +70,7 @@
       error = message(err);
     } finally {
       const next = { ...importingNames };
-      delete next[img.name];
+      delete next[key];
       importingNames = next;
     }
   }
@@ -149,7 +154,7 @@
               </tr>
             </thead>
             <tbody>
-              {#each filtered as img (img.name)}
+              {#each filtered as img (imageKey(img))}
                 <tr class="border-b border-border last:border-b-0">
                   <td class="p-3">
                     <div class="font-medium mono text-xs">{img.k3s_version}</div>
@@ -186,7 +191,7 @@
                   <td class="p-3 text-right">
                     {#if img.status === 'ready'}
                       <span class="inline-flex items-center gap-1 text-xs text-success font-medium"><Check size={14}/>Imported</span>
-                    {:else if img.status === 'preparing' || importingNames[img.name]}
+                    {:else if img.status === 'preparing' || importingNames[imageKey(img)]}
                       <span class="inline-flex items-center gap-1 text-xs muted"><LoaderCircle size={13} class="animate-spin"/>Importing…</span>
                     {:else if canImport}
                       <button

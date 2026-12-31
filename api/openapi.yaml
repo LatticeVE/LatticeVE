@@ -1219,10 +1219,11 @@ paths:
             schema:
               type: object
               additionalProperties: false
+              description: Select by name, or by k3s_version plus architecture when multiple catalog entries match.
               properties:
                 name: { type: string }
                 k3s_version: { type: string }
-                architecture: { type: string, enum: [amd64, arm64] }
+                architecture: { type: string, enum: [amd64, arm64], description: Required with k3s_version when multiple architectures match. }
       responses:
         '202':
           description: Official K3s image import scheduled.

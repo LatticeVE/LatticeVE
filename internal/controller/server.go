@@ -565,8 +565,13 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	return telemetry.WrapHTTPHandler(handler, opts.TelemetryMetrics)
 }
 
+func extendK3sCatalogWriteDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(35 * time.Second))
+}
+
 func listK3sImageCatalog(syncer *K3sImageSyncer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		extendK3sCatalogWriteDeadline(w)
 		if syncer == nil || syncer.Store == nil {
 			writeProblem(w, "official K3s image catalog is disabled or template store is not configured", http.StatusServiceUnavailable)
 			return
@@ -601,6 +606,7 @@ func listK3sImageCatalog(syncer *K3sImageSyncer) http.HandlerFunc {
 
 func importK3sCatalogImage(syncer *K3sImageSyncer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		extendK3sCatalogWriteDeadline(w)
 		if syncer == nil || syncer.Store == nil {
 			writeProblem(w, "official K3s image catalog is disabled or template store is not configured", http.StatusServiceUnavailable)
 			return
@@ -622,7 +628,7 @@ func importK3sCatalogImage(syncer *K3sImageSyncer) http.HandlerFunc {
 		tpl, err := syncer.ImportImage(importCtx, input.Name, input.K3sVersion, input.Architecture)
 		switch {
 		case errors.Is(err, catalog.ErrInvalidSpecification):
-			writeProblem(w, "name or k3s_version (with optional amd64/arm64 architecture) is required", http.StatusBadRequest)
+			writeProblem(w, "name or k3s_version with a unique architecture match is required", http.StatusBadRequest)
 			return
 		case errors.Is(err, catalog.ErrNotFound):
 			writeProblem(w, "requested image was not found in the official K3s catalog", http.StatusNotFound)
@@ -643,6 +649,7 @@ func importK3sCatalogImage(syncer *K3sImageSyncer) http.HandlerFunc {
 
 func syncK3sImageCatalog(syncer *K3sImageSyncer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		extendK3sCatalogWriteDeadline(w)
 		if syncer == nil || syncer.Store == nil {
 			writeProblem(w, "official K3s image catalog sync is disabled or template store is not configured", http.StatusServiceUnavailable)
 			return
