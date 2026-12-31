@@ -738,6 +738,7 @@ type K3sNode struct {
 	ProjectID  string    `json:"project_id"`
 	Role       string    `json:"role"`
 	Ordinal    int       `json:"ordinal"`
+	NodeName   string    `json:"node_name,omitempty"`
 	VMID       string    `json:"vm_id,omitempty"`
 	PortID     string    `json:"port_id,omitempty"`
 	NodeIP     string    `json:"node_ip,omitempty"`

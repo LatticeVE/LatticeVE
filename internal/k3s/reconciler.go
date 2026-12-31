@@ -209,6 +209,7 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 		r.healthFailures = make(map[string]int)
 	}
 	nodeLister, hasNodeLister := r.upgradeClient.(NodeHealthLister)
+	nodeDeleter, hasNodeDeleter := r.upgradeClient.(NodeDeleter)
 
 	for _, c := range clusters {
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -220,7 +221,7 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 		case !ready:
 			unhealthyReason = "Kubernetes API server /readyz check failed"
 		case len(c.Nodes) > 0:
-			unhealthyReason = evaluateK3sNodeHealth(probeCtx, c, nodeLister, hasNodeLister, now, grace)
+			unhealthyReason = evaluateK3sNodeHealth(probeCtx, c, nodeLister, hasNodeLister, nodeDeleter, hasNodeDeleter, now, grace)
 		}
 		cancel()
 
@@ -243,10 +244,14 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 	return nil
 }
 
-func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister NodeHealthLister, hasLister bool, now time.Time, grace time.Duration) string {
+func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister NodeHealthLister, hasLister bool, deleter NodeDeleter, hasDeleter bool, now time.Time, grace time.Duration) string {
 	var problems []string
 	var checkK8s []HealthNodeState
+	activeNames := make(map[string]struct{}, len(c.Nodes))
 	for _, n := range c.Nodes {
+		if n.NodeName != "" {
+			activeNames[strings.ToLower(n.NodeName)] = struct{}{}
+		}
 		label := n.NodeName
 		if label == "" {
 			label = fmt.Sprintf("%s-%d", n.Role, n.Ordinal)
@@ -265,19 +270,51 @@ func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister Nod
 		checkK8s = append(checkK8s, n)
 	}
 
-	if len(checkK8s) > 0 && hasLister && lister != nil {
+	if (len(checkK8s) > 0 || len(c.DeletedNodeNames) > 0) && hasLister && lister != nil {
 		liveNodes, err := lister.ListNodeHealth(ctx, c.KubeconfigYAML)
 		if err != nil {
-			return fmt.Sprintf("failed to list Kubernetes nodes: %v", err)
+			if len(checkK8s) > 0 {
+				return fmt.Sprintf("failed to list Kubernetes nodes: %v", err)
+			}
+			liveNodes = nil
 		}
+
+		// Automatically prune orphaned NotReady Kubernetes Node objects whose
+		// backing k3s_nodes row and VM have already been deleted (e.g. direct VM deletion).
+		deletedNames := make(map[string]struct{}, len(c.DeletedNodeNames))
+		for _, name := range c.DeletedNodeNames {
+			if name != "" {
+				deletedNames[strings.ToLower(name)] = struct{}{}
+			}
+		}
+		if hasDeleter && deleter != nil && len(deletedNames) > 0 {
+			kept := make([]NodeHealthStatus, 0, len(liveNodes))
+			for _, ln := range liveNodes {
+				lower := strings.ToLower(ln.Name)
+				if !ln.Ready && lower != "" {
+					if _, isDeleted := deletedNames[lower]; isDeleted {
+						if _, isActive := activeNames[lower]; !isActive {
+							if delErr := deleter.DeleteK8sNode(ctx, c.KubeconfigYAML, ln.Name); delErr == nil {
+								continue
+							}
+						}
+					}
+				}
+				kept = append(kept, ln)
+			}
+			liveNodes = kept
+		}
+
 		byIP := make(map[string]NodeHealthStatus, len(liveNodes))
 		byName := make(map[string]NodeHealthStatus, len(liveNodes))
 		for _, ln := range liveNodes {
-			if ln.InternalIP != "" {
-				byIP[ln.InternalIP] = ln
-			}
 			if ln.Name != "" {
 				byName[strings.ToLower(ln.Name)] = ln
+			}
+			if ln.InternalIP != "" {
+				if prev, exists := byIP[ln.InternalIP]; !exists || (!prev.Ready && ln.Ready) {
+					byIP[ln.InternalIP] = ln
+				}
 			}
 		}
 		for _, n := range checkK8s {
@@ -289,11 +326,16 @@ func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister Nod
 				ln    NodeHealthStatus
 				found bool
 			)
-			if n.NodeIP != "" {
-				ln, found = byIP[n.NodeIP]
-			}
-			if !found && n.NodeName != "" {
+			if n.NodeName != "" {
 				ln, found = byName[strings.ToLower(n.NodeName)]
+			}
+			if !found && n.NodeIP != "" {
+				if cand, ok := byIP[n.NodeIP]; ok {
+					// Avoid falsely matching a stale or different k3s-* node sharing a recycled IP.
+					if n.NodeName == "" || !strings.HasPrefix(strings.ToLower(cand.Name), "k3s-") {
+						ln, found = cand, true
+					}
+				}
 			}
 			switch {
 			case !found:

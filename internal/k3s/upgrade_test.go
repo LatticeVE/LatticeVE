@@ -517,3 +517,52 @@ func TestReconcileOnceContinuesAfterClusterError(t *testing.T) {
 		t.Fatalf("healthy cluster was not reconciled: state=%s nodes=%#v", healthy.cluster.State, healthy.cluster.Nodes)
 	}
 }
+
+func TestHTTPUpgradeClientMatchesNameBeforeRecycledIPAndDeletesStaleNode(t *testing.T) {
+	var deleted []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"metadata": map[string]any{"name": "k3s-fc-k3s-agent-0-8a6d54df"},
+						"status": map[string]any{
+							"addresses":  []map[string]string{{"type": "InternalIP", "address": "192.168.1.201"}},
+							"conditions": []map[string]string{{"type": "Ready", "status": "False"}},
+							"nodeInfo":   map[string]string{"kubeletVersion": "v1.37.4+k3s1"},
+						},
+					},
+					{
+						"metadata": map[string]any{"name": "k3s-fc-k3s-agent-0-b53b2ee9"},
+						"status": map[string]any{
+							"addresses":  []map[string]string{{"type": "InternalIP", "address": "192.168.1.201"}},
+							"conditions": []map[string]string{{"type": "Ready", "status": "True"}},
+							"nodeInfo":   map[string]string{"kubeletVersion": "v1.37.4+k3s1"},
+						},
+					},
+				},
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/nodes/"):
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/"))
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	kc := testKubeconfigFromServer(srv)
+	client := HTTPUpgradeClient{}
+
+	ready, err := client.IsNodeReadyAtVersion(context.Background(), kc, "192.168.1.201", "k3s-fc-k3s-agent-0-b53b2ee9", "v1.37.4+k3s1")
+	if err != nil || !ready {
+		t.Fatalf("expected active node matched by name to be ready despite stale node at same IP, got ready=%v err=%v", ready, err)
+	}
+	if err := client.DeleteK8sNode(context.Background(), kc, "k3s-fc-k3s-agent-0-8a6d54df"); err != nil {
+		t.Fatalf("DeleteK8sNode failed: %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != "k3s-fc-k3s-agent-0-8a6d54df" {
+		t.Fatalf("unexpected deleted nodes: %v", deleted)
+	}
+}

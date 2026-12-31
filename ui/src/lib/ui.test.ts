@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { columns, referencedName, references } from './columns';
 import { kinds, sectionOf, sections, systemOnlyKinds, teamAccessKinds, templateState, tone, type Data, type Row, type Scope } from './model';
+import { k3sNodeDisplayState, matchLiveK3sNode, orphanedLiveK3sNodes } from './k3sNodes';
 import { initialValues, workflow } from './operationFields';
 import { choices, preview, validationError, vpcCIDROverlapWarning, type InputContext } from './operationInput';
 import { countUsedProviderIPs, ipv4PoolSize, otherPoolIPUsages } from './providerIPs';
@@ -311,4 +312,44 @@ test('K3s scale modal defaults template_id to auto and filters templates by runt
   assert.deepEqual(opts.map(o => o.value), ['tpl-fc-amd64', 'tpl-fc-custom']);
   assert.match(opts[0].label, /Official K3s v1\.37\.4\+k3s1/);
   assert.match(opts[1].label, /Custom firecracker_ext4/);
+});
+
+test('K3s node matching prioritizes node_name over recycled IP and computes real display status', () => {
+  const liveNodes = [
+    { name: 'k3s-fc-k3s-agent-0-8a6d54df', internal_ip: '192.168.1.201', ready: false, unschedulable: false, roles: ['worker'] },
+    { name: 'k3s-fc-k3s-agent-0-b53b2ee9', internal_ip: '192.168.1.201', ready: true, unschedulable: false, roles: ['worker'] },
+    { name: 'k3s-fc-k3s-agent-0-c8b34036', internal_ip: '192.168.1.201', ready: false, unschedulable: false, roles: ['worker'] },
+    { name: 'k3s-fc-k3s-server-0-0500aee1', internal_ip: '192.168.1.200', ready: true, unschedulable: false, roles: ['control-plane'] }
+  ];
+  const catalogNodes = [
+    { node_name: 'k3s-fc-k3s-server-0-0500aee1', node_ip: '192.168.1.200', state: 'ready' as const, vm_state: 'running' as const },
+    { node_name: 'k3s-fc-k3s-agent-0-b53b2ee9', node_ip: '192.168.1.201', state: 'ready' as const, vm_state: 'running' as const }
+  ];
+
+  // Must match b53b2ee9 (Ready), NOT stale 8a6d54df (NotReady) sharing 192.168.1.201.
+  const matched = matchLiveK3sNode(liveNodes, catalogNodes[1]);
+  assert.equal(matched?.name, 'k3s-fc-k3s-agent-0-b53b2ee9');
+  assert.equal(k3sNodeDisplayState(catalogNodes[1], matched, true), 'ready');
+
+  // If a new node hasn't joined yet, do not falsely match stale k3s-* nodes sharing its IP.
+  const notJoined = { node_name: 'k3s-fc-k3s-agent-0-new99999', node_ip: '192.168.1.201', state: 'ready' as const, vm_state: 'running' as const };
+  assert.equal(matchLiveK3sNode(liveNodes, notJoined), undefined);
+  assert.equal(k3sNodeDisplayState(notJoined, undefined, true), 'joining');
+
+  // Orphaned live K8s nodes are surfaced separately so Nodes table matches Upgrade preflight.
+  const orphans = orphanedLiveK3sNodes(liveNodes, catalogNodes);
+  assert.deepEqual(orphans.map(n => n.name), ['k3s-fc-k3s-agent-0-8a6d54df', 'k3s-fc-k3s-agent-0-c8b34036']);
+
+  // Real status reflects VM/K8s states cleanly.
+  assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'running' }, { ...liveNodes[0], ready: false }, true), 'not_ready');
+  assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'stopped' }, liveNodes[1], true), 'stopped');
+  assert.equal(k3sNodeDisplayState({ state: 'error', vm_state: 'error' }, liveNodes[1], true), 'error');
+  assert.equal(tone('not_ready'), 'danger');
+  assert.equal(tone('orphaned'), 'warning');
+  assert.equal(tone('cordoned'), 'warning');
+
+  const clusterCreate = workflow('clusters', 'create', [], defaultScope);
+  const clusterFields = clusterCreate.steps.flatMap(s => s.fields);
+  assert.equal(clusterFields.find(f => f.key === 'control_plane_offering_id')?.label, 'Control plane instance type');
+  assert.equal(clusterFields.find(f => f.key === 'worker_offering_id')?.label, 'Worker instance type');
 });

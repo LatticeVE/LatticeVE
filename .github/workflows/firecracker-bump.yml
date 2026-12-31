@@ -1,0 +1,133 @@
+name: firecracker-bump
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      firecracker_version:
+        description: "Target Firecracker version without leading v (e.g. 1.19.0); defaults to latest upstream release"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: firecracker-bump
+  cancel-in-progress: false
+
+jobs:
+  check-and-bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check latest Firecracker release and verify SHA-256 checksums
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.firecracker_version }}
+        run: |
+          set -euo pipefail
+          current=$(sed -n 's/^FIRECRACKER_DEFAULT_VERSION := \([0-9][0-9.]*\)$/\1/p' Makefile)
+          if [ -z "$current" ]; then
+            echo "could not parse FIRECRACKER_DEFAULT_VERSION from Makefile" >&2
+            exit 1
+          fi
+
+          target="${INPUT_VERSION#v}"
+          if [ -z "$target" ]; then
+            tag=$(gh api repos/firecracker-microvm/firecracker/releases/latest --jq '.tag_name // empty')
+            target="${tag#v}"
+          fi
+          if ! printf '%s' "$target" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "invalid Firecracker version: $target" >&2
+            exit 1
+          fi
+
+          echo "Current Firecracker: $current, upstream target: $target"
+          if [ "$current" = "$target" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          base_url="https://github.com/firecracker-microvm/firecracker/releases/download/v${target}"
+
+          verify_arch() {
+            local arch="$1"
+            local tgz="firecracker-v${target}-${arch}.tgz"
+            local sha="${tgz}.sha256.txt"
+            curl -fsSL --retry 3 -o "$tmpdir/$tgz" "${base_url}/${tgz}"
+            curl -fsSL --retry 3 -o "$tmpdir/$sha" "${base_url}/${sha}"
+            local upstream actual
+            upstream=$(awk 'NR==1 {print $1}' "$tmpdir/$sha")
+            actual=$(sha256sum "$tmpdir/$tgz" | awk '{print $1}')
+            if [ -z "$upstream" ] || [ "$upstream" != "$actual" ]; then
+              echo "SHA-256 mismatch for ${tgz}: upstream=${upstream} actual=${actual}" >&2
+              exit 1
+            fi
+            printf '%s' "$actual"
+          }
+
+          sha_x86_64=$(verify_arch x86_64)
+          sha_aarch64=$(verify_arch aarch64)
+
+          sed -i \
+            -e "s|^FIRECRACKER_DEFAULT_VERSION := .*|FIRECRACKER_DEFAULT_VERSION := ${target}|" \
+            -e "s|^FIRECRACKER_SHA256_x86_64 ?= .*|FIRECRACKER_SHA256_x86_64 ?= ${sha_x86_64}|" \
+            -e "s|^FIRECRACKER_SHA256_aarch64 ?= .*|FIRECRACKER_SHA256_aarch64 ?= ${sha_aarch64}|" \
+            Makefile
+
+          make fetch-firecracker ARCH=amd64
+          make fetch-firecracker ARCH=arm64
+
+          {
+            echo "changed=true"
+            echo "current=$current"
+            echo "target=$target"
+            echo "sha_x86_64=$sha_x86_64"
+            echo "sha_aarch64=$sha_aarch64"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open or update pull request
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT: ${{ steps.check.outputs.current }}
+          TARGET: ${{ steps.check.outputs.target }}
+          SHA_X86_64: ${{ steps.check.outputs.sha_x86_64 }}
+          SHA_AARCH64: ${{ steps.check.outputs.sha_aarch64 }}
+        run: |
+          set -euo pipefail
+          branch="chore/firecracker-v${TARGET}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add Makefile
+          git commit -m "chore(firecracker): bump pinned VMM to v${TARGET}"
+          git push --force-with-lease origin "$branch"
+
+          body=$(cat <<EOF
+          Automated weekly check detected a new upstream Firecracker release: **v${CURRENT} → v${TARGET}**.
+
+          - Upstream release: https://github.com/firecracker-microvm/firecracker/releases/tag/v${TARGET}
+          - Verified \`x86_64\` SHA-256: \`${SHA_X86_64}\`
+          - Verified \`aarch64\` SHA-256: \`${SHA_AARCH64}\`
+          - Verified \`make fetch-firecracker ARCH=amd64\` and \`make fetch-firecracker ARCH=arm64\`.
+          EOF
+          )
+
+          if gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -qE '^[0-9]+$'; then
+            pr_num=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')
+            gh pr edit "$pr_num" --title "chore(firecracker): bump pinned VMM to v${TARGET}" --body "$body"
+          else
+            gh pr create \
+              --base main \
+              --head "$branch" \
+              --title "chore(firecracker): bump pinned VMM to v${TARGET}" \
+              --body "$body"
+          fi

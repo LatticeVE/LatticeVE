@@ -195,7 +195,7 @@ func (c *Catalog) ListK3sNodes(ctx context.Context, projectID, clusterID string)
 		return nil, catalog.ErrInvalidSpecification
 	}
 	rows, err := c.pool.Query(ctx, `SELECT n.id::text, n.cluster_id::text, n.project_id::text, n.role, n.ordinal,
-			coalesce(n.vm_id::text, ''), coalesce(n.port_id::text, ''), coalesce(host(n.node_ip), ''),
+			coalesce(vm.name, ''), coalesce(n.vm_id::text, ''), coalesce(n.port_id::text, ''), coalesce(host(n.node_ip), ''),
 			n.k3s_version, n.state, coalesce(vm.state, ''), n.created_at, n.updated_at
 		FROM latticeve.k3s_nodes n
 		LEFT JOIN latticeve.virtual_machines vm ON vm.id = n.vm_id
@@ -208,7 +208,7 @@ func (c *Catalog) ListK3sNodes(ctx context.Context, projectID, clusterID string)
 	items := make([]catalog.K3sNode, 0)
 	for rows.Next() {
 		var n catalog.K3sNode
-		if err := rows.Scan(&n.ID, &n.ClusterID, &n.ProjectID, &n.Role, &n.Ordinal, &n.VMID, &n.PortID,
+		if err := rows.Scan(&n.ID, &n.ClusterID, &n.ProjectID, &n.Role, &n.Ordinal, &n.NodeName, &n.VMID, &n.PortID,
 			&n.NodeIP, &n.K3sVersion, &n.State, &n.VMState, &n.CreatedAt, &n.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -1810,7 +1810,29 @@ func (c *Catalog) ListK3sClustersForHealthCheck(ctx context.Context) ([]k3s.Heal
 			out[idx].Nodes = append(out[idx].Nodes, node)
 		}
 	}
-	return out, nRows.Err()
+	if err := nRows.Err(); err != nil {
+		return nil, err
+	}
+
+	dRows, err := c.pool.Query(ctx, `SELECT n.cluster_id::text, coalesce(vm.name, '')
+		FROM latticeve.k3s_nodes n
+		LEFT JOIN latticeve.virtual_machines vm ON vm.id = n.vm_id
+		WHERE n.cluster_id = ANY($1::uuid[]) AND n.state = 'deleted'
+			AND coalesce(vm.state, 'deleted') = 'deleted' AND coalesce(vm.name, '') <> ''`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer dRows.Close()
+	for dRows.Next() {
+		var clusterID, nodeName string
+		if err := dRows.Scan(&clusterID, &nodeName); err != nil {
+			return nil, err
+		}
+		if idx, ok := byID[clusterID]; ok {
+			out[idx].DeletedNodeNames = append(out[idx].DeletedNodeNames, nodeName)
+		}
+	}
+	return out, dRows.Err()
 }
 
 func (c *Catalog) ReportK3sClusterHealth(ctx context.Context, clusterID string, healthy bool, reason string) error {
