@@ -216,6 +216,12 @@ func completeStorageTaskTxWithState(ctx context.Context, tx pgx.Tx, projectID, a
 		query = `UPDATE latticeve.virtual_machines SET state = 'stopped', observed_generation = desired_generation, updated_at = now()
 			WHERE id = $1 AND project_id = $2 AND state = 'provisioning'`
 		args = []any{task.VMID, projectID}
+	case "vm_export_template":
+		// Template upload already verified SHA-256 and marked the template ready;
+		// verify it reached ready state before completing the storage job.
+		query = `UPDATE latticeve.templates SET updated_at = clock_timestamp()
+			WHERE id = $1 AND state = 'ready'`
+		args = []any{task.TemplateID}
 	default:
 		return catalog.ErrInvalidSpecification
 	}
@@ -290,6 +296,10 @@ func markStorageResourceFailedTx(ctx context.Context, tx pgx.Tx, projectID, acti
 		query = `UPDATE latticeve.vm_snapshots SET state = 'error', error = $3
 			WHERE id = $1 AND project_id = $2 AND state = 'deleting'`
 		args = []any{task.SnapshotID, projectID, message}
+	case "vm_export_template":
+		query = `UPDATE latticeve.templates SET state = 'error', import_error = $2, updated_at = clock_timestamp()
+			WHERE id = $1 AND state = 'preparing'`
+		args = []any{task.TemplateID, message}
 	default:
 		return catalog.ErrInvalidSpecification
 	}

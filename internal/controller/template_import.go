@@ -29,6 +29,13 @@ type readyKernelImportLister interface {
 	ListReadyTemplatesWithKernels(ctx context.Context) ([]catalog.TemplateImport, error)
 }
 
+type isoImportCatalog interface {
+	ListPendingISOImports(ctx context.Context) ([]catalog.ISOImport, error)
+	RecordISOImportError(ctx context.Context, isoID, message string) error
+	RecordVerifiedISO(ctx context.Context, isoID string, sizeBytes int64, digest [32]byte) error
+	ISOUploadLimit(ctx context.Context, isoID string) (int64, error)
+}
+
 type TemplateImporter struct {
 	Store      TemplateContentStore
 	Catalog    TemplateImportCatalog
@@ -112,6 +119,81 @@ func (i *TemplateImporter) ProcessPending(ctx context.Context) error {
 				}
 			}
 		}
+	}
+	if isoStore, ok := i.Store.(templates.ISOStore); ok {
+		if isoCat, ok := i.Catalog.(isoImportCatalog); ok {
+			pendingISOs, isoErr := isoCat.ListPendingISOImports(ctx)
+			if isoErr != nil {
+				return isoErr
+			}
+			for _, rec := range pendingISOs {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err := i.importOneISO(ctx, rec, isoStore, isoCat); err != nil {
+					if recErr := isoCat.RecordISOImportError(ctx, rec.ISOID, importErrorText(err)); recErr != nil && ctx.Err() == nil && i.Logf != nil {
+						i.Logf("record ISO import error: %v", recErr)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (i *TemplateImporter) importOneISO(ctx context.Context, record catalog.ISOImport, isoStore templates.ISOStore, isoCat isoImportCatalog) error {
+	limit := i.MaxBytes
+	if limit <= 0 {
+		limit = defaultMaxTemplateBytes
+	}
+	quotaLimited := false
+	limitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	remaining, limitErr := isoCat.ISOUploadLimit(limitCtx, record.ISOID)
+	cancel()
+	if errors.Is(limitErr, catalog.ErrQuotaExceeded) {
+		return catalog.ErrQuotaExceeded
+	}
+	if errors.Is(limitErr, catalog.ErrNotFound) {
+		return nil
+	}
+	if limitErr != nil {
+		return limitErr
+	}
+	if remaining > 0 && remaining < limit {
+		limit = remaining
+		quotaLimited = true
+	}
+	timeout := i.Timeout
+	if timeout <= 0 {
+		timeout = templateImportTimeout
+	}
+	fetchCtx, fetchCancel := context.WithTimeout(ctx, timeout)
+	defer fetchCancel()
+	downloader := i.Downloader
+	if downloader == nil {
+		downloader = &templates.Downloader{}
+	}
+	sizeBytes, digest, created, err := downloader.ImportISOURL(fetchCtx, record.SourceURL, record.SourceSHA256, record.ISOID, limit, isoStore)
+	if err != nil {
+		if created {
+			_ = isoStore.DeleteISO(record.ISOID)
+		}
+		if quotaLimited && errors.Is(err, catalog.ErrTemplateTooLarge) {
+			return catalog.ErrQuotaExceeded
+		}
+		return err
+	}
+	dbCtx, dbCancel := context.WithTimeout(ctx, 10*time.Second)
+	err = isoCat.RecordVerifiedISO(dbCtx, record.ISOID, sizeBytes, digest)
+	dbCancel()
+	if err != nil {
+		if created {
+			_ = isoStore.DeleteISO(record.ISOID)
+		}
+		return err
+	}
+	if i.Logf != nil {
+		i.Logf("imported ISO %s (%d bytes, sha256 %s)", record.ISOID, sizeBytes, hex.EncodeToString(digest[:]))
 	}
 	return nil
 }

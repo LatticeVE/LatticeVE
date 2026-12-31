@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
     ArrowLeft, ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck,
-    Cpu, Disc3, KeyRound, LoaderCircle, Monitor, Network, Plus, Search, TriangleAlert
+    Cpu, Disc, Disc3, HardDrive, KeyRound, LoaderCircle, Monitor, Network, Plus, RotateCcw, Search, TriangleAlert
   } from '@lucide/svelte';
   import type { Snippet } from 'svelte';
   import { unwrap, type Client } from './api';
@@ -16,6 +16,7 @@
   import SSHKeyQuickCreate from './SSHKeyQuickCreate.svelte';
 
   type Template = components['schemas']['Template'];
+  type ISO = components['schemas']['ISO'];
   type VMOffer = components['schemas']['InstanceType'];
   type Net = components['schemas']['Network'];
   type SSHKey = components['schemas']['SSHKey'];
@@ -32,6 +33,7 @@
   } = $props();
 
   const templates = $derived((catalog.data.templates as Template[]).filter(t => t.state === 'ready'));
+  const readyISOs = $derived((catalog.data.isos as ISO[]).filter(i => i.state === 'ready' && i.bootable && i.stored));
   const offerings = $derived((catalog.data['instance-types'] as VMOffer[]).filter(o => o.state === 'enabled'));
   const networks = $derived((catalog.data.networks as Net[]).filter(n => n.state === 'ready'));
   const sshKeys = $derived(catalog.data['ssh-keys'] as SSHKey[]);
@@ -39,9 +41,14 @@
   const storagePools = $derived((catalog.data['storage-pools'] as StoragePool[]).filter(p => p.state === 'enabled' && (!scope.zoneID || p.zone_id === scope.zoneID)));
 
   const cardsPerPage = 5;
+  const GiB = 1024 ** 3;
   let name = $state('');
+  let bootSource = $state<'template' | 'iso'>('template');
   let templateID = $state('');
+  let isoID = $state('');
   let offeringID = $state('');
+  let customRootDiskGiB = $state(0);
+  let diskCustomized = $state(false);
   // undefined allows an initial default; an empty string is an explicit isolated launch.
   let networkID = $state<string>();
   let storagePoolID = $state('');
@@ -58,12 +65,10 @@
   }
 
   function incompatibleReason(o: VMOffer, t: Template | undefined): string | undefined {
+    if (o.root_disk_bytes % 512 !== 0) return 'Disk not 512B-aligned';
     if (!t) return undefined;
     if (o.cpus < t.minimum_cpus) return `Needs ${t.minimum_cpus} vCPU`;
     if (o.memory_bytes < t.minimum_memory_bytes) return `Needs ${bytes(t.minimum_memory_bytes)} RAM`;
-    const rawSize = t.raw_size_bytes ?? 0;
-    if (o.root_disk_bytes < rawSize) return `Needs ${bytes(rawSize)} disk`;
-    if (o.root_disk_bytes % 512 !== 0) return 'Disk not 512B-aligned';
     return undefined;
   }
 
@@ -99,18 +104,43 @@
   const bootImages = cardPicker(() => templates, (t, query) =>
     t.name.toLowerCase().includes(query) || t.os_type.toLowerCase().includes(query) ||
     t.format.includes(query) || (t.architecture ?? 'amd64').includes(query));
+  const bootISOs = cardPicker(() => readyISOs, (i, query) =>
+    i.name.toLowerCase().includes(query) || i.os_type.toLowerCase().includes(query) ||
+    (i.architecture ?? 'amd64').includes(query));
   const keypairs = cardPicker(() => sshKeys, (k, query) =>
     k.name.toLowerCase().includes(query) || k.fingerprint.toLowerCase().includes(query));
 
-  const selectedTemplate = $derived(templates.find(t => t.id === templateID));
+  const selectedTemplate = $derived(bootSource === 'template' ? templates.find(t => t.id === templateID) : undefined);
+  const selectedISO = $derived(bootSource === 'iso' ? readyISOs.find(i => i.id === isoID) : undefined);
   const selectedOffering = $derived(offerings.find(o => o.id === offeringID));
   const selectedNetwork = $derived(networkID ? networks.find(n => n.id === networkID) : undefined);
   const networkUnavailable = $derived(!!networkID && !selectedNetwork);
+  const minRootDiskGiB = $derived(
+    selectedTemplate?.raw_size_bytes ? Math.max(1, Math.ceil(selectedTemplate.raw_size_bytes / GiB)) : 1
+  );
+  const defaultRootDiskGiB = $derived(
+    selectedOffering ? Math.max(minRootDiskGiB, Math.ceil(selectedOffering.root_disk_bytes / GiB)) : minRootDiskGiB
+  );
+  const rootDiskValid = $derived(
+    Number.isInteger(customRootDiskGiB) && customRootDiskGiB >= minRootDiskGiB && customRootDiskGiB <= 16384
+  );
+  const effectiveRootDiskBytes = $derived(
+    rootDiskValid ? customRootDiskGiB * GiB : (selectedOffering?.root_disk_bytes ?? minRootDiskGiB * GiB)
+  );
+  const rootDiskIsCustom = $derived(
+    !!selectedOffering && effectiveRootDiskBytes !== selectedOffering.root_disk_bytes
+  );
 
-  // Auto-select first ready template & compatible offering when catalog loads
+  // Auto-select first ready template/ISO & compatible offering when catalog loads
   $effect(() => {
     if (!templateID && templates.length) {
       templateID = templates[0].id;
+    }
+  });
+
+  $effect(() => {
+    if (!isoID && readyISOs.length) {
+      isoID = readyISOs[0].id;
     }
   });
 
@@ -120,6 +150,14 @@
     if (!current || incompatibleReason(current, t)) {
       const compat = offerings.find(o => !incompatibleReason(o, t));
       offeringID = compat?.id ?? '';
+    }
+  });
+
+  $effect(() => {
+    if (!diskCustomized || customRootDiskGiB === 0) {
+      customRootDiskGiB = defaultRootDiskGiB;
+    } else if (customRootDiskGiB < minRootDiskGiB) {
+      customRootDiskGiB = minRootDiskGiB;
     }
   });
 
@@ -135,7 +173,7 @@
       instances: 1,
       vcpus: selectedOffering.cpus,
       memory_bytes: selectedOffering.memory_bytes,
-      storage_bytes: selectedOffering.root_disk_bytes,
+      storage_bytes: effectiveRootDiskBytes,
       public_ipv4: 0
     };
     const labels: Record<string, string> = {
@@ -155,10 +193,11 @@
 
   const quotaExceeded = $derived(quotaImpact.some(q => q.over));
   const cloudInitBytes = $derived(new TextEncoder().encode(cloudInit).length);
+  const hasBootSource = $derived(bootSource === 'template' ? !!selectedTemplate : !!selectedISO);
   const canSubmit = $derived(
     !!scope.projectID && !!name.trim() && name.trim().length <= 128 &&
-    !!selectedTemplate && !!selectedOffering && !incompatibleReason(selectedOffering, selectedTemplate) &&
-    !networkUnavailable && cloudInitBytes <= 32768 && !busy
+    hasBootSource && !!selectedOffering && !incompatibleReason(selectedOffering, selectedTemplate) &&
+    rootDiskValid && !networkUnavailable && cloudInitBytes <= 32768 && !busy
   );
 
   function toggleKey(id: string) {
@@ -168,14 +207,18 @@
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (!canSubmit || !selectedTemplate || !selectedOffering) return;
+    if (!canSubmit || !selectedOffering) return;
+    if (bootSource === 'template' && !selectedTemplate) return;
+    if (bootSource === 'iso' && !selectedISO) return;
     busy = true;
     error = '';
     try {
       const body = {
         name: name.trim(),
-        template_id: selectedTemplate.id,
+        ...(bootSource === 'template' && selectedTemplate ? { template_id: selectedTemplate.id } : {}),
+        ...(bootSource === 'iso' && selectedISO ? { iso_id: selectedISO.id } : {}),
         offering_id: selectedOffering.id,
+        ...(rootDiskIsCustom ? { root_disk_bytes: effectiveRootDiskBytes } : {}),
         ...(selectedNetwork ? { network_id: selectedNetwork.id } : {}),
         ...(storagePoolID ? { storage_pool_id: storagePoolID } : {}),
         ...(selectedKeys.length ? { ssh_key_ids: selectedKeys } : {}),
@@ -284,41 +327,85 @@
   {:else}
     <form class="wizard-layout" onsubmit={submit}>
       <div class="wizard-steps">
-        <!-- 1. Boot Image -->
+        <!-- 1. Boot Source -->
         <section class="panel p-5 grid gap-4">
           <div class="row flex-wrap justify-between gap-2">
             <div class="row gap-2.5">
               <span class="step-num">1</span>
-              <div><h2>Boot image</h2><p class="text-xs muted">Select a verified template for the root disk</p></div>
+              <div>
+                <h2>Boot source</h2>
+                <p class="text-xs muted">
+                  {bootSource === 'template'
+                    ? 'Clone a ready OS template onto the root disk'
+                    : 'Boot an installer ISO on KVM / libvirt with a blank root disk'}
+                </p>
+              </div>
             </div>
-            {#if templates.length}{@render pickerSearch(bootImages, 'boot image')}{/if}
-          </div>
-          {#if !templates.length}
-            <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
-              <span class="text-sm muted">No ready templates available in this project.</span>
-              <a class="btn small" href={scopedHref('/templates', scope)}>Manage templates <ArrowRight size={13}/></a>
-            </div>
-          {:else}
-            {#snippet imageCards()}
-              {#each bootImages.page.rows as t (t.id)}
-                {const selected = $derived(templateID === t.id)}
-                <button type="button" class={['pick-card', { selected }]} aria-pressed={selected} onclick={() => { templateID = t.id; idempotencyKey = newKey(); }}>
-                  {@render cardHeading(Disc3, t.name, selected, true)}
-                  <span class="text-xs muted mt-1">{t.os_type} · <span class="mono">{t.architecture ?? 'amd64'}</span> · {t.project_id ? 'Project' : 'Global'}</span>
-                  <span class="text-xs muted"><span class="mono">{t.format}</span>{#if t.raw_size_bytes} · {bytes(t.raw_size_bytes)} image{/if}</span>
-                  <span class="text-xs muted">Min {t.minimum_cpus} vCPU · {bytes(t.minimum_memory_bytes)} RAM</span>
+            <div class="row flex-wrap gap-2">
+              <div class="mode-switch" role="group" aria-label="Boot source mode">
+                <button type="button" class={['mode-btn', { active: bootSource === 'template' }]} aria-pressed={bootSource === 'template'}
+                  onclick={() => { bootSource = 'template'; idempotencyKey = newKey(); }}>
+                  <Disc3 size={14}/>Template
                 </button>
-              {/each}
-            {/snippet}
-            {@render pickerCards(bootImages, 'boot image', imageCards)}
+                <button type="button" class={['mode-btn', { active: bootSource === 'iso' }]} aria-pressed={bootSource === 'iso'}
+                  onclick={() => { bootSource = 'iso'; idempotencyKey = newKey(); }}>
+                  <Disc size={14}/>Install from ISO (KVM)
+                </button>
+              </div>
+              {#if bootSource === 'template' && templates.length}{@render pickerSearch(bootImages, 'boot image')}{/if}
+              {#if bootSource === 'iso' && readyISOs.length}{@render pickerSearch(bootISOs, 'ISO')}{/if}
+            </div>
+          </div>
+          {#if bootSource === 'template'}
+            {#if !templates.length}
+              <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
+                <span class="text-sm muted">No ready templates available in this project.</span>
+                <a class="btn small" href={scopedHref('/templates', scope)}>Manage templates <ArrowRight size={13}/></a>
+              </div>
+            {:else}
+              {#snippet imageCards()}
+                {#each bootImages.page.rows as t (t.id)}
+                  {const selected = $derived(templateID === t.id)}
+                  <button type="button" class={['pick-card', { selected }]} aria-pressed={selected} onclick={() => { templateID = t.id; idempotencyKey = newKey(); }}>
+                    {@render cardHeading(Disc3, t.name, selected, true)}
+                    <span class="text-xs muted mt-1">{t.os_type} · <span class="mono">{t.architecture ?? 'amd64'}</span> · {t.project_id ? 'Project' : 'Global'}</span>
+                    <span class="text-xs muted"><span class="mono">{t.format}</span>{#if t.raw_size_bytes} · {bytes(t.raw_size_bytes)} image{/if}</span>
+                    <span class="text-xs muted">Min {t.minimum_cpus} vCPU · {bytes(t.minimum_memory_bytes)} RAM</span>
+                  </button>
+                {/each}
+              {/snippet}
+              {@render pickerCards(bootImages, 'boot image', imageCards)}
+            {/if}
+          {:else}
+            <div class="panel p-3.5 bg-(--raised) text-xs muted">
+              Provisions a blank <code class="mono">qcow2</code> root disk on KVM / libvirt with the ISO attached as a virtual CD-ROM. Open <strong>VNC Console</strong> after launch to complete the OS installation, then click <strong>Eject ISO</strong> (and optionally <strong>Create template</strong> once stopped to reuse it like an AMI).
+            </div>
+            {#if !readyISOs.length}
+              <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
+                <span class="text-sm muted">No ready bootable ISOs stored in Secondary Storage for this project.</span>
+                <a class="btn small" href={scopedHref('/isos', scope)}>Manage ISOs <ArrowRight size={13}/></a>
+              </div>
+            {:else}
+              {#snippet isoCards()}
+                {#each bootISOs.page.rows as iso (iso.id)}
+                  {const selected = $derived(isoID === iso.id)}
+                  <button type="button" class={['pick-card', { selected }]} aria-pressed={selected} onclick={() => { isoID = iso.id; idempotencyKey = newKey(); }}>
+                    {@render cardHeading(Disc, iso.name, selected, true)}
+                    <span class="text-xs muted mt-1">{iso.os_type} · <span class="mono">{iso.architecture ?? 'amd64'}</span> · KVM</span>
+                    <span class="text-xs muted">{iso.size_bytes ? bytes(iso.size_bytes) : 'Stored in Secondary Storage'}</span>
+                  </button>
+                {/each}
+              {/snippet}
+              {@render pickerCards(bootISOs, 'ISO', isoCards)}
+            {/if}
           {/if}
         </section>
 
-        <!-- 2. Instance Type -->
+        <!-- 2. Instance Type & Root Disk -->
         <section class="panel p-5 grid gap-4">
           <div class="row gap-2.5">
             <span class="step-num">2</span>
-            <div><h2>Instance type</h2><p class="text-xs muted">CPU, memory, and root disk allocation</p></div>
+            <div><h2>Instance type &amp; root disk</h2><p class="text-xs muted">Choose vCPU and memory, and optionally customize the root disk size</p></div>
           </div>
           {#if !offerings.length}
             <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
@@ -333,11 +420,46 @@
                 <button type="button" class={['pick-card', { selected, disabled: !!bad }]} aria-pressed={selected} disabled={!!bad} onclick={() => { offeringID = o.id; idempotencyKey = newKey(); }}>
                   {@render cardHeading(Cpu, o.name, selected)}
                   <span class="mono text-sm mt-1">{o.cpus} vCPU · {bytes(o.memory_bytes)} RAM</span>
-                  <span class="text-xs muted">Root disk: <span class="mono">{bytes(o.root_disk_bytes)}</span></span>
+                  <span class="text-xs muted">Default disk: <span class="mono">{bytes(o.root_disk_bytes)}</span></span>
                   {#if bad}<span class="text-xs text-error mt-1">{bad}</span>{/if}
                 </button>
               {/each}
             </div>
+            {#if selectedOffering}
+              <div class="panel p-4 bg-(--raised) grid gap-2.5">
+                <div class="row flex-wrap justify-between gap-2">
+                  <label class="row gap-2 text-xs font-medium" for="custom-root-disk-gib">
+                    <HardDrive size={14} class="muted"/>
+                    <span>Root disk size (GiB)</span>
+                  </label>
+                  {#if diskCustomized}
+                    <button type="button" class="btn small" onclick={() => { diskCustomized = false; customRootDiskGiB = defaultRootDiskGiB; idempotencyKey = newKey(); }}>
+                      <RotateCcw size={12}/>Reset to {defaultRootDiskGiB} GiB default
+                    </button>
+                  {/if}
+                </div>
+                <div class="row flex-wrap gap-3">
+                  <input id="custom-root-disk-gib" class="input mono w-36" type="number" min={minRootDiskGiB} max={16384} step={1}
+                    value={customRootDiskGiB}
+                    oninput={e => {
+                      const val = Number(e.currentTarget.value);
+                      customRootDiskGiB = Number.isFinite(val) ? val : 0;
+                      diskCustomized = true;
+                      idempotencyKey = newKey();
+                    }}/>
+                  <span class="text-xs muted">
+                    {#if rootDiskValid}
+                      {bytes(effectiveRootDiskBytes)}{#if rootDiskIsCustom} (customized from {bytes(selectedOffering.root_disk_bytes)} default){:else} (instance type default){/if}
+                    {:else}
+                      <span class="text-error">Enter a whole number between {minRootDiskGiB} and 16384 GiB.</span>
+                    {/if}
+                  </span>
+                </div>
+                {#if minRootDiskGiB > 1}
+                  <p class="text-xs muted">Minimum {minRootDiskGiB} GiB required for the selected template image.</p>
+                {/if}
+              </div>
+            {/if}
           {/if}
         </section>
 
@@ -449,9 +571,13 @@
 
         <dl class="summary-list">
           <div><dt>Name</dt><dd class="mono">{name.trim() || '—'}</dd></div>
-          <div><dt>Template</dt><dd>{selectedTemplate?.name ?? '—'}</dd></div>
+          {#if bootSource === 'template'}
+            <div><dt>Template</dt><dd>{selectedTemplate?.name ?? '—'}</dd></div>
+          {:else}
+            <div><dt>Boot ISO</dt><dd>{selectedISO?.name ?? '—'} (KVM)</dd></div>
+          {/if}
           <div><dt>Instance type</dt><dd>{selectedOffering ? `${selectedOffering.name} (${selectedOffering.cpus}c / ${bytes(selectedOffering.memory_bytes)})` : '—'}</dd></div>
-          <div><dt>Root disk</dt><dd class="mono">{selectedOffering ? bytes(selectedOffering.root_disk_bytes) : '—'}</dd></div>
+          <div><dt>Root disk</dt><dd class="mono">{selectedOffering ? `${bytes(effectiveRootDiskBytes)}${rootDiskIsCustom ? ' (custom)' : ''}` : '—'}</dd></div>
           <div><dt>Network</dt><dd>{selectedNetwork?.name ?? (networkUnavailable ? 'Selection unavailable' : 'Isolated (no NIC)')}</dd></div>
           <div><dt>SSH keys</dt><dd>{selectedKeys.length ? `${selectedKeys.length} selected` : 'None'}</dd></div>
           <div><dt>Cloud-init</dt><dd>{cloudInit.trim() ? `Provided (${bytes(cloudInitBytes)})` : 'None'}</dd></div>
@@ -503,6 +629,10 @@
   .wizard-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(290px, 340px); gap: 18px; align-items: start; }
   .wizard-steps { display: grid; gap: 16px; min-width: 0; }
   .step-num { width: 26px; height: 26px; border-radius: 50%; background: var(--active); color: var(--accent); display: grid; place-items: center; font-size: 12px; font-weight: 650; flex: none; }
+  .mode-switch { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); gap: 2px; }
+  .mode-btn { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 520; color: var(--muted); transition: background .12s, color .12s; }
+  .mode-btn:hover { color: var(--fg); }
+  .mode-btn.active { background: var(--panel); color: var(--accent); box-shadow: 0 1px 2px rgb(0 0 0 / .08); }
   .search-box { position: relative; color: var(--muted); width: min(240px, 100%); }
   .search-box :global(svg) { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); pointer-events: none; }
   .search-input { width: 100%; padding-left: 30px; height: 32px; font-size: 12.5px; }

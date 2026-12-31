@@ -14,13 +14,13 @@ import (
 	"github.com/latticeve/latticeve/internal/jobs"
 )
 
-const vmColumns = `id::text, project_id::text, name, template_id::text, offering_id::text, runtime,
+const vmColumns = `id::text, project_id::text, name, coalesce(template_id::text, ''), coalesce(iso_id::text, ''), offering_id::text, runtime,
 	state, cpus, memory_bytes, root_disk_bytes, coalesce(host_id::text, ''), coalesce(storage_pool_id::text, ''), coalesce(preferred_storage_pool_id::text, ''), coalesce(root_disk_id::text, ''),
 	desired_generation, observed_generation, created_at`
 
 func scanVMRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
 	var vm catalog.VM
-	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.OfferingID, &vm.Runtime,
+	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.ISOID, &vm.OfferingID, &vm.Runtime,
 		&vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.HostID, &vm.StoragePoolID, &vm.PreferredStoragePoolID, &vm.RootDiskID,
 		&vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt)
 	if err != nil {
@@ -30,13 +30,19 @@ func scanVMRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
 }
 
 func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, projectID string, spec catalog.VMCreateSpec) (catalog.VM, string, error) {
-	if !validIdentity(actor) || !catalog.ValidUUID(projectID) || !catalog.ValidUUID(spec.TemplateID) || !catalog.ValidUUID(spec.OfferingID) ||
+	hasTemplate := spec.TemplateID != ""
+	hasISO := spec.ISOID != ""
+	if !validIdentity(actor) || !catalog.ValidUUID(projectID) || !catalog.ValidUUID(spec.OfferingID) ||
+		hasTemplate == hasISO ||
+		(hasTemplate && !catalog.ValidUUID(spec.TemplateID)) ||
+		(hasISO && !catalog.ValidUUID(spec.ISOID)) ||
+		spec.RootDiskBytes < 0 || (spec.RootDiskBytes > 0 && spec.RootDiskBytes%512 != 0) ||
 		(spec.NetworkID != "" && !catalog.ValidUUID(spec.NetworkID)) ||
 		(spec.StoragePoolID != "" && !catalog.ValidUUID(spec.StoragePoolID)) ||
 		!utf8.ValidString(spec.CloudInitUserData) || strings.ContainsRune(spec.CloudInitUserData, '\x00') || len(spec.CloudInitUserData) > 32768 ||
 		!utf8.ValidString(spec.Name) || strings.ContainsRune(spec.Name, '\x00') || strings.TrimSpace(spec.Name) == "" || len([]rune(spec.Name)) > 128 ||
 		!utf8.ValidString(spec.IdempotencyKey) || strings.ContainsRune(spec.IdempotencyKey, '\x00') || strings.TrimSpace(spec.IdempotencyKey) == "" || len([]rune(spec.IdempotencyKey)) > 200 {
-		return catalog.VM{}, "", errors.New("invalid VM identity, project, template, offering, or name")
+		return catalog.VM{}, "", errors.New("invalid VM identity, project, boot source, offering, root disk size, or name")
 	}
 	var cloudInitHash string
 	if spec.CloudInitUserData != "" {
@@ -45,12 +51,14 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	}
 	request, err := json.Marshal(struct {
 		Name            string `json:"name"`
-		TemplateID      string `json:"template_id"`
+		TemplateID      string `json:"template_id,omitempty"`
+		ISOID           string `json:"iso_id,omitempty"`
 		OfferingID      string `json:"offering_id"`
+		RootDiskBytes   int64  `json:"root_disk_bytes,omitempty"`
 		NetworkID       string `json:"network_id,omitempty"`
 		StoragePoolID   string `json:"storage_pool_id,omitempty"`
 		CloudInitSHA256 string `json:"cloud_init_sha256,omitempty"`
-	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, spec.NetworkID, spec.StoragePoolID, cloudInitHash})
+	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.ISOID, spec.OfferingID, spec.RootDiskBytes, spec.NetworkID, spec.StoragePoolID, cloudInitHash})
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
@@ -88,21 +96,49 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		return catalog.VM{}, "", err
 	}
 	var cpus, minCPUs int
-	var memoryBytes, diskBytes, minMemoryBytes int64
+	var memoryBytes, diskBytes, minMemoryBytes, tplRawSize int64
 	var tplFormat string
-	err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes, t.format
-		FROM latticeve.vm_offerings o CROSS JOIN latticeve.templates t
-		WHERE o.id=$1 AND o.state='enabled' AND (o.project_id IS NULL OR o.project_id=$3)
-			AND t.id=$2 AND t.state='ready' AND (t.project_id IS NULL OR t.project_id=$3) FOR SHARE OF o,t`,
-		spec.OfferingID, spec.TemplateID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes, &tplFormat)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.VM{}, "", catalog.ErrNotFound
-	}
-	if err != nil {
-		return catalog.VM{}, "", err
-	}
-	if cpus < minCPUs || memoryBytes < minMemoryBytes {
-		return catalog.VM{}, "", catalog.ErrOfferingUnavailable
+	if hasTemplate {
+		err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes, t.format, coalesce(t.raw_size_bytes, 0)
+			FROM latticeve.vm_offerings o CROSS JOIN latticeve.templates t
+			WHERE o.id=$1 AND o.state='enabled' AND (o.project_id IS NULL OR o.project_id=$3)
+				AND t.id=$2 AND t.state='ready' AND (t.project_id IS NULL OR t.project_id=$3) FOR SHARE OF o,t`,
+			spec.OfferingID, spec.TemplateID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes, &tplFormat, &tplRawSize)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.VM{}, "", catalog.ErrNotFound
+		}
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		if spec.RootDiskBytes > 0 {
+			diskBytes = spec.RootDiskBytes
+		}
+		if cpus < minCPUs || memoryBytes < minMemoryBytes || (tplRawSize > 0 && diskBytes < tplRawSize) || diskBytes%512 != 0 {
+			return catalog.VM{}, "", catalog.ErrOfferingUnavailable
+		}
+	} else {
+		var isoBootable, isoStored bool
+		err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, i.bootable, (i.raw_sha256 IS NOT NULL)
+			FROM latticeve.vm_offerings o CROSS JOIN latticeve.isos i
+			WHERE o.id=$1 AND o.state='enabled' AND (o.project_id IS NULL OR o.project_id=$3)
+				AND i.id=$2 AND i.state='ready' AND (i.project_id IS NULL OR i.project_id=$3) FOR SHARE OF o,i`,
+			spec.OfferingID, spec.ISOID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &isoBootable, &isoStored)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.VM{}, "", catalog.ErrNotFound
+		}
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		if !isoBootable || !isoStored {
+			return catalog.VM{}, "", catalog.ErrConflict
+		}
+		if spec.RootDiskBytes > 0 {
+			diskBytes = spec.RootDiskBytes
+		}
+		if diskBytes <= 0 || diskBytes%512 != 0 {
+			return catalog.VM{}, "", catalog.ErrOfferingUnavailable
+		}
+		tplFormat = "raw"
 	}
 	var usedInstances, usedCPUs int64
 	var usedMemory int64
@@ -199,9 +235,9 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		runtime = "firecracker"
 	}
 	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
-		(id,project_id,name,template_id,offering_id,runtime,cpus,memory_bytes,root_disk_bytes,preferred_storage_pool_id,cloud_init_user_data,cloud_init_encrypted,cloud_init_network_config)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING `+vmColumns,
-		vmID, projectID, strings.TrimSpace(spec.Name), spec.TemplateID, spec.OfferingID, runtime, cpus, memoryBytes, diskBytes, preferredPool, userData, cloudInitEncrypted, netConfig))
+		(id,project_id,name,template_id,iso_id,offering_id,runtime,cpus,memory_bytes,root_disk_bytes,preferred_storage_pool_id,cloud_init_user_data,cloud_init_encrypted,cloud_init_network_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING `+vmColumns,
+		vmID, projectID, strings.TrimSpace(spec.Name), nullableText(spec.TemplateID), nullableText(spec.ISOID), spec.OfferingID, runtime, cpus, memoryBytes, diskBytes, preferredPool, userData, cloudInitEncrypted, netConfig))
 	if err != nil {
 		return catalog.VM{}, "", mapConflict(err)
 	}
@@ -384,7 +420,7 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 	return vm, job.ID, nil
 }
 
-const vmListColumns = `vm.id::text, vm.project_id::text, vm.name, vm.template_id::text, vm.offering_id::text, vm.runtime,
+const vmListColumns = `vm.id::text, vm.project_id::text, vm.name, coalesce(vm.template_id::text, ''), coalesce(vm.iso_id::text, ''), vm.offering_id::text, vm.runtime,
 	vm.state, vm.cpus, vm.memory_bytes, vm.root_disk_bytes, coalesce(vm.host_id::text, ''), coalesce(vm.storage_pool_id::text, ''), coalesce(vm.preferred_storage_pool_id::text, ''), coalesce(vm.root_disk_id::text, ''),
 	vm.desired_generation, vm.observed_generation, vm.created_at, coalesce(kn.cluster_id::text, ''), coalesce(kc.name, '')`
 
@@ -394,7 +430,7 @@ const vmListJoins = `FROM latticeve.virtual_machines vm
 
 func scanVMListRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
 	var vm catalog.VM
-	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.OfferingID, &vm.Runtime,
+	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.ISOID, &vm.OfferingID, &vm.Runtime,
 		&vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.HostID, &vm.StoragePoolID, &vm.PreferredStoragePoolID, &vm.RootDiskID,
 		&vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt, &vm.K3sClusterID, &vm.K3sClusterName)
 	if err != nil {

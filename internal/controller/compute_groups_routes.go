@@ -3,9 +3,11 @@ package controller
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/templates"
 )
 
 func writeComputeGroupErr(w http.ResponseWriter, err error, fallback string) {
@@ -292,14 +294,18 @@ func listISOs(store catalog.ComputeGroupsStore) http.HandlerFunc {
 	}
 }
 
-func createISO(store catalog.ComputeGroupsStore) func(http.ResponseWriter, *http.Request, authn.Principal) {
+func createISO(store catalog.ComputeGroupsStore, contentStoreConfigured bool) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 		var input struct {
-			Name      string `json:"name"`
-			URL       string `json:"url"`
-			OSType    string `json:"os_type"`
-			Bootable  *bool  `json:"bootable"`
-			SizeBytes int64  `json:"size_bytes"`
+			Name          string `json:"name"`
+			URL           string `json:"url"`
+			SourceURL     string `json:"source_url"`
+			SourceSHA256  string `json:"source_sha256"`
+			OSType        string `json:"os_type"`
+			Architecture  string `json:"architecture"`
+			Bootable      *bool  `json:"bootable"`
+			SizeBytes     int64  `json:"size_bytes"`
+			UploadPending bool   `json:"upload_pending"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -309,13 +315,40 @@ func createISO(store catalog.ComputeGroupsStore) func(http.ResponseWriter, *http
 			writeProblem(w, "valid ISO name is required", http.StatusBadRequest)
 			return
 		}
+		input.URL = strings.TrimSpace(input.URL)
+		input.SourceURL = strings.TrimSpace(input.SourceURL)
+		input.SourceSHA256 = strings.TrimSpace(input.SourceSHA256)
+		if input.SourceURL != "" {
+			if !contentStoreConfigured {
+				writeProblem(w, "secondary storage is not configured for ISO imports", http.StatusServiceUnavailable)
+				return
+			}
+			if _, err := templates.ValidateSourceURL(input.SourceURL); err != nil {
+				writeProblem(w, "source_url must be a public HTTPS URL", http.StatusBadRequest)
+				return
+			}
+		}
+		sha, okSHA := templates.ValidSourceSHA256(input.SourceSHA256)
+		if !okSHA {
+			writeProblem(w, "source_sha256 must be a 64-character hex string", http.StatusBadRequest)
+			return
+		}
+		uploadPending := input.UploadPending || (input.URL == "" && input.SourceURL == "")
+		if uploadPending && !contentStoreConfigured {
+			writeProblem(w, "secondary storage is not configured for ISO uploads", http.StatusServiceUnavailable)
+			return
+		}
 		item, err := store.CreateISO(r.Context(), catalog.ISOSpec{
-			ProjectID: r.PathValue("projectID"),
-			Name:      name,
-			URL:       input.URL,
-			OSType:    input.OSType,
-			Bootable:  input.Bootable,
-			SizeBytes: input.SizeBytes,
+			ProjectID:     r.PathValue("projectID"),
+			Name:          name,
+			URL:           input.URL,
+			SourceURL:     input.SourceURL,
+			SourceSHA256:  sha,
+			OSType:        input.OSType,
+			Architecture:  input.Architecture,
+			Bootable:      input.Bootable,
+			SizeBytes:     input.SizeBytes,
+			UploadPending: uploadPending,
 		})
 		if err != nil {
 			writeComputeGroupErr(w, err, "ISO could not be registered")
@@ -360,11 +393,15 @@ func detachISO(store catalog.ComputeGroupsStore) func(http.ResponseWriter, *http
 	}
 }
 
-func deleteISO(store catalog.ComputeGroupsStore) func(http.ResponseWriter, *http.Request, authn.Principal) {
+func deleteISO(store catalog.ComputeGroupsStore, contentStore TemplateContentStore) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
-		if err := store.DeleteISO(r.Context(), r.PathValue("projectID"), r.PathValue("isoID")); err != nil {
+		isoID := r.PathValue("isoID")
+		if err := store.DeleteISO(r.Context(), r.PathValue("projectID"), isoID); err != nil {
 			writeComputeGroupErr(w, err, "ISO could not be deleted")
 			return
+		}
+		if isoStore, ok := contentStore.(templates.ISOStore); ok && isoStore != nil {
+			_ = isoStore.DeleteISO(isoID)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}

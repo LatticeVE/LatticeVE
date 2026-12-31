@@ -5,8 +5,8 @@
   import type { ConsoleClient } from './consoleClient';
   import { consoleUnavailable } from './consoleAvailability';
   import {
-    ArrowLeft, ArrowRight, ArrowUpCircle, ArrowUpRight, Boxes, Cable, ChevronDown, ChevronRight, Download, FileText, Info, KeyRound, Link2, Pencil,
-    Play, Plus, RefreshCw, RotateCw, Server, Share2, Shield, Square, SquareTerminal, Trash2, Unlink, Braces, Waypoints
+    ArrowLeft, ArrowRight, ArrowUpCircle, ArrowUpRight, Boxes, Cable, ChevronDown, ChevronRight, Disc, Disc3, Download, FileText, Info, KeyRound, Link2, Pencil,
+    Play, Plus, RefreshCw, RotateCw, Server, Share2, Shield, Square, SquareTerminal, Trash2, Unlink, Upload, Braces, Waypoints
   } from '@lucide/svelte';
   import K3sPodLogsModal from './K3sPodLogsModal.svelte';
   import K3sUpgradeModal from './K3sUpgradeModal.svelte';
@@ -193,13 +193,13 @@
       })
   );
   const busy = $derived(row.desired_generation !== row.observed_generation || related.some(j => ['queued', 'running'].includes(j.status)));
-  const statusValue = $derived(kind === 'templates' ? templateState(row) : (row.state ?? row.status));
+  const statusValue = $derived((kind === 'templates' || kind === 'isos') ? templateState(row) : (row.state ?? row.status));
   const primaryKey = $derived(keyOf(row));
   const keyLabel = $derived(kind === 'agent-ca' ? 'Fingerprint' : 'ID');
 
   const mapping: Record<string, Kind> = $derived({
     project_id: 'projects', zone_id: 'zones', host_id: 'hosts', storage_pool_id: 'storage-pools',
-    account_id: 'accounts', template_id: 'templates', network_id: 'networks', provider_network_id: 'provider-networks',
+    account_id: 'accounts', template_id: 'templates', iso_id: 'isos', source_vm_id: 'vms', network_id: 'networks', provider_network_id: 'provider-networks',
     external_provider_network_id: 'provider-networks', port_id: 'ports', floating_ip_id: 'floating-ips',
     vpc_id: 'vpcs', vpc_a_id: 'vpcs', vpc_b_id: 'vpcs',
     k3s_cluster_id: 'clusters',
@@ -1068,6 +1068,12 @@
         {:else}
           {#if row.state === 'stopped'}<button class="btn primary" type="button" onclick={() => request('start', [row])}><Play size={14}/>Start</button>{/if}
           {#if row.state === 'running'}<button class="btn" type="button" onclick={() => request('stop', [row])}><Square size={14}/>Stop</button>{/if}
+          {#if row.state === 'stopped'}
+            <button class="btn" type="button" onclick={() => request('create-template', [row])}><Disc3 size={14}/>Create template</button>
+          {/if}
+          {#if row.iso_id}
+            <button class="btn" type="button" onclick={() => request('eject-iso', [row])}><Disc size={14}/>Eject ISO</button>
+          {/if}
           {#if row.state === 'stopped' || row.state === 'running'}
             <button
               class="btn"
@@ -1149,8 +1155,13 @@
         <button class="btn primary" type="button" onclick={() => request('scale', [row])}>Scale / configure</button>
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'isos' && row.state !== 'deleting'}
+        {#if row.state === 'preparing' && !row.importing}
+          <button class="btn primary" type="button" onclick={() => request('import', [row])}><Upload size={14}/>Upload ISO</button>
+        {/if}
         {#if !row.attached_vm_id}
-          <button class="btn primary" type="button" onclick={() => request('attach', [row])}><Link2 size={14}/>Attach to instance</button>
+          {#if row.state === 'ready'}
+            <button class="btn primary" type="button" onclick={() => request('attach', [row])}><Link2 size={14}/>Attach to instance</button>
+          {/if}
           <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
         {:else}
           <button class="btn" type="button" onclick={() => request('detach', [row])}><Unlink size={14}/>Detach</button>
@@ -1283,12 +1294,37 @@
                   <div class="panel p-4 mb-5 row gap-3 border-primary/30 bg-primary/5 text-xs">
                     <Info size={16} class="text-primary shrink-0"/>
                     <div class="min-w-0">
-                      <strong>Importing image in the background.</strong> The controller is downloading and verifying the configured HTTPS source image. This template will become ready automatically once complete.
+                      <strong>{row.source_vm_id ? 'Exporting template from instance.' : 'Importing image in the background.'}</strong>
+                      {row.source_vm_id
+                        ? ' The compute host is converting and streaming the instance root disk into Secondary Storage. This template will become ready automatically once complete.'
+                        : ' The controller is downloading and verifying the configured HTTPS source image. This template will become ready automatically once complete.'}
                     </div>
                   </div>
                 {:else if row.state === 'error' && row.import_error}
                   <div class="error mb-5" role="alert">
                     <strong>Import failed:</strong> {row.import_error}
+                  </div>
+                {/if}
+              {/if}
+              {#if kind === 'isos'}
+                {#if row.state === 'preparing' && !row.importing}
+                  <div class="panel p-4 mb-5 row flex-wrap gap-3 border-amber-500/40 bg-amber-500/5">
+                    <Info size={16} class="text-amber-600 dark:text-amber-400 shrink-0"/>
+                    <div class="flex-1 min-w-0 text-xs">
+                      <strong>Awaiting ISO upload.</strong> Upload a local <code class="mono">.iso</code> file to store it in Secondary Storage, or delete this ISO record.
+                    </div>
+                    <button class="btn primary small" type="button" onclick={() => request('import', [row])}><Upload size={13}/>Upload ISO</button>
+                  </div>
+                {:else if row.state === 'preparing' && row.importing}
+                  <div class="panel p-4 mb-5 row gap-3 border-primary/30 bg-primary/5 text-xs">
+                    <Info size={16} class="text-primary shrink-0"/>
+                    <div class="min-w-0">
+                      <strong>Importing ISO into Secondary Storage.</strong> The controller is downloading and verifying the ISO image. It will become ready for bootable installs automatically once complete.
+                    </div>
+                  </div>
+                {:else if row.state === 'error' && row.import_error}
+                  <div class="error mb-5" role="alert">
+                    <strong>ISO import failed:</strong> {row.import_error}
                   </div>
                 {/if}
               {/if}
@@ -1330,7 +1366,8 @@
                 </div>
               {/if}
               {#if kind === 'vms'}
-                {const vmTemplate = $derived(catalog.data.templates.find(t => t.id === row.template_id))}
+                {const vmTemplate = $derived(row.template_id ? catalog.data.templates.find(t => t.id === row.template_id) : undefined)}
+                {const vmBootISO = $derived(row.iso_id ? catalog.data.isos.find(i => i.id === row.iso_id) : undefined)}
                 {const vmOffering = $derived(catalog.data['instance-types'].find(o => o.id === row.offering_id))}
                 {const vmHost = $derived(row.host_id ? catalog.data.hosts.find(h => h.id === row.host_id) : undefined)}
                 {const vmCPUPct = $derived(row.cpu_percent != null ? Math.min(100, Math.max(0, Number(row.cpu_percent))) : null)}
@@ -1384,7 +1421,7 @@
                       <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                         <div class="grid gap-0.5"><span class="muted">Hypervisor</span><span class="font-medium">Firecracker microVM</span></div>
                         <div class="grid gap-0.5"><span class="muted">Rootfs format</span><span class="mono font-medium">firecracker_ext4</span></div>
-                        <div class="grid gap-0.5"><span class="muted">Template</span><span class="font-medium">{vmTemplate ? `${vmTemplate.name} (${vmTemplate.os_type})` : row.template_id}</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Boot source</span><span class="font-medium">{#if vmTemplate}{vmTemplate.name} ({vmTemplate.os_type}){:else if row.template_id}{row.template_id}{:else if vmBootISO}<a class="link" href={resourceHref('isos', vmBootISO.id, vmBootISO)}>ISO: {vmBootISO.name}</a>{:else if row.iso_id}ISO: {shortKey(row.iso_id)}{:else}Installed from ISO{/if}</span></div>
                         <div class="grid gap-0.5"><span class="muted">Host</span><span>{#if vmHost}<a class="link font-medium" href={resourceHref('hosts', vmHost.id, vmHost)}>{vmHost.name}</a>{:else}<span class="muted">{row.host_id || 'Unassigned'}</span>{/if}</span></div>
                         <div class="grid gap-0.5"><span class="muted">Metadata service</span><span class="font-medium">MMDS / cloud-init</span></div>
                         <div class="grid gap-0.5"><span class="muted">Console</span><span class="font-medium">Serial (ttyS0)</span></div>
@@ -1408,13 +1445,25 @@
                       <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                         <div class="grid gap-0.5"><span class="muted">Hypervisor</span><span class="font-medium">libvirt / QEMU-KVM</span></div>
                         <div class="grid gap-0.5"><span class="muted">Image format</span><span class="mono font-medium">{vmTemplate?.format || 'raw'}</span></div>
-                        <div class="grid gap-0.5"><span class="muted">Template</span><span class="font-medium">{vmTemplate ? `${vmTemplate.name} (${vmTemplate.os_type})` : row.template_id}</span></div>
+                        <div class="grid gap-0.5"><span class="muted">Boot source</span><span class="font-medium">{#if vmTemplate}{vmTemplate.name} ({vmTemplate.os_type}){:else if row.template_id}{row.template_id}{:else if vmBootISO}<a class="link" href={resourceHref('isos', vmBootISO.id, vmBootISO)}>ISO: {vmBootISO.name}</a>{:else if row.iso_id}ISO: {shortKey(row.iso_id)}{:else}Installed from ISO{/if}</span></div>
                         <div class="grid gap-0.5"><span class="muted">Host</span><span>{#if vmHost}<a class="link font-medium" href={resourceHref('hosts', vmHost.id, vmHost)}>{vmHost.name}</a>{:else}<span class="muted">{row.host_id || 'Unassigned'}</span>{/if}</span></div>
                         <div class="grid gap-0.5"><span class="muted">Console</span><span class="font-medium">VNC graphical</span></div>
                         <div class="grid gap-0.5"><span class="muted">Migration</span><span class="font-medium">Live &amp; cold</span></div>
                         <div class="grid gap-0.5"><span class="muted">Storage</span><span class="font-medium">raw / qcow2 · hot-plug</span></div>
                         <div class="grid gap-0.5"><span class="muted">Snapshots</span><span class="font-medium">Online, quiesce &amp; memory</span></div>
                       </div>
+                      {#if row.iso_id}
+                        <div class="pt-2 border-t border-border text-xs row flex-wrap gap-2">
+                          <Disc size={14} class="muted"/>
+                          <span class="muted">Boot ISO (CD-ROM):</span>
+                          {#if vmBootISO}
+                            <a class="link font-medium" href={resourceHref('isos', vmBootISO.id, vmBootISO)}>{vmBootISO.name}</a>
+                          {:else}
+                            <span class="mono">{row.iso_id}</span>
+                          {/if}
+                          <button type="button" class="btn small" onclick={() => request('eject-iso', [row])}>Eject ISO</button>
+                        </div>
+                      {/if}
                       {#if vmISOs.length}
                         <div class="pt-2 border-t border-border text-xs row flex-wrap gap-2">
                           <span class="muted">Attached ISO{vmISOs.length === 1 ? '' : 's'}:</span>

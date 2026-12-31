@@ -34,7 +34,9 @@
   const hint = $derived.by(() => {
     if (key === 'template_id' && template) return templateInfo(template);
     if (key === 'runtime') return template ? `Defaults to ${runtimeFor(template)} for ${template.format}.` : 'Defaults to the runtime for this template.';
-    if (key === 'file') return ctx.file ? `${bytes(ctx.file.size)} · ${ctx.file.size.toLocaleString()} bytes` : 'Non-empty image aligned to 512-byte sectors.';
+    if (key === 'file') return ctx.file
+      ? `${bytes(ctx.file.size)} · ${ctx.file.size.toLocaleString()} bytes`
+      : ctx.kind === 'isos' ? 'Select a local .iso installer image.' : 'Non-empty image aligned to 512-byte sectors.';
     if (key === 'ssh_authorized_keys') return `One public key per line · Up to ${rule.maxItems} keys, ${rule.items?.maxLength?.toLocaleString()} characters each.`;
     if (key === 'cloud_init_user_data') return `${[...value].length.toLocaleString()} / ${rule.maxLength?.toLocaleString()} characters`;
     if (key === 'account_id' && !select) return 'Use the ID returned when the account was created.';
@@ -66,7 +68,9 @@
       case 'cloud_init_user_data': return '#cloud-config';
       case 'ssh_authorized_keys': return 'ssh-ed25519 …';
       case 'public_key': return 'ssh-ed25519 AAAA… (leave blank to auto-generate Ed25519 keypair)';
-      case 'source_url': return 'https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img';
+      case 'source_url': return ctx.kind === 'isos'
+        ? 'https://releases.ubuntu.com/24.04/ubuntu-24.04.2-live-server-amd64.iso'
+        : 'https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img';
       case 'source_sha256': return '64-character hex SHA-256 checksum';
       default: return '';
     }

@@ -42,7 +42,7 @@ flowchart LR
 
 ### Compute & Virtualization
 - **Dual Runtimes & Multi-Arch (`amd64` + `arm64`):** Run full virtual machines on **KVM / libvirt** (`qcow2` + VirtIO) and lightweight microVMs on **Firecracker** (`ext4` + optional Jailer chroot/UID/GID isolation, with automatic per-template Firecracker kernel caching over mTLS). Templates carry an `architecture` (`amd64` or `arm64`) that the scheduler, migration, and HA failover enforce automatically in mixed-architecture zones.
-- **Provisioning & Access:** Cloud-init (`NoCloud` ISO) and Firecracker MMDS metadata injection, project **SSH keypairs**, **noVNC** browser console proxy, and **ISO** image registration.
+- **Flexible Provisioning, Custom Root Disks & ISO Installs:** Boot from verified **Templates** (AMI-style) or install any OS (Windows, OPNsense, Linux, BSD) directly from a bootable **ISO** via **noVNC** onto a blank `qcow2` disk, customize `root_disk_bytes` independently of the instance type, eject the boot ISO when finished, and export any stopped VM into a reusable **Template** (`POST /api/v1/projects/{projectID}/vms/{vmID}/create-template`). Includes Cloud-init (`NoCloud` ISO) and Firecracker MMDS metadata injection, plus project **SSH keypairs**.
 - **Grouping & Placement:** **Instance groups**, **host affinity / anti-affinity groups** enforced by the scheduler, and **AutoScaling Groups** driven by live per-VM CPU utilization, min/max bounds, and cooldowns.
 
 ### Managed Kubernetes (`k3s`)
@@ -58,9 +58,9 @@ flowchart LR
 - **Provider Networks:** Explicit VLAN / flat `localnet` physical bridge mappings with single-project L2 isolation, unified provider IPAM reservations, and transactional `public_ipv4` quota enforcement.
 
 ### Storage & Images
-- **Storage Pools & Placement:** Real filesystem capacity reporting from host agents for **NFSv4 shared** and **local** pools. Supports explicit pool selection or automatic most-free-space placement, with per-project on-disk isolation.
+- **Primary vs Secondary Storage:** CloudStack-style separation between **Primary Storage** pools on compute hosts (NFSv4 shared, local directory, LVM, Ceph for live VM disks, volumes, and snapshots) and **Secondary Storage** on the controller (`LATTICEVE_TEMPLATE_STORE_DIR` for templates, Firecracker kernels, and ISOs, with an optional read-only NFS fast path on compute hosts via `LATTICEVE_AGENT_SECONDARY_STORAGE_DIR` and automatic mTLS SHA-256 caching fallback).
 - **Volumes & Snapshots:** Standalone data volumes (`raw` and `qcow2`, attached as `vdb`+ on KVM and `raw` drives on Firecracker) with online KVM hotplug attach/detach/resize, asynchronous host-side volume snapshots and cloning, and full VM snapshots (root + attached volumes) with revert and delete. Firecracker online detach/resize and snapshot memory capture are rejected explicitly.
-- **Verified Templates:** Streaming raw & `firecracker_ext4` template uploads (`POST /api/v1/templates/{templateID}/import`) and asynchronous URL/object-store imports with SSRF protections, redirect/DNS public-address checks, SHA-256 verification, size limits, and project quota enforcement.
+- **Verified Templates & ISOs:** Streaming raw & `firecracker_ext4` template uploads (`POST /api/v1/templates/{templateID}/import`), ISO uploads (`POST /api/v1/projects/{projectID}/isos/{isoID}/import`), stopped-VM template export (`POST .../vms/{vmID}/create-template`), and asynchronous HTTPS URL/object-store imports with SSRF protections, redirect/DNS public-address checks, SHA-256 verification, size limits, and project quota enforcement.
 
 ### Multi-Tenancy, Security & Operations
 - **Tenancy & RBAC:** Accounts, Projects, transactional resource quotas (`instances`, `vcpus`, `memory_bytes`, `storage_bytes`, `public_ipv4`), project/account invites, and scoped role bindings.
@@ -195,7 +195,7 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 | `LATTICEVE_PUBLIC_URL` | No | External base URL advertised to k3s nodes for kubeconfig callbacks. |
 | `LATTICEVE_LOCAL_ADMIN` | No | Set `true` to allow break-glass CLI login-token sign-in on non-loopback listeners. |
 | `LATTICEVE_AGENT_CA_CERT_FILE` / `LATTICEVE_AGENT_CA_KEY_FILE` | Agents | Dedicated CA certificate and key used to issue/verify host-agent mTLS certs. |
-| `LATTICEVE_TEMPLATE_STORE_DIR` | Images | Directory for staging and streaming verified raw/`ext4` templates and content-addressed Firecracker kernels (`kernels/<sha256>.vmlinux`). |
+| `LATTICEVE_TEMPLATE_STORE_DIR` | Images | Secondary Storage directory for verified raw/`ext4` templates, content-addressed Firecracker kernels (`kernels/<sha256>.vmlinux`), and installer ISOs (`isos/<isoID>.iso`). |
 | `LATTICEVE_K3S_IMAGE_MANIFEST_URL` | No | Official multi-arch K3s image catalog index (`index.json`); defaults to `https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json`. Set to `off` to disable or an HTTPS mirror URL. |
 | `LATTICEVE_K3S_IMAGE_SYNC_INTERVAL` | No | How often to refresh the official K3s image catalog cache (default `5m`). |
 | `LATTICEVE_K3S_IMAGE_AUTO_IMPORT` | No | Auto-import mode for official K3s catalog entries: `off` (default — browse & import on demand), `matching-arch` (auto-import architectures with enabled hosts), or `all`. |
@@ -216,7 +216,9 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 | `LATTICEVE_AGENT_CERT_FILE` / `LATTICEVE_AGENT_KEY_FILE` | Yes | Host-bound mTLS client certificate and private key. |
 | `LATTICEVE_AGENT_ENROLLMENT_TOKEN` | Enroll | One-time token issued by zone host join (`latticeve-agent enroll`). |
 | `LATTICEVE_AGENT_VERSION` | Run | Reported agent version string. |
-| `LATTICEVE_AGENT_STORAGE_POOLS` | Compute | Comma-separated `<pool-uuid>=<abs-path>` storage pool mounts. |
+| `LATTICEVE_AGENT_STORAGE_POOLS` | Compute | Comma-separated `<pool-uuid>=<abs-path>` Primary Storage pool mounts. |
+| `LATTICEVE_AGENT_SECONDARY_STORAGE_DIR` | No | Optional read-only mount of the controller's Secondary Storage NFS export (zero-copy ISO attach from `<dir>/isos/<isoID>.iso`). |
+| `LATTICEVE_AGENT_ISO_CACHE_DIR` | No | Local SHA-256 cache directory for mTLS-downloaded ISOs when Secondary Storage is not mounted locally (default `/var/lib/latticeve/iso-cache`). |
 | `LATTICEVE_AGENT_HEARTBEAT_INTERVAL` | No | Heartbeat interval (`5s`–`1m`, default `30s`). |
 | `LATTICEVE_AGENT_LIBVIRT_PROBE_TIMEOUT` | No | Timeout for the `virsh version` heartbeat probe (`1s`–`30s`, default `5s`). Transient failures preserve the last-known version for 2 consecutive heartbeats. |
 | `LATTICEVE_FIRECRACKER_KERNEL` | No | Path to default fallback Firecracker kernel (`vmlinux` on `amd64`, `Image` on `arm64`; enables Firecracker runtime on host). Templates with a paired kernel are automatically fetched over mTLS and cached by SHA-256. |

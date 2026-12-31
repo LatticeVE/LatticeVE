@@ -822,13 +822,30 @@ func (c *Catalog) queueAutoScaleVMAction(ctx context.Context, projectID, vmID, a
 	return tx.Commit(ctx)
 }
 
+const isoSelectColumns = `i.id::text, COALESCE(i.project_id::text, ''), i.name, i.url, i.os_type, i.architecture, i.bootable, i.size_bytes,
+	COALESCE(encode(i.raw_sha256, 'hex'), ''), i.import_error, i.state,
+	COALESCE(i.attached_vm_id::text, ''), i.created_at, i.updated_at, i.source_url, i.source_sha256`
+
+func scanISO(row interface{ Scan(...any) error }) (catalog.ISO, error) {
+	var item catalog.ISO
+	err := row.Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Architecture, &item.Bootable,
+		&item.SizeBytes, &item.RawSHA256, &item.ImportError, &item.State, &item.AttachedVMID,
+		&item.CreatedAt, &item.UpdatedAt, &item.SourceURL, &item.SourceSHA256)
+	if err == nil {
+		item.Stored = item.RawSHA256 != ""
+		item.Importing = item.State == "preparing" && strings.TrimSpace(item.SourceURL) != ""
+	}
+	return item, err
+}
+
 func (c *Catalog) ListISOs(ctx context.Context, projectID string) ([]catalog.ISO, error) {
 	if !catalog.ValidUUID(projectID) {
 		return nil, catalog.ErrInvalidSpecification
 	}
-	rows, err := c.pool.Query(ctx, `SELECT i.id, COALESCE(i.project_id::text, ''), i.name, i.url, i.os_type, i.bootable, i.size_bytes, i.state,
+	rows, err := c.pool.Query(ctx, `SELECT i.id::text, COALESCE(i.project_id::text, ''), i.name, i.url, i.os_type, i.architecture, i.bootable, i.size_bytes,
+			COALESCE(encode(i.raw_sha256, 'hex'), ''), i.import_error, i.state,
 			CASE WHEN vm.project_id = $1 THEN COALESCE(i.attached_vm_id::text, '') ELSE '' END,
-			i.created_at, i.updated_at
+			i.created_at, i.updated_at, i.source_url, i.source_sha256
 		FROM latticeve.isos i
 		LEFT JOIN latticeve.virtual_machines vm ON vm.id = i.attached_vm_id
 		WHERE (i.project_id = $1 OR i.project_id IS NULL) AND i.state <> 'deleted' ORDER BY i.created_at DESC`, projectID)
@@ -839,9 +856,8 @@ func (c *Catalog) ListISOs(ctx context.Context, projectID string) ([]catalog.ISO
 
 	out := make([]catalog.ISO, 0)
 	for rows.Next() {
-		var item catalog.ISO
-		if err := rows.Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Bootable,
-			&item.SizeBytes, &item.State, &item.AttachedVMID, &item.CreatedAt, &item.UpdatedAt); err != nil {
+		item, err := scanISO(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, item)
@@ -852,33 +868,68 @@ func (c *Catalog) ListISOs(ctx context.Context, projectID string) ([]catalog.ISO
 func (c *Catalog) CreateISO(ctx context.Context, spec catalog.ISOSpec) (catalog.ISO, error) {
 	name := strings.TrimSpace(spec.Name)
 	rawURL := strings.TrimSpace(spec.URL)
-	if !catalog.ValidUUID(spec.ProjectID) || name == "" || len(name) > 128 || rawURL == "" || spec.SizeBytes < 0 {
+	sourceURL := strings.TrimSpace(spec.SourceURL)
+	sourceSHA256 := strings.ToLower(strings.TrimSpace(spec.SourceSHA256))
+	if !catalog.ValidUUID(spec.ProjectID) || name == "" || len([]rune(name)) > 128 || spec.SizeBytes < 0 {
 		return catalog.ISO{}, catalog.ErrInvalidSpecification
 	}
-	parsed, err := url.Parse(rawURL)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+	if rawURL == "" && sourceURL == "" && !spec.UploadPending {
 		return catalog.ISO{}, catalog.ErrInvalidSpecification
+	}
+	if rawURL != "" {
+		parsed, err := url.Parse(rawURL)
+		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+			return catalog.ISO{}, catalog.ErrInvalidSpecification
+		}
+	}
+	if sourceURL != "" {
+		if len(sourceURL) > 2048 || strings.ContainsRune(sourceURL, '\x00') {
+			return catalog.ISO{}, catalog.ErrInvalidSpecification
+		}
+		parsed, err := url.Parse(sourceURL)
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+			return catalog.ISO{}, catalog.ErrInvalidSpecification
+		}
+	}
+	if sourceSHA256 != "" {
+		if len(sourceSHA256) != 64 {
+			return catalog.ISO{}, catalog.ErrInvalidSpecification
+		}
+		for _, ch := range sourceSHA256 {
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+				return catalog.ISO{}, catalog.ErrInvalidSpecification
+			}
+		}
 	}
 	osType := strings.TrimSpace(spec.OSType)
 	if osType == "" {
 		osType = "linux"
 	}
+	arch := strings.ToLower(strings.TrimSpace(spec.Architecture))
+	if arch == "" {
+		arch = "amd64"
+	}
+	if arch != "amd64" && arch != "arm64" {
+		return catalog.ISO{}, catalog.ErrInvalidSpecification
+	}
 	bootable := true
 	if spec.Bootable != nil {
 		bootable = *spec.Bootable
+	}
+	state := "ready"
+	if sourceURL != "" || spec.UploadPending {
+		state = "preparing"
 	}
 	id, err := newUUID()
 	if err != nil {
 		return catalog.ISO{}, err
 	}
-	var item catalog.ISO
-	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.isos
-		(id, project_id, name, url, os_type, bootable, size_bytes, state)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 'ready')
-		RETURNING id, COALESCE(project_id::text, ''), name, url, os_type, bootable, size_bytes, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at`,
-		id, spec.ProjectID, name, rawURL, osType, bootable, spec.SizeBytes).
-		Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Bootable,
-			&item.SizeBytes, &item.State, &item.AttachedVMID, &item.CreatedAt, &item.UpdatedAt)
+	item, err := scanISO(c.pool.QueryRow(ctx, `INSERT INTO latticeve.isos
+		(id, project_id, name, url, source_url, source_sha256, os_type, architecture, bootable, size_bytes, state)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		RETURNING id::text, COALESCE(project_id::text, ''), name, url, os_type, architecture, bootable, size_bytes,
+			COALESCE(encode(raw_sha256, 'hex'), ''), import_error, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at, source_url, source_sha256`,
+		id, spec.ProjectID, name, rawURL, sourceURL, sourceSHA256, osType, arch, bootable, spec.SizeBytes, state))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -893,25 +944,42 @@ func (c *Catalog) AttachISO(ctx context.Context, projectID, isoID, vmID string) 
 	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(isoID) || !catalog.ValidUUID(vmID) {
 		return catalog.ISO{}, catalog.ErrInvalidSpecification
 	}
-	var vmExists bool
-	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 AND state NOT IN ('deleting', 'deleted'))`, vmID, projectID).Scan(&vmExists); err != nil {
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
 		return catalog.ISO{}, err
 	}
-	if !vmExists {
+	defer tx.Rollback(context.Background())
+
+	var vmRuntime string
+	err = tx.QueryRow(ctx, `SELECT runtime FROM latticeve.virtual_machines
+		WHERE id = $1 AND project_id = $2 AND state NOT IN ('deleting', 'deleted') FOR UPDATE`, vmID, projectID).Scan(&vmRuntime)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ISO{}, catalog.ErrNotFound
 	}
-	var item catalog.ISO
-	err := c.pool.QueryRow(ctx, `UPDATE latticeve.isos
+	if err != nil {
+		return catalog.ISO{}, err
+	}
+	if vmRuntime == "firecracker" {
+		return catalog.ISO{}, catalog.ErrConflict
+	}
+	item, err := scanISO(tx.QueryRow(ctx, `UPDATE latticeve.isos
 		SET attached_vm_id = $3, updated_at = now()
-		WHERE id = $1 AND (project_id = $2 OR project_id IS NULL) AND state = 'ready' AND attached_vm_id IS NULL
-		RETURNING id, COALESCE(project_id::text, ''), name, url, os_type, bootable, size_bytes, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at`,
-		isoID, projectID, vmID).
-		Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Bootable,
-			&item.SizeBytes, &item.State, &item.AttachedVMID, &item.CreatedAt, &item.UpdatedAt)
+		WHERE id = $1 AND (project_id = $2 OR project_id IS NULL) AND state = 'ready'
+			AND (attached_vm_id IS NULL OR raw_sha256 IS NOT NULL)
+		RETURNING id::text, COALESCE(project_id::text, ''), name, url, os_type, architecture, bootable, size_bytes,
+			COALESCE(encode(raw_sha256, 'hex'), ''), import_error, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at, source_url, source_sha256`,
+		isoID, projectID, vmID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ISO{}, catalog.ErrConflict
 	}
 	if err != nil {
+		return catalog.ISO{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET iso_id = $1, updated_at = now() WHERE id = $2 AND project_id = $3`,
+		isoID, vmID, projectID); err != nil {
+		return catalog.ISO{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return catalog.ISO{}, err
 	}
 	return item, nil
@@ -921,25 +989,77 @@ func (c *Catalog) DetachISO(ctx context.Context, projectID, isoID string) (catal
 	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(isoID) {
 		return catalog.ISO{}, catalog.ErrInvalidSpecification
 	}
-	var item catalog.ISO
-	err := c.pool.QueryRow(ctx, `UPDATE latticeve.isos
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.ISO{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	item, err := scanISO(tx.QueryRow(ctx, `UPDATE latticeve.isos
 		SET attached_vm_id = NULL, updated_at = now()
-		WHERE id = $1 AND state <> 'deleted' AND attached_vm_id IS NOT NULL
+		WHERE id = $1 AND state <> 'deleted' AND (attached_vm_id IS NOT NULL OR EXISTS (
+			SELECT 1 FROM latticeve.virtual_machines vm
+			WHERE vm.iso_id = $1 AND vm.project_id = $2 AND vm.state <> 'deleted'
+		))
 			AND (project_id = $2 OR (project_id IS NULL AND EXISTS (
 				SELECT 1 FROM latticeve.virtual_machines vm
-				WHERE vm.id = latticeve.isos.attached_vm_id AND vm.project_id = $2
+				WHERE (vm.id = latticeve.isos.attached_vm_id OR vm.iso_id = $1) AND vm.project_id = $2
 			)))
-		RETURNING id, COALESCE(project_id::text, ''), name, url, os_type, bootable, size_bytes, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at`,
-		isoID, projectID).
-		Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Bootable,
-			&item.SizeBytes, &item.State, &item.AttachedVMID, &item.CreatedAt, &item.UpdatedAt)
+		RETURNING id::text, COALESCE(project_id::text, ''), name, url, os_type, architecture, bootable, size_bytes,
+			COALESCE(encode(raw_sha256, 'hex'), ''), import_error, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at, source_url, source_sha256`,
+		isoID, projectID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ISO{}, catalog.ErrNotFound
 	}
 	if err != nil {
 		return catalog.ISO{}, err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET iso_id = NULL, updated_at = now() WHERE iso_id = $1 AND project_id = $2`,
+		isoID, projectID); err != nil {
+		return catalog.ISO{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.ISO{}, err
+	}
 	return item, nil
+}
+
+func (c *Catalog) DetachVMISO(ctx context.Context, projectID, vmID string) (catalog.VM, error) {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(vmID) {
+		return catalog.VM{}, catalog.ErrInvalidSpecification
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.VM{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var prevISOID string
+	err = tx.QueryRow(ctx, `SELECT coalesce(iso_id::text, '') FROM latticeve.virtual_machines
+		WHERE id = $1 AND project_id = $2 AND state NOT IN ('deleting', 'deleted') FOR UPDATE`, vmID, projectID).Scan(&prevISOID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.VM{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.VM{}, err
+	}
+	vm, err := scanVMRow(tx.QueryRow(ctx, `UPDATE latticeve.virtual_machines
+		SET iso_id = NULL, updated_at = now()
+		WHERE id = $1 AND project_id = $2
+		RETURNING `+vmColumns, vmID, projectID))
+	if err != nil {
+		return catalog.VM{}, err
+	}
+	if prevISOID != "" {
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.isos SET attached_vm_id = NULL, updated_at = now()
+			WHERE id = $1 AND attached_vm_id = $2`, prevISOID, vmID); err != nil {
+			return catalog.VM{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.VM{}, err
+	}
+	return vm, nil
 }
 
 func (c *Catalog) DeleteISO(ctx context.Context, projectID, isoID string) error {
@@ -948,7 +1068,8 @@ func (c *Catalog) DeleteISO(ctx context.Context, projectID, isoID string) error 
 	}
 	tag, err := c.pool.Exec(ctx, `UPDATE latticeve.isos
 		SET state = 'deleted', updated_at = now()
-		WHERE id = $1 AND project_id = $2 AND state <> 'deleted' AND attached_vm_id IS NULL`, isoID, projectID)
+		WHERE id = $1 AND project_id = $2 AND state <> 'deleted' AND attached_vm_id IS NULL
+			AND NOT EXISTS (SELECT 1 FROM latticeve.virtual_machines vm WHERE vm.iso_id = $1 AND vm.state <> 'deleted')`, isoID, projectID)
 	if err != nil {
 		return err
 	}

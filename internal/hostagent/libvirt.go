@@ -46,6 +46,8 @@ type DomainSpec struct {
 	CPUs         int
 	MemoryBytes  int64
 	DiskPath     string
+	BootISOPath  string
+	BootFromISO  bool
 	CloudInitISO string
 	DataDisks    []DomainDataDisk
 	Interfaces   []DomainInterface
@@ -69,6 +71,9 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 	}
 	if spec.CloudInitISO != "" && !filepath.IsAbs(spec.CloudInitISO) {
 		return nil, errors.New("cloud-init ISO path must be absolute")
+	}
+	if spec.BootISOPath != "" && !filepath.IsAbs(spec.BootISOPath) {
+		return nil, errors.New("boot ISO path must be absolute")
 	}
 	for _, d := range spec.DataDisks {
 		if !filepath.IsAbs(d.Path) || len(d.DeviceName) != 3 || !strings.HasPrefix(d.DeviceName, "vd") || d.DeviceName == "vda" || (d.Format != "raw" && d.Format != "qcow2") {
@@ -193,6 +198,9 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 	type domainCPU struct {
 		Mode string `xml:"mode,attr"`
 	}
+	type osBoot struct {
+		Dev string `xml:"dev,attr"`
+	}
 	type domain struct {
 		XMLName xml.Name  `xml:"domain"`
 		Type    string    `xml:"type,attr"`
@@ -202,7 +210,8 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 		VCPU    int       `xml:"vcpu"`
 		CPU     domainCPU `xml:"cpu"`
 		OS      struct {
-			Type osType `xml:"type"`
+			Type osType   `xml:"type"`
+			Boot []osBoot `xml:"boot"`
 		} `xml:"os"`
 		Features struct {
 			ACPI *struct{} `xml:"acpi"`
@@ -227,17 +236,29 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 			Target: diskTarget{Dev: d.DeviceName, Bus: "virtio"},
 		})
 	}
+	cdBus := "sata"
+	if arch == "aarch64" {
+		cdBus = "scsi"
+	}
+	nextCD := "sda"
+	if spec.BootISOPath != "" {
+		disks = append(disks, disk{
+			Type:     "file",
+			Device:   "cdrom",
+			Driver:   diskDriver{Name: "qemu", Type: "raw"},
+			Source:   diskSource{File: spec.BootISOPath},
+			Target:   diskTarget{Dev: nextCD, Bus: cdBus},
+			ReadOnly: &struct{}{},
+		})
+		nextCD = "sdb"
+	}
 	if spec.CloudInitISO != "" {
-		cdBus := "sata"
-		if arch == "aarch64" {
-			cdBus = "scsi"
-		}
 		disks = append(disks, disk{
 			Type:     "file",
 			Device:   "cdrom",
 			Driver:   diskDriver{Name: "qemu", Type: "raw"},
 			Source:   diskSource{File: spec.CloudInitISO},
-			Target:   diskTarget{Dev: "sda", Bus: cdBus},
+			Target:   diskTarget{Dev: nextCD, Bus: cdBus},
 			ReadOnly: &struct{}{},
 		})
 	}
@@ -286,6 +307,11 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 		},
 	}
 	doc.OS.Type = osType{Arch: arch, Machine: machine, Value: "hvm"}
+	if spec.BootISOPath != "" && spec.BootFromISO {
+		doc.OS.Boot = []osBoot{{Dev: "cdrom"}, {Dev: "hd"}}
+	} else {
+		doc.OS.Boot = []osBoot{{Dev: "hd"}}
+	}
 	if arch == "x86_64" {
 		doc.Features.ACPI = &struct{}{}
 		doc.Features.APIC = &struct{}{}
