@@ -397,8 +397,8 @@
                 <Disc size={14}/>Install from ISO (KVM)
               </button>
             </div>
-            {#if bootSource === 'template' && templates.length >= cardsPerPage}{@render pickerSearch(bootImages, 'boot image')}{/if}
-            {#if bootSource === 'iso' && readyISOs.length >= cardsPerPage}{@render pickerSearch(bootISOs, 'ISO')}{/if}
+            {#if bootSource === 'template' && templates.length > cardsPerPage}{@render pickerSearch(bootImages, 'boot image')}{/if}
+            {#if bootSource === 'iso' && readyISOs.length > cardsPerPage}{@render pickerSearch(bootISOs, 'ISO')}{/if}
           </div>
           {#if bootSource === 'template'}
             {#if !templates.length}
@@ -445,14 +445,14 @@
           {/if}
         </section>
 
-        <!-- 2. Instance Type & Storage -->
+        <!-- 2. Instance Type -->
         <section class="panel p-5 grid gap-4">
           <div class="row flex-wrap justify-between gap-2">
             <div class="row gap-2.5">
               <span class="step-num">2</span>
-              <div><h2>Instance type &amp; storage</h2><p class="text-xs muted">Choose vCPU and memory, customize the root disk, and optionally attach additional data disks</p></div>
+              <div><h2>Instance type</h2><p class="text-xs muted">Choose vCPU and memory sizing</p></div>
             </div>
-            {#if offerings.length >= cardsPerPage}{@render pickerSearch(instanceTypes, 'instance type')}{/if}
+            {#if offerings.length > cardsPerPage}{@render pickerSearch(instanceTypes, 'instance type')}{/if}
           </div>
           {#if !offerings.length}
             <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
@@ -473,110 +473,131 @@
               {/each}
             {/snippet}
             {@render pickerCards(instanceTypes, 'instance type', offeringCards)}
-            {#if selectedOffering}
-              <div class="panel p-4 bg-(--raised) grid gap-2.5">
-                <div class="row flex-wrap justify-between gap-2">
-                  <label class="row gap-2 text-xs font-medium" for="custom-root-disk-gib">
-                    <HardDrive size={14} class="muted"/>
-                    <span>Root disk size (GiB)</span>
-                  </label>
-                  {#if diskCustomized}
-                    <button type="button" class="btn small" onclick={() => { diskCustomized = false; customRootDiskGiB = defaultRootDiskGiB; idempotencyKey = newKey(); }}>
-                      <RotateCcw size={12}/>Reset to {defaultRootDiskGiB} GiB default
-                    </button>
-                  {/if}
-                </div>
-                <div class="row flex-wrap gap-3">
-                  <input id="custom-root-disk-gib" class="input mono w-36" type="number" min={minRootDiskGiB} max={16384} step={1}
-                    value={customRootDiskGiB}
-                    oninput={e => {
-                      const val = Number(e.currentTarget.value);
-                      customRootDiskGiB = Number.isFinite(val) ? val : 0;
-                      diskCustomized = true;
-                      idempotencyKey = newKey();
-                    }}/>
-                  <span class="text-xs muted">
-                    {#if rootDiskValid}
-                      {bytes(effectiveRootDiskBytes)}{#if rootDiskIsCustom} (customized from {bytes(selectedOffering.root_disk_bytes)} default){:else} (instance type default){/if}
-                    {:else}
-                      <span class="text-error">Enter a whole number between {minRootDiskGiB} and 16384 GiB.</span>
-                    {/if}
-                  </span>
-                </div>
-                {#if minRootDiskGiB > 1}
-                  <p class="text-xs muted">Minimum {minRootDiskGiB} GiB required for the selected template image.</p>
-                {/if}
-              </div>
-
-              <!-- Additional data disks -->
-              <div class="panel p-4 bg-(--raised) grid gap-3">
-                <div class="row flex-wrap justify-between gap-2">
-                  <div class="row gap-2">
-                    <HardDrive size={14} class="muted"/>
-                    <div>
-                      <span class="text-xs font-medium">Additional disks (optional)</span>
-                      <p class="text-xs muted">Provisioned as attached project volumes (<span class="mono">vdb</span>–<span class="mono">vdi</span>) on initial launch</p>
-                    </div>
-                  </div>
-                  <button type="button" class="btn small" disabled={dataDisks.length >= 8} onclick={addDataDisk}>
-                    <Plus size={13}/>Add disk
-                  </button>
-                </div>
-                {#if dataDisks.length}
-                  <div class="grid gap-2">
-                    {#each dataDisks as disk, idx (disk.id)}
-                      {const dev = $derived(`vd${String.fromCharCode(98 + idx)}`)}
-                      {const sizeOk = $derived(Number.isInteger(disk.sizeGiB) && disk.sizeGiB >= 1 && disk.sizeGiB <= 16384)}
-                      <div class="disk-row">
-                        <span class="pill mono text-xs">{dev}</span>
-                        <input class="input disk-name" type="text" maxlength="128"
-                          aria-label={`Disk ${idx + 1} name`}
-                          placeholder={`${name.trim() || 'instance'}-disk-${idx + 1}`}
-                          value={disk.name}
-                          oninput={e => updateDataDisk(disk.id, { name: e.currentTarget.value })}/>
-                        <label class="row gap-1.5 text-xs muted shrink-0">
-                          <input class={['input mono w-24', { 'border-error': !sizeOk }]} type="number" min="1" max="16384" step="1"
-                            aria-label={`Disk ${idx + 1} size in GiB`}
-                            value={disk.sizeGiB}
-                            oninput={e => {
-                              const val = Number(e.currentTarget.value);
-                              updateDataDisk(disk.id, { sizeGiB: Number.isFinite(val) ? val : 0 });
-                            }}/>
-                          <span>GiB</span>
-                        </label>
-                        <select class="input mono w-24" aria-label={`Disk ${idx + 1} format`}
-                          value={isFirecracker ? 'raw' : disk.format}
-                          disabled={isFirecracker}
-                          onchange={e => updateDataDisk(disk.id, { format: e.currentTarget.value as 'raw' | 'qcow2' })}>
-                          <option value="qcow2">qcow2</option>
-                          <option value="raw">raw</option>
-                        </select>
-                        <button type="button" class="icon danger-icon" aria-label={`Remove disk ${dev}`} title={`Remove disk ${dev}`} onclick={() => removeDataDisk(disk.id)}>
-                          <Trash2 size={14}/>
-                        </button>
-                      </div>
-                    {/each}
-                  </div>
-                  {#if !dataDisksValid}
-                    <p class="text-xs text-error">Each additional disk size must be a whole number between 1 and 16384 GiB.</p>
-                  {/if}
-                  {#if isFirecracker}
-                    <p class="text-xs muted">Firecracker microVMs require <code class="mono">raw</code> format for additional disks.</p>
-                  {/if}
-                {/if}
-              </div>
-            {/if}
           {/if}
         </section>
 
-        <!-- 3. Network -->
+        <!-- 3. Storage -->
+        <section class="panel p-5 grid gap-4">
+          <div class="row gap-2.5">
+            <span class="step-num">3</span>
+            <div><h2>Storage</h2><p class="text-xs muted">Configure root disk size, storage pool, and optional additional data disks</p></div>
+          </div>
+          {#if storagePools.length}
+            <label class="grid gap-1.5 max-w-md">
+              <span class="label">Storage pool (optional)</span>
+              <select class="input" bind:value={storagePoolID} onchange={() => idempotencyKey = newKey()}>
+                <option value="">Auto (most free space)</option>
+                {#each storagePools as sp (sp.id)}
+                  <option value={sp.id}>{sp.name} · {sp.backend} ({bytes(sp.available_bytes)} free)</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
+          {#if !selectedOffering}
+            <p class="text-xs muted">Select an instance type above to configure root and data disks.</p>
+          {:else}
+            <div class="panel p-4 bg-(--raised) grid gap-2.5">
+              <div class="row flex-wrap justify-between gap-2">
+                <label class="row gap-2 text-xs font-medium" for="custom-root-disk-gib">
+                  <HardDrive size={14} class="muted"/>
+                  <span>Root disk size (GiB)</span>
+                </label>
+                {#if diskCustomized}
+                  <button type="button" class="btn small" onclick={() => { diskCustomized = false; customRootDiskGiB = defaultRootDiskGiB; idempotencyKey = newKey(); }}>
+                    <RotateCcw size={12}/>Reset to {defaultRootDiskGiB} GiB default
+                  </button>
+                {/if}
+              </div>
+              <div class="row flex-wrap gap-3">
+                <input id="custom-root-disk-gib" class="input mono w-36" type="number" min={minRootDiskGiB} max={16384} step={1}
+                  value={customRootDiskGiB}
+                  oninput={e => {
+                    const val = Number(e.currentTarget.value);
+                    customRootDiskGiB = Number.isFinite(val) ? val : 0;
+                    diskCustomized = true;
+                    idempotencyKey = newKey();
+                  }}/>
+                <span class="text-xs muted">
+                  {#if rootDiskValid}
+                    {bytes(effectiveRootDiskBytes)}{#if rootDiskIsCustom} (customized from {bytes(selectedOffering.root_disk_bytes)} default){:else} (instance type default){/if}
+                  {:else}
+                    <span class="text-error">Enter a whole number between {minRootDiskGiB} and 16384 GiB.</span>
+                  {/if}
+                </span>
+              </div>
+              {#if minRootDiskGiB > 1}
+                <p class="text-xs muted">Minimum {minRootDiskGiB} GiB required for the selected template image.</p>
+              {/if}
+            </div>
+
+            <!-- Additional data disks -->
+            <div class="panel p-4 bg-(--raised) grid gap-3">
+              <div class="row flex-wrap justify-between gap-2">
+                <div class="row gap-2">
+                  <HardDrive size={14} class="muted"/>
+                  <div>
+                    <span class="text-xs font-medium">Additional disks (optional)</span>
+                    <p class="text-xs muted">Provisioned as attached project volumes (<span class="mono">vdb</span>–<span class="mono">vdi</span>) on initial launch</p>
+                  </div>
+                </div>
+                <button type="button" class="btn small" disabled={dataDisks.length >= 8} onclick={addDataDisk}>
+                  <Plus size={13}/>Add disk
+                </button>
+              </div>
+              {#if dataDisks.length}
+                <div class="grid gap-2">
+                  {#each dataDisks as disk, idx (disk.id)}
+                    {const dev = $derived(`vd${String.fromCharCode(98 + idx)}`)}
+                    {const sizeOk = $derived(Number.isInteger(disk.sizeGiB) && disk.sizeGiB >= 1 && disk.sizeGiB <= 16384)}
+                    <div class="disk-row">
+                      <span class="pill mono text-xs">{dev}</span>
+                      <input class="input disk-name" type="text" maxlength="128"
+                        aria-label={`Disk ${idx + 1} name`}
+                        placeholder={`${name.trim() || 'instance'}-disk-${idx + 1}`}
+                        value={disk.name}
+                        oninput={e => updateDataDisk(disk.id, { name: e.currentTarget.value })}/>
+                      <label class="row gap-1.5 text-xs muted shrink-0">
+                        <input class={['input mono w-24', { 'border-error': !sizeOk }]} type="number" min="1" max="16384" step="1"
+                          aria-label={`Disk ${idx + 1} size in GiB`}
+                          value={disk.sizeGiB}
+                          oninput={e => {
+                            const val = Number(e.currentTarget.value);
+                            updateDataDisk(disk.id, { sizeGiB: Number.isFinite(val) ? val : 0 });
+                          }}/>
+                        <span>GiB</span>
+                      </label>
+                      <select class="input mono w-24" aria-label={`Disk ${idx + 1} format`}
+                        value={isFirecracker ? 'raw' : disk.format}
+                        disabled={isFirecracker}
+                        onchange={e => updateDataDisk(disk.id, { format: e.currentTarget.value as 'raw' | 'qcow2' })}>
+                        <option value="qcow2">qcow2</option>
+                        <option value="raw">raw</option>
+                      </select>
+                      <button type="button" class="icon danger-icon" aria-label={`Remove disk ${dev}`} title={`Remove disk ${dev}`} onclick={() => removeDataDisk(disk.id)}>
+                        <Trash2 size={14}/>
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+                {#if !dataDisksValid}
+                  <p class="text-xs text-error">Each additional disk size must be a whole number between 1 and 16384 GiB.</p>
+                {/if}
+                {#if isFirecracker}
+                  <p class="text-xs muted">Firecracker microVMs require <code class="mono">raw</code> format for additional disks.</p>
+                {/if}
+              {/if}
+            </div>
+          {/if}
+        </section>
+
+        <!-- 4. Network -->
         <section class="panel p-5 grid gap-4">
           <div class="row flex-wrap justify-between gap-2">
             <div class="row gap-2.5">
-              <span class="step-num">3</span>
+              <span class="step-num">4</span>
               <div><h2>Network</h2><p class="text-xs muted">Attach an OVN subnet or launch isolated</p></div>
             </div>
-            {#if networks.length >= cardsPerPage}{@render pickerSearch(networkPicker, 'network')}{/if}
+            {#if networks.length > cardsPerPage}{@render pickerSearch(networkPicker, 'network')}{/if}
           </div>
           {#if !networks.length}
             <div class="card-grid">
@@ -611,17 +632,17 @@
           {/if}
         </section>
 
-        <!-- 4. SSH Keypairs -->
+        <!-- 5. SSH Keypairs -->
         <section class="panel p-5 grid gap-4">
           <div class="row flex-wrap justify-between gap-2">
             <div class="row gap-2.5">
-              <span class="step-num">4</span>
+              <span class="step-num">5</span>
               <div>
                 <h2>SSH keypairs</h2>
                 <p class="text-xs muted">Optional keys injected via cloud-init{#if selectedKeys.length} · {selectedKeys.length} selected{/if}</p>
               </div>
             </div>
-            {#if sshKeys.length >= cardsPerPage}{@render pickerSearch(keypairs, 'SSH keypair')}{/if}
+            {#if sshKeys.length > cardsPerPage}{@render pickerSearch(keypairs, 'SSH keypair')}{/if}
           </div>
           {#if !sshKeys.length}
             <p class="text-xs muted">No SSH keypairs in this project yet.</p>
@@ -645,27 +666,16 @@
           {/if}
         </section>
 
-        <!-- 5. Instance Details -->
+        <!-- 6. Instance Details -->
         <section class="panel p-5 grid gap-4">
           <div class="row gap-2.5">
-            <span class="step-num">5</span>
+            <span class="step-num">6</span>
             <div><h2>Instance details</h2><p class="text-xs muted">Name and optional cloud-init user data</p></div>
           </div>
           <label class="grid gap-1.5 max-w-md">
             <span class="label">Instance name</span>
             <input class="input" bind:value={name} required maxlength="128" placeholder="web-01" oninput={() => idempotencyKey = newKey()}/>
           </label>
-          {#if storagePools.length}
-            <label class="grid gap-1.5 max-w-md">
-              <span class="label">Storage pool (optional)</span>
-              <select class="input" bind:value={storagePoolID} onchange={() => idempotencyKey = newKey()}>
-                <option value="">Auto (most free space)</option>
-                {#each storagePools as sp (sp.id)}
-                  <option value={sp.id}>{sp.name} · {sp.backend} ({bytes(sp.available_bytes)} free)</option>
-                {/each}
-              </select>
-            </label>
-          {/if}
           <div class="grid gap-2">
             <div class="row gap-3">
               <button type="button" class="link" onclick={() => showCloudInit = !showCloudInit}>
