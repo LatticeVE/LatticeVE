@@ -1174,12 +1174,78 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/cluster/k3s-images/catalog:
+    get:
+      tags: [Cluster]
+      operationId: listK3sImageCatalog
+      summary: List official K3s images available from the upstream catalog
+      description: Requires system view access. Fetches (or reads from cache) the LatticeVE-k3s-images catalog index and annotates each entry with local template import state and host architecture availability.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - name: refresh
+          in: query
+          schema: { type: boolean }
+          description: Bypass the in-memory catalog cache and fetch index.json from upstream.
+      responses:
+        '200':
+          description: Available official K3s catalog images.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [images, manifest_url, auto_import]
+                properties:
+                  images:
+                    type: array
+                    items: { $ref: '#/components/schemas/K3sCatalogImage' }
+                  manifest_url: { type: string }
+                  auto_import: { type: string, enum: ['off', 'matching-arch', 'all'] }
+                  fetched_at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '502': { description: Failed to fetch or parse upstream K3s image manifest. }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/cluster/k3s-images/import:
+    post:
+      tags: [Cluster]
+      operationId: importK3sCatalogImage
+      summary: Import a selected official K3s image and its Firecracker kernel
+      description: Requires a system administrator principal. Upserts the selected entry from the official K3s catalog and schedules background download and SHA-256 verification of both the ext4 rootfs and paired Firecracker kernel.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                k3s_version: { type: string }
+                architecture: { type: string, enum: [amd64, arm64] }
+      responses:
+        '202':
+          description: Official K3s image import scheduled.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [template]
+                properties:
+                  template: { $ref: '#/components/schemas/Template' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '502': { description: Failed to fetch upstream K3s image manifest. }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/cluster/k3s-images/sync:
     post:
       tags: [Cluster]
       operationId: syncK3sImageCatalog
-      summary: Sync official K3s image templates immediately
-      description: Requires a system administrator principal. Fetches the configured LatticeVE-k3s-images catalog manifest and upserts official global K3s templates.
+      summary: Refresh official K3s image catalog and run configured auto-import
+      description: Requires a system administrator principal. Refreshes the configured LatticeVE-k3s-images catalog manifest and upserts images matching the controller's auto-import policy.
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
       responses:
         '200':
@@ -1188,10 +1254,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [synced, manifest_url]
+                required: [synced, catalog_count, manifest_url]
                 properties:
                   synced: { type: integer }
+                  catalog_count: { type: integer }
                   manifest_url: { type: string }
+                  images:
+                    type: array
+                    items: { $ref: '#/components/schemas/K3sCatalogImage' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '502': { description: Failed to fetch or parse upstream K3s image manifest. }
@@ -3496,6 +3566,7 @@ paths:
                 network_id: { type: string, format: uuid }
                 storage_pool_id: { type: string, format: uuid }
                 runtime: { type: string, enum: [libvirt, firecracker], description: "Defaults from template format ('firecracker' for firecracker_ext4, 'libvirt' for raw)." }
+                architecture: { type: string, enum: [amd64, arm64], description: "CPU architecture for the cluster nodes. Inferred from template_id when provided; defaults to amd64." }
                 cni: { type: string, enum: [cilium, flannel], default: cilium }
                 k3s_version: { type: string, minLength: 8, maxLength: 64 }
                 template_id: { type: string, format: uuid, description: "Optional template override. For Firecracker clusters this defaults to the ready official image matching k3s_version." }
@@ -6430,6 +6501,7 @@ components:
         storage_pool_id: { type: string, format: uuid }
         name: { type: string }
         runtime: { type: string, enum: [libvirt, firecracker] }
+        architecture: { type: string, enum: [amd64, arm64] }
         cni: { type: string, enum: [cilium, flannel] }
         k3s_version: { type: string }
         template_id: { type: string, format: uuid }
@@ -6732,6 +6804,7 @@ components:
         image_ref: { type: string, minLength: 1, maxLength: 2048 }
         os_type: { type: string, minLength: 1, maxLength: 128 }
         format: { type: string, enum: [raw, firecracker_ext4], default: raw }
+        architecture: { type: string, enum: [amd64, arm64], default: amd64 }
         minimum_cpus: { type: integer, minimum: 1 }
         minimum_memory_bytes: { type: integer, format: int64, minimum: 1 }
         source_url: { type: string, format: uri, maxLength: 2048, description: Optional public HTTPS URL to import asynchronously; requires the controller template store. }
@@ -6746,6 +6819,7 @@ components:
         image_ref: { type: string }
         os_type: { type: string }
         format: { type: string, enum: [raw, firecracker_ext4] }
+        architecture: { type: string, enum: [amd64, arm64] }
         minimum_cpus: { type: integer, minimum: 1 }
         minimum_memory_bytes: { type: integer, format: int64, minimum: 1 }
         raw_size_bytes: { type: integer, format: int64 }
@@ -6759,6 +6833,28 @@ components:
         cilium_version: { type: string, description: Cilium version embedded in an official image. }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    K3sCatalogImage:
+      type: object
+      required: [k3s_version, architecture, format, name, os_type, minimum_cpus, minimum_memory_bytes, rootfs_size_bytes, rootfs_sha256, kernel_version, kernel_size_bytes, kernel_sha256, status, host_available]
+      properties:
+        k3s_version: { type: string }
+        architecture: { type: string, enum: [amd64, arm64] }
+        format: { type: string, enum: [firecracker_ext4] }
+        name: { type: string }
+        os_type: { type: string }
+        minimum_cpus: { type: integer }
+        minimum_memory_bytes: { type: integer, format: int64 }
+        rootfs_size_bytes: { type: integer, format: int64 }
+        rootfs_sha256: { type: string }
+        kernel_version: { type: string }
+        kernel_size_bytes: { type: integer, format: int64 }
+        kernel_sha256: { type: string }
+        cilium_version: { type: string }
+        helm_version: { type: string }
+        status: { type: string, enum: [not_imported, preparing, ready, error] }
+        template_id: { type: string, format: uuid }
+        import_error: { type: string }
+        host_available: { type: boolean }
     CreateVMOfferingInput:
       type: object
       additionalProperties: false

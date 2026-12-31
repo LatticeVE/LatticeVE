@@ -13,13 +13,20 @@ import (
 	"github.com/latticeve/latticeve/internal/templates"
 )
 
-const templateImportTimeout = 30 * time.Minute
+const (
+	templateImportTimeout = 30 * time.Minute
+	maxKernelImportBytes  = 256 << 20
+)
 
 type TemplateImportCatalog interface {
 	ListPendingTemplateImports(ctx context.Context) ([]catalog.TemplateImport, error)
 	RecordTemplateImportError(ctx context.Context, templateID, message string) error
 	RecordVerifiedRawTemplate(ctx context.Context, templateID string, sizeBytes int64, digest [32]byte) error
 	TemplateUploadLimit(ctx context.Context, templateID string) (int64, error)
+}
+
+type readyKernelImportLister interface {
+	ListReadyTemplatesWithKernels(ctx context.Context) ([]catalog.TemplateImport, error)
 }
 
 type TemplateImporter struct {
@@ -82,6 +89,46 @@ func (i *TemplateImporter) ProcessPending(ctx context.Context) error {
 				}
 			}
 		}
+	}
+	if ks, ok := i.Store.(templates.KernelStore); ok {
+		if lister, ok := i.Catalog.(readyKernelImportLister); ok {
+			readyKernels, kErr := lister.ListReadyTemplatesWithKernels(ctx)
+			if kErr != nil {
+				return kErr
+			}
+			for _, rec := range readyKernels {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if rec.KernelURL == "" || rec.KernelSHA256 == "" || ks.HasKernel(rec.KernelSHA256) {
+					continue
+				}
+				if err := i.importKernel(ctx, rec.KernelURL, rec.KernelSHA256, ks); err != nil && i.Logf != nil {
+					i.Logf("backfill kernel for template %s failed: %v", rec.TemplateID, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (i *TemplateImporter) importKernel(ctx context.Context, kernelURL, kernelSHA256 string, ks templates.KernelStore) error {
+	timeout := i.Timeout
+	if timeout <= 0 {
+		timeout = templateImportTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	downloader := i.Downloader
+	if downloader == nil {
+		downloader = &templates.Downloader{}
+	}
+	sizeBytes, created, err := downloader.ImportKernelURL(fetchCtx, kernelURL, kernelSHA256, maxKernelImportBytes, ks)
+	if err != nil {
+		return err
+	}
+	if created && i.Logf != nil {
+		i.Logf("imported firecracker kernel sha256=%s (%d bytes)", kernelSHA256, sizeBytes)
 	}
 	return nil
 }
@@ -152,6 +199,16 @@ func (i *TemplateImporter) importOne(ctx context.Context, record catalog.Templat
 			return catalog.ErrQuotaExceeded
 		}
 		return err
+	}
+	if record.KernelURL != "" && record.KernelSHA256 != "" {
+		if ks, ok := i.Store.(templates.KernelStore); ok {
+			if kErr := i.importKernel(fetchCtx, record.KernelURL, record.KernelSHA256, ks); kErr != nil {
+				if created {
+					_ = i.Store.Delete(record.TemplateID)
+				}
+				return kErr
+			}
+		}
 	}
 	dbCtx, dbCancel := context.WithTimeout(ctx, 10*time.Second)
 	err = i.Catalog.RecordVerifiedRawTemplate(dbCtx, record.TemplateID, sizeBytes, digest)

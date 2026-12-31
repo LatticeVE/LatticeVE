@@ -114,6 +114,120 @@ func TestK3sImageSyncerDisabled(t *testing.T) {
 	}
 }
 
+type fakeCatalogListers struct {
+	templates []catalog.Template
+	zones     []catalog.Zone
+	hosts     map[string][]catalog.Host
+}
+
+func (f *fakeCatalogListers) ListTemplates(context.Context) ([]catalog.Template, error) {
+	return f.templates, nil
+}
+func (f *fakeCatalogListers) ListZones(context.Context) ([]catalog.Zone, error) {
+	return f.zones, nil
+}
+func (f *fakeCatalogListers) ListHosts(_ context.Context, zoneID string) ([]catalog.Host, error) {
+	return f.hosts[zoneID], nil
+}
+
+func TestK3sCatalogListImportAndAutoImportModes(t *testing.T) {
+	amdEntry := testImageEntry("v1.37.4+k3s1", "almalinux10-k3s-v1.37.4-k3s1-amd64")
+	amdEntry.OSType = "linux"
+	armEntry := testImageEntry("v1.37.4+k3s1", "almalinux10-k3s-v1.37.4-k3s1-arm64")
+	armEntry.Arch = "arm64"
+	armEntry.OSType = "linux"
+
+	store := &fakeOfficialTemplateStore{}
+	listers := &fakeCatalogListers{
+		templates: []catalog.Template{{
+			ID:           "00000000-0000-4000-8000-000000000101",
+			Name:         amdEntry.Name,
+			OfficialK3s:  true,
+			K3sVersion:   amdEntry.K3sVersion,
+			Format:       "firecracker_ext4",
+			Architecture: "amd64",
+			State:        "ready",
+		}},
+		zones: []catalog.Zone{{ID: "00000000-0000-4000-8000-000000000001", Name: "z1"}},
+		hosts: map[string][]catalog.Host{
+			"00000000-0000-4000-8000-000000000001": {{ID: "h1", State: "enabled", Architecture: "amd64"}},
+		},
+	}
+	syncer := &K3sImageSyncer{
+		Store:       store,
+		Templates:   listers,
+		Hosts:       listers,
+		ManifestURL: "https://images.example.test/index.json",
+		AutoImport:  "off",
+		HTTPClient:  imageManifestResponse(t, []k3s.ImageManifestEntry{amdEntry, armEntry}),
+	}
+
+	// AutoImport=off refreshes cache without upserting templates.
+	if synced, err := syncer.SyncOnce(context.Background()); err != nil || synced != 0 || len(store.specs) != 0 {
+		t.Fatalf("AutoImport=off SyncOnce = synced=%d err=%v specs=%d", synced, err, len(store.specs))
+	}
+
+	// AutoImport=matching-arch imports only amd64 (matching enabled host).
+	syncer.AutoImport = "matching-arch"
+	if synced, err := syncer.SyncOnce(context.Background()); err != nil || synced != 1 || len(store.specs) != 1 || store.specs[0].Architecture != "amd64" {
+		t.Fatalf("AutoImport=matching-arch SyncOnce = synced=%d err=%v specs=%#v", synced, err, store.specs)
+	}
+	syncer.AutoImport = "off"
+	store.specs = nil
+
+	h := HandlerWithOptions(HandlerOptions{
+		Ready:          func(context.Context) error { return nil },
+		Authorizer:     dynamicSysAuth{allowFn: func() bool { return true }},
+		Authenticator:  fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.test", Subject: "admin", Type: "user"}},
+		K3sImageSyncer: syncer,
+	})
+
+	// GET /api/v1/cluster/k3s-images/catalog annotates local state + host availability.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/cluster/k3s-images/catalog", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET catalog = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var catResp struct {
+		Images     []catalog.K3sCatalogImage `json:"images"`
+		AutoImport string                    `json:"auto_import"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &catResp); err != nil {
+		t.Fatalf("decode catalog: %v", err)
+	}
+	if len(catResp.Images) != 2 || catResp.AutoImport != "off" {
+		t.Fatalf("unexpected catalog response: %#v", catResp)
+	}
+	if catResp.Images[0].Architecture != "amd64" || catResp.Images[0].Status != "ready" || !catResp.Images[0].HostAvailable {
+		t.Fatalf("unexpected amd64 catalog item: %#v", catResp.Images[0])
+	}
+	if catResp.Images[1].Architecture != "arm64" || catResp.Images[1].Status != "not_imported" || catResp.Images[1].HostAvailable {
+		t.Fatalf("unexpected arm64 catalog item: %#v", catResp.Images[1])
+	}
+
+	// POST /api/v1/cluster/k3s-images/import imports only the chosen arm64 image.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cluster/k3s-images/import", strings.NewReader(`{"name":"almalinux10-k3s-v1.37.4-k3s1-arm64"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted || len(store.specs) != 1 || store.specs[0].Architecture != "arm64" {
+		t.Fatalf("POST import = %d body=%s specs=%#v", rec.Code, rec.Body.String(), store.specs)
+	}
+
+	// Unknown image -> 404
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cluster/k3s-images/import", strings.NewReader(`{"name":"does-not-exist"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST import missing = %d, want 404", rec.Code)
+	}
+}
+
 func TestSyncK3sImageCatalogRoute(t *testing.T) {
 	store := &fakeOfficialTemplateStore{}
 	syncer := &K3sImageSyncer{

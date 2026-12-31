@@ -39,6 +39,11 @@ type RawVerifiedReplacer interface {
 	ReplaceRawVerified(ctx context.Context, templateID string, src io.Reader, maxBytes int64, expectedSHA256 string) (int64, [sha256.Size]byte, bool, error)
 }
 
+type KernelStore interface {
+	HasKernel(sha256Hex string) bool
+	ImportKernelVerified(ctx context.Context, expectedSHA256 string, src io.Reader, maxBytes int64) (int64, bool, error)
+}
+
 type Downloader struct {
 	// Client is optional and intended for tests. Production callers use the
 	// SSRF-restricted client constructed by safeHTTPClient.
@@ -180,4 +185,59 @@ func (d *Downloader) ImportURL(ctx context.Context, rawURL, expectedSHA256, temp
 		}
 	}
 	return sizeBytes, digest, created, nil
+}
+
+// ImportKernelURL downloads a public HTTPS Firecracker guest kernel, verifies
+// its mandatory SHA-256 digest, and stores it in store. If store already holds
+// the verified kernel for expectedSHA256, no network request is made.
+func (d *Downloader) ImportKernelURL(ctx context.Context, rawURL, expectedSHA256 string, limit int64, store KernelStore) (int64, bool, error) {
+	if _, err := ValidateSourceURL(rawURL); err != nil {
+		return 0, false, err
+	}
+	if store == nil || limit <= 0 {
+		return 0, false, errors.New("invalid kernel import request")
+	}
+	normalizedSHA, ok := ValidSourceSHA256(expectedSHA256)
+	if !ok || normalizedSHA == "" {
+		return 0, false, errors.New("kernel import requires a valid sha256 digest")
+	}
+	if store.HasKernel(normalizedSHA) {
+		return 0, false, nil
+	}
+	var client *http.Client
+	if d != nil && d.Client != nil {
+		cloned := *d.Client
+		cloned.CheckRedirect = safeRedirectPolicy
+		client = &cloned
+	} else {
+		client = safeHTTPClient()
+		client.CheckRedirect = safeRedirectPolicy
+	}
+	defer client.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, false, ErrUnsafeURL
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("User-Agent", "latticeve-template-importer/1")
+	response, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, ErrUnsafeURL) || errors.Is(err, ErrDownloadFailed) {
+			return 0, false, err
+		}
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		return 0, false, fmt.Errorf("%w: request failed", ErrDownloadFailed)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return 0, false, fmt.Errorf("%w: HTTP %d", ErrDownloadFailed, response.StatusCode)
+	}
+	if response.ContentLength > limit {
+		return 0, false, fmt.Errorf("%w: kernel exceeds size limit", ErrDownloadFailed)
+	}
+	return store.ImportKernelVerified(ctx, normalizedSHA, response.Body, limit)
 }

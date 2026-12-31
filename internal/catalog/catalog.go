@@ -240,6 +240,7 @@ type Template struct {
 	ImageRef           string    `json:"image_ref"`
 	OSType             string    `json:"os_type"`
 	Format             string    `json:"format"`
+	Architecture       string    `json:"architecture"`
 	MinimumCPUs        int       `json:"minimum_cpus"`
 	MinimumMemoryBytes int64     `json:"minimum_memory_bytes"`
 	RawSizeBytes       int64     `json:"raw_size_bytes,omitempty"`
@@ -274,6 +275,7 @@ type TemplateSpec struct {
 	ImageRef           string
 	OSType             string
 	Format             string
+	Architecture       string
 	MinimumCPUs        int
 	MinimumMemoryBytes int64
 	SourceURL          string
@@ -285,6 +287,7 @@ type OfficialK3sTemplateSpec struct {
 	ImageRef           string
 	OSType             string
 	Format             string
+	Architecture       string
 	MinimumCPUs        int
 	MinimumMemoryBytes int64
 	SourceURL          string
@@ -301,6 +304,29 @@ type TemplateImport struct {
 	ProjectID    string
 	SourceURL    string
 	SourceSHA256 string
+	KernelURL    string
+	KernelSHA256 string
+}
+
+type K3sCatalogImage struct {
+	K3sVersion         string `json:"k3s_version"`
+	Architecture       string `json:"architecture"`
+	Format             string `json:"format"`
+	Name               string `json:"name"`
+	OSType             string `json:"os_type"`
+	MinimumCPUs        int    `json:"minimum_cpus"`
+	MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
+	RootfsSizeBytes    int64  `json:"rootfs_size_bytes"`
+	RootfsSHA256       string `json:"rootfs_sha256"`
+	KernelVersion      string `json:"kernel_version"`
+	KernelSizeBytes    int64  `json:"kernel_size_bytes"`
+	KernelSHA256       string `json:"kernel_sha256"`
+	CiliumVersion      string `json:"cilium_version,omitempty"`
+	HelmVersion        string `json:"helm_version,omitempty"`
+	Status             string `json:"status"`
+	TemplateID         string `json:"template_id,omitempty"`
+	ImportError        string `json:"import_error,omitempty"`
+	HostAvailable      bool   `json:"host_available"`
 }
 
 type VMOffering struct {
@@ -554,6 +580,8 @@ type HostVMTask struct {
 	TemplateFormat string            `json:"template_format,omitempty"`
 	RawSizeBytes   int64             `json:"raw_size_bytes,omitempty"`
 	RawSHA256      string            `json:"raw_sha256,omitempty"`
+	KernelVersion  string            `json:"kernel_version,omitempty"`
+	KernelSHA256   string            `json:"kernel_sha256,omitempty"`
 	Interfaces     []HostVMInterface `json:"interfaces,omitempty"`
 	DataVolumes    []HostVMVolume    `json:"data_volumes,omitempty"`
 	CloudInit      *HostVMCloudInit  `json:"cloud_init,omitempty"`
@@ -646,6 +674,7 @@ type K3sCluster struct {
 	StoragePoolID          string     `json:"storage_pool_id,omitempty"`
 	Name                   string     `json:"name"`
 	Runtime                string     `json:"runtime"`
+	Architecture           string     `json:"architecture"`
 	CNI                    string     `json:"cni"`
 	K3sVersion             string     `json:"k3s_version"`
 	TemplateID             string     `json:"template_id"`
@@ -696,6 +725,7 @@ type K3sClusterCreateSpec struct {
 	StoragePoolID          string
 	Name                   string
 	Runtime                string
+	Architecture           string
 	CNI                    string
 	K3sVersion             string
 	TemplateID             string

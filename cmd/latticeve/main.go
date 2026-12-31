@@ -364,11 +364,23 @@ func run() error {
 				}
 				interval = parsed
 			}
+			autoImport := strings.ToLower(strings.TrimSpace(os.Getenv("LATTICEVE_K3S_IMAGE_AUTO_IMPORT")))
+			if autoImport == "" {
+				autoImport = "off"
+			}
+			switch autoImport {
+			case "off", "matching-arch", "all":
+			default:
+				return errors.New("LATTICEVE_K3S_IMAGE_AUTO_IMPORT must be off, matching-arch, or all")
+			}
 			k3sImageSyncer = &controller.K3sImageSyncer{
 				Store:       catalogStore,
+				Templates:   catalogStore,
+				Hosts:       catalogStore,
 				ManifestURL: manifestURL,
 				Interval:    interval,
 				Timeout:     30 * time.Second,
+				AutoImport:  autoImport,
 				Logf:        log.Printf,
 			}
 		}

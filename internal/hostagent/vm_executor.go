@@ -22,12 +22,17 @@ type TemplateDownloader interface {
 	OpenRawTemplate(ctx context.Context, templateID string) (io.ReadCloser, error)
 }
 
+type KernelDownloader interface {
+	OpenTemplateKernel(ctx context.Context, templateID string) (io.ReadCloser, error)
+}
+
 type VMExecutor struct {
 	HostID           string
 	Pools            map[string]*os.Root
 	PoolPaths        map[string]string
 	Libvirt          *LibvirtManager
 	Firecracker      *FirecrackerManager
+	KernelCacheDir   string
 	Templates        TemplateDownloader
 	CloudInit        CloudInitBuilder
 	Runner           CmdRunner

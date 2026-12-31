@@ -246,8 +246,88 @@ func downloadRawTemplate(tasks catalog.HostTasks, store TemplateContentStore) ht
 		defer file.Close()
 		rc := http.NewResponseController(w)
 		_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Minute))
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(sizeBytes, 10))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, file)
+	}
+}
+
+type templateKernelSHAProvider interface {
+	HostTemplateKernelSHA256(ctx context.Context, templateID string) (string, error)
+}
+
+type templateKernelOpener interface {
+	OpenKernel(sha256Hex string) (*os.File, int64, error)
+}
+
+func downloadTemplateKernel(tasks catalog.HostTasks, store TemplateContentStore) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if tasks == nil || store == nil {
+			writeProblem(w, "host template kernel distribution is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		shaProvider, ok := tasks.(templateKernelSHAProvider)
+		kernelOpener, okStore := store.(templateKernelOpener)
+		if !ok || !okStore {
+			writeProblem(w, "host template kernel distribution is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		hostID, fingerprint, ok := requireHostCertificate(w, r)
+		if !ok {
+			return
+		}
+		templateID := r.PathValue("templateID")
+		if !catalog.ValidUUID(templateID) {
+			writeProblem(w, "templateID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		err := tasks.HostCanDownloadTemplate(r.Context(), hostID, fingerprint, templateID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "host is disabled or in maintenance", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrForbidden) {
+			writeProblem(w, "template is not assigned to this host", http.StatusForbidden)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "templateID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "host verification failed", http.StatusInternalServerError)
+			return
+		}
+		kernelSHA, err := shaProvider.HostTemplateKernelSHA256(r.Context(), templateID)
+		if errors.Is(err, catalog.ErrNotFound) || kernelSHA == "" {
+			writeProblem(w, "template kernel not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "template kernel lookup failed", http.StatusInternalServerError)
+			return
+		}
+		file, sizeBytes, err := kernelOpener.OpenKernel(kernelSHA)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "template kernel file not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "template kernel unavailable", http.StatusInternalServerError)
+			return
+		}
+		defer file.Close()
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(15 * time.Minute))
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Length", strconv.FormatInt(sizeBytes, 10))
+		w.Header().Set("X-LatticeVE-Kernel-SHA256", kernelSHA)
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.Copy(w, file)

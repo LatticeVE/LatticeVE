@@ -28,14 +28,21 @@ func (c *Catalog) HostCanDownloadTemplate(ctx context.Context, hostID string, fi
 		return err
 	}
 	var allowed bool
-	err := c.pool.QueryRow(ctx, `SELECT EXISTS (
-		SELECT 1 FROM latticeve.vm_root_disk_intents i
-		JOIN latticeve.virtual_machines vm ON vm.id = i.vm_id
-		WHERE (i.host_id = $1::uuid OR vm.host_id = $1::uuid)
-			AND i.template_id = $2::uuid
-			AND i.released_at IS NULL
-			AND vm.state <> 'deleted'
-	)`, hostID, templateID).Scan(&allowed)
+	err := c.pool.QueryRow(ctx, `SELECT
+		EXISTS (
+			SELECT 1 FROM latticeve.vm_root_disk_intents i
+			JOIN latticeve.virtual_machines vm ON vm.id = i.vm_id
+			WHERE (i.host_id = $1::uuid OR vm.host_id = $1::uuid)
+				AND i.template_id = $2::uuid
+				AND i.released_at IS NULL
+				AND vm.state <> 'deleted'
+		)
+		OR EXISTS (
+			SELECT 1 FROM latticeve.virtual_machines vm
+			WHERE vm.host_id = $1::uuid
+				AND vm.template_id = $2::uuid
+				AND vm.state <> 'deleted'
+		)`, hostID, templateID).Scan(&allowed)
 	if err != nil {
 		return err
 	}
@@ -43,6 +50,21 @@ func (c *Catalog) HostCanDownloadTemplate(ctx context.Context, hostID string, fi
 		return catalog.ErrForbidden
 	}
 	return nil
+}
+
+func (c *Catalog) HostTemplateKernelSHA256(ctx context.Context, templateID string) (string, error) {
+	if !catalog.ValidUUID(templateID) {
+		return "", catalog.ErrInvalidSpecification
+	}
+	var kernelSHA256 string
+	err := c.pool.QueryRow(ctx, `SELECT kernel_sha256 FROM latticeve.templates WHERE id = $1`, templateID).Scan(&kernelSHA256)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", catalog.ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(kernelSHA256), nil
 }
 
 func (c *Catalog) VerifyHostCertificate(ctx context.Context, hostID string, fingerprint []byte) error {
@@ -218,6 +240,7 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 						) AND EXISTS (
 							SELECT 1 FROM latticeve.templates t
 							WHERE t.id = vm.template_id AND t.state = 'ready'
+								AND ($5 = '' OR t.architecture = $5)
 								AND t.raw_size_bytes IS NOT NULL AND t.raw_size_bytes <= vm.root_disk_bytes
 								AND vm.root_disk_bytes % 512 = 0
 						) AND NOT EXISTS (
@@ -245,7 +268,7 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		attempts = j.attempts + 1, fencing_token = j.fencing_token + 1, updated_at = now()
 	FROM candidate WHERE j.id = candidate.candidate_id
 	RETURNING j.id::text, j.project_id::text, j.action, j.resource_id::text, j.vm_generation, j.fencing_token, j.request`,
-			hostID, zoneID, hostLeaseOwner(hostID), lease.Seconds()).Scan(&jobID, &projectID, &action, &vmID, &vmGen, &fence, &vmJobRequest)
+			hostID, zoneID, hostLeaseOwner(hostID), lease.Seconds(), arch).Scan(&jobID, &projectID, &action, &vmID, &vmGen, &fence, &vmJobRequest)
 		if errors.Is(err, pgx.ErrNoRows) {
 			var storageJobID, storageProjectID, storageAction, storageResourceID string
 			var storageRequest []byte
@@ -298,14 +321,14 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		}
 
 		var vmPoolID, preferredPoolID, vmDiskID pgtype.Text
-		var vmRuntime, tplFormat, cloudInitUserData, cloudInitNetCfg, mmdsJSON, bootArgs string
+		var vmRuntime, tplFormat, tplKernelVersion, tplKernelSHA256, cloudInitUserData, cloudInitNetCfg, mmdsJSON, bootArgs string
 		var cloudInitEncrypted bool
-		if err := tx.QueryRow(ctx, `SELECT vm.name, vm.template_id::text, t.format, vm.runtime, vm.cpus, vm.memory_bytes, vm.root_disk_bytes,
+		if err := tx.QueryRow(ctx, `SELECT vm.name, vm.template_id::text, t.format, t.kernel_version, t.kernel_sha256, vm.runtime, vm.cpus, vm.memory_bytes, vm.root_disk_bytes,
 			vm.storage_pool_id::text, vm.preferred_storage_pool_id::text, vm.root_disk_id::text, vm.cloud_init_user_data, vm.cloud_init_network_config, vm.mmds_json, vm.boot_args, vm.cloud_init_encrypted
 		FROM latticeve.virtual_machines vm
 		JOIN latticeve.templates t ON t.id = vm.template_id
 		WHERE vm.id = $1 AND vm.project_id = $2 FOR UPDATE OF vm`,
-			vmID, projectID).Scan(&vmName, &templateID, &tplFormat, &vmRuntime, &cpus, &memoryBytes, &rootDiskBytes, &vmPoolID, &preferredPoolID, &vmDiskID, &cloudInitUserData, &cloudInitNetCfg, &mmdsJSON, &bootArgs, &cloudInitEncrypted); err != nil {
+			vmID, projectID).Scan(&vmName, &templateID, &tplFormat, &tplKernelVersion, &tplKernelSHA256, &vmRuntime, &cpus, &memoryBytes, &rootDiskBytes, &vmPoolID, &preferredPoolID, &vmDiskID, &cloudInitUserData, &cloudInitNetCfg, &mmdsJSON, &bootArgs, &cloudInitEncrypted); err != nil {
 			return catalog.HostVMTask{}, false, err
 		}
 		if cloudInitEncrypted {
@@ -334,7 +357,10 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 			CPUs:           cpus,
 			MemoryBytes:    memoryBytes,
 			RootDiskBytes:  rootDiskBytes,
+			TemplateID:     templateID,
 			TemplateFormat: tplFormat,
+			KernelVersion:  tplKernelVersion,
+			KernelSHA256:   tplKernelSHA256,
 			MMDSJSON:       mmdsJSON,
 			BootArgs:       bootArgs,
 			FencingToken:   fence,

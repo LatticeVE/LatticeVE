@@ -90,20 +90,20 @@ func ParseImageManifest(body []byte) (ImageManifest, error) {
 		if !ValidK3sVersion(entry.K3sVersion) {
 			return ImageManifest{}, fmt.Errorf("image %d has invalid k3s_version %q", i, entry.K3sVersion)
 		}
-		if entry.Arch != "amd64" {
+		if entry.Arch != "amd64" && entry.Arch != "arm64" {
 			return ImageManifest{}, fmt.Errorf("image %d has unsupported arch %q", i, entry.Arch)
 		}
 		if entry.Format != "firecracker_ext4" {
 			return ImageManifest{}, fmt.Errorf("image %d has unsupported format %q", i, entry.Format)
 		}
 		if entry.Name == "" {
-			entry.Name = "almalinux10-k3s-" + imageVersionTag(entry.K3sVersion) + "-amd64"
+			entry.Name = "almalinux10-k3s-" + imageVersionTag(entry.K3sVersion) + "-" + entry.Arch
 		}
 		if len([]rune(entry.Name)) > 128 || strings.ContainsAny(entry.Name, "\x00\r\n\t") {
 			return ImageManifest{}, fmt.Errorf("image %d has invalid name", i)
 		}
 		if entry.OSType == "" {
-			entry.OSType = "almalinux-10-k3s"
+			entry.OSType = "linux"
 		}
 		if len([]rune(entry.OSType)) > 128 || strings.ContainsAny(entry.OSType, "\x00\r\n\t") {
 			return ImageManifest{}, fmt.Errorf("image %d has invalid os_type", i)
@@ -144,9 +144,9 @@ func ParseImageManifest(body []byte) (ImageManifest, error) {
 		if len(entry.CiliumVersion) > 64 || strings.ContainsAny(entry.CiliumVersion, " \t\r\n\x00") {
 			return ImageManifest{}, fmt.Errorf("image %d has invalid cilium_version", i)
 		}
-		key := entry.K3sVersion + "/" + entry.Format
+		key := entry.K3sVersion + "/" + entry.Format + "/" + entry.Arch
 		if _, exists := seen[key]; exists {
-			return ImageManifest{}, fmt.Errorf("duplicate image entry for %s", entry.K3sVersion)
+			return ImageManifest{}, fmt.Errorf("duplicate image entry for %s (%s)", entry.K3sVersion, entry.Arch)
 		}
 		seen[key] = struct{}{}
 	}

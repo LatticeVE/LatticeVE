@@ -18,6 +18,10 @@ func validateOfficialK3sTemplateSpec(spec catalog.OfficialK3sTemplateSpec) (cata
 	spec.ImageRef = strings.TrimSpace(spec.ImageRef)
 	spec.OSType = strings.TrimSpace(spec.OSType)
 	spec.Format = strings.TrimSpace(spec.Format)
+	spec.Architecture = strings.TrimSpace(spec.Architecture)
+	if spec.Architecture == "" {
+		spec.Architecture = "amd64"
+	}
 	spec.SourceURL = strings.TrimSpace(spec.SourceURL)
 	spec.SourceSHA256 = strings.ToLower(strings.TrimSpace(spec.SourceSHA256))
 	spec.K3sVersion = strings.TrimSpace(spec.K3sVersion)
@@ -30,6 +34,7 @@ func validateOfficialK3sTemplateSpec(spec catalog.OfficialK3sTemplateSpec) (cata
 		spec.ImageRef == "" || len(spec.ImageRef) > 2048 || strings.ContainsRune(spec.ImageRef, '\x00') ||
 		spec.OSType == "" || len([]rune(spec.OSType)) > 128 || strings.ContainsRune(spec.OSType, '\x00') ||
 		spec.Format != "firecracker_ext4" ||
+		(spec.Architecture != "amd64" && spec.Architecture != "arm64") ||
 		spec.MinimumCPUs <= 0 || spec.MinimumMemoryBytes <= 0 ||
 		!k3s.ValidK3sVersion(spec.K3sVersion) ||
 		spec.KernelVersion == "" || len(spec.KernelVersion) > 128 || strings.ContainsAny(spec.KernelVersion, " \t\r\n\x00") ||
@@ -74,19 +79,19 @@ func (c *Catalog) UpsertOfficialK3sTemplate(ctx context.Context, spec catalog.Of
 	existing, err := scanTemplate(tx.QueryRow(ctx, `SELECT `+templateColumns+`
 		FROM latticeve.templates
 		WHERE project_id IS NULL
-			AND (name = $1 OR (official_k3s = true AND k3s_version = $2 AND format = $3))
-		FOR UPDATE`, spec.Name, spec.K3sVersion, spec.Format))
+			AND (name = $1 OR (official_k3s = true AND k3s_version = $2 AND format = $3 AND architecture = $4))
+		FOR UPDATE`, spec.Name, spec.K3sVersion, spec.Format, spec.Architecture))
 	if errors.Is(err, pgx.ErrNoRows) {
 		id, idErr := newUUID()
 		if idErr != nil {
 			return catalog.Template{}, idErr
 		}
 		item, insertErr := scanTemplate(tx.QueryRow(ctx, `INSERT INTO latticeve.templates
-			(id, project_id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state,
+			(id, project_id, name, image_ref, os_type, format, architecture, minimum_cpus, minimum_memory_bytes, state,
 				source_url, source_sha256, official_k3s, k3s_version, kernel_version, kernel_url, kernel_sha256, cilium_version)
-			VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, 'preparing', $8, $9, true, $10, $11, $12, $13, $14)
+			VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8, 'preparing', $9, $10, true, $11, $12, $13, $14, $15)
 			RETURNING `+templateColumns,
-			id, spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.MinimumCPUs, spec.MinimumMemoryBytes,
+			id, spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.Architecture, spec.MinimumCPUs, spec.MinimumMemoryBytes,
 			spec.SourceURL, spec.SourceSHA256, spec.K3sVersion, spec.KernelVersion, spec.KernelURL, spec.KernelSHA256, spec.CiliumVersion))
 		if insertErr != nil {
 			return catalog.Template{}, mapConflict(insertErr)
@@ -99,7 +104,7 @@ func (c *Catalog) UpsertOfficialK3sTemplate(ctx context.Context, spec catalog.Of
 	if err != nil {
 		return catalog.Template{}, err
 	}
-	if !existing.OfficialK3s || existing.Name != spec.Name {
+	if !existing.OfficialK3s || existing.Name != spec.Name || existing.Architecture != spec.Architecture {
 		return catalog.Template{}, catalog.ErrConflict
 	}
 
@@ -149,13 +154,16 @@ func (c *Catalog) UpsertOfficialK3sTemplate(ctx context.Context, spec catalog.Of
 	return item, nil
 }
 
-func resolveOfficialK3sTemplateRow(ctx context.Context, q queryRower, version, format string) (catalog.Template, error) {
+func resolveOfficialK3sTemplateRow(ctx context.Context, q queryRower, version, format, architecture string) (catalog.Template, error) {
+	if strings.TrimSpace(architecture) == "" {
+		architecture = "amd64"
+	}
 	return scanTemplate(q.QueryRow(ctx, `SELECT `+templateColumns+`
 		FROM latticeve.templates
 		WHERE project_id IS NULL AND official_k3s = true AND state = 'ready'
-			AND k3s_version = $1 AND format = $2
+			AND k3s_version = $1 AND format = $2 AND architecture = $3
 		ORDER BY updated_at DESC, id
-		LIMIT 1 FOR SHARE`, version, format))
+		LIMIT 1 FOR SHARE`, version, format, architecture))
 }
 
 func loadK3sTemplateForUpgradeTx(ctx context.Context, tx pgx.Tx, projectID, templateID string) (catalog.Template, error) {
@@ -170,10 +178,10 @@ func loadK3sTemplateForUpgradeTx(ctx context.Context, tx pgx.Tx, projectID, temp
 }
 
 func resolveK3sUpgradeTemplateTx(ctx context.Context, tx pgx.Tx, projectID, clusterID, version, explicitTemplateID string) (catalog.Template, error) {
-	var runtime, currentTemplateID, cpOfferingID, workerOfferingID string
-	if err := tx.QueryRow(ctx, `SELECT runtime, template_id::text, control_plane_offering_id::text, worker_offering_id::text
+	var runtime, clusterArch, currentTemplateID, cpOfferingID, workerOfferingID string
+	if err := tx.QueryRow(ctx, `SELECT runtime, architecture, template_id::text, control_plane_offering_id::text, worker_offering_id::text
 		FROM latticeve.k3s_clusters WHERE id = $1 AND project_id = $2`, clusterID, projectID).
-		Scan(&runtime, &currentTemplateID, &cpOfferingID, &workerOfferingID); err != nil {
+		Scan(&runtime, &clusterArch, &currentTemplateID, &cpOfferingID, &workerOfferingID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.Template{}, catalog.ErrNotFound
 		}
@@ -206,7 +214,7 @@ func resolveK3sUpgradeTemplateTx(ctx context.Context, tx pgx.Tx, projectID, clus
 				return catalog.Template{}, catalog.ErrK3sImageUnavailable
 			}
 		} else {
-			tpl, err = resolveOfficialK3sTemplateRow(ctx, tx, version, format)
+			tpl, err = resolveOfficialK3sTemplateRow(ctx, tx, version, format, clusterArch)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return catalog.Template{}, catalog.ErrK3sImageUnavailable
 			}
@@ -219,6 +227,9 @@ func resolveK3sUpgradeTemplateTx(ctx context.Context, tx pgx.Tx, projectID, clus
 		return catalog.Template{}, catalog.ErrTemplateVersionMismatch
 	}
 	if (runtime == "firecracker" && tpl.Format != "firecracker_ext4") || (runtime == "libvirt" && tpl.Format != "raw") {
+		return catalog.Template{}, catalog.ErrOfferingUnavailable
+	}
+	if clusterArch != "" && tpl.Architecture != "" && tpl.Architecture != clusterArch {
 		return catalog.Template{}, catalog.ErrOfferingUnavailable
 	}
 	if err := ensureTemplateOfferingCompatibilityTx(ctx, tx, projectID, cpOfferingID, workerOfferingID, tpl); err != nil {

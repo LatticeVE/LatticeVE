@@ -226,6 +226,144 @@ func digestFilename(templateID string) string {
 	return strings.ToLower(templateID) + ".sha256"
 }
 
+const kernelsSubdir = "kernels"
+
+func kernelRelPath(sha256Hex string) (string, bool) {
+	norm, ok := ValidSourceSHA256(sha256Hex)
+	if !ok || norm == "" {
+		return "", false
+	}
+	return kernelsSubdir + "/" + norm + ".vmlinux", true
+}
+
+func (s *Store) ensureKernelsDir() error {
+	if err := s.root.Mkdir(kernelsSubdir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
+}
+
+// HasKernel reports whether a verified kernel artifact for sha256Hex is stored on disk.
+func (s *Store) HasKernel(sha256Hex string) bool {
+	if s == nil || s.root == nil {
+		return false
+	}
+	rel, ok := kernelRelPath(sha256Hex)
+	if !ok {
+		return false
+	}
+	info, err := s.root.Stat(rel)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0
+}
+
+// ImportKernelVerified streams a Firecracker guest kernel (x86_64 vmlinux or arm64 Image),
+// verifies its SHA-256 digest against expectedSHA256, and atomically publishes it under
+// kernels/<sha256>.vmlinux. Unlike raw disk templates, kernels are not 512-byte aligned.
+func (s *Store) ImportKernelVerified(ctx context.Context, expectedSHA256 string, src io.Reader, maxBytes int64) (int64, bool, error) {
+	if s == nil || s.root == nil || src == nil || maxBytes <= 0 {
+		return 0, false, catalog.ErrInvalidSpecification
+	}
+	norm, ok := ValidSourceSHA256(expectedSHA256)
+	if !ok || norm == "" {
+		return 0, false, catalog.ErrInvalidSpecification
+	}
+	expectedBytes, _ := hex.DecodeString(norm)
+	if err := s.ensureKernelsDir(); err != nil {
+		return 0, false, err
+	}
+	finalRel := kernelsSubdir + "/" + norm + ".vmlinux"
+	if info, err := s.root.Stat(finalRel); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		return info.Size(), false, nil
+	}
+
+	tmpRel := kernelsSubdir + "/.import-" + rand.Text()
+	file, err := s.root.OpenFile(tmpRel, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return 0, false, err
+	}
+	defer s.root.Remove(tmpRel)
+	defer file.Close()
+
+	hasher := sha256.New()
+	reader := ctxReader{ctx: ctx, src: io.LimitReader(src, maxBytes+1)}
+	sizeBytes, err := io.Copy(io.MultiWriter(file, hasher), reader)
+	if err != nil {
+		return 0, false, err
+	}
+	if sizeBytes == 0 {
+		return 0, false, catalog.ErrInvalidSpecification
+	}
+	if sizeBytes > maxBytes {
+		return 0, false, errors.Join(catalog.ErrInvalidSpecification, catalog.ErrTemplateTooLarge)
+	}
+	if err := file.Sync(); err != nil {
+		return 0, false, err
+	}
+	if err := file.Close(); err != nil {
+		return 0, false, err
+	}
+	var digest [sha256.Size]byte
+	copy(digest[:], hasher.Sum(nil))
+	if subtle.ConstantTimeCompare(digest[:], expectedBytes) != 1 {
+		return sizeBytes, false, ErrChecksumMismatch
+	}
+	if err := s.root.Rename(tmpRel, finalRel); err != nil {
+		return 0, false, err
+	}
+	if kdir, err := s.root.Open(kernelsSubdir); err == nil {
+		_ = kdir.Sync()
+		_ = kdir.Close()
+	}
+	return sizeBytes, true, nil
+}
+
+// OpenKernel opens a stored verified kernel artifact by its SHA-256 digest.
+func (s *Store) OpenKernel(sha256Hex string) (*os.File, int64, error) {
+	if s == nil || s.root == nil {
+		return nil, 0, catalog.ErrInvalidSpecification
+	}
+	rel, ok := kernelRelPath(sha256Hex)
+	if !ok {
+		return nil, 0, catalog.ErrInvalidSpecification
+	}
+	file, err := s.root.Open(rel)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, 0, catalog.ErrNotFound
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, 0, catalog.ErrConflict
+	}
+	return file, info.Size(), nil
+}
+
+// DeleteKernel removes a stored kernel artifact if present.
+func (s *Store) DeleteKernel(sha256Hex string) error {
+	if s == nil || s.root == nil {
+		return catalog.ErrInvalidSpecification
+	}
+	rel, ok := kernelRelPath(sha256Hex)
+	if !ok {
+		return catalog.ErrInvalidSpecification
+	}
+	if err := s.root.Remove(rel); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if kdir, err := s.root.Open(kernelsSubdir); err == nil {
+		_ = kdir.Sync()
+		_ = kdir.Close()
+	}
+	return nil
+}
+
 func (s *Store) cachedDigest(templateID string, info fs.FileInfo) ([sha256.Size]byte, bool) {
 	var zero [sha256.Size]byte
 	raw, err := s.root.ReadFile(digestFilename(templateID))

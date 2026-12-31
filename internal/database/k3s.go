@@ -19,7 +19,7 @@ import (
 	"github.com/latticeve/latticeve/internal/k3s"
 )
 
-const k3sClusterColumns = `id::text, project_id::text, network_id::text, coalesce(storage_pool_id::text, ''), name, runtime, cni, k3s_version, template_id::text,
+const k3sClusterColumns = `id::text, project_id::text, network_id::text, coalesce(storage_pool_id::text, ''), name, runtime, architecture, cni, k3s_version, template_id::text,
 	control_plane_offering_id::text, worker_offering_id::text, control_plane_count, worker_count,
 	autoscale_enabled, min_workers, max_workers, scale_up_cpu_percent, scale_down_cpu_percent, cooldown_seconds, last_scaled_at, last_scale_reason,
 	auto_upgrade_enabled, upgrade_channel, last_upgraded_at,
@@ -27,7 +27,7 @@ const k3sClusterColumns = `id::text, project_id::text, network_id::text, coalesc
 
 func scanK3sCluster(row interface{ Scan(...any) error }) (catalog.K3sCluster, error) {
 	var c catalog.K3sCluster
-	err := row.Scan(&c.ID, &c.ProjectID, &c.NetworkID, &c.StoragePoolID, &c.Name, &c.Runtime, &c.CNI, &c.K3sVersion, &c.TemplateID,
+	err := row.Scan(&c.ID, &c.ProjectID, &c.NetworkID, &c.StoragePoolID, &c.Name, &c.Runtime, &c.Architecture, &c.CNI, &c.K3sVersion, &c.TemplateID,
 		&c.ControlPlaneOfferingID, &c.WorkerOfferingID, &c.ControlPlaneCount, &c.WorkerCount,
 		&c.AutoscaleEnabled, &c.MinWorkers, &c.MaxWorkers, &c.ScaleUpCPUPercent, &c.ScaleDownCPUPercent, &c.CooldownSeconds, &c.LastScaledAt, &c.LastScaleReason,
 		&c.AutoUpgradeEnabled, &c.UpgradeChannel, &c.LastUpgradedAt,
@@ -231,6 +231,10 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 	if runtime != "" && runtime != "firecracker" && runtime != "libvirt" {
 		return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
 	}
+	arch := strings.TrimSpace(spec.Architecture)
+	if arch != "" && arch != "amd64" && arch != "arm64" {
+		return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+	}
 	if spec.TemplateID == "" {
 		if runtime == "" {
 			runtime = "firecracker"
@@ -238,7 +242,10 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 		if runtime != "firecracker" {
 			return catalog.K3sCluster{}, "", catalog.ErrK3sImageUnavailable
 		}
-		tpl, resolveErr := resolveOfficialK3sTemplateRow(ctx, tx, spec.K3sVersion, "firecracker_ext4")
+		if arch == "" {
+			arch = "amd64"
+		}
+		tpl, resolveErr := resolveOfficialK3sTemplateRow(ctx, tx, spec.K3sVersion, "firecracker_ext4", arch)
 		if errors.Is(resolveErr, pgx.ErrNoRows) {
 			return catalog.K3sCluster{}, "", catalog.ErrK3sImageUnavailable
 		}
@@ -250,16 +257,25 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 
 	var minCPUs int
 	var minMem int64
-	var tplFormat string
+	var tplFormat, tplArch string
 	var tplOfficial bool
 	var tplK3sVersion string
-	err = tx.QueryRow(ctx, `SELECT minimum_cpus, minimum_memory_bytes, format, official_k3s, k3s_version FROM latticeve.templates
-		WHERE id = $1 AND state = 'ready' AND (project_id IS NULL OR project_id = $2) FOR SHARE`, spec.TemplateID, spec.ProjectID).Scan(&minCPUs, &minMem, &tplFormat, &tplOfficial, &tplK3sVersion)
+	err = tx.QueryRow(ctx, `SELECT minimum_cpus, minimum_memory_bytes, format, architecture, official_k3s, k3s_version FROM latticeve.templates
+		WHERE id = $1 AND state = 'ready' AND (project_id IS NULL OR project_id = $2) FOR SHARE`, spec.TemplateID, spec.ProjectID).Scan(&minCPUs, &minMem, &tplFormat, &tplArch, &tplOfficial, &tplK3sVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.K3sCluster{}, "", catalog.ErrNotFound
 	}
 	if err != nil {
 		return catalog.K3sCluster{}, "", err
+	}
+	if arch == "" {
+		arch = tplArch
+	}
+	if arch == "" {
+		arch = "amd64"
+	}
+	if tplArch != "" && arch != tplArch {
+		return catalog.K3sCluster{}, "", catalog.ErrOfferingUnavailable
 	}
 	if tplOfficial && tplK3sVersion != "" && tplK3sVersion != spec.K3sVersion {
 		return catalog.K3sCluster{}, "", catalog.ErrTemplateVersionMismatch
@@ -380,10 +396,10 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 	}
 
 	cluster, err := scanK3sCluster(tx.QueryRow(ctx, `INSERT INTO latticeve.k3s_clusters
-		(id, project_id, network_id, storage_pool_id, name, runtime, cni, k3s_version, template_id, control_plane_offering_id, worker_offering_id, control_plane_count, worker_count, autoscale_enabled, min_workers, max_workers, scale_up_cpu_percent, scale_down_cpu_percent, cooldown_seconds, auto_upgrade_enabled, upgrade_channel, join_token_hash, join_token, ssh_authorized_keys, callback_token, callback_token_hash)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
+		(id, project_id, network_id, storage_pool_id, name, runtime, architecture, cni, k3s_version, template_id, control_plane_offering_id, worker_offering_id, control_plane_count, worker_count, autoscale_enabled, min_workers, max_workers, scale_up_cpu_percent, scale_down_cpu_percent, cooldown_seconds, auto_upgrade_enabled, upgrade_channel, join_token_hash, join_token, ssh_authorized_keys, callback_token, callback_token_hash)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
 		RETURNING `+k3sClusterColumns,
-		id, spec.ProjectID, spec.NetworkID, poolPtr, name, runtime, cni, spec.K3sVersion, spec.TemplateID,
+		id, spec.ProjectID, spec.NetworkID, poolPtr, name, runtime, arch, cni, spec.K3sVersion, spec.TemplateID,
 		spec.ControlPlaneOfferingID, spec.WorkerOfferingID, spec.ControlPlaneCount, spec.WorkerCount,
 		spec.AutoscaleEnabled, minW, maxW, upCPU, downCPU, cooldown,
 		spec.AutoUpgradeEnabled, upgradeChannel,
@@ -711,12 +727,12 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 		return k3s.NodeState{}, err
 	}
 
-	var networkID, poolID, clusterName, runtime, cni, version, templateID, cpOffID, wOffID, joinToken, callbackToken string
+	var networkID, poolID, clusterName, runtime, clusterArch, cni, version, templateID, cpOffID, wOffID, joinToken, callbackToken string
 	var sshKeys []string
-	err = tx.QueryRow(ctx, `SELECT project_id::text, network_id::text, coalesce(storage_pool_id::text, ''), name, runtime, cni, k3s_version, template_id::text,
+	err = tx.QueryRow(ctx, `SELECT project_id::text, network_id::text, coalesce(storage_pool_id::text, ''), name, runtime, architecture, cni, k3s_version, template_id::text,
 			control_plane_offering_id::text, worker_offering_id::text, join_token, ssh_authorized_keys, callback_token
 		FROM latticeve.k3s_clusters WHERE id = $1 FOR UPDATE`, clusterID).
-		Scan(&projectID, &networkID, &poolID, &clusterName, &runtime, &cni, &version, &templateID, &cpOffID, &wOffID, &joinToken, &sshKeys, &callbackToken)
+		Scan(&projectID, &networkID, &poolID, &clusterName, &runtime, &clusterArch, &cni, &version, &templateID, &cpOffID, &wOffID, &joinToken, &sshKeys, &callbackToken)
 	if err != nil {
 		return k3s.NodeState{}, err
 	}
@@ -843,8 +859,13 @@ func (c *Catalog) ProvisionK3sNode(ctx context.Context, clusterID, role string, 
 		if nodeIP != "" {
 			mask := net.CIDRMask(prefixBits, 32)
 			netmask := fmt.Sprintf("%d.%d.%d.%d", mask[0], mask[1], mask[2], mask[3])
-			bootArgs = fmt.Sprintf("console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init root=/dev/vda rw ip=%s::%s:%s:%s:eth0:off",
-				nodeIP, gateway, netmask, nodeHost)
+			if clusterArch == "arm64" {
+				bootArgs = fmt.Sprintf("console=ttyAMA0 panic=1 init=/sbin/init root=/dev/vda rw ip=%s::%s:%s:%s:eth0:off",
+					nodeIP, gateway, netmask, nodeHost)
+			} else {
+				bootArgs = fmt.Sprintf("console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init root=/dev/vda rw ip=%s::%s:%s:%s:eth0:off",
+					nodeIP, gateway, netmask, nodeHost)
+			}
 		}
 	} else {
 		if alloc.IPv4 != "" || alloc.IPv6 != "" {

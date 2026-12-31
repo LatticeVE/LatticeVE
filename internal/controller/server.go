@@ -406,6 +406,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	mux.HandleFunc("POST /api/agent/v1/heartbeat", hostAgentHeartbeat(enrollment))
 	mux.HandleFunc("GET /api/agent/v1/ca-bundle", getAgentCABundle(opts.HostTasks, opts.AgentCARotation))
 	mux.HandleFunc("GET /api/agent/v1/templates/{templateID}/raw", downloadRawTemplate(opts.HostTasks, opts.TemplateStore))
+	mux.HandleFunc("GET /api/agent/v1/templates/{templateID}/kernel", downloadTemplateKernel(opts.HostTasks, opts.TemplateStore))
 	mux.HandleFunc("POST /api/agent/v1/tasks/claim", claimHostVMTask(opts.HostTasks))
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/renew", renewHostVMTask(opts.HostTasks))
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/complete", completeHostVMTask(opts.HostTasks))
@@ -453,6 +454,8 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /metrics", metricsLimiter.wrapHandler(metricsHandler(obsStore, opts.MetricsToken, opts.TelemetryMetrics, authenticator, sessions, authorizer)))
 	}
 	if authorizer != nil {
+		mux.Handle("GET /api/v1/cluster/k3s-images/catalog", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listK3sImageCatalog(opts.K3sImageSyncer)))
+		mux.Handle("POST /api/v1/cluster/k3s-images/import", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, importK3sCatalogImage(opts.K3sImageSyncer)))
 		mux.Handle("POST /api/v1/cluster/k3s-images/sync", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, syncK3sImageCatalog(opts.K3sImageSyncer)))
 	}
 	if opts.Storage != nil && accountAuthorizer != nil {
@@ -562,18 +565,90 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	return telemetry.WrapHTTPHandler(handler, opts.TelemetryMetrics)
 }
 
+func listK3sImageCatalog(syncer *K3sImageSyncer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if syncer == nil || syncer.Store == nil {
+			writeProblem(w, "official K3s image catalog is disabled or template store is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		manifestURL, enabled := syncer.effectiveManifestURL()
+		if !enabled {
+			writeProblem(w, "official K3s image catalog is disabled", http.StatusServiceUnavailable)
+			return
+		}
+		refresh := strings.EqualFold(r.URL.Query().Get("refresh"), "true") || r.URL.Query().Get("refresh") == "1"
+		fetchCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		images, fetchedAt, err := syncer.ListCatalog(fetchCtx, refresh)
+		if err != nil {
+			writeProblem(w, "failed to fetch official K3s image catalog: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, struct {
+			Images      []catalog.K3sCatalogImage `json:"images"`
+			ManifestURL string                    `json:"manifest_url"`
+			AutoImport  string                    `json:"auto_import"`
+			FetchedAt   *time.Time                `json:"fetched_at,omitempty"`
+		}{
+			Images:      images,
+			ManifestURL: manifestURL,
+			AutoImport:  syncer.autoImportMode(),
+			FetchedAt:   &fetchedAt,
+		})
+	}
+}
+
+func importK3sCatalogImage(syncer *K3sImageSyncer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if syncer == nil || syncer.Store == nil {
+			writeProblem(w, "official K3s image catalog is disabled or template store is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		if _, enabled := syncer.effectiveManifestURL(); !enabled {
+			writeProblem(w, "official K3s image catalog is disabled", http.StatusServiceUnavailable)
+			return
+		}
+		var input struct {
+			Name         string `json:"name"`
+			K3sVersion   string `json:"k3s_version"`
+			Architecture string `json:"architecture"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		importCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		tpl, err := syncer.ImportImage(importCtx, input.Name, input.K3sVersion, input.Architecture)
+		switch {
+		case errors.Is(err, catalog.ErrInvalidSpecification):
+			writeProblem(w, "name or k3s_version (with optional amd64/arm64 architecture) is required", http.StatusBadRequest)
+			return
+		case errors.Is(err, catalog.ErrNotFound):
+			writeProblem(w, "requested image was not found in the official K3s catalog", http.StatusNotFound)
+			return
+		case errors.Is(err, catalog.ErrConflict):
+			writeProblem(w, "a conflicting non-official template already exists with this name", http.StatusConflict)
+			return
+		case err != nil:
+			writeProblem(w, "failed to import official K3s image: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusAccepted, struct {
+			Template catalog.Template `json:"template"`
+		}{Template: tpl})
+	}
+}
+
 func syncK3sImageCatalog(syncer *K3sImageSyncer) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if syncer == nil || syncer.Store == nil {
 			writeProblem(w, "official K3s image catalog sync is disabled or template store is not configured", http.StatusServiceUnavailable)
 			return
 		}
-		manifestURL := strings.TrimSpace(syncer.ManifestURL)
-		if manifestURL == "" {
-			manifestURL = k3s.DefaultImageCatalogURL
-		}
-		switch strings.ToLower(manifestURL) {
-		case "off", "disabled":
+		manifestURL, enabled := syncer.effectiveManifestURL()
+		if !enabled {
 			writeProblem(w, "official K3s image catalog sync is disabled", http.StatusServiceUnavailable)
 			return
 		}
@@ -584,10 +659,13 @@ func syncK3sImageCatalog(syncer *K3sImageSyncer) http.HandlerFunc {
 			writeProblem(w, "failed to sync official K3s image catalog: "+err.Error(), http.StatusBadGateway)
 			return
 		}
+		images, _, _ := syncer.ListCatalog(syncCtx, false)
 		writeJSON(w, http.StatusOK, struct {
-			Synced      int    `json:"synced"`
-			ManifestURL string `json:"manifest_url"`
-		}{Synced: count, ManifestURL: manifestURL})
+			Synced       int                       `json:"synced"`
+			CatalogCount int                       `json:"catalog_count"`
+			ManifestURL  string                    `json:"manifest_url"`
+			Images       []catalog.K3sCatalogImage `json:"images,omitempty"`
+		}{Synced: count, CatalogCount: len(images), ManifestURL: manifestURL, Images: images})
 	}
 }
 
@@ -1164,6 +1242,7 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 		ImageRef           string `json:"image_ref"`
 		OSType             string `json:"os_type"`
 		Format             string `json:"format"`
+		Architecture       string `json:"architecture"`
 		MinimumCPUs        int    `json:"minimum_cpus"`
 		MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
 		SourceURL          string `json:"source_url"`
@@ -1179,8 +1258,12 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 		if input.Format == "" {
 			input.Format = "raw"
 		}
-		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || (input.Format != "raw" && input.Format != "firecracker_ext4") || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
-			writeProblem(w, "valid name, image_ref, os_type, format, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
+		input.Architecture = strings.TrimSpace(input.Architecture)
+		if input.Architecture == "" {
+			input.Architecture = "amd64"
+		}
+		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || (input.Format != "raw" && input.Format != "firecracker_ext4") || (input.Architecture != "amd64" && input.Architecture != "arm64") || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
+			writeProblem(w, "valid name, image_ref, os_type, format, architecture, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
 			return
 		}
 		input.SourceURL = strings.TrimSpace(input.SourceURL)
@@ -1199,7 +1282,7 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 				return
 			}
 		}
-		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, Format: input.Format, MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes, SourceURL: input.SourceURL, SourceSHA256: sourceSHA})
+		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, Format: input.Format, Architecture: input.Architecture, MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes, SourceURL: input.SourceURL, SourceSHA256: sourceSHA})
 		if errors.Is(err, catalog.ErrConflict) {
 			writeProblem(w, "template name already exists", http.StatusConflict)
 			return

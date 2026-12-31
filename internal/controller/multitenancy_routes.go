@@ -458,6 +458,7 @@ func createProjectTemplate(pc catalog.ProjectCatalog, importAvailable bool) func
 			ImageRef           string `json:"image_ref"`
 			OSType             string `json:"os_type"`
 			Format             string `json:"format"`
+			Architecture       string `json:"architecture"`
 			MinimumCPUs        int    `json:"minimum_cpus"`
 			MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
 			SourceURL          string `json:"source_url"`
@@ -471,8 +472,12 @@ func createProjectTemplate(pc catalog.ProjectCatalog, importAvailable bool) func
 		if input.Format == "" {
 			input.Format = "raw"
 		}
-		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || (input.Format != "raw" && input.Format != "firecracker_ext4") || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
-			writeProblem(w, "valid name, image_ref, os_type, format, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
+		input.Architecture = strings.TrimSpace(input.Architecture)
+		if input.Architecture == "" {
+			input.Architecture = "amd64"
+		}
+		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || (input.Format != "raw" && input.Format != "firecracker_ext4") || (input.Architecture != "amd64" && input.Architecture != "arm64") || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
+			writeProblem(w, "valid name, image_ref, os_type, format, architecture, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
 			return
 		}
 		input.SourceURL = strings.TrimSpace(input.SourceURL)
@@ -497,6 +502,7 @@ func createProjectTemplate(pc catalog.ProjectCatalog, importAvailable bool) func
 			ImageRef:           input.ImageRef,
 			OSType:             input.OSType,
 			Format:             input.Format,
+			Architecture:       input.Architecture,
 			MinimumCPUs:        input.MinimumCPUs,
 			MinimumMemoryBytes: input.MinimumMemoryBytes,
 			SourceURL:          input.SourceURL,

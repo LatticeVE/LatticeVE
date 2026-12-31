@@ -69,7 +69,7 @@
   const filteredTemplates = $derived.by(() => {
     const q = templateSearch.trim().toLowerCase();
     if (!q) return templates;
-    return templates.filter(t => [t.name, t.os_type, t.format].some(v => v?.toLowerCase().includes(q)));
+    return templates.filter(t => [t.name, t.os_type, t.format, t.architecture].some(v => v?.toLowerCase().includes(q)));
   });
 
   const selectedTemplate = $derived(templates.find(t => t.id === templateID));
@@ -235,6 +235,7 @@
                     {#if selected}<Check size={15} color="var(--accent)"/>{/if}
                   </div>
                   <div class="row flex-wrap gap-1.5 text-xs muted mt-1">
+                    <span class="pill mono">{t.architecture ?? 'amd64'}</span>
                     <span class="pill">{t.os_type}</span>
                     <span class="pill mono">{t.format}</span>
                     <span class="mono">{t.raw_size_bytes ? bytes(t.raw_size_bytes) : '—'}</span>

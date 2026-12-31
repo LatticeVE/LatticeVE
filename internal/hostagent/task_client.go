@@ -147,6 +147,32 @@ func (c *TaskClient) OpenRawTemplate(ctx context.Context, templateID string) (io
 	return resp.Body, nil
 }
 
+func (c *TaskClient) OpenTemplateKernel(ctx context.Context, templateID string) (io.ReadCloser, error) {
+	if c == nil || c.heartbeat == nil || !catalog.ValidUUID(templateID) {
+		return nil, errors.New("invalid template kernel download request")
+	}
+	httpClient := c.heartbeat.httpClient()
+	if httpClient == nil {
+		return nil, errors.New("invalid template kernel download request")
+	}
+	streamClient := *httpClient
+	streamClient.Timeout = 0
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.heartbeat.baseURL()+"/api/agent/v1/templates/"+strings.ToLower(templateID)+"/kernel", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("download template kernel returned HTTP %d", resp.StatusCode)
+	}
+	return resp.Body, nil
+}
+
 func (c *TaskClient) postTaskAction(ctx context.Context, path string, payload any) error {
 	if c == nil || c.heartbeat == nil {
 		return errors.New("task client is not configured")

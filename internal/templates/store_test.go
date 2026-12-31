@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -121,5 +122,58 @@ func TestReplaceRawVerifiedPreservesExistingOnMismatch(t *testing.T) {
 	_ = f.Close()
 	if !bytes.Equal(got, good) {
 		t.Fatal("failed ReplaceRawVerified overwrote existing good template")
+	}
+}
+
+func TestStoreImportOpenAndDeleteKernel(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Intentionally NOT a multiple of 512 bytes (ELF vmlinux / arm64 Image are not sector-aligned).
+	payload := []byte("fake-firecracker-kernel-payload-12345")
+	sum := sha256.Sum256(payload)
+	shaHex := hex.EncodeToString(sum[:])
+
+	// Mismatched checksum is rejected and not persisted.
+	wrongHex := "0000000000000000000000000000000000000000000000000000000000000000"
+	if _, _, err := store.ImportKernelVerified(context.Background(), wrongHex, bytes.NewReader(payload), 1024); !errors.Is(err, ErrChecksumMismatch) {
+		t.Fatalf("ImportKernelVerified mismatch = %v, want ErrChecksumMismatch", err)
+	}
+	if store.HasKernel(wrongHex) {
+		t.Fatal("mismatched kernel should not exist")
+	}
+
+	// Valid import persists and second import is an idempotent cache hit.
+	n, created, err := store.ImportKernelVerified(context.Background(), shaHex, bytes.NewReader(payload), 1024)
+	if err != nil || !created || n != int64(len(payload)) {
+		t.Fatalf("ImportKernelVerified = n=%d created=%v err=%v", n, created, err)
+	}
+	if !store.HasKernel(shaHex) {
+		t.Fatal("HasKernel = false after import")
+	}
+	n2, created2, err := store.ImportKernelVerified(context.Background(), shaHex, bytes.NewReader(payload), 1024)
+	if err != nil || created2 || n2 != int64(len(payload)) {
+		t.Fatalf("second ImportKernelVerified = n=%d created=%v err=%v", n2, created2, err)
+	}
+
+	f, size, err := store.OpenKernel(shaHex)
+	if err != nil || size != int64(len(payload)) {
+		t.Fatalf("OpenKernel = size=%d err=%v", size, err)
+	}
+	got, _ := io.ReadAll(f)
+	_ = f.Close()
+	if !bytes.Equal(got, payload) {
+		t.Fatal("OpenKernel content mismatch")
+	}
+
+	if err := store.DeleteKernel(shaHex); err != nil {
+		t.Fatalf("DeleteKernel: %v", err)
+	}
+	if store.HasKernel(shaHex) {
+		t.Fatal("HasKernel = true after delete")
 	}
 }

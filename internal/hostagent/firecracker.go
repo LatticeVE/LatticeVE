@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -41,14 +42,30 @@ type FirecrackerDrive struct {
 }
 
 type FirecrackerSpec struct {
-	VMID        string
-	CPUs        int
-	MemoryBytes int64
-	RootfsPath  string
-	BootArgs    string
-	MMDSJSON    string
-	DataDrives  []FirecrackerDrive
-	Interfaces  []DomainInterface
+	VMID         string
+	Architecture string
+	CPUs         int
+	MemoryBytes  int64
+	RootfsPath   string
+	KernelPath   string
+	BootArgs     string
+	MMDSJSON     string
+	DataDrives   []FirecrackerDrive
+	Interfaces   []DomainInterface
+}
+
+func defaultFirecrackerBootArgs(arch string) string {
+	if strings.EqualFold(strings.TrimSpace(arch), "arm64") {
+		return "console=ttyAMA0 panic=1 init=/sbin/init root=/dev/vda rw"
+	}
+	return "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init root=/dev/vda rw"
+}
+
+func (m *FirecrackerManager) effectiveKernelPath(spec FirecrackerSpec) string {
+	if p := strings.TrimSpace(spec.KernelPath); p != "" {
+		return p
+	}
+	return strings.TrimSpace(m.KernelPath)
 }
 
 type FirecrackerManager struct {
@@ -459,7 +476,7 @@ func (m *FirecrackerManager) defaultPrepareJail(ctx context.Context, spec Firecr
 	}
 	defer root.Close()
 
-	src, err := os.Open(m.KernelPath)
+	src, err := os.Open(m.effectiveKernelPath(spec))
 	if err != nil {
 		return err
 	}
@@ -562,7 +579,7 @@ func (m *FirecrackerManager) defaultCleanupJail(ctx context.Context, vmID string
 
 func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerSpec) error {
 	if m == nil || !validUUID(spec.VMID) || spec.CPUs < 1 || spec.MemoryBytes < 1<<20 ||
-		!filepath.IsAbs(spec.RootfsPath) || strings.TrimSpace(m.KernelPath) == "" {
+		!filepath.IsAbs(spec.RootfsPath) || m.effectiveKernelPath(spec) == "" {
 		return errors.New("invalid firecracker microVM specification")
 	}
 	for _, d := range spec.DataDrives {
@@ -738,7 +755,7 @@ func (m *FirecrackerManager) StartMicroVM(ctx context.Context, spec FirecrackerS
 	}
 	bootArgs := strings.TrimSpace(spec.BootArgs)
 	if bootArgs == "" {
-		bootArgs = "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init root=/dev/vda rw"
+		bootArgs = defaultFirecrackerBootArgs(spec.Architecture)
 	}
 	if err := fcPutJSON(ctx, client, "/boot-source", map[string]any{
 		"kernel_image_path": kernelImagePath,
@@ -987,7 +1004,7 @@ func (m *FirecrackerManager) verifyRunningConfig(ctx context.Context, spec Firec
 	}
 	expectedBootArgs := strings.TrimSpace(spec.BootArgs)
 	if expectedBootArgs == "" {
-		expectedBootArgs = "console=ttyS0 reboot=k panic=1 pci=off init=/sbin/init root=/dev/vda rw"
+		expectedBootArgs = defaultFirecrackerBootArgs(spec.Architecture)
 	}
 	if cfg.BootSource == nil || cfg.BootSource.KernelImagePath != kernelImagePath {
 		return errors.New("firecracker boot source does not match requested configuration")
@@ -1053,7 +1070,7 @@ func (m *FirecrackerManager) vmImagePaths(spec FirecrackerSpec) (kernelImagePath
 	if m.UseJailer() {
 		return "/vmlinux", "/rootfs.ext4"
 	}
-	return m.KernelPath, spec.RootfsPath
+	return m.effectiveKernelPath(spec), spec.RootfsPath
 }
 
 func (m *FirecrackerManager) PauseMicroVM(ctx context.Context, vmID string) error {
@@ -1267,6 +1284,9 @@ func (e *VMExecutor) executeFirecracker(ctx context.Context, pool *os.Root, pool
 			return err
 		}
 		if state == DiskPresent {
+			if _, err := e.ensureFirecrackerKernel(ctx, task); err != nil {
+				return err
+			}
 			return nil
 		}
 		if state == DiskConflict || state == DiskInvalidImage {
@@ -1288,7 +1308,11 @@ func (e *VMExecutor) executeFirecracker(ctx context.Context, pool *os.Root, pool
 			return err
 		}
 		defer rc.Close()
-		return StageExt4RootDisk(importCtx, pool, identity, rc, task.RawSizeBytes, digest)
+		if err := StageExt4RootDisk(importCtx, pool, identity, rc, task.RawSizeBytes, digest); err != nil {
+			return err
+		}
+		_, err = e.ensureFirecrackerKernel(importCtx, task)
+		return err
 	case "start":
 		state, err := InspectExt4RootDisk(pool, identity)
 		if err != nil {
@@ -1296,6 +1320,10 @@ func (e *VMExecutor) executeFirecracker(ctx context.Context, pool *os.Root, pool
 		}
 		if state != DiskPresent {
 			return fmt.Errorf("ext4 root disk %s is not ready (state=%s)", task.DiskID, state)
+		}
+		kernelPath, err := e.ensureFirecrackerKernel(ctx, task)
+		if err != nil {
+			return err
 		}
 		dataDrives := make([]FirecrackerDrive, 0, len(task.DataVolumes))
 		for _, vol := range task.DataVolumes {
@@ -1313,14 +1341,16 @@ func (e *VMExecutor) executeFirecracker(ctx context.Context, pool *os.Root, pool
 			})
 		}
 		return e.Firecracker.StartMicroVM(ctx, FirecrackerSpec{
-			VMID:        task.VMID,
-			CPUs:        task.CPUs,
-			MemoryBytes: task.MemoryBytes,
-			RootfsPath:  rootfsPath,
-			BootArgs:    task.BootArgs,
-			MMDSJSON:    task.MMDSJSON,
-			DataDrives:  dataDrives,
-			Interfaces:  ifaces,
+			VMID:         task.VMID,
+			Architecture: task.Architecture,
+			CPUs:         task.CPUs,
+			MemoryBytes:  task.MemoryBytes,
+			RootfsPath:   rootfsPath,
+			KernelPath:   kernelPath,
+			BootArgs:     task.BootArgs,
+			MMDSJSON:     task.MMDSJSON,
+			DataDrives:   dataDrives,
+			Interfaces:   ifaces,
 		})
 	case "stop":
 		return e.Firecracker.StopMicroVM(ctx, task.VMID, ifaces)
@@ -1360,4 +1390,166 @@ func (e *VMExecutor) executeFirecracker(ctx context.Context, pool *os.Root, pool
 	default:
 		return fmt.Errorf("unsupported VM action %q", task.Action)
 	}
+}
+
+const maxAgentKernelBytes = 256 << 20
+
+func (e *VMExecutor) kernelCacheDir() string {
+	if d := strings.TrimSpace(e.KernelCacheDir); d != "" {
+		return d
+	}
+	if e.Firecracker != nil {
+		if kp := strings.TrimSpace(e.Firecracker.KernelPath); kp != "" {
+			return filepath.Join(filepath.Dir(kp), "kernels")
+		}
+	}
+	return "/var/lib/latticeve/firecracker/kernels"
+}
+
+// ensureFirecrackerKernel guarantees the template's Firecracker guest kernel
+// (x86_64 vmlinux or arm64 Image) is cached locally and SHA-256 verified before
+// launching a microVM. Returns "" when the task does not specify a template
+// kernel, causing FirecrackerManager to fall back to LATTICEVE_FIRECRACKER_KERNEL.
+func (e *VMExecutor) ensureFirecrackerKernel(ctx context.Context, task catalog.HostVMTask) (string, error) {
+	shaHex := strings.ToLower(strings.TrimSpace(task.KernelSHA256))
+	if shaHex == "" {
+		return "", nil
+	}
+	expectedBytes, err := hex.DecodeString(shaHex)
+	if err != nil || len(expectedBytes) != sha256.Size {
+		return "", errors.New("invalid template kernel SHA-256 digest")
+	}
+	cacheDir := e.kernelCacheDir()
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return "", fmt.Errorf("create firecracker kernel cache directory: %w", err)
+	}
+	lockFile, err := AcquireExclusiveVMLock(filepath.Join(cacheDir, shaHex+".lock"))
+	if err != nil {
+		return "", fmt.Errorf("lock firecracker kernel cache %s: %w", shaHex, err)
+	}
+	defer lockFile.Close()
+
+	root, err := os.OpenRoot(cacheDir)
+	if err != nil {
+		return "", fmt.Errorf("open firecracker kernel cache: %w", err)
+	}
+	defer root.Close()
+
+	finalName := shaHex + ".vmlinux"
+	sidecarName := shaHex + ".sha256"
+	fullPath := filepath.Join(cacheDir, finalName)
+
+	if info, statErr := root.Stat(finalName); statErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		if kernelSidecarMatches(root, sidecarName, shaHex, info) {
+			return fullPath, nil
+		}
+		if verifyCachedKernelDigest(root, finalName, expectedBytes) {
+			_ = writeKernelSidecar(root, sidecarName, shaHex, info)
+			return fullPath, nil
+		}
+		_ = root.Remove(finalName)
+		_ = root.Remove(sidecarName)
+	}
+
+	kd, ok := e.Templates.(KernelDownloader)
+	if !ok || !catalog.ValidUUID(task.TemplateID) {
+		return "", errors.New("template kernel downloader is not configured")
+	}
+	dlCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	rc, err := kd.OpenTemplateKernel(dlCtx, task.TemplateID)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+
+	tmpName := ".kernel-" + rand.Text()
+	f, err := root.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
+	if err != nil {
+		return "", err
+	}
+	defer root.Remove(tmpName)
+	hasher := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, hasher), io.LimitReader(rc, maxAgentKernelBytes+1))
+	if err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if n == 0 || n > maxAgentKernelBytes {
+		_ = f.Close()
+		return "", fmt.Errorf("template kernel size %d is invalid", n)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	if subtle.ConstantTimeCompare(hasher.Sum(nil), expectedBytes) != 1 {
+		return "", errors.New("downloaded template kernel SHA-256 mismatch")
+	}
+	if err := root.Rename(tmpName, finalName); err != nil {
+		return "", err
+	}
+	_ = syncDiskDirectory(root)
+	if info, statErr := root.Stat(finalName); statErr == nil {
+		_ = writeKernelSidecar(root, sidecarName, shaHex, info)
+	}
+	return fullPath, nil
+}
+
+func kernelSidecarMatches(root *os.Root, sidecarName, expectedHex string, info fs.FileInfo) bool {
+	raw, err := root.ReadFile(sidecarName)
+	if err != nil {
+		return false
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) != 3 {
+		return false
+	}
+	return strings.EqualFold(fields[0], expectedHex) &&
+		fields[1] == strconv.FormatInt(info.Size(), 10) &&
+		fields[2] == strconv.FormatInt(info.ModTime().UnixNano(), 10)
+}
+
+func verifyCachedKernelDigest(root *os.Root, name string, expected []byte) bool {
+	f, err := root.Open(name)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(h.Sum(nil), expected) == 1
+}
+
+func writeKernelSidecar(root *os.Root, sidecarName, shaHex string, info fs.FileInfo) error {
+	content := fmt.Sprintf("%s %d %d\n", shaHex, info.Size(), info.ModTime().UnixNano())
+	tmp := ".sidecar-" + rand.Text()
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.WriteString(f, content); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = root.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	if err := root.Rename(tmp, sidecarName); err != nil {
+		_ = root.Remove(tmp)
+		return err
+	}
+	return nil
 }
