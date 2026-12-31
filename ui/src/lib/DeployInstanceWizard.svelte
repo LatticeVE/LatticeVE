@@ -330,14 +330,11 @@
               {#each offerings as o (o.id)}
                 {const selected = $derived(offeringID === o.id)}
                 {const bad = $derived(incompatibleReason(o, selectedTemplate))}
-                <button type="button" class={['pick-card', { selected, disabled: !!bad }]} disabled={!!bad} onclick={() => { offeringID = o.id; idempotencyKey = newKey(); }}>
-                  <div class="row justify-between gap-2">
-                    <span class="row font-medium truncate"><Cpu size={15} class="muted shrink-0"/>{o.name}</span>
-                    {#if selected}<Check size={15} color="var(--accent)"/>{/if}
-                  </div>
-                  <div class="mono text-sm mt-1">{o.cpus} vCPU · {bytes(o.memory_bytes)}</div>
-                  <div class="text-xs muted mt-0.5">Root disk: <span class="mono">{bytes(o.root_disk_bytes)}</span></div>
-                  {#if bad}<div class="text-xs text-error mt-1">{bad}</div>{/if}
+                <button type="button" class={['pick-card', { selected, disabled: !!bad }]} aria-pressed={selected} disabled={!!bad} onclick={() => { offeringID = o.id; idempotencyKey = newKey(); }}>
+                  {@render cardHeading(Cpu, o.name, selected)}
+                  <span class="mono text-sm mt-1">{o.cpus} vCPU · {bytes(o.memory_bytes)} RAM</span>
+                  <span class="text-xs muted">Root disk: <span class="mono">{bytes(o.root_disk_bytes)}</span></span>
+                  {#if bad}<span class="text-xs text-error mt-1">{bad}</span>{/if}
                 </button>
               {/each}
             </div>
@@ -352,22 +349,17 @@
           </div>
           <div class="card-grid">
             <button type="button" class={['pick-card', { selected: !networkID }]} aria-pressed={!networkID} onclick={() => { networkID = ''; idempotencyKey = newKey(); }}>
-              <div class="row justify-between gap-2">
-                <span class="row font-medium"><Network size={15} class="muted"/>No network (isolated)</span>
-                {#if !networkID}<Check size={15} color="var(--accent)"/>{/if}
-              </div>
-              <div class="text-xs muted mt-1">Launch without a network interface</div>
+              {@render cardHeading(Network, 'No network (isolated)', !networkID)}
+              <span class="text-xs muted mt-1">Launch without a network interface</span>
             </button>
             {#each networks as n (n.id)}
               {const selected = $derived(networkID === n.id)}
               {const vpcName = $derived(n.vpc_id ? vpcMap.get(n.vpc_id) : undefined)}
               <button type="button" class={['pick-card', { selected }]} aria-pressed={selected} onclick={() => { networkID = n.id; idempotencyKey = newKey(); }}>
-                <div class="row justify-between gap-2">
-                  <span class="row font-medium truncate"><Network size={15} class="muted shrink-0"/>{n.name}</span>
-                  {#if selected}<Check size={15} color="var(--accent)"/>{/if}
-                </div>
-                <div class="mono text-xs muted mt-1">{n.ipv4_cidr || 'L2 / Dual-stack'}</div>
-                <div class="text-xs muted mt-0.5">{vpcName ? `VPC: ${vpcName}` : 'Standalone network'}{n.snat_ip ? ` · SNAT ${n.snat_ip}` : ''}</div>
+                {@render cardHeading(Network, n.name, selected)}
+                <span class="mono text-xs muted mt-1">{n.ipv4_cidr || 'L2 / Dual-stack'}</span>
+                <span class="text-xs muted">{vpcName ? `VPC: ${vpcName}` : 'Standalone network'}</span>
+                {#if n.snat_ip}<span class="text-xs muted">SNAT <span class="mono">{n.snat_ip}</span></span>{/if}
               </button>
             {/each}
           </div>
