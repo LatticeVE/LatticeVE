@@ -13,11 +13,13 @@ import (
 func writeComputeGroupErr(w http.ResponseWriter, err error, fallback string) {
 	switch {
 	case errors.Is(err, catalog.ErrInvalidSpecification):
-		writeProblem(w, "invalid compute group specification", http.StatusBadRequest)
+		writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid compute group specification"), http.StatusBadRequest)
 	case errors.Is(err, catalog.ErrNotFound):
-		writeProblem(w, "compute group or target resource not found", http.StatusNotFound)
+		writeProblem(w, problemDetail(err, catalog.ErrNotFound, "compute group or target resource not found"), http.StatusNotFound)
+	case errors.Is(err, catalog.ErrOfferingUnavailable):
+		writeProblem(w, problemDetail(err, catalog.ErrOfferingUnavailable, "instance type does not meet template requirements"), http.StatusUnprocessableEntity)
 	case errors.Is(err, catalog.ErrConflict):
-		writeProblem(w, "compute group conflicts with existing state", http.StatusConflict)
+		writeProblem(w, problemDetail(err, catalog.ErrConflict, "compute group conflicts with existing state"), http.StatusConflict)
 	default:
 		writeProblem(w, fallback, http.StatusInternalServerError)
 	}

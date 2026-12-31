@@ -13,19 +13,21 @@ import (
 func writeMaturityErr(w http.ResponseWriter, err error, fallback string) {
 	switch {
 	case errors.Is(err, catalog.ErrInvalidSpecification):
-		writeProblem(w, "invalid request specification", http.StatusBadRequest)
+		writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid request specification"), http.StatusBadRequest)
 	case errors.Is(err, catalog.ErrForbidden):
 		writeProblem(w, "forbidden", http.StatusForbidden)
 	case errors.Is(err, catalog.ErrNotFound):
-		writeProblem(w, "resource not found", http.StatusNotFound)
+		writeProblem(w, problemDetail(err, catalog.ErrNotFound, "resource not found"), http.StatusNotFound)
 	case errors.Is(err, catalog.ErrQuotaExceeded):
-		writeProblem(w, "project quota exceeded", http.StatusConflict)
+		writeProblem(w, problemDetail(err, catalog.ErrQuotaExceeded, "project quota exceeded"), http.StatusConflict)
 	case errors.Is(err, catalog.ErrOfferingUnavailable):
-		writeProblem(w, "VM offering does not meet snapshot requirements", http.StatusUnprocessableEntity)
+		writeProblem(w, problemDetail(err, catalog.ErrOfferingUnavailable, "instance type does not meet snapshot requirements"), http.StatusUnprocessableEntity)
 	case errors.Is(err, catalog.ErrUnsupportedFeature):
-		writeProblem(w, "operation is not supported for this VM runtime or state", http.StatusConflict)
-	case errors.Is(err, catalog.ErrInvalidState), errors.Is(err, catalog.ErrConflict):
-		writeProblem(w, "resource state or placement conflicts with this operation", http.StatusConflict)
+		writeProblem(w, problemDetail(err, catalog.ErrUnsupportedFeature, "operation is not supported for this VM runtime or state"), http.StatusConflict)
+	case errors.Is(err, catalog.ErrInvalidState):
+		writeProblem(w, problemDetail(err, catalog.ErrInvalidState, "resource state does not permit this operation"), http.StatusConflict)
+	case errors.Is(err, catalog.ErrConflict):
+		writeProblem(w, problemDetail(err, catalog.ErrConflict, "resource state or placement conflicts with this operation"), http.StatusConflict)
 	default:
 		writeProblem(w, fallback, http.StatusInternalServerError)
 	}
@@ -52,8 +54,12 @@ func migrateVM(store catalog.VMStorageMaturityStore) func(http.ResponseWriter, *
 		}
 		input.TargetHostID = strings.TrimSpace(input.TargetHostID)
 		input.Mode = strings.ToLower(strings.TrimSpace(input.Mode))
-		if !catalog.ValidUUID(input.TargetHostID) || (input.Mode != "" && input.Mode != "auto" && input.Mode != "cold" && input.Mode != "live") {
-			writeProblem(w, "invalid target_host_id or migration mode", http.StatusBadRequest)
+		if !catalog.ValidUUID(input.TargetHostID) {
+			writeProblem(w, "target_host_id must be a valid UUID", http.StatusBadRequest)
+			return
+		}
+		if input.Mode != "" && input.Mode != "auto" && input.Mode != "cold" && input.Mode != "live" {
+			writeProblem(w, "mode must be auto, cold, or live", http.StatusBadRequest)
 			return
 		}
 		vm, mig, err := store.MigrateVM(r.Context(),
@@ -125,10 +131,21 @@ func cloneVMFromSnapshot(store catalog.VMStorageMaturityStore) func(http.Respons
 			return
 		}
 		name, ok := validName(input.Name)
-		if !ok || (input.OfferingID != "" && !catalog.ValidUUID(input.OfferingID)) ||
-			(input.NetworkID != "" && !catalog.ValidUUID(input.NetworkID)) ||
-			len(input.SSHAuthorizedKeys) > 16 || len(input.SSHKeyIDs) > 16 {
-			writeProblem(w, "invalid clone VM specification", http.StatusBadRequest)
+		switch {
+		case !ok:
+			writeProblem(w, "name must be 1-128 non-control characters", http.StatusBadRequest)
+			return
+		case input.OfferingID != "" && !catalog.ValidUUID(input.OfferingID):
+			writeProblem(w, "offering_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.NetworkID != "" && !catalog.ValidUUID(input.NetworkID):
+			writeProblem(w, "network_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case len(input.SSHAuthorizedKeys) > 16:
+			writeProblem(w, "ssh_authorized_keys cannot exceed 16 entries", http.StatusBadRequest)
+			return
+		case len(input.SSHKeyIDs) > 16:
+			writeProblem(w, "ssh_key_ids cannot exceed 16 entries", http.StatusBadRequest)
 			return
 		}
 		for _, id := range input.SSHKeyIDs {
@@ -213,11 +230,24 @@ func createSnapshotPolicy(store catalog.VMStorageMaturityStore) func(http.Respon
 		}
 		name, ok := validName(input.Name)
 		targetType := strings.ToLower(strings.TrimSpace(input.TargetType))
-		if !ok || (targetType != "vm" && targetType != "volume") || !catalog.ValidUUID(input.TargetID) ||
-			input.IntervalMinutes < 15 || input.IntervalMinutes > 43200 ||
-			input.RetentionCount < 1 || input.RetentionCount > 100 ||
-			input.RetentionDays < 0 || input.RetentionDays > 3650 {
-			writeProblem(w, "invalid snapshot policy specification", http.StatusBadRequest)
+		switch {
+		case !ok:
+			writeProblem(w, "name must be 1-128 non-control characters", http.StatusBadRequest)
+			return
+		case targetType != "vm" && targetType != "volume":
+			writeProblem(w, "target_type must be vm or volume", http.StatusBadRequest)
+			return
+		case !catalog.ValidUUID(input.TargetID):
+			writeProblem(w, "target_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.IntervalMinutes < 15 || input.IntervalMinutes > 43200:
+			writeProblem(w, "interval_minutes must be between 15 and 43200", http.StatusBadRequest)
+			return
+		case input.RetentionCount < 1 || input.RetentionCount > 100:
+			writeProblem(w, "retention_count must be between 1 and 100", http.StatusBadRequest)
+			return
+		case input.RetentionDays < 0 || input.RetentionDays > 3650:
+			writeProblem(w, "retention_days must be between 0 and 3650", http.StatusBadRequest)
 			return
 		}
 		item, err := store.CreateSnapshotPolicy(r.Context(), catalog.SnapshotPolicySpec{

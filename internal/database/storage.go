@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -50,7 +51,8 @@ func (c *Catalog) checkStorageQuotaTx(ctx context.Context, tx pgx.Tx, projectID 
 		return err
 	}
 	if used+addBytes > hardLimit {
-		return catalog.ErrQuotaExceeded
+		return fmt.Errorf("%w: project storage_bytes quota exceeded (used %s + requested %s exceeds limit %s)",
+			catalog.ErrQuotaExceeded, formatHumanBytes(used), formatHumanBytes(addBytes), formatHumanBytes(hardLimit))
 	}
 	return nil
 }
@@ -129,18 +131,18 @@ func (c *Catalog) CreateVolume(ctx context.Context, spec catalog.VolumeSpec) (ca
 		if zoneID == "" {
 			zoneID = snap.ZoneID
 		} else if zoneID != snap.ZoneID {
-			return catalog.Volume{}, catalog.ErrInvalidSpecification
+			return catalog.Volume{}, fmt.Errorf("%w: zone_id must match the source snapshot's zone", catalog.ErrInvalidSpecification)
 		}
 		if poolID == "" {
 			poolID = snap.StoragePoolID
 		} else if poolID != snap.StoragePoolID {
-			return catalog.Volume{}, catalog.ErrInvalidSpecification
+			return catalog.Volume{}, fmt.Errorf("%w: storage_pool_id must match the source snapshot's storage pool", catalog.ErrInvalidSpecification)
 		}
 		if sizeBytes == 0 {
 			sizeBytes = snap.SizeBytes
 		}
 		if sizeBytes < snap.SizeBytes {
-			return catalog.Volume{}, catalog.ErrInvalidSpecification
+			return catalog.Volume{}, fmt.Errorf("%w: volume size (%s) cannot be smaller than source snapshot size (%s)", catalog.ErrInvalidSpecification, formatHumanBytes(sizeBytes), formatHumanBytes(snap.SizeBytes))
 		}
 		if format == "" {
 			format = snap.Format
@@ -151,22 +153,22 @@ func (c *Catalog) CreateVolume(ctx context.Context, spec catalog.VolumeSpec) (ca
 		format = "raw"
 	}
 	if format != "raw" && format != "qcow2" {
-		return catalog.Volume{}, catalog.ErrInvalidSpecification
+		return catalog.Volume{}, fmt.Errorf("%w: format must be raw or qcow2", catalog.ErrInvalidSpecification)
 	}
 
 	if !catalog.ValidUUID(zoneID) {
-		return catalog.Volume{}, catalog.ErrInvalidSpecification
+		return catalog.Volume{}, fmt.Errorf("%w: zone_id must be a valid UUID", catalog.ErrInvalidSpecification)
 	}
 	var zoneExists bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.zones WHERE id = $1)`, zoneID).Scan(&zoneExists); err != nil {
 		return catalog.Volume{}, err
 	}
 	if !zoneExists {
-		return catalog.Volume{}, catalog.ErrNotFound
+		return catalog.Volume{}, fmt.Errorf("%w: zone not found", catalog.ErrNotFound)
 	}
 
 	if sizeBytes < minVolumeSizeBytes || sizeBytes%512 != 0 {
-		return catalog.Volume{}, catalog.ErrInvalidSpecification
+		return catalog.Volume{}, fmt.Errorf("%w: size_bytes must be at least 1 GiB and 512-byte aligned", catalog.ErrInvalidSpecification)
 	}
 	if err := c.checkStorageQuotaTx(ctx, tx, spec.ProjectID, sizeBytes); err != nil {
 		return catalog.Volume{}, err
@@ -296,7 +298,7 @@ func (c *Catalog) AttachVolume(ctx context.Context, projectID, volumeID, vmID, d
 		return catalog.Volume{}, err
 	}
 	if volState != "available" {
-		return catalog.Volume{}, catalog.ErrConflict
+		return catalog.Volume{}, fmt.Errorf("%w: volume must be available before attaching (current state: %q)", catalog.ErrConflict, volState)
 	}
 
 	var vmState, vmRuntime, vmPoolID, vmHostID, vmHostZoneID, vmName string
@@ -306,33 +308,33 @@ func (c *Catalog) AttachVolume(ctx context.Context, projectID, volumeID, vmID, d
 		WHERE vm.id = $1 AND vm.project_id = $2 AND vm.state NOT IN ('deleting', 'deleted')
 		FOR UPDATE OF vm`, vmID, projectID).Scan(&vmState, &vmRuntime, &vmPoolID, &vmHostID, &vmHostZoneID, &vmName)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.Volume{}, catalog.ErrNotFound
+		return catalog.Volume{}, fmt.Errorf("%w: target VM not found in project", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return catalog.Volume{}, err
 	}
 	if vmHostZoneID != "" && !strings.EqualFold(volZoneID, vmHostZoneID) {
-		return catalog.Volume{}, catalog.ErrConflict
+		return catalog.Volume{}, fmt.Errorf("%w: volume and target VM are in different zones", catalog.ErrConflict)
 	}
 	if vmRuntime == "firecracker" && volFormat != "raw" {
-		return catalog.Volume{}, catalog.ErrInvalidSpecification
+		return catalog.Volume{}, fmt.Errorf("%w: Firecracker VMs only support raw-format data volumes (volume format is %q)", catalog.ErrInvalidSpecification, volFormat)
 	}
 	if vmState != "stopped" && vmState != "running" {
-		return catalog.Volume{}, catalog.ErrConflict
+		return catalog.Volume{}, fmt.Errorf("%w: cannot attach volume while VM is in state %q", catalog.ErrConflict, vmState)
 	}
 	active, err := vmHasActiveJob(ctx, tx, projectID, vmID)
 	if err != nil {
 		return catalog.Volume{}, err
 	}
 	if active {
-		return catalog.Volume{}, catalog.ErrConflict
+		return catalog.Volume{}, fmt.Errorf("%w: target VM already has an active operation in progress", catalog.ErrConflict)
 	}
 	volActive, err := activeStorageJobTx(ctx, tx, projectID, volumeID)
 	if err != nil {
 		return catalog.Volume{}, err
 	}
 	if volActive {
-		return catalog.Volume{}, catalog.ErrConflict
+		return catalog.Volume{}, fmt.Errorf("%w: volume already has an active storage operation in progress", catalog.ErrConflict)
 	}
 	if volPoolID == "" && vmPoolID != "" {
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.volumes SET storage_pool_id = $3::uuid WHERE id = $1 AND project_id = $2`, volumeID, projectID, vmPoolID); err != nil {
@@ -596,7 +598,7 @@ func (c *Catalog) ResizeVolume(ctx context.Context, projectID, volumeID string, 
 		online = vmState == "running"
 	}
 	if sizeBytes <= currentSize {
-		return catalog.Volume{}, catalog.ErrInvalidSpecification
+		return catalog.Volume{}, fmt.Errorf("%w: new volume size (%s) must be strictly larger than current size (%s)", catalog.ErrInvalidSpecification, formatHumanBytes(sizeBytes), formatHumanBytes(currentSize))
 	}
 	if err := c.checkStorageQuotaTx(ctx, tx, projectID, sizeBytes-currentSize); err != nil {
 		return catalog.Volume{}, err
@@ -682,17 +684,17 @@ func (c *Catalog) DeleteVolume(ctx context.Context, projectID, volumeID string) 
 		return err
 	}
 	if state != "available" && state != "error" && state != "creating" {
-		return catalog.ErrConflict
+		return fmt.Errorf("%w: cannot delete volume while in state %q (detach it first)", catalog.ErrConflict, state)
 	}
 	if attachedVMID != "" {
-		return catalog.ErrConflict
+		return fmt.Errorf("%w: volume is still attached to a VM; detach it before deleting", catalog.ErrConflict)
 	}
 	active, err := activeStorageJobTx(ctx, tx, projectID, volumeID)
 	if err != nil {
 		return err
 	}
 	if active {
-		return catalog.ErrConflict
+		return fmt.Errorf("%w: volume has an active storage operation in progress", catalog.ErrConflict)
 	}
 
 	var hasSnapshots bool
@@ -700,7 +702,7 @@ func (c *Catalog) DeleteVolume(ctx context.Context, projectID, volumeID string) 
 		return err
 	}
 	if hasSnapshots {
-		return catalog.ErrConflict
+		return fmt.Errorf("%w: volume still has active snapshots; delete its snapshots first", catalog.ErrConflict)
 	}
 
 	if volPoolID != "" {
@@ -1019,7 +1021,7 @@ func (c *Catalog) CreateVMSnapshot(ctx context.Context, spec catalog.VMSnapshotS
 		return catalog.VMSnapshot{}, catalog.ErrInvalidSpecification
 	}
 	if spec.IncludeMemory {
-		return catalog.VMSnapshot{}, catalog.ErrUnsupportedFeature
+		return catalog.VMSnapshot{}, fmt.Errorf("%w: memory snapshots (include_memory=true) are not supported yet", catalog.ErrUnsupportedFeature)
 	}
 	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -1034,23 +1036,23 @@ func (c *Catalog) CreateVMSnapshot(ctx context.Context, spec catalog.VMSnapshotS
 		FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 AND state NOT IN ('deleting', 'deleted') FOR UPDATE`,
 		spec.VMID, spec.ProjectID).Scan(&vmState, &vmRuntime, &vmName, &hostID, &vmPoolID, &rootDiskID, &rootDiskBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.VMSnapshot{}, catalog.ErrNotFound
+		return catalog.VMSnapshot{}, fmt.Errorf("%w: VM not found", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return catalog.VMSnapshot{}, err
 	}
 	if vmState != "stopped" && vmState != "running" {
-		return catalog.VMSnapshot{}, catalog.ErrConflict
+		return catalog.VMSnapshot{}, fmt.Errorf("%w: cannot snapshot VM while in state %q", catalog.ErrConflict, vmState)
 	}
 	if spec.Quiesce && vmRuntime == "firecracker" {
-		return catalog.VMSnapshot{}, catalog.ErrUnsupportedFeature
+		return catalog.VMSnapshot{}, fmt.Errorf("%w: filesystem quiescing (quiesce=true) is not supported for Firecracker VMs", catalog.ErrUnsupportedFeature)
 	}
 	active, err := vmHasActiveJob(ctx, tx, spec.ProjectID, spec.VMID)
 	if err != nil {
 		return catalog.VMSnapshot{}, err
 	}
 	if active {
-		return catalog.VMSnapshot{}, catalog.ErrConflict
+		return catalog.VMSnapshot{}, fmt.Errorf("%w: VM already has an active operation in progress", catalog.ErrConflict)
 	}
 	if !catalog.ValidUUID(hostID) || !catalog.ValidUUID(vmPoolID) || !catalog.ValidUUID(rootDiskID) {
 		return catalog.VMSnapshot{}, catalog.ErrConflict
@@ -1209,17 +1211,17 @@ func (c *Catalog) RevertVMSnapshot(ctx context.Context, projectID, snapshotID st
 		return catalog.VMSnapshot{}, err
 	}
 	if vmHostID != snapshot.HostID {
-		return catalog.VMSnapshot{}, catalog.ErrConflict
+		return catalog.VMSnapshot{}, fmt.Errorf("%w: VM has moved to a different host since this snapshot was taken", catalog.ErrConflict)
 	}
 	active, err := vmHasActiveJob(ctx, tx, projectID, snapshot.VMID)
 	if err != nil {
 		return catalog.VMSnapshot{}, err
 	}
 	if active {
-		return catalog.VMSnapshot{}, catalog.ErrConflict
+		return catalog.VMSnapshot{}, fmt.Errorf("%w: VM already has an active operation in progress", catalog.ErrConflict)
 	}
 	if vmRuntime == "firecracker" && vmState == "running" {
-		return catalog.VMSnapshot{}, catalog.ErrUnsupportedFeature
+		return catalog.VMSnapshot{}, fmt.Errorf("%w: stop the Firecracker VM before reverting to a snapshot", catalog.ErrUnsupportedFeature)
 	}
 	expectedVolumes := make(map[string]bool)
 	hostDisks := make([]catalog.HostStorageDisk, 0, len(snapshot.Disks))

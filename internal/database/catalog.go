@@ -1221,23 +1221,8 @@ func (c *Catalog) CreateNetwork(ctx context.Context, spec catalog.NetworkSpec) (
 		IPv4CIDR: spec.IPv4CIDR, IPv4Gateway: spec.IPv4Gateway, IPv6Prefix: spec.IPv6Prefix, IPv6Gateway: spec.IPv6Gateway,
 		ProviderNetworkID: spec.ProviderNetworkID, ExternalProviderNetworkID: spec.ExternalProviderNetworkID,
 	})
-	if errors.Is(err, networking.ErrInvalidSpecification) {
-		return catalog.Network{}, catalog.ErrInvalidSpecification
-	}
-	if errors.Is(err, networking.ErrNotFound) {
-		return catalog.Network{}, catalog.ErrNotFound
-	}
-	if errors.Is(err, networking.ErrQuotaExceeded) {
-		return catalog.Network{}, catalog.ErrQuotaExceeded
-	}
-	if errors.Is(err, networking.ErrOfferingUnavailable) || errors.Is(err, networking.ErrProviderUnavailable) {
-		return catalog.Network{}, catalog.ErrOfferingUnavailable
-	}
-	if errors.Is(err, networking.ErrConflict) || errors.Is(err, networking.ErrCIDROverlap) || errors.Is(err, networking.ErrAddressInUse) {
-		return catalog.Network{}, catalog.ErrConflict
-	}
 	if err != nil {
-		return catalog.Network{}, err
+		return catalog.Network{}, mapNetworkingErr(err)
 	}
 	return catalogNetwork(item), nil
 }

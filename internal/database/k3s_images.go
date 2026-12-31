@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -172,7 +173,7 @@ func loadK3sTemplateForUpgradeTx(ctx context.Context, tx pgx.Tx, projectID, temp
 		WHERE id = $1 AND state = 'ready' AND (project_id IS NULL OR project_id = $2::uuid)
 		FOR SHARE`, templateID, projectID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.Template{}, catalog.ErrNotFound
+		return catalog.Template{}, fmt.Errorf("%w: template %s not found or not in ready state", catalog.ErrNotFound, templateID)
 	}
 	return item, err
 }
@@ -183,7 +184,7 @@ func resolveK3sUpgradeTemplateTx(ctx context.Context, tx pgx.Tx, projectID, clus
 		FROM latticeve.k3s_clusters WHERE id = $1 AND project_id = $2`, clusterID, projectID).
 		Scan(&runtime, &clusterArch, &currentTemplateID, &cpOfferingID, &workerOfferingID); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return catalog.Template{}, catalog.ErrNotFound
+			return catalog.Template{}, fmt.Errorf("%w: k3s cluster not found", catalog.ErrNotFound)
 		}
 		return catalog.Template{}, err
 	}
@@ -199,7 +200,7 @@ func resolveK3sUpgradeTemplateTx(ctx context.Context, tx pgx.Tx, projectID, clus
 		var format string
 		err = tx.QueryRow(ctx, `SELECT official_k3s, format FROM latticeve.templates WHERE id = $1`, currentTemplateID).Scan(&official, &format)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return catalog.Template{}, catalog.ErrNotFound
+			return catalog.Template{}, fmt.Errorf("%w: cluster's current template is missing; specify an explicit template_id", catalog.ErrNotFound)
 		}
 		if err != nil {
 			return catalog.Template{}, err
@@ -211,12 +212,12 @@ func resolveK3sUpgradeTemplateTx(ctx context.Context, tx pgx.Tx, projectID, clus
 					return catalog.Template{}, err
 				}
 			} else {
-				return catalog.Template{}, catalog.ErrK3sImageUnavailable
+				return catalog.Template{}, fmt.Errorf("%w: cluster uses a custom Firecracker template; specify template_id for K3s %s", catalog.ErrK3sImageUnavailable, version)
 			}
 		} else {
 			tpl, err = resolveOfficialK3sTemplateRow(ctx, tx, version, format, clusterArch)
 			if errors.Is(err, pgx.ErrNoRows) {
-				return catalog.Template{}, catalog.ErrK3sImageUnavailable
+				return catalog.Template{}, fmt.Errorf("%w: no ready official K3s image found for version %s (%s, %s); import it from the K3s catalog first", catalog.ErrK3sImageUnavailable, version, clusterArch, format)
 			}
 			if err != nil {
 				return catalog.Template{}, err
@@ -224,13 +225,13 @@ func resolveK3sUpgradeTemplateTx(ctx context.Context, tx pgx.Tx, projectID, clus
 		}
 	}
 	if tpl.OfficialK3s && tpl.K3sVersion != "" && tpl.K3sVersion != version {
-		return catalog.Template{}, catalog.ErrTemplateVersionMismatch
+		return catalog.Template{}, fmt.Errorf("%w: template %q is built for K3s %s, not %s", catalog.ErrTemplateVersionMismatch, tpl.Name, tpl.K3sVersion, version)
 	}
 	if (runtime == "firecracker" && tpl.Format != "firecracker_ext4") || (runtime == "libvirt" && tpl.Format != "raw") {
-		return catalog.Template{}, catalog.ErrOfferingUnavailable
+		return catalog.Template{}, fmt.Errorf("%w: template format %q is incompatible with cluster runtime %q", catalog.ErrOfferingUnavailable, tpl.Format, runtime)
 	}
 	if clusterArch != "" && tpl.Architecture != "" && tpl.Architecture != clusterArch {
-		return catalog.Template{}, catalog.ErrOfferingUnavailable
+		return catalog.Template{}, fmt.Errorf("%w: template architecture %q does not match cluster architecture %q", catalog.ErrOfferingUnavailable, tpl.Architecture, clusterArch)
 	}
 	if err := ensureTemplateOfferingCompatibilityTx(ctx, tx, projectID, cpOfferingID, workerOfferingID, tpl); err != nil {
 		return catalog.Template{}, err
@@ -239,20 +240,29 @@ func resolveK3sUpgradeTemplateTx(ctx context.Context, tx pgx.Tx, projectID, clus
 }
 
 func ensureTemplateOfferingCompatibilityTx(ctx context.Context, tx pgx.Tx, projectID, cpOfferingID, workerOfferingID string, tpl catalog.Template) error {
-	for _, offID := range []string{cpOfferingID, workerOfferingID} {
+	for _, item := range []struct {
+		label string
+		id    string
+	}{
+		{"control-plane instance type", cpOfferingID},
+		{"worker instance type", workerOfferingID},
+	} {
 		var cpus int
 		var mem int64
 		err := tx.QueryRow(ctx, `SELECT cpus, memory_bytes FROM latticeve.vm_offerings
 			WHERE id = $1 AND state = 'enabled' AND (project_id IS NULL OR project_id = $2::uuid) FOR SHARE`,
-			offID, projectID).Scan(&cpus, &mem)
+			item.id, projectID).Scan(&cpus, &mem)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return catalog.ErrNotFound
+			return fmt.Errorf("%w: %s not found or disabled", catalog.ErrNotFound, item.label)
 		}
 		if err != nil {
 			return err
 		}
-		if cpus < tpl.MinimumCPUs || mem < tpl.MinimumMemoryBytes {
-			return catalog.ErrOfferingUnavailable
+		if cpus < tpl.MinimumCPUs {
+			return fmt.Errorf("%w: %s provides %d vCPU(s), but template %q requires at least %d", catalog.ErrOfferingUnavailable, item.label, cpus, tpl.Name, tpl.MinimumCPUs)
+		}
+		if mem < tpl.MinimumMemoryBytes {
+			return fmt.Errorf("%w: %s provides %s memory, but template %q requires at least %s", catalog.ErrOfferingUnavailable, item.label, formatHumanBytes(mem), tpl.Name, formatHumanBytes(tpl.MinimumMemoryBytes))
 		}
 	}
 	return nil

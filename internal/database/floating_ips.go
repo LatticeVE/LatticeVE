@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 
@@ -71,21 +72,24 @@ func (c *Catalog) CreateFloatingIP(ctx context.Context, spec catalog.FloatingIPC
 		FROM latticeve.provider_networks WHERE id = $1 AND zone_id = $2 FOR UPDATE`,
 		spec.ProviderNetworkID, spec.ZoneID).Scan(&pnState, &startText, &endText)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.FloatingIP{}, catalog.ErrNotFound
+		return catalog.FloatingIP{}, fmt.Errorf("%w: provider network not found in zone", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return catalog.FloatingIP{}, err
 	}
-	if pnState != "enabled" || !startText.Valid || !endText.Valid {
-		return catalog.FloatingIP{}, catalog.ErrOfferingUnavailable
+	if pnState != "enabled" {
+		return catalog.FloatingIP{}, fmt.Errorf("%w: provider network is in state %q and must be enabled", catalog.ErrOfferingUnavailable, pnState)
+	}
+	if !startText.Valid || !endText.Valid {
+		return catalog.FloatingIP{}, fmt.Errorf("%w: provider network does not have an IPv4 allocation range configured", catalog.ErrOfferingUnavailable)
 	}
 	startAddr, err := netip.ParseAddr(startText.String)
 	if err != nil || !startAddr.Is4() {
-		return catalog.FloatingIP{}, catalog.ErrOfferingUnavailable
+		return catalog.FloatingIP{}, fmt.Errorf("%w: provider network has an invalid IPv4 allocation start", catalog.ErrOfferingUnavailable)
 	}
 	endAddr, err := netip.ParseAddr(endText.String)
 	if err != nil || !endAddr.Is4() || startAddr.Compare(endAddr) > 0 {
-		return catalog.FloatingIP{}, catalog.ErrOfferingUnavailable
+		return catalog.FloatingIP{}, fmt.Errorf("%w: provider network has an invalid IPv4 allocation range", catalog.ErrOfferingUnavailable)
 	}
 
 	if err := checkProjectPublicIPv4QuotaInTx(ctx, tx, spec.ProjectID); err != nil {
@@ -100,11 +104,14 @@ func (c *Catalog) CreateFloatingIP(ctx context.Context, spec catalog.FloatingIPC
 	var chosen netip.Addr
 	if reqAddr := strings.TrimSpace(spec.Address); reqAddr != "" {
 		parsed, err := netip.ParseAddr(reqAddr)
-		if err != nil || !parsed.Is4() || parsed.Compare(startAddr) < 0 || parsed.Compare(endAddr) > 0 {
-			return catalog.FloatingIP{}, catalog.ErrInvalidSpecification
+		if err != nil || !parsed.Is4() {
+			return catalog.FloatingIP{}, fmt.Errorf("%w: address %q must be a valid IPv4 address", catalog.ErrInvalidSpecification, reqAddr)
+		}
+		if parsed.Compare(startAddr) < 0 || parsed.Compare(endAddr) > 0 {
+			return catalog.FloatingIP{}, fmt.Errorf("%w: address %s is outside provider network allocation range %s-%s", catalog.ErrInvalidSpecification, parsed.String(), startAddr.String(), endAddr.String())
 		}
 		if _, busy := used[parsed]; busy {
-			return catalog.FloatingIP{}, catalog.ErrConflict
+			return catalog.FloatingIP{}, fmt.Errorf("%w: IPv4 address %s is already allocated", catalog.ErrConflict, parsed.String())
 		}
 		chosen = parsed
 	} else {
@@ -115,7 +122,7 @@ func (c *Catalog) CreateFloatingIP(ctx context.Context, spec catalog.FloatingIPC
 			}
 		}
 		if !chosen.IsValid() {
-			return catalog.FloatingIP{}, catalog.ErrConflict
+			return catalog.FloatingIP{}, fmt.Errorf("%w: no free IPv4 addresses remain in provider network range %s-%s", catalog.ErrConflict, startAddr.String(), endAddr.String())
 		}
 	}
 
@@ -157,23 +164,29 @@ func resolveRoutedPortTarget(ctx context.Context, tx pgx.Tx, projectID, zoneID, 
 		WHERE p.id = $1 AND p.project_id = $2 FOR SHARE OF p`, portID, projectID).
 		Scan(&netID, &netZoneID, &topology, &extProv, &portState)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", catalog.ErrNotFound
+		return "", "", fmt.Errorf("%w: target network port not found in project", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return "", "", err
 	}
 	if portState == "deleting" {
-		return "", "", catalog.ErrConflict
+		return "", "", fmt.Errorf("%w: target network port is currently deleting", catalog.ErrConflict)
 	}
-	if topology != "routed" || netZoneID != zoneID || !extProv.Valid || !strings.EqualFold(extProv.String, providerNetworkID) {
-		return "", "", catalog.ErrOfferingUnavailable
+	if topology != "routed" {
+		return "", "", fmt.Errorf("%w: floating IPs can only associate with ports on routed networks (port network topology is %q)", catalog.ErrOfferingUnavailable, topology)
+	}
+	if netZoneID != zoneID {
+		return "", "", fmt.Errorf("%w: target port belongs to a different zone than the floating IP", catalog.ErrOfferingUnavailable)
+	}
+	if !extProv.Valid || !strings.EqualFold(extProv.String, providerNetworkID) {
+		return "", "", fmt.Errorf("%w: target port's VPC/network does not use the same external provider network as this floating IP", catalog.ErrOfferingUnavailable)
 	}
 	var fixedIP string
 	err = tx.QueryRow(ctx, `SELECT host(address) FROM latticeve.ip_allocations
 		WHERE port_id = $1 AND allocation_type = 'private' AND family(address) = 4
 		ORDER BY created_at, address LIMIT 1`, portID).Scan(&fixedIP)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", catalog.ErrConflict
+		return "", "", fmt.Errorf("%w: target port has no private IPv4 address allocated", catalog.ErrConflict)
 	}
 	if err != nil {
 		return "", "", err

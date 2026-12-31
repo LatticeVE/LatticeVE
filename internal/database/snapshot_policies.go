@@ -125,25 +125,25 @@ func (c *Catalog) UpdateSnapshotPolicy(ctx context.Context, projectID, policyID 
 	if spec.Name != nil {
 		name := strings.TrimSpace(*spec.Name)
 		if name == "" || len([]rune(name)) > 128 || !utf8.ValidString(name) || strings.ContainsAny(name, "\r\n\x00") {
-			return catalog.SnapshotPolicy{}, catalog.ErrInvalidSpecification
+			return catalog.SnapshotPolicy{}, fmt.Errorf("%w: name must be 1-128 non-control characters", catalog.ErrInvalidSpecification)
 		}
 		cur.Name = name
 	}
 	if spec.IntervalMinutes != nil {
 		if *spec.IntervalMinutes < 15 || *spec.IntervalMinutes > 43200 {
-			return catalog.SnapshotPolicy{}, catalog.ErrInvalidSpecification
+			return catalog.SnapshotPolicy{}, fmt.Errorf("%w: interval_minutes must be between 15 and 43200", catalog.ErrInvalidSpecification)
 		}
 		cur.IntervalMinutes = *spec.IntervalMinutes
 	}
 	if spec.RetentionCount != nil {
 		if *spec.RetentionCount < 1 || *spec.RetentionCount > 100 {
-			return catalog.SnapshotPolicy{}, catalog.ErrInvalidSpecification
+			return catalog.SnapshotPolicy{}, fmt.Errorf("%w: retention_count must be between 1 and 100", catalog.ErrInvalidSpecification)
 		}
 		cur.RetentionCount = *spec.RetentionCount
 	}
 	if spec.RetentionDays != nil {
 		if *spec.RetentionDays < 0 || *spec.RetentionDays > 3650 {
-			return catalog.SnapshotPolicy{}, catalog.ErrInvalidSpecification
+			return catalog.SnapshotPolicy{}, fmt.Errorf("%w: retention_days must be between 0 and 3650", catalog.ErrInvalidSpecification)
 		}
 		cur.RetentionDays = *spec.RetentionDays
 	}
@@ -250,7 +250,7 @@ func (c *Catalog) executeSnapshotPolicy(ctx context.Context, policyID string, re
 	}
 	if !locked {
 		if !requireDue {
-			return catalog.SnapshotPolicy{}, catalog.ErrConflict
+			return catalog.SnapshotPolicy{}, fmt.Errorf("%w: snapshot policy is already executing", catalog.ErrConflict)
 		}
 		existing, err := scanSnapshotPolicy(lockConn.QueryRow(ctx, `SELECT `+snapshotPolicyColumns+`
 			FROM latticeve.snapshot_policies WHERE id = $1`, policyID))

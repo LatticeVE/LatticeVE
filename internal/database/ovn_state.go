@@ -193,24 +193,36 @@ func mapNetworkingErr(err error) error {
 		return catalog.ErrNotFound
 	case errors.Is(err, networking.ErrQuotaExceeded):
 		return catalog.ErrQuotaExceeded
-	case errors.Is(err, networking.ErrInvalidSpecification),
-		errors.Is(err, networking.ErrAddressOutsideNetwork),
-		errors.Is(err, networking.ErrAddressReserved),
-		errors.Is(err, networking.ErrAddressOutsideAllocationRange):
+	case errors.Is(err, networking.ErrAddressOutsideNetwork):
+		return fmt.Errorf("%w: address is outside the network CIDR", catalog.ErrInvalidSpecification)
+	case errors.Is(err, networking.ErrAddressReserved):
+		return fmt.Errorf("%w: address is reserved (network, gateway, DHCP, or broadcast address)", catalog.ErrInvalidSpecification)
+	case errors.Is(err, networking.ErrAddressOutsideAllocationRange):
+		return fmt.Errorf("%w: address is outside the provider network allocation range", catalog.ErrInvalidSpecification)
+	case errors.Is(err, networking.ErrInvalidSpecification):
 		detail := strings.TrimPrefix(err.Error(), networking.ErrInvalidSpecification.Error()+": ")
 		if detail == "" || detail == networking.ErrInvalidSpecification.Error() {
 			return catalog.ErrInvalidSpecification
 		}
 		return fmt.Errorf("%w: %s", catalog.ErrInvalidSpecification, detail)
-	case errors.Is(err, networking.ErrOfferingUnavailable),
-		errors.Is(err, networking.ErrProviderUnavailable),
-		errors.Is(err, networking.ErrProviderAllocationUnsupported):
-		return catalog.ErrOfferingUnavailable
-	case errors.Is(err, networking.ErrConflict),
-		errors.Is(err, networking.ErrCIDROverlap),
-		errors.Is(err, networking.ErrAddressInUse),
-		errors.Is(err, networking.ErrPortDeleting):
-		return catalog.ErrConflict
+	case errors.Is(err, networking.ErrProviderAllocationUnsupported):
+		return fmt.Errorf("%w: provider network does not support this allocation type", catalog.ErrOfferingUnavailable)
+	case errors.Is(err, networking.ErrProviderUnavailable):
+		return fmt.Errorf("%w: provider network is disabled or unavailable in this zone", catalog.ErrOfferingUnavailable)
+	case errors.Is(err, networking.ErrOfferingUnavailable):
+		return fmt.Errorf("%w: network offering is disabled or incompatible with this network", catalog.ErrOfferingUnavailable)
+	case errors.Is(err, networking.ErrCIDROverlap):
+		return fmt.Errorf("%w: network CIDR overlaps an existing network or provider network", catalog.ErrConflict)
+	case errors.Is(err, networking.ErrAddressInUse):
+		return fmt.Errorf("%w: IP address is already allocated", catalog.ErrConflict)
+	case errors.Is(err, networking.ErrPortDeleting):
+		return fmt.Errorf("%w: network port is currently deleting", catalog.ErrConflict)
+	case errors.Is(err, networking.ErrConflict):
+		detail := strings.TrimPrefix(err.Error(), networking.ErrConflict.Error()+": ")
+		if detail == "" || detail == networking.ErrConflict.Error() {
+			return catalog.ErrConflict
+		}
+		return fmt.Errorf("%w: %s", catalog.ErrConflict, detail)
 	default:
 		return err
 	}

@@ -266,16 +266,16 @@ func createTemplateFromVM(projects catalog.Projects, store TemplateContentStore,
 		})
 		switch {
 		case errors.Is(err, catalog.ErrInvalidSpecification):
-			writeProblem(w, "invalid template export specification", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid template export specification"), http.StatusBadRequest)
 			return
 		case errors.Is(err, catalog.ErrNotFound):
-			writeProblem(w, "VM not found", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "VM not found"), http.StatusNotFound)
 			return
 		case errors.Is(err, catalog.ErrQuotaExceeded):
-			writeProblem(w, "project template storage quota would be exceeded", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrQuotaExceeded, "project template storage quota would be exceeded"), http.StatusConflict)
 			return
 		case errors.Is(err, catalog.ErrConflict):
-			writeProblem(w, "VM must be stopped with no active storage jobs and template name must be unique", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "VM must be stopped with no active storage jobs and template name must be unique"), http.StatusConflict)
 			return
 		case err != nil:
 			writeProblem(w, "template export could not be scheduled", http.StatusInternalServerError)

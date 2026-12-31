@@ -77,11 +77,7 @@ func updateProviderNetwork(store catalog.ProviderNetworks) http.HandlerFunc {
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			detail := strings.TrimPrefix(err.Error(), catalog.ErrConflict.Error()+": ")
-			if detail == "" || detail == err.Error() {
-				detail = "new allocation range excludes currently allocated IP addresses"
-			}
-			writeProblem(w, detail, http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "new allocation range excludes currently allocated IP addresses"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -152,15 +148,15 @@ func createNetworkPort(ports catalog.NetworkPorts) func(http.ResponseWriter, *ht
 			MAC:       input.MAC,
 		})
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "network or port owner not found", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "network or port owner not found"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "port specification is invalid", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "port specification is invalid"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "port MAC or state conflicts with existing state", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "port MAC or state conflicts with existing state"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -202,23 +198,23 @@ func allocatePortIP(ports catalog.NetworkPorts) func(http.ResponseWriter, *http.
 		}
 		alloc, err := ports.AllocateIP(r.Context(), r.PathValue("projectID"), portID, strings.TrimSpace(input.Address), input.AllocationType)
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "port not found", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "port not found"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "IP allocation address is invalid or outside allowed range", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "IP allocation address is invalid or outside allowed range"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrOfferingUnavailable) {
-			writeProblem(w, "network or provider network does not allow this allocation type", http.StatusUnprocessableEntity)
+			writeProblem(w, problemDetail(err, catalog.ErrOfferingUnavailable, "network or provider network does not allow this allocation type"), http.StatusUnprocessableEntity)
 			return
 		}
 		if errors.Is(err, catalog.ErrQuotaExceeded) {
-			writeProblem(w, "project public_ipv4 quota would be exceeded", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrQuotaExceeded, "project public_ipv4 quota would be exceeded"), http.StatusConflict)
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "address is already allocated or pool is exhausted", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "address is already allocated or pool is exhausted"), http.StatusConflict)
 			return
 		}
 		if err != nil {

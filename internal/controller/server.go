@@ -1002,7 +1002,7 @@ func queueVMAction(projects catalog.Projects) func(http.ResponseWriter, *http.Re
 		}
 		vm, jobID, err := projects.QueueVMAction(r.Context(), catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type}, r.PathValue("projectID"), vmID, input.Action, key)
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "invalid VM or data disk specification (Firecracker data disks require raw format and multi-zone data disks require a network or storage pool)", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid VM action specification"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrForbidden) {
@@ -1010,15 +1010,19 @@ func queueVMAction(projects catalog.Projects) func(http.ResponseWriter, *http.Re
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "VM not found", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "VM not found"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrInvalidState) {
-			writeProblem(w, "VM is not in a state that permits this action", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidState, "VM is not in a state that permits this action"), http.StatusConflict)
 			return
 		}
-		if errors.Is(err, catalog.ErrConflict) || errors.Is(err, jobs.ErrIdempotencyConflict) {
-			writeProblem(w, "VM has a competing operation or the idempotency key was reused", http.StatusConflict)
+		if errors.Is(err, jobs.ErrIdempotencyConflict) {
+			writeProblem(w, "idempotency key was already used for a different request", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "VM has a competing operation in progress"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -1078,8 +1082,21 @@ func createProviderNetwork(store catalog.ProviderNetworks) http.HandlerFunc {
 			return
 		}
 		input.Name, input.PhysicalNetwork = strings.TrimSpace(input.Name), strings.TrimSpace(input.PhysicalNetwork)
-		if !validText(input.Name, 128, true) || !validText(input.PhysicalNetwork, 128, true) || input.VLANID < 0 || input.VLANID > 4094 || input.MTU < 576 || input.MTU > 9216 || input.IPv4CIDR == "" && input.IPv6Prefix == "" {
-			writeProblem(w, "name, physical_network, valid VLAN/MTU, and at least one IP prefix are required", http.StatusBadRequest)
+		switch {
+		case !validText(input.Name, 128, true):
+			writeProblem(w, "name must be 1-128 characters", http.StatusBadRequest)
+			return
+		case !validText(input.PhysicalNetwork, 128, true):
+			writeProblem(w, "physical_network must be 1-128 characters", http.StatusBadRequest)
+			return
+		case input.VLANID < 0 || input.VLANID > 4094:
+			writeProblem(w, "vlan_id must be between 0 and 4094", http.StatusBadRequest)
+			return
+		case input.MTU < 576 || input.MTU > 9216:
+			writeProblem(w, "mtu must be between 576 and 9216", http.StatusBadRequest)
+			return
+		case input.IPv4CIDR == "" && input.IPv6Prefix == "":
+			writeProblem(w, "at least one of ipv4_cidr or ipv6_prefix is required", http.StatusBadRequest)
 			return
 		}
 		item, err := store.CreateProviderNetwork(r.Context(), catalog.ProviderNetworkSpec{ZoneID: zoneID, Name: input.Name, PhysicalNetwork: input.PhysicalNetwork, VLANID: input.VLANID, MTU: input.MTU, IPv4CIDR: input.IPv4CIDR, IPv4Gateway: input.IPv4Gateway, IPv4AllocationStart: input.IPv4AllocationStart, IPv4AllocationEnd: input.IPv4AllocationEnd, IPv6Prefix: input.IPv6Prefix, IPv6Gateway: input.IPv6Gateway})
@@ -1248,13 +1265,27 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 		}
 		name, ok := validName(input.Name)
 		input.Name = name
-		if !ok || !catalog.ValidUUID(input.ZoneID) ||
-			(input.OfferingID != "" && !catalog.ValidUUID(input.OfferingID)) ||
-			(input.Topology != "" && input.Topology != "routed" && input.Topology != "l2") ||
-			(input.VPCID != "" && !catalog.ValidUUID(input.VPCID)) ||
-			(input.ProviderNetworkID != "" && !catalog.ValidUUID(input.ProviderNetworkID)) ||
-			(input.ExternalProviderNetworkID != "" && !catalog.ValidUUID(input.ExternalProviderNetworkID)) {
-			writeProblem(w, "name, zone_id, topology, offering_id, vpc_id, or provider_network_id is invalid", http.StatusBadRequest)
+		switch {
+		case !ok:
+			writeProblem(w, "name must be 1-128 non-control characters", http.StatusBadRequest)
+			return
+		case !catalog.ValidUUID(input.ZoneID):
+			writeProblem(w, "zone_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.OfferingID != "" && !catalog.ValidUUID(input.OfferingID):
+			writeProblem(w, "offering_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.Topology != "" && input.Topology != "routed" && input.Topology != "l2":
+			writeProblem(w, "topology must be routed or l2", http.StatusBadRequest)
+			return
+		case input.VPCID != "" && !catalog.ValidUUID(input.VPCID):
+			writeProblem(w, "vpc_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.ProviderNetworkID != "" && !catalog.ValidUUID(input.ProviderNetworkID):
+			writeProblem(w, "provider_network_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.ExternalProviderNetworkID != "" && !catalog.ValidUUID(input.ExternalProviderNetworkID):
+			writeProblem(w, "external_provider_network_id must be a valid UUID", http.StatusBadRequest)
 			return
 		}
 		for _, item := range []struct {
@@ -1300,8 +1331,8 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 			ProviderNetworkID: input.ProviderNetworkID, ExternalProviderNetworkID: input.ExternalProviderNetworkID,
 		})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			detail := strings.TrimPrefix(err.Error(), catalog.ErrInvalidSpecification.Error()+": ")
-			if detail == "" || detail == err.Error() {
+			detail := problemDetail(err, catalog.ErrInvalidSpecification, "")
+			if detail == "" {
 				detail = "network specification is invalid"
 			} else {
 				detail = "network specification is invalid: " + detail
@@ -1310,19 +1341,19 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 			return
 		}
 		if errors.Is(err, catalog.ErrQuotaExceeded) {
-			writeProblem(w, "project public_ipv4 quota would be exceeded", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrQuotaExceeded, "project public_ipv4 quota would be exceeded"), http.StatusConflict)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "zone or network offering not found", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "zone or network offering not found"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrOfferingUnavailable) {
-			writeProblem(w, "network offering or provider network is unavailable or incompatible", http.StatusUnprocessableEntity)
+			writeProblem(w, problemDetail(err, catalog.ErrOfferingUnavailable, "network offering or provider network is unavailable or incompatible"), http.StatusUnprocessableEntity)
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "network name or address range conflicts with existing state", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "network name or address range conflicts with existing state"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -1375,8 +1406,27 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 		if input.Architecture == "" {
 			input.Architecture = "amd64"
 		}
-		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || (input.Format != "raw" && input.Format != "firecracker_ext4") || (input.Architecture != "amd64" && input.Architecture != "arm64") || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
-			writeProblem(w, "valid name, image_ref, os_type, format, architecture, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
+		switch {
+		case !validText(input.Name, 128, true):
+			writeProblem(w, "name must be 1-128 characters", http.StatusBadRequest)
+			return
+		case !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048:
+			writeProblem(w, "image_ref must be 1-2048 characters", http.StatusBadRequest)
+			return
+		case !validText(input.OSType, 128, true):
+			writeProblem(w, "os_type must be 1-128 characters", http.StatusBadRequest)
+			return
+		case input.Format != "raw" && input.Format != "firecracker_ext4":
+			writeProblem(w, "format must be raw or firecracker_ext4", http.StatusBadRequest)
+			return
+		case input.Architecture != "amd64" && input.Architecture != "arm64":
+			writeProblem(w, "architecture must be amd64 or arm64", http.StatusBadRequest)
+			return
+		case input.MinimumCPUs <= 0:
+			writeProblem(w, "minimum_cpus must be greater than 0", http.StatusBadRequest)
+			return
+		case input.MinimumMemoryBytes <= 0:
+			writeProblem(w, "minimum_memory_bytes must be greater than 0", http.StatusBadRequest)
 			return
 		}
 		input.SourceURL = strings.TrimSpace(input.SourceURL)
@@ -1555,8 +1605,15 @@ func createStoragePool(inventory catalog.StoragePools) http.HandlerFunc {
 			return
 		}
 		input.Name = strings.TrimSpace(input.Name)
-		if !validText(input.Name, 128, true) || (input.Backend != "directory" && input.Backend != "nfs" && input.Backend != "lvm" && input.Backend != "ceph") || input.CapacityBytes <= 0 {
-			writeProblem(w, "name, supported backend, and positive capacity_bytes are required", http.StatusBadRequest)
+		switch {
+		case !validText(input.Name, 128, true):
+			writeProblem(w, "name must be 1-128 characters", http.StatusBadRequest)
+			return
+		case input.Backend != "directory" && input.Backend != "nfs" && input.Backend != "lvm" && input.Backend != "ceph":
+			writeProblem(w, "backend must be directory, nfs, lvm, or ceph", http.StatusBadRequest)
+			return
+		case input.CapacityBytes <= 0:
+			writeProblem(w, "capacity_bytes must be greater than 0", http.StatusBadRequest)
 			return
 		}
 		var rawCfg *catalog.StoragePoolBackendConfig
@@ -1832,17 +1889,42 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 		name, ok := validName(input.Name)
 		hasTemplate := input.TemplateID != ""
 		hasISO := input.ISOID != ""
-		if !ok || hasTemplate == hasISO ||
-			(hasTemplate && !catalog.ValidUUID(input.TemplateID)) ||
-			(hasISO && !catalog.ValidUUID(input.ISOID)) ||
-			!catalog.ValidUUID(input.OfferingID) ||
-			input.RootDiskBytes < 0 || (input.RootDiskBytes > 0 && input.RootDiskBytes%512 != 0) ||
-			len(input.DataDisks) > 8 ||
-			(input.NetworkID != "" && !catalog.ValidUUID(input.NetworkID)) ||
-			(input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID)) ||
-			len(input.SSHKeyIDs) > 16 ||
-			!utf8.ValidString(input.CloudInitUserData) || strings.ContainsRune(input.CloudInitUserData, '\x00') || len(input.CloudInitUserData) > 32768 {
-			writeProblem(w, "name, template_id or iso_id, offering_id, root_disk_bytes, data_disks, network_id, storage_pool_id, or cloud_init_user_data is invalid", http.StatusBadRequest)
+		switch {
+		case !ok:
+			writeProblem(w, "name must be 1-128 non-control characters", http.StatusBadRequest)
+			return
+		case !hasTemplate && !hasISO:
+			writeProblem(w, "either template_id or iso_id is required", http.StatusBadRequest)
+			return
+		case hasTemplate && hasISO:
+			writeProblem(w, "specify either template_id or iso_id, not both", http.StatusBadRequest)
+			return
+		case hasTemplate && !catalog.ValidUUID(input.TemplateID):
+			writeProblem(w, "template_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case hasISO && !catalog.ValidUUID(input.ISOID):
+			writeProblem(w, "iso_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case !catalog.ValidUUID(input.OfferingID):
+			writeProblem(w, "offering_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.RootDiskBytes < 0 || (input.RootDiskBytes > 0 && input.RootDiskBytes%512 != 0):
+			writeProblem(w, "root_disk_bytes must be non-negative and 512-byte aligned", http.StatusBadRequest)
+			return
+		case len(input.DataDisks) > 8:
+			writeProblem(w, "at most 8 data_disks are allowed per VM", http.StatusBadRequest)
+			return
+		case input.NetworkID != "" && !catalog.ValidUUID(input.NetworkID):
+			writeProblem(w, "network_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID):
+			writeProblem(w, "storage_pool_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case len(input.SSHKeyIDs) > 16:
+			writeProblem(w, "ssh_key_ids cannot exceed 16 entries", http.StatusBadRequest)
+			return
+		case !utf8.ValidString(input.CloudInitUserData) || strings.ContainsRune(input.CloudInitUserData, '\x00') || len(input.CloudInitUserData) > 32768:
+			writeProblem(w, "cloud_init_user_data must be valid UTF-8 up to 32 KiB without null bytes", http.StatusBadRequest)
 			return
 		}
 		for _, disk := range input.DataDisks {
@@ -1880,7 +1962,7 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 				IdempotencyKey:    key,
 			})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "invalid VM or data disk specification (Firecracker data disks require raw format and multi-zone data disks require a network or storage pool)", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid VM or data disk specification (Firecracker data disks require raw format and multi-zone data disks require a network or storage pool)"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrForbidden) {
@@ -1888,19 +1970,23 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "project, template, ISO, or instance type not found or disabled", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "project, template, ISO, or instance type not found or disabled"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrOfferingUnavailable) {
-			writeProblem(w, "instance type or root_disk_bytes does not meet template requirements", http.StatusUnprocessableEntity)
+			writeProblem(w, problemDetail(err, catalog.ErrOfferingUnavailable, "instance type or root_disk_bytes does not meet template requirements"), http.StatusUnprocessableEntity)
 			return
 		}
 		if errors.Is(err, catalog.ErrQuotaExceeded) {
-			writeProblem(w, "project quota would be exceeded", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrQuotaExceeded, "project quota would be exceeded"), http.StatusConflict)
 			return
 		}
-		if errors.Is(err, catalog.ErrConflict) || errors.Is(err, jobs.ErrIdempotencyConflict) {
-			writeProblem(w, "VM name, ISO readiness, or idempotency key conflicts with existing state", http.StatusConflict)
+		if errors.Is(err, jobs.ErrIdempotencyConflict) {
+			writeProblem(w, "idempotency key was already used for a different VM request", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "VM name or resource state conflicts with existing state"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -2000,11 +2086,11 @@ func setMembership(memberships catalog.Memberships, scope string) func(http.Resp
 			catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type},
 			catalog.Principal{Issuer: input.Issuer, Subject: input.Subject, Type: input.Type}, input.Role)
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "principal identity conflicts with an existing principal", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "principal identity conflicts with an existing principal"), http.StatusConflict)
 			return
 		}
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "invalid VM or data disk specification (Firecracker data disks require raw format and multi-zone data disks require a network or storage pool)", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid membership specification"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrForbidden) {
@@ -2059,11 +2145,11 @@ func revokeMembership(memberships catalog.Memberships, scope string) func(http.R
 		err := memberships.RevokeMembership(r.Context(), scope, scopeID,
 			catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type}, memberID)
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "scope or administrator principal not found", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "scope or administrator principal not found"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "invalid VM or data disk specification (Firecracker data disks require raw format and multi-zone data disks require a network or storage pool)", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid membership revocation request"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrForbidden) {

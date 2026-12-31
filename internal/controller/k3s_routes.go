@@ -103,6 +103,10 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 			return
 		}
 		name, ok := validName(input.Name)
+		if !ok {
+			writeProblem(w, "name must be 1-128 non-control characters", http.StatusBadRequest)
+			return
+		}
 		if input.ControlPlaneCount == 0 {
 			input.ControlPlaneCount = 1
 		}
@@ -110,17 +114,49 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 		input.Architecture = strings.TrimSpace(input.Architecture)
 		input.CNI = strings.TrimSpace(input.CNI)
 		input.UpgradeChannel = strings.TrimSpace(input.UpgradeChannel)
-		if !ok || !catalog.ValidUUID(input.NetworkID) || (input.TemplateID != "" && !catalog.ValidUUID(input.TemplateID)) ||
-			(input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID)) ||
-			!catalog.ValidUUID(input.ControlPlaneOfferingID) || !catalog.ValidUUID(input.WorkerOfferingID) ||
-			(input.Runtime != "" && input.Runtime != "libvirt" && input.Runtime != "firecracker") ||
-			(input.Architecture != "" && input.Architecture != "amd64" && input.Architecture != "arm64") ||
-			(input.CNI != "" && input.CNI != "cilium" && input.CNI != "flannel") ||
-			(input.UpgradeChannel != "" && !k3s.ValidUpgradeChannel(input.UpgradeChannel)) ||
-			!k3s.ValidK3sVersion(strings.TrimSpace(input.K3sVersion)) ||
-			(input.ControlPlaneCount != 1 && input.ControlPlaneCount != 3 && input.ControlPlaneCount != 5) ||
-			input.WorkerCount < 0 || input.WorkerCount > 100 || len(input.SSHAuthorizedKeys) > 16 || len(input.SSHKeyIDs) > 16 {
-			writeProblem(w, "invalid k3s cluster specification", http.StatusBadRequest)
+		input.K3sVersion = strings.TrimSpace(input.K3sVersion)
+		switch {
+		case !catalog.ValidUUID(input.NetworkID):
+			writeProblem(w, "network_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.TemplateID != "" && !catalog.ValidUUID(input.TemplateID):
+			writeProblem(w, "template_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID):
+			writeProblem(w, "storage_pool_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case !catalog.ValidUUID(input.ControlPlaneOfferingID):
+			writeProblem(w, "control_plane_offering_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case !catalog.ValidUUID(input.WorkerOfferingID):
+			writeProblem(w, "worker_offering_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.Runtime != "" && input.Runtime != "libvirt" && input.Runtime != "firecracker":
+			writeProblem(w, "runtime must be libvirt or firecracker", http.StatusBadRequest)
+			return
+		case input.Architecture != "" && input.Architecture != "amd64" && input.Architecture != "arm64":
+			writeProblem(w, "architecture must be amd64 or arm64", http.StatusBadRequest)
+			return
+		case input.CNI != "" && input.CNI != "cilium" && input.CNI != "flannel":
+			writeProblem(w, "cni must be cilium or flannel", http.StatusBadRequest)
+			return
+		case input.UpgradeChannel != "" && !k3s.ValidUpgradeChannel(input.UpgradeChannel):
+			writeProblem(w, "upgrade_channel must be stable, latest, or patch", http.StatusBadRequest)
+			return
+		case !k3s.ValidK3sVersion(input.K3sVersion):
+			writeProblem(w, "k3s_version is invalid (expected e.g. v1.32.1+k3s1)", http.StatusBadRequest)
+			return
+		case input.ControlPlaneCount != 1 && input.ControlPlaneCount != 3 && input.ControlPlaneCount != 5:
+			writeProblem(w, "control_plane_count must be 1, 3, or 5", http.StatusBadRequest)
+			return
+		case input.WorkerCount < 0 || input.WorkerCount > 100:
+			writeProblem(w, "worker_count must be between 0 and 100", http.StatusBadRequest)
+			return
+		case len(input.SSHAuthorizedKeys) > 16:
+			writeProblem(w, "ssh_authorized_keys cannot exceed 16 entries", http.StatusBadRequest)
+			return
+		case len(input.SSHKeyIDs) > 16:
+			writeProblem(w, "ssh_key_ids cannot exceed 16 entries", http.StatusBadRequest)
 			return
 		}
 		for _, id := range input.SSHKeyIDs {
@@ -292,21 +328,23 @@ func mapK3sError(w http.ResponseWriter, err error) bool {
 	case errors.Is(err, catalog.ErrForbidden):
 		writeProblem(w, "forbidden", http.StatusForbidden)
 	case errors.Is(err, catalog.ErrNotFound):
-		writeProblem(w, "k3s cluster, network, template, or offering not found", http.StatusNotFound)
+		writeProblem(w, problemDetail(err, catalog.ErrNotFound, "k3s cluster, network, template, or instance type not found"), http.StatusNotFound)
 	case errors.Is(err, catalog.ErrTemplateVersionMismatch):
-		writeProblem(w, "template does not match the requested k3s version", http.StatusConflict)
+		writeProblem(w, problemDetail(err, catalog.ErrTemplateVersionMismatch, "template does not match the requested k3s version"), http.StatusConflict)
 	case errors.Is(err, catalog.ErrK3sImageUnavailable):
-		writeProblem(w, "no ready official image is available for the requested k3s version", http.StatusConflict)
+		writeProblem(w, problemDetail(err, catalog.ErrK3sImageUnavailable, "no ready official image is available for the requested k3s version"), http.StatusConflict)
 	case errors.Is(err, catalog.ErrInvalidSpecification):
-		writeProblem(w, "invalid k3s cluster specification", http.StatusBadRequest)
+		writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid k3s cluster specification"), http.StatusBadRequest)
 	case errors.Is(err, catalog.ErrOfferingUnavailable):
-		writeProblem(w, "VM offering does not meet template requirements", http.StatusUnprocessableEntity)
+		writeProblem(w, problemDetail(err, catalog.ErrOfferingUnavailable, "instance type does not meet template requirements"), http.StatusUnprocessableEntity)
 	case errors.Is(err, catalog.ErrQuotaExceeded):
-		writeProblem(w, "project quota would be exceeded", http.StatusConflict)
+		writeProblem(w, problemDetail(err, catalog.ErrQuotaExceeded, "project quota would be exceeded"), http.StatusConflict)
 	case errors.Is(err, catalog.ErrSecretKeyMissing):
 		writeProblem(w, "controller secret key is not configured", http.StatusServiceUnavailable)
-	case errors.Is(err, catalog.ErrInvalidState), errors.Is(err, catalog.ErrConflict):
-		writeProblem(w, "k3s cluster name or state conflicts with existing state", http.StatusConflict)
+	case errors.Is(err, catalog.ErrInvalidState):
+		writeProblem(w, problemDetail(err, catalog.ErrInvalidState, "k3s cluster state does not permit this operation"), http.StatusConflict)
+	case errors.Is(err, catalog.ErrConflict):
+		writeProblem(w, problemDetail(err, catalog.ErrConflict, "k3s cluster name or state conflicts with existing state"), http.StatusConflict)
 	default:
 		writeProblem(w, "k3s cluster operation failed", http.StatusInternalServerError)
 	}

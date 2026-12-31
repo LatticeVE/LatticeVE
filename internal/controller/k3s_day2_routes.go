@@ -165,7 +165,7 @@ func restoreK3sEtcdSnapshot(store catalog.K3sEtcdSnapshots) func(http.ResponseWr
 			catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type},
 			projectID, clusterID, snapshotID)
 		if errors.Is(err, catalog.ErrUnsupportedFeature) {
-			writeProblem(w, "stop Firecracker control-plane VM(s) before restoring an etcd snapshot", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrUnsupportedFeature, "stop Firecracker control-plane VM(s) before restoring an etcd snapshot"), http.StatusConflict)
 			return
 		}
 		if mapK3sError(w, err) {

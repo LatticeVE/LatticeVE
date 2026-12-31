@@ -177,26 +177,40 @@ func (c *Catalog) DeleteSecurityGroup(ctx context.Context, projectID, sgID strin
 }
 
 func (c *Catalog) AddSecurityGroupRule(ctx context.Context, spec catalog.SecurityGroupRuleSpec) (catalog.SecurityGroupRule, error) {
-	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.SecurityGroupID) ||
-		(spec.Direction != "ingress" && spec.Direction != "egress") ||
-		spec.Priority < 4 || spec.Priority > 32767 ||
-		(spec.Action != "allow" && spec.Action != "deny") ||
-		(spec.Protocol != "any" && spec.Protocol != "tcp" && spec.Protocol != "udp" && spec.Protocol != "icmp" && spec.Protocol != "icmpv6") {
-		return catalog.SecurityGroupRule{}, catalog.ErrInvalidSpecification
+	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.SecurityGroupID) {
+		return catalog.SecurityGroupRule{}, fmt.Errorf("%w: project_id and security_group_id must be valid UUIDs", catalog.ErrInvalidSpecification)
+	}
+	if spec.Direction != "ingress" && spec.Direction != "egress" {
+		return catalog.SecurityGroupRule{}, fmt.Errorf("%w: direction must be ingress or egress", catalog.ErrInvalidSpecification)
+	}
+	if spec.Priority < 4 || spec.Priority > 32767 {
+		return catalog.SecurityGroupRule{}, fmt.Errorf("%w: priority must be between 4 and 32767", catalog.ErrInvalidSpecification)
+	}
+	if spec.Action != "allow" && spec.Action != "deny" {
+		return catalog.SecurityGroupRule{}, fmt.Errorf("%w: action must be allow or deny", catalog.ErrInvalidSpecification)
+	}
+	if spec.Protocol != "any" && spec.Protocol != "tcp" && spec.Protocol != "udp" && spec.Protocol != "icmp" && spec.Protocol != "icmpv6" {
+		return catalog.SecurityGroupRule{}, fmt.Errorf("%w: protocol must be any, tcp, udp, icmp, or icmpv6", catalog.ErrInvalidSpecification)
 	}
 	prefix, err := netip.ParsePrefix(strings.TrimSpace(spec.RemoteCIDR))
 	if err != nil {
-		return catalog.SecurityGroupRule{}, catalog.ErrInvalidSpecification
+		return catalog.SecurityGroupRule{}, fmt.Errorf("%w: remote_cidr %q must be a valid IPv4 or IPv6 CIDR", catalog.ErrInvalidSpecification, spec.RemoteCIDR)
 	}
-	if (spec.Protocol == "icmp" && !prefix.Addr().Is4()) || (spec.Protocol == "icmpv6" && !prefix.Addr().Is6()) {
-		return catalog.SecurityGroupRule{}, catalog.ErrInvalidSpecification
+	if spec.Protocol == "icmp" && !prefix.Addr().Is4() {
+		return catalog.SecurityGroupRule{}, fmt.Errorf("%w: icmp protocol requires an IPv4 remote_cidr", catalog.ErrInvalidSpecification)
+	}
+	if spec.Protocol == "icmpv6" && !prefix.Addr().Is6() {
+		return catalog.SecurityGroupRule{}, fmt.Errorf("%w: icmpv6 protocol requires an IPv6 remote_cidr", catalog.ErrInvalidSpecification)
 	}
 	if spec.Protocol == "tcp" || spec.Protocol == "udp" {
-		if spec.PortStart == nil || spec.PortEnd == nil || *spec.PortStart < 1 || *spec.PortStart > 65535 || *spec.PortEnd < *spec.PortStart || *spec.PortEnd > 65535 {
-			return catalog.SecurityGroupRule{}, catalog.ErrInvalidSpecification
+		if spec.PortStart == nil || spec.PortEnd == nil {
+			return catalog.SecurityGroupRule{}, fmt.Errorf("%w: port_start and port_end are required for %s rules", catalog.ErrInvalidSpecification, spec.Protocol)
+		}
+		if *spec.PortStart < 1 || *spec.PortStart > 65535 || *spec.PortEnd < *spec.PortStart || *spec.PortEnd > 65535 {
+			return catalog.SecurityGroupRule{}, fmt.Errorf("%w: port_start (%d) and port_end (%d) must be within 1-65535 with port_start <= port_end", catalog.ErrInvalidSpecification, *spec.PortStart, *spec.PortEnd)
 		}
 	} else if spec.PortStart != nil || spec.PortEnd != nil {
-		return catalog.SecurityGroupRule{}, catalog.ErrInvalidSpecification
+		return catalog.SecurityGroupRule{}, fmt.Errorf("%w: port_start and port_end are only valid for tcp or udp rules", catalog.ErrInvalidSpecification)
 	}
 
 	id, err := newUUID()

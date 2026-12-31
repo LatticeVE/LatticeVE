@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"time"
@@ -38,22 +39,29 @@ func (c *Catalog) ListPortForwardingRules(ctx context.Context, projectID string)
 
 func (c *Catalog) CreatePortForwardingRule(ctx context.Context, spec catalog.PortForwardingRuleSpec) (catalog.PortForwardingRule, error) {
 	name := strings.TrimSpace(spec.Name)
-	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.FloatingIPID) || name == "" || len(name) > 128 {
-		return catalog.PortForwardingRule{}, catalog.ErrInvalidSpecification
+	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.FloatingIPID) {
+		return catalog.PortForwardingRule{}, fmt.Errorf("%w: floating_ip_id must be a valid UUID", catalog.ErrInvalidSpecification)
 	}
-	if (spec.Protocol != "tcp" && spec.Protocol != "udp") ||
-		spec.PublicPort < 1 || spec.PublicPort > 65535 ||
-		spec.PrivatePort < 1 || spec.PrivatePort > 65535 {
-		return catalog.PortForwardingRule{}, catalog.ErrInvalidSpecification
+	if name == "" || len(name) > 128 {
+		return catalog.PortForwardingRule{}, fmt.Errorf("%w: name must be 1-128 characters", catalog.ErrInvalidSpecification)
+	}
+	if spec.Protocol != "tcp" && spec.Protocol != "udp" {
+		return catalog.PortForwardingRule{}, fmt.Errorf("%w: protocol must be tcp or udp", catalog.ErrInvalidSpecification)
+	}
+	if spec.PublicPort < 1 || spec.PublicPort > 65535 {
+		return catalog.PortForwardingRule{}, fmt.Errorf("%w: public_port must be between 1 and 65535", catalog.ErrInvalidSpecification)
+	}
+	if spec.PrivatePort < 1 || spec.PrivatePort > 65535 {
+		return catalog.PortForwardingRule{}, fmt.Errorf("%w: private_port must be between 1 and 65535", catalog.ErrInvalidSpecification)
 	}
 	addr, err := netip.ParseAddr(strings.TrimSpace(spec.TargetIP))
 	if err != nil || !addr.Is4() {
-		return catalog.PortForwardingRule{}, catalog.ErrInvalidSpecification
+		return catalog.PortForwardingRule{}, fmt.Errorf("%w: target_ip %q must be a valid IPv4 address", catalog.ErrInvalidSpecification, spec.TargetIP)
 	}
 	addr = addr.Unmap()
 	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
 		addr == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
-		return catalog.PortForwardingRule{}, catalog.ErrInvalidSpecification
+		return catalog.PortForwardingRule{}, fmt.Errorf("%w: target_ip %s must be a unicast private IPv4 address", catalog.ErrInvalidSpecification, addr.String())
 	}
 
 	var fipNetID, fipVPCID string
@@ -106,7 +114,7 @@ func (c *Catalog) CreatePortForwardingRule(ctx context.Context, spec catalog.Por
 	}
 	netRows.Close()
 	if !targetOwned {
-		return catalog.PortForwardingRule{}, catalog.ErrInvalidSpecification
+		return catalog.PortForwardingRule{}, fmt.Errorf("%w: target_ip %s does not belong to an active subnet in this project/VPC", catalog.ErrInvalidSpecification, addr.String())
 	}
 
 	id, err := newUUID()
@@ -173,23 +181,26 @@ func (c *Catalog) ListVPNTunnels(ctx context.Context, projectID string) ([]catal
 
 func (c *Catalog) CreateVPNTunnel(ctx context.Context, spec catalog.VPNTunnelSpec) (catalog.VPNTunnel, error) {
 	name := strings.TrimSpace(spec.Name)
-	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.VPCID) || name == "" || len(name) > 128 {
-		return catalog.VPNTunnel{}, catalog.ErrInvalidSpecification
+	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.VPCID) {
+		return catalog.VPNTunnel{}, fmt.Errorf("%w: vpc_id must be a valid UUID", catalog.ErrInvalidSpecification)
+	}
+	if name == "" || len(name) > 128 {
+		return catalog.VPNTunnel{}, fmt.Errorf("%w: name must be 1-128 characters", catalog.ErrInvalidSpecification)
 	}
 	proto := strings.TrimSpace(spec.Protocol)
 	if proto == "" {
 		proto = "ipsec"
 	}
 	if proto != "ipsec" && proto != "wireguard" {
-		return catalog.VPNTunnel{}, catalog.ErrInvalidSpecification
+		return catalog.VPNTunnel{}, fmt.Errorf("%w: protocol must be ipsec or wireguard", catalog.ErrInvalidSpecification)
 	}
 	gw, err := netip.ParseAddr(strings.TrimSpace(spec.PeerGatewayIP))
 	if err != nil || !gw.Is4() {
-		return catalog.VPNTunnel{}, catalog.ErrInvalidSpecification
+		return catalog.VPNTunnel{}, fmt.Errorf("%w: peer_gateway_ip %q must be a valid IPv4 address", catalog.ErrInvalidSpecification, spec.PeerGatewayIP)
 	}
 	cidr, err := netip.ParsePrefix(strings.TrimSpace(spec.PeerCIDR))
 	if err != nil || !cidr.Addr().Is4() {
-		return catalog.VPNTunnel{}, catalog.ErrInvalidSpecification
+		return catalog.VPNTunnel{}, fmt.Errorf("%w: peer_cidr %q must be a valid IPv4 CIDR", catalog.ErrInvalidSpecification, spec.PeerCIDR)
 	}
 	ike := strings.TrimSpace(spec.IKEPolicy)
 	if ike == "" {
@@ -275,22 +286,28 @@ func (c *Catalog) ListBGPPeers(ctx context.Context, projectID string) ([]catalog
 
 func (c *Catalog) CreateBGPPeer(ctx context.Context, spec catalog.BGPPeerSpec) (catalog.BGPPeer, error) {
 	name := strings.TrimSpace(spec.Name)
-	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.VPCID) || name == "" || len(name) > 128 {
-		return catalog.BGPPeer{}, catalog.ErrInvalidSpecification
+	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.VPCID) {
+		return catalog.BGPPeer{}, fmt.Errorf("%w: vpc_id must be a valid UUID", catalog.ErrInvalidSpecification)
 	}
-	if spec.LocalASN < 1 || spec.LocalASN > 4294967295 || spec.PeerASN < 1 || spec.PeerASN > 4294967295 {
-		return catalog.BGPPeer{}, catalog.ErrInvalidSpecification
+	if name == "" || len(name) > 128 {
+		return catalog.BGPPeer{}, fmt.Errorf("%w: name must be 1-128 characters", catalog.ErrInvalidSpecification)
+	}
+	if spec.LocalASN < 1 || spec.LocalASN > 4294967295 {
+		return catalog.BGPPeer{}, fmt.Errorf("%w: local_asn must be between 1 and 4294967295", catalog.ErrInvalidSpecification)
+	}
+	if spec.PeerASN < 1 || spec.PeerASN > 4294967295 {
+		return catalog.BGPPeer{}, fmt.Errorf("%w: peer_asn must be between 1 and 4294967295", catalog.ErrInvalidSpecification)
 	}
 	ip, err := netip.ParseAddr(strings.TrimSpace(spec.PeerIP))
 	if err != nil || !ip.Is4() {
-		return catalog.BGPPeer{}, catalog.ErrInvalidSpecification
+		return catalog.BGPPeer{}, fmt.Errorf("%w: peer_ip %q must be a valid IPv4 address", catalog.ErrInvalidSpecification, spec.PeerIP)
 	}
 	hold := spec.HoldTimeSeconds
 	if hold == 0 {
 		hold = 90
 	}
 	if hold < 3 || hold > 65535 {
-		return catalog.BGPPeer{}, catalog.ErrInvalidSpecification
+		return catalog.BGPPeer{}, fmt.Errorf("%w: hold_time_seconds must be between 3 and 65535", catalog.ErrInvalidSpecification)
 	}
 	adv := true
 	if spec.AdvertiseSubnets != nil {

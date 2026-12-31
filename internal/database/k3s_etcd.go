@@ -217,7 +217,7 @@ func (c *Catalog) CreateK3sEtcdSnapshot(ctx context.Context, actor catalog.Princ
 		return catalog.K3sEtcdSnapshot{}, err
 	}
 	if cluster.State == "deleting" || cluster.State == "deleted" || cluster.State == "upgrading" {
-		return catalog.K3sEtcdSnapshot{}, catalog.ErrInvalidState
+		return catalog.K3sEtcdSnapshot{}, fmt.Errorf("%w: cannot snapshot etcd while cluster is in state %q", catalog.ErrInvalidState, cluster.State)
 	}
 
 	var exists bool
@@ -228,7 +228,7 @@ func (c *Catalog) CreateK3sEtcdSnapshot(ctx context.Context, actor catalog.Princ
 		return catalog.K3sEtcdSnapshot{}, err
 	}
 	if exists {
-		return catalog.K3sEtcdSnapshot{}, catalog.ErrConflict
+		return catalog.K3sEtcdSnapshot{}, fmt.Errorf("%w: an etcd snapshot named %q already exists for this cluster", catalog.ErrConflict, spec.Name)
 	}
 
 	nodes, err := c.ListK3sNodes(ctx, projectID, clusterID)
@@ -242,7 +242,7 @@ func (c *Catalog) CreateK3sEtcdSnapshot(ctx context.Context, actor catalog.Princ
 		}
 	}
 	if len(serverNodes) == 0 {
-		return catalog.K3sEtcdSnapshot{}, catalog.ErrInvalidState
+		return catalog.K3sEtcdSnapshot{}, fmt.Errorf("%w: cluster has no provisioned control-plane nodes to snapshot", catalog.ErrInvalidState)
 	}
 
 	members := make([]catalog.K3sEtcdSnapshotMember, 0, len(serverNodes))
@@ -300,7 +300,7 @@ func (c *Catalog) RestoreK3sEtcdSnapshot(ctx context.Context, actor catalog.Prin
 		return catalog.K3sEtcdSnapshot{}, err
 	}
 	if cluster.State == "deleting" || cluster.State == "deleted" || cluster.State == "upgrading" {
-		return catalog.K3sEtcdSnapshot{}, catalog.ErrInvalidState
+		return catalog.K3sEtcdSnapshot{}, fmt.Errorf("%w: cannot restore etcd snapshot while cluster is in state %q", catalog.ErrInvalidState, cluster.State)
 	}
 
 	snap, err := scanK3sEtcdSnapshot(c.pool.QueryRow(ctx, `SELECT `+k3sEtcdSnapshotColumns+`
@@ -308,7 +308,7 @@ func (c *Catalog) RestoreK3sEtcdSnapshot(ctx context.Context, actor catalog.Prin
 		WHERE id = $1 AND project_id = $2 AND cluster_id = $3 AND state <> 'deleted'`,
 		snapshotID, projectID, clusterID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.K3sEtcdSnapshot{}, catalog.ErrNotFound
+		return catalog.K3sEtcdSnapshot{}, fmt.Errorf("%w: etcd snapshot not found", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return catalog.K3sEtcdSnapshot{}, err
@@ -317,10 +317,10 @@ func (c *Catalog) RestoreK3sEtcdSnapshot(ctx context.Context, actor catalog.Prin
 		return catalog.K3sEtcdSnapshot{}, err
 	}
 	if snap.State != "ready" && snap.State != "error" {
-		return catalog.K3sEtcdSnapshot{}, catalog.ErrConflict
+		return catalog.K3sEtcdSnapshot{}, fmt.Errorf("%w: etcd snapshot must be ready before restoring (current state: %q)", catalog.ErrConflict, snap.State)
 	}
 	if len(snap.VMSnapshots) == 0 {
-		return catalog.K3sEtcdSnapshot{}, catalog.ErrConflict
+		return catalog.K3sEtcdSnapshot{}, fmt.Errorf("%w: etcd snapshot has no control-plane VM snapshots recorded", catalog.ErrConflict)
 	}
 
 	if cluster.Runtime == "firecracker" {

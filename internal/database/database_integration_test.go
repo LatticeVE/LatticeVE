@@ -1424,7 +1424,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err != nil || vmSnap.State != "creating" || len(vmSnap.Disks) != 2 || vmSnap.Disks[0].Kind != "root" || vmSnap.Disks[1].VolumeID != vol2.ID {
 		t.Fatalf("create VM snapshot: %#v err=%v", vmSnap, err)
 	}
-	if _, err := storageCatalog.CreateVMSnapshot(ctx, catalog.VMSnapshotSpec{ProjectID: vmProjectID, VMID: attachVMID, Name: "memory-unsupported", IncludeMemory: true}); err != catalog.ErrUnsupportedFeature {
+	if _, err := storageCatalog.CreateVMSnapshot(ctx, catalog.VMSnapshotSpec{ProjectID: vmProjectID, VMID: attachVMID, Name: "memory-unsupported", IncludeMemory: true}); !errors.Is(err, catalog.ErrUnsupportedFeature) {
 		t.Fatalf("include_memory error=%v, want ErrUnsupportedFeature", err)
 	}
 	completeStorageTask("vm_snapshot_create")

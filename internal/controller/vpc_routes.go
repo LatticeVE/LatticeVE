@@ -129,23 +129,23 @@ func createVPC(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Request, authn
 			ExternalProviderNetworkID: input.ExternalProviderNetworkID,
 		})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "VPC specification is invalid (check name, zone_id, and IPv4 CIDR /16-/28)", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "VPC specification is invalid (check name, zone_id, and IPv4 CIDR /16-/28)"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "zone, project, or provider network not found", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "zone, project, or provider network not found"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrOfferingUnavailable) {
-			writeProblem(w, "external provider network is unavailable", http.StatusUnprocessableEntity)
+			writeProblem(w, problemDetail(err, catalog.ErrOfferingUnavailable, "external provider network is unavailable"), http.StatusUnprocessableEntity)
 			return
 		}
 		if errors.Is(err, catalog.ErrQuotaExceeded) {
-			writeProblem(w, "project public IPv4 quota exceeded", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrQuotaExceeded, "project public IPv4 quota exceeded"), http.StatusConflict)
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "VPC name already exists in this project, or the external provider network has no available public IPv4 addresses", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "VPC name already exists in this project, or the external provider network has no available public IPv4 addresses"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -300,15 +300,15 @@ func addVPCRoute(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Request, aut
 			NextHop:         nextHop.String(),
 		})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "valid destination_cidr and next_hop IPv4 address within the VPC CIDR or its external gateway are required", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "valid destination_cidr and next_hop IPv4 address within the VPC CIDR or its external gateway are required"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "VPC not found", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "VPC not found"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "route for destination_cidr already exists or VPC is deleting", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "route for destination_cidr already exists or VPC is deleting"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -390,15 +390,15 @@ func createVPCPeering(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Request
 			VPCBID:    input.VPCBID,
 		})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "VPC peering specification is invalid", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "VPC peering specification is invalid"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "VPC not found in project and zone", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "VPC not found in project and zone"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "VPC peering name conflicts or VPC CIDRs overlap", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "VPC peering name conflicts or VPC CIDRs overlap"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -487,15 +487,15 @@ func createLoadBalancer(vpcs catalog.VPCs) func(http.ResponseWriter, *http.Reque
 			Backends:  input.Backends,
 		})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "load balancer specification is invalid", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "load balancer specification is invalid"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "VPC not found", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "VPC not found"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "load balancer name or VIP conflicts or VPC is deleting", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "load balancer name or VIP conflicts or VPC is deleting"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -528,7 +528,7 @@ func updateLoadBalancerBackends(vpcs catalog.VPCs) func(http.ResponseWriter, *ht
 		}
 		item, err := vpcs.UpdateLoadBalancerBackends(r.Context(), r.PathValue("projectID"), lbID, input.Backends)
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "load balancer backends are invalid", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "load balancer backends are invalid"), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
