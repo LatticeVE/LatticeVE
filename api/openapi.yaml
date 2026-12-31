@@ -2006,12 +2006,66 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/instance-types:
+    get:
+      tags: [Infrastructure]
+      operationId: listInstanceTypes
+      summary: List instance types
+      description: Requires system_reader or system_admin.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Instance types returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instance_types]
+                properties:
+                  instance_types:
+                    type: array
+                    items: { $ref: '#/components/schemas/InstanceType' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: createInstanceType
+      summary: Create an instance type
+      description: Requires system_admin. Instance types describe requested compute resources and do not reserve host capacity.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateInstanceTypeInput' }
+      responses:
+        '201':
+          description: Instance type created.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instance_type]
+                properties:
+                  instance_type: { $ref: '#/components/schemas/InstanceType' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/vm-offerings:
     get:
       tags: [Infrastructure]
       operationId: listVMOfferings
-      summary: List VM offerings
-      description: Requires system_reader or system_admin.
+      deprecated: true
+      summary: List VM offerings (deprecated)
+      description: Deprecated in favor of GET /api/v1/instance-types. Requires system_reader or system_admin.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -2032,8 +2086,9 @@ paths:
     post:
       tags: [Infrastructure]
       operationId: createVMOffering
-      summary: Create a VM offering
-      description: Requires system_admin. Offerings describe requested resources and do not imply host capacity.
+      deprecated: true
+      summary: Create a VM offering (deprecated)
+      description: Deprecated in favor of POST /api/v1/instance-types. Requires system_admin. Offerings describe requested resources and do not imply host capacity.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -3450,13 +3505,85 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/instance-types:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listProjectInstanceTypes
+      summary: List global and project-private instance types
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Instance types visible to the project.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instance_types]
+                properties:
+                  instance_types:
+                    type: array
+                    items: { $ref: '#/components/schemas/InstanceType' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Tenancy]
+      operationId: createProjectInstanceType
+      summary: Create a project-private instance type
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateInstanceTypeInput' }
+      responses:
+        '201':
+          description: Project instance type created.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [instance_type]
+                properties:
+                  instance_type: { $ref: '#/components/schemas/InstanceType' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/instance-types/{instanceTypeID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: instanceTypeID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteProjectInstanceType
+      summary: Delete a project-private instance type
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Project instance type deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/vm-offerings:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
     get:
       tags: [Tenancy]
       operationId: listProjectVMOfferings
-      summary: List global and project-private VM offerings
+      deprecated: true
+      summary: List global and project-private VM offerings (deprecated)
+      description: Deprecated in favor of GET /api/v1/projects/{projectID}/instance-types.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -3476,7 +3603,9 @@ paths:
     post:
       tags: [Tenancy]
       operationId: createProjectVMOffering
-      summary: Create a project-private VM offering
+      deprecated: true
+      summary: Create a project-private VM offering (deprecated)
+      description: Deprecated in favor of POST /api/v1/projects/{projectID}/instance-types.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -3486,6 +3615,8 @@ paths:
       responses:
         '201':
           description: Project VM offering created.
+          headers:
+            Location: { schema: { type: string } }
           content:
             application/json:
               schema:
@@ -3496,6 +3627,28 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/vm-offerings/{offeringID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: offeringID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteProjectVMOffering
+      deprecated: true
+      summary: Delete a project-private VM offering (deprecated)
+      description: Deprecated in favor of DELETE /api/v1/projects/{projectID}/instance-types/{instanceTypeID}.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Project VM offering deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/network-offerings:
@@ -6884,7 +7037,31 @@ components:
         template_id: { type: string, format: uuid }
         import_error: { type: string }
         host_available: { type: boolean }
+    CreateInstanceTypeInput:
+      type: object
+      additionalProperties: false
+      required: [name, cpus, memory_bytes, root_disk_bytes]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        cpus: { type: integer, minimum: 1 }
+        memory_bytes: { type: integer, format: int64, minimum: 1 }
+        root_disk_bytes: { type: integer, format: int64, minimum: 1 }
+    InstanceType:
+      type: object
+      required: [id, name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        cpus: { type: integer, minimum: 1 }
+        memory_bytes: { type: integer, format: int64, minimum: 1 }
+        root_disk_bytes: { type: integer, format: int64, minimum: 1 }
+        state: { type: string, enum: [enabled, disabled] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     CreateVMOfferingInput:
+      deprecated: true
+      description: Deprecated alias for CreateInstanceTypeInput.
       type: object
       additionalProperties: false
       required: [name, cpus, memory_bytes, root_disk_bytes]
@@ -6894,6 +7071,8 @@ components:
         memory_bytes: { type: integer, format: int64, minimum: 1 }
         root_disk_bytes: { type: integer, format: int64, minimum: 1 }
     VMOffering:
+      deprecated: true
+      description: Deprecated alias for InstanceType.
       type: object
       required: [id, name, cpus, memory_bytes, root_disk_bytes, state, created_at, updated_at]
       properties:

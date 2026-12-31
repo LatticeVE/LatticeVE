@@ -204,8 +204,8 @@
     vpc_id: 'vpcs', vpc_a_id: 'vpcs', vpc_b_id: 'vpcs',
     k3s_cluster_id: 'clusters',
     volume_id: 'volumes', vm_id: 'vms', attached_vm_id: 'vms', source_snapshot_id: 'volume-snapshots',
-    offering_id: kind === 'networks' ? 'network-offerings' : 'vm-offerings',
-    worker_offering_id: 'vm-offerings', control_plane_offering_id: 'vm-offerings', resource_id: 'vms'
+    offering_id: kind === 'networks' ? 'network-offerings' : 'instance-types',
+    worker_offering_id: 'instance-types', control_plane_offering_id: 'instance-types', resource_id: 'vms'
   });
 
   const summaryFields = $derived(
@@ -1331,7 +1331,7 @@
               {/if}
               {#if kind === 'vms'}
                 {const vmTemplate = $derived(catalog.data.templates.find(t => t.id === row.template_id))}
-                {const vmOffering = $derived(catalog.data['vm-offerings'].find(o => o.id === row.offering_id))}
+                {const vmOffering = $derived(catalog.data['instance-types'].find(o => o.id === row.offering_id))}
                 {const vmHost = $derived(row.host_id ? catalog.data.hosts.find(h => h.id === row.host_id) : undefined)}
                 {const vmCPUPct = $derived(row.cpu_percent != null ? Math.min(100, Math.max(0, Number(row.cpu_percent))) : null)}
                 {const vmMemTotal = $derived(Number(row.memory_bytes ?? 0))}
@@ -1370,7 +1370,7 @@
                         <span class="muted">{isFirecracker ? 'Rootfs (ext4)' : 'Root disk'}</span>
                         <span class="mono font-medium">{bytes(Number(row.root_disk_bytes ?? 0))}</span>
                       </div>
-                      <div class="muted truncate">{vmOffering ? `${vmOffering.name} offering` : 'Custom allocation'}</div>
+                      <div class="muted truncate">{vmOffering ? `${vmOffering.name} instance type` : 'Custom allocation'}</div>
                     </div>
                   </div>
 

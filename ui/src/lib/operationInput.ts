@@ -61,7 +61,7 @@ export function choices(field: Field, kind: Kind, data: Data, values: Values): C
     case 'network_id': rows = data.networks; break;
     case 'template_id': rows = data.templates; break;
     case 'offering_id': case 'control_plane_offering_id': case 'worker_offering_id':
-      rows = data[kind === 'networks' ? 'network-offerings' : 'vm-offerings'];
+      rows = data[kind === 'networks' ? 'network-offerings' : 'instance-types'];
       if (kind === 'networks' && values.vpc_id) {
         rows = rows.filter(o => o.topology === 'routed' && o.ipv4_enabled && o.state === 'enabled');
       }
@@ -279,10 +279,10 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
       } else if (key === 'runtime') {
         if (template && value !== runtimeFor(template)) return `This template requires ${runtimeFor(template)}.`;
       } else {
-        const offering = data[kind === 'networks' ? 'network-offerings' : 'vm-offerings'].find(row => row.id === value);
-        if (offering && offering.state !== 'enabled') return 'Choose an enabled offering.';
+        const offering = data[kind === 'networks' ? 'network-offerings' : 'instance-types'].find(row => row.id === value);
+        if (offering && offering.state !== 'enabled') return kind === 'networks' ? 'Choose an enabled offering.' : 'Choose an enabled instance type.';
         if (template && offering && (offering.cpus < template.minimum_cpus || offering.memory_bytes < template.minimum_memory_bytes)) {
-          return `Offering too small. ${templateInfo(template)}.`;
+          return `Instance type too small. ${templateInfo(template)}.`;
         }
       }
       break;

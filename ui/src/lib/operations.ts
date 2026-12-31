@@ -233,9 +233,9 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
         }
         return values.source_url?.trim() ? 'Global template registered — importing from URL' : 'Global template registered';
       }
-      if (kind === 'vm-offerings') {
-        await unwrap(client.POST('/api/v1/vm-offerings', { body: body('createVMOffering', values) }));
-        return 'Global VM offering created';
+      if (kind === 'instance-types') {
+        await unwrap(client.POST('/api/v1/instance-types', { body: body('createInstanceType', values) }));
+        return 'Global instance type created';
       }
       await unwrap(client.POST('/api/v1/network-offerings', { body: body('createNetworkOffering', values) }));
       return 'Global network offering created';
@@ -439,10 +439,10 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       }
       return values.source_url?.trim() ? 'Template registered — importing from URL' : 'Template registered';
     }
-    case 'vm-offerings':
-      if (projectID) await unwrap(client.POST('/api/v1/projects/{projectID}/vm-offerings', { params: project, body: body('createProjectVMOffering', values) }));
-      else await unwrap(client.POST('/api/v1/vm-offerings', { body: body('createVMOffering', values) }));
-      return 'VM offering created';
+    case 'instance-types':
+      if (projectID) await unwrap(client.POST('/api/v1/projects/{projectID}/instance-types', { params: project, body: body('createProjectInstanceType', values) }));
+      else await unwrap(client.POST('/api/v1/instance-types', { body: body('createInstanceType', values) }));
+      return 'Instance type created';
     case 'provider-networks':
       await unwrap(client.POST('/api/v1/zones/{zoneID}/provider-networks', { params: zone, body: body('registerProviderNetwork', values) }));
       return 'Provider network registered';

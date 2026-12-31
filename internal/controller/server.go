@@ -166,6 +166,8 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("DELETE /api/v1/templates/{templateID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteTemplate(zones, opts.TemplateStore, false)))
 		mux.Handle("POST /api/v1/templates/{templateID}/import", requireSystemStreamingWithSessions(authenticator, sessions, authorizer, authz.Admin, importRawTemplate(opts.TemplateStore, opts.TemplateRecorder, opts.MaxTemplateBytes)))
 		mux.Handle("POST /api/v1/templates/{templateID}/import-url", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, setTemplateImportSource(opts.TemplateStore, nil, opts.TemplateImports, false)))
+		mux.Handle("GET /api/v1/instance-types", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listInstanceTypes(zones)))
+		mux.Handle("POST /api/v1/instance-types", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createInstanceType(zones)))
 		mux.Handle("GET /api/v1/vm-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listVMOfferings(zones)))
 		mux.Handle("POST /api/v1/vm-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createVMOffering(zones)))
 		mux.Handle("GET /api/v1/network-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listNetworkOfferings(zones)))
@@ -311,6 +313,11 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("DELETE /api/v1/projects/{projectID}/templates/{templateID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteProjectTemplate(opts.ProjectCatalog, opts.TemplateStore)))
 		mux.Handle("POST /api/v1/projects/{projectID}/templates/{templateID}/import", requireProjectStreamingWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, importProjectTemplate(opts.ProjectCatalog, opts.TemplateStore, opts.TemplateRecorder, opts.MaxTemplateBytes)))
 		mux.Handle("POST /api/v1/projects/{projectID}/templates/{templateID}/import-url", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, setProjectTemplateImportSource(opts.TemplateStore, opts.ProjectCatalog, opts.TemplateImports)))
+		mux.Handle("GET /api/v1/projects/{projectID}/instance-types", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listProjectInstanceTypes(opts.ProjectCatalog)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/instance-types", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createProjectInstanceType(opts.ProjectCatalog)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/instance-types/{instanceTypeID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProjectInstanceType(opts.ProjectCatalog)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vm-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listProjectVMOfferings(opts.ProjectCatalog)(w, r)
 		}))
@@ -1305,8 +1312,59 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 	}
 }
 
+func listInstanceTypes(store catalog.VMConfigurations) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := store.ListVMOfferings(r.Context())
+		if err != nil {
+			writeProblem(w, "instance type catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		if items == nil {
+			items = []catalog.VMOffering{}
+		}
+		writeJSON(w, http.StatusOK, struct {
+			InstanceTypes []catalog.VMOffering `json:"instance_types"`
+		}{items})
+	}
+}
+
+func createInstanceType(store catalog.VMConfigurations) http.HandlerFunc {
+	type request struct {
+		Name          string `json:"name"`
+		CPUs          int    `json:"cpus"`
+		MemoryBytes   int64  `json:"memory_bytes"`
+		RootDiskBytes int64  `json:"root_disk_bytes"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		var input request
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if !validText(input.Name, 128, true) || input.CPUs <= 0 || input.MemoryBytes <= 0 || input.RootDiskBytes <= 0 {
+			writeProblem(w, "valid name and positive cpus, memory_bytes, and root_disk_bytes are required", http.StatusBadRequest)
+			return
+		}
+		item, err := store.CreateVMOffering(r.Context(), catalog.VMOfferingSpec{Name: input.Name, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, RootDiskBytes: input.RootDiskBytes})
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "instance type name already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "instance type catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/instance-types/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			InstanceType catalog.VMOffering `json:"instance_type"`
+		}{item})
+	}
+}
+
 func listVMOfferings(store catalog.VMConfigurations) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Link", `</api/v1/instance-types>; rel="successor-version"`)
 		items, err := store.ListVMOfferings(r.Context())
 		if err != nil {
 			writeProblem(w, "VM offering catalog unavailable", http.StatusInternalServerError)
@@ -1326,6 +1384,8 @@ func createVMOffering(store catalog.VMConfigurations) http.HandlerFunc {
 		RootDiskBytes int64  `json:"root_disk_bytes"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Link", `</api/v1/instance-types>; rel="successor-version"`)
 		var input request
 		if !decodeJSON(w, r, &input) {
 			return
