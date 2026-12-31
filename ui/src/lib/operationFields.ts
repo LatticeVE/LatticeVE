@@ -1,4 +1,4 @@
-import { nameOf, title, type Action, type Kind, type Row, type Scope } from './model';
+import { nameOf, title, views, type Action, type Kind, type Row, type Scope } from './model';
 import { idRule, schemas } from './operationSchemas';
 
 export type Values = Record<string, string>;
@@ -186,7 +186,25 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
       warning: action === 'stop' ? 'Stopping a VM interrupts running workloads. Save any unsaved work before continuing.' : undefined
     };
     case 'delete':
-      if (kind === 'vms') return irreversible('Delete VM', 'Queue a deletion job for this VM.', 'This cannot be undone. Back up the root disk and any data you need before deletion.', nameOf(target));
+      if (rows.length > 1) {
+        const label = views[kind][0].toLowerCase();
+        const verb = kind === 'floating-ips' ? 'Release' : (kind === 'invites' || kind === 'api-keys') ? 'Revoke' : 'Delete';
+        const hasRunningVM = kind === 'vms' && rows.some(r => r.state === 'running');
+        return irreversible(
+          `${verb} ${rows.length} ${label}`,
+          `${verb} ${rows.length} selected ${label}.`,
+          hasRunningVM
+            ? 'This cannot be undone. Running instances will be force-stopped and their root disks destroyed.'
+            : 'This cannot be undone. Resources still referenced by active workloads will be rejected by the controller.',
+          `${verb.toUpperCase()} ${rows.length}`
+        );
+      }
+      if (kind === 'vms') return irreversible('Delete VM', 'Queue a deletion job for this VM.',
+        target?.state === 'running'
+          ? 'This instance is currently running. Deleting it will force-stop the guest and permanently destroy its root disk. This cannot be undone.'
+          : 'This cannot be undone. Back up the root disk and any data you need before deletion.',
+        nameOf(target));
+      if (kind === 'instance-types') return irreversible('Delete instance type', 'Remove this instance type from the catalog.', 'Instance types referenced by active VMs, K3s clusters, or AutoScale groups cannot be deleted. This cannot be undone.', nameOf(target));
       if (kind === 'networks') return irreversible('Delete network', 'Remove this subnet or network.', 'Ensure no active ports or workloads are attached.', nameOf(target));
       if (kind === 'vpcs') return irreversible('Delete VPC', 'Remove this VPC and its logical router.', 'Delete all subnets, peerings, and load balancers in this VPC first.', nameOf(target));
       if (kind === 'vpc-peerings') return irreversible('Delete VPC peering', 'Remove this peering link and its inter-VPC routes.', 'Traffic between the peered VPCs will stop immediately.', nameOf(target));

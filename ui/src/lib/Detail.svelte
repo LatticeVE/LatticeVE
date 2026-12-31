@@ -1094,7 +1094,7 @@
               onclick={() => migrateModalOpen = true}
             ><ArrowRight size={14}/>Migrate</button>
           {/if}
-          {#if row.state === 'stopped' || row.state === 'error'}<button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>{/if}
+          {#if row.state === 'running' || row.state === 'stopped' || row.state === 'error'}<button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>{/if}
         {/if}
         {#if !isConsoleTab}
           <button class="btn" type="button" disabled={!!unavailable} aria-describedby={unavailable ? consoleReasonID : undefined} onclick={() => tab = consoleTabLabel}><SquareTerminal size={14}/>{consoleTabLabel}</button>
@@ -1107,6 +1107,8 @@
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'hosts' && row.state === 'discovered'}
         <button class="btn primary" type="button" onclick={() => request('enrollment', [row])}><KeyRound size={14}/>Issue enrollment token</button>
+      {:else if kind === 'instance-types'}
+        <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'templates'}
         {#if row.state === 'preparing' && !row.importing}
           <button class="btn primary" type="button" onclick={() => request('import', [row])}>Upload raw image</button>

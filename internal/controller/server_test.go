@@ -1959,3 +1959,47 @@ func TestUpdateAndDeleteZonesAndProjects(t *testing.T) {
 		}
 	}
 }
+
+func (s *zoneStore) DeleteVMOffering(_ context.Context, projectID, offeringID string) error {
+	if projectID != "" {
+		return catalog.ErrInvalidSpecification
+	}
+	if s.err != nil {
+		return s.err
+	}
+	return nil
+}
+
+func TestDeleteGlobalInstanceTypeRoutesAndSafeguards(t *testing.T) {
+	zones := &zoneStore{}
+	auth := fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.example", Subject: "admin", Type: "user"}}
+	sysAllow := &fakeSystemAuthorizer{allowed: map[authz.Permission]bool{authz.Admin: true}}
+	handler := Handler(nil, zones, nil, nil, nil, auth, sysAllow, nil)
+	offeringID := "00000000-0000-4000-8000-000000000099"
+
+	doDelete := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodDelete, path, nil)
+		r.Header.Set("Authorization", "Bearer good")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+
+	if w := doDelete("/api/v1/instance-types/" + offeringID); w.Code != http.StatusNoContent {
+		t.Fatalf("delete global instance type = %d, want 204 (%s)", w.Code, w.Body.String())
+	}
+	if w := doDelete("/api/v1/vm-offerings/" + offeringID); w.Code != http.StatusNoContent || w.Header().Get("Deprecation") != "true" {
+		t.Fatalf("deprecated delete global vm offering = %d dep=%q, want 204 + Deprecation", w.Code, w.Header().Get("Deprecation"))
+	}
+	zones.err = catalog.ErrConflict
+	if w := doDelete("/api/v1/instance-types/" + offeringID); w.Code != http.StatusConflict {
+		t.Fatalf("delete referenced global instance type = %d, want 409 (%s)", w.Code, w.Body.String())
+	}
+	zones.err = catalog.ErrNotFound
+	if w := doDelete("/api/v1/instance-types/" + offeringID); w.Code != http.StatusNotFound {
+		t.Fatalf("delete missing global instance type = %d, want 404", w.Code)
+	}
+	if w := doDelete("/api/v1/instance-types/not-a-uuid"); w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid uuid = %d, want 400", w.Code)
+	}
+}

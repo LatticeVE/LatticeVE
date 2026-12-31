@@ -154,6 +154,49 @@
     if (state === 'running') return 'stop';
   });
 
+  function canDeleteRow(k: Kind, row: Row): boolean {
+    switch (k) {
+      case 'vms':
+        return row.observed_generation === row.desired_generation && ['running', 'stopped', 'error'].includes(row.state);
+      case 'clusters':
+        return !['deleted', 'deleting'].includes(row.state);
+      case 'instance-types':
+      case 'templates':
+      case 'ssh-keys':
+      case 'instance-groups':
+      case 'affinity-groups':
+      case 'autoscale-groups':
+      case 'zones':
+      case 'projects':
+        return true;
+      case 'isos':
+        return row.state !== 'deleting' && !row.attached_vm_id;
+      case 'volumes':
+        return row.state !== 'deleting' && row.state !== 'attached';
+      case 'volume-snapshots':
+      case 'vm-snapshots':
+      case 'vpcs':
+      case 'networks':
+      case 'security-groups':
+      case 'floating-ips':
+      case 'load-balancers':
+      case 'vpc-peerings':
+      case 'port-forwarding':
+      case 'vpn-tunnels':
+      case 'bgp-peers':
+        return row.state !== 'deleting';
+      case 'invites':
+        return row.state === 'pending';
+      case 'api-keys':
+        return row.state === 'active';
+      default:
+        return false;
+    }
+  }
+
+  const deletableSelected = $derived(selected.filter((row) => canDeleteRow(kind, row)));
+  const deleteVerb = $derived(kind === 'floating-ips' ? 'Release' : (kind === 'invites' || kind === 'api-keys') ? 'Revoke' : 'Delete');
+
   function columnStorageKey(k: Kind) {
     return `lattice-inventory-columns-${k}`;
   }
@@ -363,7 +406,14 @@
           <button type="button" class="btn small" onclick={() => request('start', selected)}><Play size={13} /> Start</button>
         {:else if bulk === 'stop'}
           <button type="button" class="btn small" onclick={() => request('stop', selected)}><Square size={13} /> Stop</button>
-        {:else if kind === 'vms'}
+        {/if}
+        {#if deletableSelected.length === selected.length && deletableSelected.length > 0}
+          <button type="button" class="btn small danger-outline" onclick={() => request('delete', deletableSelected)}>
+            <Trash2 size={13} /> {deleteVerb}{deletableSelected.length > 1 ? ` (${deletableSelected.length})` : ''}
+          </button>
+        {:else if deletableSelected.length > 0}
+          <span class="muted criteria">Some selected items cannot be {deleteVerb.toLowerCase()}d in their current state.</span>
+        {:else if kind === 'vms' && !bulk}
           <span class="muted criteria">Start or stop requires all VMs to be stopped or all running, with no pending changes.</span>
         {/if}
         <button type="button" class="icon clear" aria-label="Clear selection" title="Clear selection" onclick={clearSelection}><X size={16} /></button>
@@ -464,7 +514,7 @@
                         {:else if row.state === 'running'}
                           <button class="icon" type="button" title="Stop VM" aria-label={`Stop ${row.name}`} onclick={() => request('stop', [row])}><Square size={14}/></button>
                         {/if}
-                        {#if row.state === 'stopped' || row.state === 'error'}
+                        {#if row.state === 'running' || row.state === 'stopped' || row.state === 'error'}
                           <button class="icon danger-icon" type="button" title="Delete VM" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
                         {/if}
                       {/if}
@@ -536,6 +586,8 @@
                     {:else if kind === 'autoscale-groups'}
                       <button class="icon" type="button" title="Scale AutoScale group" aria-label={`Scale ${row.name}`} onclick={() => request('scale', [row])}><Pencil size={14}/></button>
                       <button class="icon danger-icon" type="button" title="Delete AutoScale group" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
+                    {:else if kind === 'instance-types'}
+                      <button class="icon danger-icon" type="button" title="Delete instance type" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
                     {:else if kind === 'templates'}
                       {#if row.state === 'preparing' && !row.importing}
                         <button class="icon" type="button" title="Upload raw image" aria-label={`Upload image for ${row.name}`} onclick={() => request('import', [row])}><Upload size={14}/></button>

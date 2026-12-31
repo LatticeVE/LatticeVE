@@ -324,6 +324,14 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
         }
         return 'Template deleted';
       }
+      if (kind === 'instance-types' && action === 'delete') {
+        if (row.project_id) {
+          await unwrap(client.DELETE('/api/v1/projects/{projectID}/instance-types/{instanceTypeID}', { params: { path: { projectID: row.project_id, instanceTypeID: row.id } } }));
+        } else {
+          await unwrap(client.DELETE('/api/v1/instance-types/{instanceTypeID}', { params: { path: { instanceTypeID: row.id } } }));
+        }
+        return 'Instance type deleted';
+      }
       if (kind === 'vpc-peerings' && action === 'delete') {
         await unwrap(client.DELETE('/api/v1/projects/{projectID}/vpc-peerings/{peeringID}', { params: { path: { projectID, peeringID: row.id } } }));
         return 'VPC peering marked for deletion';

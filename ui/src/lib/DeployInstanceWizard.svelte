@@ -683,6 +683,9 @@
                 Cloud-init user data (optional)
               </button>
             </div>
+            {#if bootSource === 'iso' && showCloudInit}
+              <p class="text-xs muted">Attaches a second NoCloud <code class="mono">cidata</code> CD-ROM for cloud-init-aware installers (for example Ubuntu autoinstall). Leave blank for Windows or OPNsense installers.</p>
+            {/if}
             {#if showCloudInit}
               <CloudInitEditor value={cloudInit} onchange={v => { cloudInit = v; idempotencyKey = newKey(); }} />
             {/if}

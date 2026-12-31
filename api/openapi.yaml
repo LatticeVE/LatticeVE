@@ -2126,6 +2126,27 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/instance-types/{instanceTypeID}:
+    parameters:
+      - name: instanceTypeID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Infrastructure]
+      operationId: deleteInstanceType
+      summary: Delete an unused global instance type
+      description: Requires system_admin. Rejects deletion with 409 Conflict if referenced by an active VM, K3s cluster, or AutoScale group.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Global instance type deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/vm-offerings:
     get:
       tags: [Infrastructure]
@@ -2179,6 +2200,28 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/vm-offerings/{offeringID}:
+    parameters:
+      - name: offeringID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Infrastructure]
+      operationId: deleteVMOffering
+      deprecated: true
+      summary: Delete an unused global VM offering (deprecated)
+      description: Deprecated in favor of DELETE /api/v1/instance-types/{instanceTypeID}. Requires system_admin.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Global VM offering deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/secondary-storage:
