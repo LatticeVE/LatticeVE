@@ -226,7 +226,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
         import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },
         file: { type: 'file', required: false }
       }, {
-        Image: ['name', 'image_ref', 'os_type', 'format'],
+        Image: ['name', 'image_ref', 'os_type', 'format', 'architecture'],
         Source: ['import_source', 'source_url', 'source_sha256', 'file'],
         Requirements: ['minimum_cpus', 'minimum_memory_bytes']
       });
@@ -304,7 +304,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
       import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },
       file: { type: 'file', required: false }
     }, {
-      Image: ['name', 'image_ref', 'os_type', 'format'],
+      Image: ['name', 'image_ref', 'os_type', 'format', 'architecture'],
       Source: ['import_source', 'source_url', 'source_sha256', 'file'],
       Requirements: ['minimum_cpus', 'minimum_memory_bytes']
     });

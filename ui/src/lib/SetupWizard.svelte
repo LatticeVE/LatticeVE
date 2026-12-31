@@ -123,6 +123,7 @@
   let tplImageRef = $state('local://almalinux-10.raw');
   let tplOsType = $state('linux');
   let tplFormat = $state<'raw' | 'firecracker_ext4'>('raw');
+  let tplArch = $state<'amd64' | 'arm64'>('amd64');
   let tplMinCpus = $state(1);
   let tplMinMemMB = $state(512);
   let tplFile = $state<File | null>(null);
@@ -471,6 +472,7 @@
             image_ref: tplImageRef.trim(),
             os_type: tplOsType.trim() || 'linux',
             format: tplFormat,
+            architecture: tplArch,
             minimum_cpus: Math.max(1, tplMinCpus),
             minimum_memory_bytes: Math.max(128, tplMinMemMB) * 1024 * 1024,
             ...(tplSourceMode === 'url' && tplSourceUrl.trim() ? {
@@ -827,6 +829,12 @@
               <select class="input" bind:value={tplFormat}>
                 <option value="raw">raw (Cloud / KVM)</option>
                 <option value="firecracker_ext4">firecracker_ext4</option>
+              </select>
+            </label>
+            <label>Architecture
+              <select class="input" bind:value={tplArch}>
+                <option value="amd64">amd64</option>
+                <option value="arm64">arm64</option>
               </select>
             </label>
             <label>Min vCPUs <input class="input" type="number" min="1" bind:value={tplMinCpus}/></label>

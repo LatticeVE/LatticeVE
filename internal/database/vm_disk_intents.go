@@ -86,14 +86,16 @@ func (c *Catalog) PrepareRootDisk(ctx context.Context, jobID, worker string, fen
 			return RootDiskIntent{}, err
 		}
 		err = tx.QueryRow(ctx, `INSERT INTO latticeve.vm_root_disk_intents
-			(id,vm_id,create_job_id,vm_generation,host_id,storage_pool_id,size_bytes,template_id,raw_size_bytes,raw_sha256)
-			SELECT $1,$2,$3,$4,h.id,p.id,$7,$8,$9,$10 FROM latticeve.hosts h
-			JOIN latticeve.storage_pools p ON p.zone_id=h.zone_id
-			JOIN latticeve.zones z ON z.id=h.zone_id
-			WHERE h.id=$5 AND p.id=$6 AND h.state='enabled' AND h.last_heartbeat_at IS NOT NULL
-				AND p.state='enabled' AND z.state='enabled'
-			FOR SHARE OF h,p,z
-			RETURNING host_id::text, storage_pool_id::text`,
+				(id,vm_id,create_job_id,vm_generation,host_id,storage_pool_id,size_bytes,template_id,raw_size_bytes,raw_sha256)
+				SELECT $1,$2,$3,$4,h.id,p.id,$7,$8,$9,$10 FROM latticeve.hosts h
+				JOIN latticeve.storage_pools p ON p.zone_id=h.zone_id
+				JOIN latticeve.zones z ON z.id=h.zone_id
+				JOIN latticeve.templates t ON t.id=$8::uuid
+				WHERE h.id=$5 AND p.id=$6 AND h.state='enabled' AND h.last_heartbeat_at IS NOT NULL
+					AND p.state='enabled' AND z.state='enabled'
+					AND (h.architecture = '' OR h.architecture = t.architecture)
+				FOR SHARE OF h,p,z
+				RETURNING host_id::text, storage_pool_id::text`,
 			intent.ID, intent.VMID, jobID, intent.VMGeneration, hostID, poolID, intent.SizeBytes,
 			intent.TemplateID, intent.RawSizeBytes, digest).
 			Scan(&intent.HostID, &intent.StoragePoolID)
