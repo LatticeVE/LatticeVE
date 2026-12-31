@@ -44,15 +44,16 @@ LatticeVE ships as a controller binary/package (`latticeve`), a pull-based host 
 
    Ensure `/var/lib/latticeve/templates`, `/var/lib/latticeve/pools`, and CA files are owned appropriately by the `latticeve` service user (private keys must be mode `0600` and never world-readable). If you do not set TLS files, the controller refuses non-loopback listeners; loopback-only development can omit TLS, but hosts cannot enroll over plain HTTP.
 
-4. Enable the service and create the first local system administrator:
+4. Enable the service and create the first local system administrator (sourcing `/etc/latticeve/controller.env` so `LATTICEVE_DATABASE_URL` is set):
 
    ```sh
    systemctl daemon-reload
    systemctl enable --now latticeve
+   set -a && source /etc/latticeve/controller.env && set +a
    latticeve create-admin --username admin
    ```
 
-   For unattended provisioning (e.g., Ansible), supply `--password-stdin` or `--password-file` together with `--must-change-password`. Alternatively, run `latticeve setup-token` for a 10-minute browser setup code.
+   For unattended provisioning (e.g., Ansible), supply `--password-stdin` or `--password-file` together with `--must-change-password`. On an upgraded installation that already has a `system_admin` principal (for example, if the sign-in page shows only **OAuth2 access token** with `LATTICEVE_LOCAL_ADMIN=false` and no OIDC providers), pass `--allow-existing`; the username/password sign-in form appears immediately on refresh with no controller restart. Alternatively, run `latticeve setup-token` on a fresh database for a 10-minute browser setup code.
 
 5. Open `https://latticeve.example.com:8443/` (or the loopback URL), sign in with your new local administrator (or an OAuth2 access token / configured OIDC provider), and open **Setup Wizard**. The wizard calls `GET /api/v1/setup/readiness` and blocks launch until required checks pass (database, `LATTICEVE_SECRET_KEY`, HTTPS listener, host-agent CA). OVN and template store are reported as warnings when absent.
 

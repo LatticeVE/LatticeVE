@@ -42,7 +42,8 @@ The controller does not accept unverified JWTs as API bearer tokens.
    ```sh
    latticeve create-admin --username admin
    ```
-   The command prompts interactively for a password (12–128 characters, hidden TTY input), or accepts `--password-stdin` / `--password-file` and optional `--must-change-password` for automated provisioning. Pass `--allow-existing` if you explicitly need to create an additional administrator after initial setup.
+   On package/systemd installs where `LATTICEVE_DATABASE_URL` lives in `/etc/latticeve/controller.env`, source it first (`set -a; source /etc/latticeve/controller.env; set +a`). The command prompts interactively for a password (12–128 characters, hidden TTY input), or accepts `--password-stdin` / `--password-file` and optional `--must-change-password` for automated provisioning.
+   - **Upgrading an existing installation:** If you upgraded from an earlier release with no local password accounts, no OIDC providers, and `LATTICEVE_LOCAL_ADMIN=false`, the sign-in screen shows only the OAuth2 access token form until you create your first local password administrator with `latticeve create-admin --username admin --allow-existing`. The username/password sign-in form appears immediately on page refresh without restarting the controller.
 3. Open the dashboard and sign in with your new username and password (or with an OAuth2 access token if an external JWT/OIDC provider is already configured), then configure OIDC providers, additional local users, accounts, projects, and zones.
 
 Alternatively, you can use `latticeve setup-token` to generate a single-use 10-minute browser setup code and complete setup from **Set up LatticeVE → Use a one-time setup code** (which can also create an optional local admin username and password).
