@@ -140,8 +140,8 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'owner_id', label: 'Owner', format: 'id', reference: 'vms' }, network, created],
   'security-groups': [name, state, { key: 'description', label: 'Description' }, updated],
   'floating-ips': [{ key: 'address', label: 'Floating IP', format: 'address' }, state,
+    { key: 'port_id', label: 'Associated to', format: 'id', reference: 'ports' },
     { key: 'fixed_ip', label: 'Fixed IP', format: 'address' }, network,
-    { key: 'port_id', label: 'Port', format: 'id', reference: 'ports', defaultHidden: true },
     { key: 'provider_network_id', label: 'Provider network', format: 'id', reference: 'provider-networks', defaultHidden: true },
     { key: 'zone_id', label: 'Zone', format: 'id', reference: 'zones', defaultHidden: true }, updated],
   'provider-networks': [name, state, { key: 'physical_network', label: 'Physical network' },
@@ -205,8 +205,30 @@ export function references(fields: Field[], data: Data) {
   return names;
 }
 
-export function referencedName(field: Field, row: Row, names: References) {
+export function referencedName(field: Field, row: Row, names: References, data?: Data) {
   if (field.key === 'owner_id' && row.owner_type !== 'vm') return;
+  if (field.key === 'port_id' && field.reference === 'ports' && data) {
+    if (row.port_id || row.fixed_ip) {
+      const vm = (data.vms ?? []).find(v =>
+        (row.address && (v.floating_ips ?? []).includes(row.address)) ||
+        (row.fixed_ip && (v.ip_addresses ?? []).some((ip: string) => ip.split('/')[0] === row.fixed_ip))
+      );
+      if (vm) return nameOf(vm);
+      const port = (data.ports ?? []).find(p => p.id === row.port_id);
+      if (port?.owner_type === 'vm' || port?.owner_type === 'k3s_node') {
+        const ownerVM = (data.vms ?? []).find(v => v.id === port.owner_id);
+        if (ownerVM) return nameOf(ownerVM);
+      }
+      if (port?.owner_type === 'load_balancer') {
+        const ownerLB = (data['load-balancers'] ?? []).find(lb => lb.id === port.owner_id);
+        if (ownerLB) return nameOf(ownerLB);
+      }
+    }
+    if (!row.port_id) {
+      const pfCount = (data['port-forwarding'] ?? []).filter(r => r.floating_ip_id === row.id).length;
+      if (pfCount > 0) return `Port forwarding (${pfCount} ${pfCount === 1 ? 'rule' : 'rules'})`;
+    }
+  }
   const name = field.reference ? names[field.reference]?.get(row[field.key]) : undefined;
   if (!name && field.key === 'k3s_cluster_id' && row.k3s_cluster_name) return row.k3s_cluster_name;
   return name;

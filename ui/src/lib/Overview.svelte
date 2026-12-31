@@ -1,5 +1,4 @@
 <script lang="ts">
-  import ipaddr from 'ipaddr.js';
   import {
     ArrowRight, Bell, Boxes, Building2, CalendarClock, Check, CircleHelp, Cloud, Globe,
     HardDrive, LoaderCircle, MapPin, Monitor as MonitorIcon, Network, Server, Shield,
@@ -8,6 +7,7 @@
   import type { Catalog } from './catalog.svelte';
   import type { Kind, Row } from './model';
   import { views, title, bytes, time, keyOf } from './model';
+  import { countUsedProviderIPs, ipv4PoolSize } from './providerIPs';
   import Badge from './Badge.svelte';
   import LaunchReadiness, { launchChecks } from './LaunchReadiness.svelte';
   import { scopedHref } from './scopeLinks';
@@ -34,26 +34,6 @@
 
   function pct(part: number, total: number) {
     return total > 0 ? Math.round(part / total * 100) : undefined;
-  }
-
-  function ipv4Int(addr: string) {
-    const octets = ipaddr.IPv4.parse(addr).octets;
-    return (((octets[0] << 24) >>> 0) + (octets[1] << 16) + (octets[2] << 8) + octets[3]) >>> 0;
-  }
-
-  function ipv4PoolSize(pn: Row): number {
-    if (pn.ipv4_allocation_start && pn.ipv4_allocation_end &&
-      ipaddr.IPv4.isValidFourPartDecimal(pn.ipv4_allocation_start) &&
-      ipaddr.IPv4.isValidFourPartDecimal(pn.ipv4_allocation_end)) {
-      const start = ipv4Int(pn.ipv4_allocation_start);
-      const end = ipv4Int(pn.ipv4_allocation_end);
-      return end >= start ? end - start + 1 : 0;
-    }
-    if (pn.ipv4_cidr && ipaddr.IPv4.isValidCIDRFourPartDecimal(pn.ipv4_cidr)) {
-      const [, prefix] = ipaddr.IPv4.parseCIDR(pn.ipv4_cidr);
-      return prefix <= 30 ? Math.max(0, 2 ** (32 - prefix) - 2) : 0;
-    }
-    return 0;
   }
 
   const capacity = $derived.by(() => {
@@ -83,9 +63,8 @@
     const enabledProviders = data['provider-networks'].filter(p => p.state === 'enabled');
     const poolTotal = enabledProviders.reduce((sum, pn) => sum + ipv4PoolSize(pn), 0);
     const zoneID = catalog.scope.zoneID;
-    const zoneFIPs = data['floating-ips'].filter(f => !zoneID || f.zone_id === zoneID).length;
-    const zoneSNATs = data.vpcs.filter(v => v.snat_ip && (!zoneID || v.zone_id === zoneID)).length;
-    const usedIPs = zoneFIPs + zoneSNATs;
+    const zoneFIPs = data['floating-ips'].filter(f => f.state !== 'deleting' && (!zoneID || f.zone_id === zoneID)).length;
+    const usedIPs = countUsedProviderIPs(data, zoneID);
     return {
       cpus, memory, enabledCPUs, enabledMemory, usedMemory, cpuAvg, enabledHosts,
       available, storage, usedStorage, totalPools, enabledPools,
@@ -161,7 +140,11 @@
     instances: 'Instances', vcpus: 'vCPUs', memory_bytes: 'Memory', storage_bytes: 'Storage', public_ipv4: 'Public IPv4'
   };
   const fmtQuota = (res: string, n: number) => res.endsWith('_bytes') ? bytes(n) : String(n);
-  const alertTone = (severity: string) => severity === 'critical' ? 'var(--danger)' : severity === 'warning' ? 'var(--warning)' : 'var(--accent)';
+  const alertTone = (alert: Row) => {
+    if (alert.state === 'resolved') return 'var(--success)';
+    if (alert.state === 'acknowledged') return 'var(--accent)';
+    return alert.severity === 'critical' ? 'var(--danger)' : alert.severity === 'warning' ? 'var(--warning)' : 'var(--accent)';
+  };
   const eventTone = (level: string) => level === 'error' ? 'var(--danger)' : level === 'warning' ? 'var(--warning)' : 'var(--success)';
 </script>
 
@@ -304,11 +287,18 @@
       {:else}
         <ol class="timeline">
           {#each recentAlerts as alert (keyOf(alert))}
-            <li style:--dot={alertTone(alert.severity)}>
+            <li class={{ 'is-resolved': alert.state === 'resolved' }} style:--dot={alertTone(alert)}>
               <a class="timeline-link" href={scopedHref('/alerts/' + encodeURIComponent(keyOf(alert)), catalog.scope)}>
                 <div class="timeline-meta">
                   <span class="mono">{time(alert.created_at)}</span>
                   <span class="timeline-type">{title(alert.category || 'alert').toUpperCase()}</span>
+                  {#if alert.state === 'resolved'}
+                    <span class="timeline-state resolved"><Check size={10} aria-hidden="true"/>Resolved</span>
+                  {:else if alert.state === 'acknowledged'}
+                    <span class="timeline-state ack">Acknowledged</span>
+                  {:else}
+                    <span class={['timeline-state', alert.severity === 'critical' ? 'critical' : 'open']}>Open</span>
+                  {/if}
                 </div>
                 <div class="timeline-title">{alert.title}</div>
                 {#if alert.message}<div class="timeline-message" title={alert.message}>{alert.message}</div>{/if}
@@ -453,8 +443,15 @@
   .timeline li::before{content:'';position:absolute;left:-4px;top:4px;width:7px;height:7px;border-radius:50%;background:var(--dot,var(--accent));box-shadow:0 0 0 3px var(--panel)}
   .timeline-link{display:grid;gap:3px;min-width:0;color:inherit}
   .timeline-link:hover .timeline-title,.timeline-link:hover .timeline-message{color:var(--accent)}
-  .timeline-meta{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .timeline-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
   .timeline-type{color:var(--primary);font-size:10.5px;font-weight:600;text-transform:uppercase;letter-spacing:.02em;overflow-wrap:anywhere}
+  .timeline-state{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:600;line-height:1.4;border:1px solid transparent}
+  .timeline-state.resolved{color:var(--success);background:color-mix(in srgb,var(--success) 12%,transparent);border-color:color-mix(in srgb,var(--success) 28%,transparent)}
+  .timeline-state.ack{color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);border-color:color-mix(in srgb,var(--accent) 28%,transparent)}
+  .timeline-state.open{color:var(--warning);background:color-mix(in srgb,var(--warning) 12%,transparent);border-color:color-mix(in srgb,var(--warning) 28%,transparent)}
+  .timeline-state.critical{color:var(--danger);background:color-mix(in srgb,var(--danger) 12%,transparent);border-color:color-mix(in srgb,var(--danger) 28%,transparent)}
+  .timeline li.is-resolved .timeline-title{color:var(--muted)}
+  .timeline li.is-resolved .timeline-message{opacity:.8}
   .timeline-title{font-size:12px;font-weight:500;color:var(--fg);overflow-wrap:anywhere}
   .timeline-message{font-size:11.5px;color:var(--muted);overflow-wrap:anywhere;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .timeline-actor{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--soft);min-width:0;overflow-wrap:anywhere}
