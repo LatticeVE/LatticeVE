@@ -263,8 +263,8 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
     case 'accounts': return form('Create account', 'Create a tenant account.', schemas.createAccount);
     case 'invites': return form('Create invite', `Create a one-time token for this ${scope.memberScope}. The email is for tracking only; no email is sent or verified. Any authenticated holder can redeem the token, so share it only through a trusted channel.`,
       scope.memberScope === 'account' ? schemas.createAccountInvite : schemas.createProjectInvite);
-    case 'networks': return form('Create network', 'The network remains pending until a networking agent realizes it.', schemas.createProjectNetwork, {
-      Network: ['name', 'zone_id', 'offering_id', 'vpc_id', 'provider_network_id', 'external_provider_network_id'], Addressing: addressing
+    case 'networks': return form('Create network', 'Routed networks must belong to a VPC; L2 networks can be standalone or bound to a provider network.', schemas.createProjectNetwork, {
+      Network: ['name', 'zone_id', 'offering_id', 'vpc_id', 'provider_network_id'], Addressing: addressing
     });
     case 'vpcs': return form('Create VPC', 'Create a multi-subnet VPC with an isolated OVN logical router and optional SNAT gateway.', schemas.createVPC);
     case 'vpc-peerings': return form('Create VPC peering', 'Connect two non-overlapping VPCs in the same zone with a private /30 transit link.', schemas.createVPCPeering);

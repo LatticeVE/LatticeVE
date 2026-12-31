@@ -81,8 +81,12 @@
   });
 
   function fieldVisible(field: { key: string }) {
-    if (kind === 'networks' && prefill?.vpc_id && field.key.startsWith('ipv6_')) {
-      return data['network-offerings'].find(o => o.id === values.offering_id)?.ipv6_enabled !== false;
+    if (kind === 'networks' && action === 'create') {
+      const off = data['network-offerings'].find(o => o.id === values.offering_id);
+      if (field.key === 'vpc_id' && off?.topology === 'l2') return false;
+      if (field.key === 'provider_network_id' && (prefill?.vpc_id || off?.topology === 'routed')) return false;
+      if (field.key.startsWith('ipv6_') && off && !off.ipv6_enabled) return false;
+      if (field.key.startsWith('ipv4_') && off && !off.ipv4_enabled) return false;
     }
     if (kind === 'storage-pools' && action === 'create') {
       return storagePoolFieldVisible(field.key, values.backend || 'directory');
@@ -109,6 +113,18 @@
       if (vm?.runtime === 'firecracker') {
         values.quiesce = 'false';
         values.include_memory = 'false';
+      }
+    }
+    if (kind === 'networks' && action === 'create' && key === 'offering_id') {
+      const off = data['network-offerings'].find(o => o.id === value);
+      if (off?.topology === 'l2') values.vpc_id = '';
+      if (off?.topology === 'routed') values.provider_network_id = '';
+    }
+    if (kind === 'networks' && action === 'create' && key === 'vpc_id' && value && !values.ipv4_cidr) {
+      const vpc = data.vpcs.find(v => v.id === value);
+      if (vpc) {
+        const subnets = data.networks.filter(s => s.vpc_id === vpc.id);
+        values.ipv4_cidr = addressPlan(vpc.cidr, subnets).suggestion ?? '';
       }
     }
     if (key === 'zone_id') {

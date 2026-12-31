@@ -78,10 +78,13 @@
 
   // Step 3: Networking
   let enableProjectNet = $state(true);
+  let vpcName = $state('default-vpc');
+  let vpcCidr = $state('10.20.0.0/16');
   let netName = $state('default-net');
   let netOfferingID = $state('');
   let netCidr = $state('10.20.0.0/24');
   let netGateway = $state('10.20.0.1');
+  let createdVPCID = $state('');
 
   let enableProviderNet = $state(false);
   let provNetName = $state('physnet1');
@@ -336,6 +339,9 @@
     if (projectMode === 'new') list.push({ id: 'project', label: `Create project "${projectName.trim()}"`, status: 'pending' });
     if (zoneMode === 'new') list.push({ id: 'zone', label: `Create zone "${zoneName.trim()}"`, status: 'pending' });
     if (enableProviderNet) list.push({ id: 'provider-net', label: `Register & enable provider network "${provNetName.trim()}"`, status: 'pending' });
+    if (enableProjectNet && selectedOffering?.topology === 'routed') {
+      list.push({ id: 'project-vpc', label: `Create VPC "${vpcName.trim()}" (${vpcCidr.trim()})`, status: 'pending' });
+    }
     if (enableProjectNet) list.push({ id: 'project-net', label: `Create project network "${netName.trim()}"`, status: 'pending' });
     if (enableHost) list.push({ id: 'host', label: `Register host "${hostName.trim()}" & issue enrollment token`, status: 'pending' });
     if (enableStorage) list.push({ id: 'storage', label: `Register storage pool "${poolName.trim()}"`, status: 'pending' });
@@ -390,6 +396,18 @@
         params: { path: { zoneID: resolvedZoneID, providerNetworkID: pnID } },
         body: { state: 'enabled' }
       }));
+    } else if (id === 'project-vpc') {
+      if (!createdVPCID) {
+        const { vpc: created } = await unwrap(client.POST('/api/v1/projects/{projectID}/vpcs', {
+          params: { path: { projectID: resolvedProjectID } },
+          body: {
+            zone_id: resolvedZoneID,
+            name: vpcName.trim() || 'default-vpc',
+            cidr: vpcCidr.trim() || '10.20.0.0/16'
+          }
+        }));
+        createdVPCID = created.id;
+      }
     } else if (id === 'project-net') {
       await unwrap(client.POST('/api/v1/projects/{projectID}/networks', {
         params: { path: { projectID: resolvedProjectID } },
@@ -397,6 +415,7 @@
           zone_id: resolvedZoneID,
           offering_id: netOfferingID,
           name: netName.trim(),
+          ...(selectedOffering?.topology === 'routed' && createdVPCID ? { vpc_id: createdVPCID } : {}),
           ...(selectedOffering?.topology === 'routed' && netCidr.trim() ? { ipv4_cidr: netCidr.trim() } : {}),
           ...(selectedOffering?.topology === 'routed' && netGateway.trim() ? { ipv4_gateway: netGateway.trim() } : {})
         }
@@ -484,6 +503,7 @@
       createdProjectID = '';
       createdZoneID = '';
       createdProviderNetID = '';
+      createdVPCID = '';
       createdStoragePoolID = '';
       createdTemplateID = '';
       issuedToken = '';
@@ -678,8 +698,10 @@
                 </select>
               </label>
               {#if selectedOffering?.topology === 'routed'}
-                <label>IPv4 CIDR <input class="input" type="text" bind:value={netCidr}/></label>
-                <label>IPv4 Gateway <input class="input" type="text" bind:value={netGateway}/></label>
+                <label>VPC name <input class="input" type="text" bind:value={vpcName}/></label>
+                <label>VPC CIDR <input class="input" type="text" bind:value={vpcCidr}/></label>
+                <label>Subnet IPv4 CIDR <input class="input" type="text" bind:value={netCidr}/></label>
+                <label>Subnet IPv4 Gateway <input class="input" type="text" bind:value={netGateway}/></label>
               {/if}
             </div>
           {:else}

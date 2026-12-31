@@ -145,11 +145,11 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 	if spec.VPCID != "" && !catalog.ValidUUID(spec.VPCID) {
 		return Network{}, fmt.Errorf("%w: VPC ID must be a UUID", ErrInvalidSpecification)
 	}
-	if spec.ProviderNetworkID != "" && spec.ExternalProviderNetworkID != "" {
-		return Network{}, fmt.Errorf("%w: cannot set both provider_network_id and external_provider_network_id", ErrInvalidSpecification)
+	if spec.ExternalProviderNetworkID != "" {
+		return Network{}, fmt.Errorf("%w: external_provider_network_id must be configured on the parent VPC, not on individual networks", ErrInvalidSpecification)
 	}
-	if spec.VPCID != "" && (spec.ProviderNetworkID != "" || spec.ExternalProviderNetworkID != "") {
-		return Network{}, fmt.Errorf("%w: VPC subnet cannot set provider_network_id or external_provider_network_id", ErrInvalidSpecification)
+	if spec.VPCID != "" && spec.ProviderNetworkID != "" {
+		return Network{}, fmt.Errorf("%w: VPC subnet cannot set provider_network_id", ErrInvalidSpecification)
 	}
 	if !utf8ValidName(spec.Name, 128) {
 		return Network{}, fmt.Errorf("%w: network name must be 1-128 non-whitespace characters", ErrInvalidSpecification)
@@ -194,9 +194,11 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 	}
 	if state != "enabled" || (ipv4 != nil && !v4Enabled) || (ipv6 != nil && !v6Enabled) ||
 		(spec.ProviderNetworkID != "" && topology != "l2") ||
-		(spec.ExternalProviderNetworkID != "" && (topology != "routed" || ipv4 == nil)) ||
-		(spec.VPCID != "" && (topology != "routed" || ipv4 == nil)) {
+		(spec.VPCID != "" && topology != "routed") {
 		return Network{}, ErrOfferingUnavailable
+	}
+	if topology == "routed" && spec.VPCID == "" {
+		return Network{}, fmt.Errorf("%w: routed networks must belong to a VPC (vpc_id is required)", ErrInvalidSpecification)
 	}
 	if spec.VPCID != "" {
 		var vpcCIDR, vpcState string
@@ -210,9 +212,11 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 		if vpcState == "deleting" {
 			return Network{}, ErrConflict
 		}
-		vpcPrefix, err := netip.ParsePrefix(vpcCIDR)
-		if err != nil || !vpcPrefix.Contains(ipv4.Addr()) || ipv4.Bits() < vpcPrefix.Bits() {
-			return Network{}, fmt.Errorf("%w: subnet IPv4 CIDR must fall inside VPC CIDR %s", ErrInvalidSpecification, vpcCIDR)
+		if ipv4 != nil {
+			vpcPrefix, err := netip.ParsePrefix(vpcCIDR)
+			if err != nil || !vpcPrefix.Contains(ipv4.Addr()) || ipv4.Bits() < vpcPrefix.Bits() {
+				return Network{}, fmt.Errorf("%w: subnet IPv4 CIDR must fall inside VPC CIDR %s", ErrInvalidSpecification, vpcCIDR)
+			}
 		}
 	}
 	var snatIPText any

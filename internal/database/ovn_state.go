@@ -197,7 +197,11 @@ func mapNetworkingErr(err error) error {
 		errors.Is(err, networking.ErrAddressOutsideNetwork),
 		errors.Is(err, networking.ErrAddressReserved),
 		errors.Is(err, networking.ErrAddressOutsideAllocationRange):
-		return catalog.ErrInvalidSpecification
+		detail := strings.TrimPrefix(err.Error(), networking.ErrInvalidSpecification.Error()+": ")
+		if detail == "" || detail == networking.ErrInvalidSpecification.Error() {
+			return catalog.ErrInvalidSpecification
+		}
+		return fmt.Errorf("%w: %s", catalog.ErrInvalidSpecification, detail)
 	case errors.Is(err, networking.ErrOfferingUnavailable),
 		errors.Is(err, networking.ErrProviderUnavailable),
 		errors.Is(err, networking.ErrProviderAllocationUnsupported):

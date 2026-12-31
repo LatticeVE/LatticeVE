@@ -139,7 +139,13 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
     return;
   }
   const value = parseValue(key, rule, values);
-  if (value === undefined) return rule.required ? 'Required.' : undefined;
+  if (value === undefined) {
+    if (kind === 'networks' && key === 'vpc_id') {
+      const off = data['network-offerings'].find(row => row.id === values.offering_id);
+      if (off?.topology === 'routed') return 'Routed networks must belong to a VPC. Create a VPC first or choose an L2 offering.';
+    }
+    return rule.required ? 'Required.' : undefined;
+  }
   if (rule.enum && !rule.enum.some(option => option === value)) return 'Choose a listed value.';
   if (typeof value === 'number') {
     if (!/^\d+(?:\.\d+)?$/.test(values[key].trim()) || !Number.isSafeInteger(value)) {
@@ -185,6 +191,8 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
     case 'vpc_id': {
       const vpc = data.vpcs.find(row => row.id === value);
       if (vpc && values.zone_id && vpc.zone_id !== values.zone_id) return 'Select a VPC in the chosen zone.';
+      const off = kind === 'networks' ? data['network-offerings'].find(row => row.id === values.offering_id) : undefined;
+      if (off?.topology === 'l2') return 'L2 networks cannot belong to a VPC.';
       if (kind === 'networks' && (values.provider_network_id || values.external_provider_network_id)) {
         return 'A VPC subnet cannot set a direct or external provider network.';
       }
