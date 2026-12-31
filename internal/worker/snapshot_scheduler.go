@@ -45,7 +45,8 @@ func (s *SnapshotScheduler) Run(ctx context.Context, interval time.Duration, onE
 	runTick := func() {
 		tickCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if err := s.ReconcileOnce(tickCtx); err != nil && onError != nil {
+		err := s.ReconcileOnce(tickCtx)
+		if ctx.Err() == nil && onError != nil {
 			onError(err)
 		}
 	}

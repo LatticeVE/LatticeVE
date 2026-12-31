@@ -1219,10 +1219,11 @@ paths:
             schema:
               type: object
               additionalProperties: false
+              description: Select by name, or by k3s_version plus architecture when multiple catalog entries match.
               properties:
                 name: { type: string }
                 k3s_version: { type: string }
-                architecture: { type: string, enum: [amd64, arm64] }
+                architecture: { type: string, enum: [amd64, arm64], description: Required with k3s_version when multiple architectures match. }
       responses:
         '202':
           description: Official K3s image import scheduled.
@@ -1842,6 +1843,32 @@ paths:
       responses:
         '200':
           description: Raw template bytes.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/agent/v1/templates/{templateID}/kernel:
+    parameters:
+      - name: templateID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Infrastructure]
+      operationId: downloadTemplateKernel
+      summary: Download the verified Firecracker guest kernel for a template
+      description: Requires a verified host-agent mTLS certificate. Streams the SHA-256 verified Firecracker kernel paired with the assigned template.
+      security: [{ hostAgentMTLS: [] }]
+      responses:
+        '200':
+          description: Firecracker kernel bytes.
+          headers:
+            X-LatticeVE-Kernel-SHA256:
+              schema: { type: string }
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
@@ -6655,6 +6682,8 @@ components:
         template_format: { type: string, enum: [raw, firecracker_ext4] }
         raw_size_bytes: { type: integer, format: int64 }
         raw_sha256: { type: string }
+        kernel_version: { type: string }
+        kernel_sha256: { type: string }
         interfaces:
           type: array
           items: { $ref: '#/components/schemas/HostVMInterface' }

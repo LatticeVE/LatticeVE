@@ -217,7 +217,10 @@ func run() error {
 			return fmt.Errorf("start agent metrics server: %w", metricsErr)
 		}
 		log.Printf("agent metrics listening on %s", boundAddr)
-		defer func() { <-metricsDone }()
+		defer func() {
+			cancel()
+			<-metricsDone
+		}()
 	}
 
 	selfFenceAfter := 60 * time.Second

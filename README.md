@@ -41,14 +41,14 @@ flowchart LR
 ## Key Features
 
 ### Compute & Virtualization
-- **Dual Runtimes:** Run full virtual machines on **KVM / libvirt** (`qcow2` + VirtIO) and lightweight microVMs on **Firecracker** (`ext4` + optional Jailer chroot/UID/GID isolation).
+- **Dual Runtimes & Multi-Arch (`amd64` + `arm64`):** Run full virtual machines on **KVM / libvirt** (`qcow2` + VirtIO) and lightweight microVMs on **Firecracker** (`ext4` + optional Jailer chroot/UID/GID isolation, with automatic per-template Firecracker kernel caching over mTLS). Templates carry an `architecture` (`amd64` or `arm64`) that the scheduler, migration, and HA failover enforce automatically in mixed-architecture zones.
 - **Provisioning & Access:** Cloud-init (`NoCloud` ISO) and Firecracker MMDS metadata injection, project **SSH keypairs**, **noVNC** browser console proxy, and **ISO** image registration.
 - **Grouping & Placement:** **Instance groups**, **host affinity / anti-affinity groups** enforced by the scheduler, and **AutoScaling Groups** driven by live per-VM CPU utilization, min/max bounds, and cooldowns.
 
 ### Managed Kubernetes (`k3s`)
 - **HA Control Planes & Workers:** Provision 1, 3, or 5 control-plane nodes and 0–100 worker nodes on either **Firecracker** or **KVM/libvirt**.
 - **Cilium & Flannel CNI:** Defaults to **Cilium** (with kube-proxy replacement) or **Flannel**, with automated kubeconfig callback registration and TLS SAN configuration.
-- **Official K3s Images:** The controller syncs the published `LatticeVE-k3s-images` catalog, registers global official image templates automatically, resolves the matching image on cluster creation/upgrade, and switches upgrades to the target version's image. Custom templates remain supported as explicit overrides.
+- **Official K3s Images:** The controller fetches the multi-arch `LatticeVE-k3s-images` catalog (`amd64` + `arm64`, Linux `6.18.71` Firecracker `v1.19.0` kernels) for on-demand browsing and import via **Images → Templates → Official K3s catalog** (`GET /api/v1/cluster/k3s-images/catalog`, `POST /api/v1/cluster/k3s-images/import`), or optional background auto-import (`LATTICEVE_K3S_IMAGE_AUTO_IMPORT=matching-arch|all`). Cluster creation and upgrades resolve the matching imported image by `(k3s_version, format, architecture)`; custom templates remain supported as explicit overrides.
 - **Native Worker Autoscaling:** Optional per-cluster `min_workers` / `max_workers` policies that watch unschedulable `Pending` pods and worker CPU utilization to scale worker nodes automatically.
 - **Live Cluster Inspection:** Read-only, controller-proxied `GET .../live-nodes` and `GET .../pods` endpoints (project `View` RBAC) with `metrics-server` CPU/memory usage, graceful degradation when `metrics-server` is absent, and expandable per-node pod views in the console.
 
@@ -195,9 +195,10 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 | `LATTICEVE_PUBLIC_URL` | No | External base URL advertised to k3s nodes for kubeconfig callbacks. |
 | `LATTICEVE_LOCAL_ADMIN` | No | Set `true` to allow break-glass CLI login-token sign-in on non-loopback listeners. |
 | `LATTICEVE_AGENT_CA_CERT_FILE` / `LATTICEVE_AGENT_CA_KEY_FILE` | Agents | Dedicated CA certificate and key used to issue/verify host-agent mTLS certs. |
-| `LATTICEVE_TEMPLATE_STORE_DIR` | Images | Directory for staging and streaming verified raw/`ext4` templates. |
-| `LATTICEVE_K3S_IMAGE_MANIFEST_URL` | No | Official K3s image catalog index (`index.json`) to sync into global templates; defaults to `https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json`. Set to `off` to disable sync or an HTTPS mirror URL. |
-| `LATTICEVE_K3S_IMAGE_SYNC_INTERVAL` | No | How often to refresh the official K3s image catalog (default `5m`). |
+| `LATTICEVE_TEMPLATE_STORE_DIR` | Images | Directory for staging and streaming verified raw/`ext4` templates and content-addressed Firecracker kernels (`kernels/<sha256>.vmlinux`). |
+| `LATTICEVE_K3S_IMAGE_MANIFEST_URL` | No | Official multi-arch K3s image catalog index (`index.json`); defaults to `https://github.com/LatticeVE/LatticeVE-k3s-images/releases/latest/download/index.json`. Set to `off` to disable or an HTTPS mirror URL. |
+| `LATTICEVE_K3S_IMAGE_SYNC_INTERVAL` | No | How often to refresh the official K3s image catalog cache (default `5m`). |
+| `LATTICEVE_K3S_IMAGE_AUTO_IMPORT` | No | Auto-import mode for official K3s catalog entries: `off` (default — browse & import on demand), `matching-arch` (auto-import architectures with enabled hosts), or `all`. |
 | `LATTICEVE_OVN_NB_DB` | SDN | OVN Northbound DB connection string (enables `ovn-nbctl` reconciler). |
 | `LATTICEVE_CONTROLLER_ID` | No | Explicit holder ID for PostgreSQL-backed controller leader election. |
 | `LATTICEVE_HOST_UNREACHABLE_AFTER` | No | Duration (`30s`–`1h`, default `3m`) before silent hosts become `unreachable`. |
@@ -218,7 +219,7 @@ The agent requires `/dev/kvm` and `virsh` to transition from `discovered` to `en
 | `LATTICEVE_AGENT_STORAGE_POOLS` | Compute | Comma-separated `<pool-uuid>=<abs-path>` storage pool mounts. |
 | `LATTICEVE_AGENT_HEARTBEAT_INTERVAL` | No | Heartbeat interval (`5s`–`1m`, default `30s`). |
 | `LATTICEVE_AGENT_LIBVIRT_PROBE_TIMEOUT` | No | Timeout for the `virsh version` heartbeat probe (`1s`–`30s`, default `5s`). Transient failures preserve the last-known version for 2 consecutive heartbeats. |
-| `LATTICEVE_FIRECRACKER_KERNEL` | No | Path to Firecracker `vmlinux` kernel (enables Firecracker runtime on host). |
+| `LATTICEVE_FIRECRACKER_KERNEL` | No | Path to default fallback Firecracker kernel (`vmlinux` on `amd64`, `Image` on `arm64`; enables Firecracker runtime on host). Templates with a paired kernel are automatically fetched over mTLS and cached by SHA-256. |
 | `LATTICEVE_FIRECRACKER_BIN` | No | Path to `firecracker` binary (defaults to `firecracker` in `PATH`). |
 | `LATTICEVE_FIRECRACKER_JAILER_BIN` | No | Path to `jailer` binary (enables per-microVM chroot/UID/GID isolation). |
 | `LATTICEVE_FIRECRACKER_CHROOT_BASE` | No | Base directory for Firecracker jailer chroots (default `/srv/jailer`). |

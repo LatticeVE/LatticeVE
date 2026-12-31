@@ -9,19 +9,31 @@ import (
 	"time"
 
 	"github.com/latticeve/latticeve/internal/catalog"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 type fakeTaskStore struct {
-	mu        sync.Mutex
-	tasks     []catalog.HostVMTask
-	completed []string
-	failed    []string
-	renewErr  error
+	mu                  sync.Mutex
+	tasks               []catalog.HostVMTask
+	completed           []string
+	failed              []string
+	renewErr            error
+	claimTraceparent    string
+	completeTraceparent string
 }
 
-func (f *fakeTaskStore) Claim(context.Context, time.Duration) (catalog.HostVMTask, bool, error) {
+func traceparentFromContext(ctx context.Context) string {
+	carrier := propagation.HeaderCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	return carrier.Get("traceparent")
+}
+
+func (f *fakeTaskStore) Claim(ctx context.Context, _ time.Duration) (catalog.HostVMTask, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.claimTraceparent = traceparentFromContext(ctx)
 	if len(f.tasks) == 0 {
 		return catalog.HostVMTask{}, false, nil
 	}
@@ -34,10 +46,11 @@ func (f *fakeTaskStore) Renew(context.Context, string, int64, time.Duration) err
 	return f.renewErr
 }
 
-func (f *fakeTaskStore) Complete(_ context.Context, jobID string, _ int64) error {
+func (f *fakeTaskStore) Complete(ctx context.Context, jobID string, _ int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.completed = append(f.completed, jobID)
+	f.completeTraceparent = traceparentFromContext(ctx)
 	return nil
 }
 
@@ -79,6 +92,37 @@ func TestTaskClientNilReceiverGuards(t *testing.T) {
 	}
 	if err := empty.Complete(context.Background(), "job-1", 1); err == nil || !strings.Contains(err.Error(), "not configured") {
 		t.Fatalf("empty Complete error = %v", err)
+	}
+}
+
+func TestRunTaskOncePropagatesTraceContext(t *testing.T) {
+	oldProvider := otel.GetTracerProvider()
+	oldPropagator := otel.GetTextMapPropagator()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSampler(sdktrace.AlwaysSample()))
+	otel.SetTracerProvider(tp)
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	t.Cleanup(func() {
+		_ = tp.Shutdown(context.Background())
+		otel.SetTracerProvider(oldProvider)
+		otel.SetTextMapPropagator(oldPropagator)
+	})
+	store := &fakeTaskStore{tasks: []catalog.HostVMTask{{JobID: "job-trace", Action: "start", FencingToken: 1}}}
+	exec := fakeTaskExec{fn: func(ctx context.Context, _ catalog.HostVMTask) error {
+		if traceparentFromContext(ctx) == "" {
+			t.Fatal("execution context is missing traceparent")
+		}
+		return nil
+	}}
+	if claimed, err := runTaskOnce(context.Background(), store, exec, 30*time.Second); err != nil || !claimed {
+		t.Fatalf("runTaskOnce: claimed=%t err=%v", claimed, err)
+	}
+	if store.claimTraceparent == "" || store.completeTraceparent == "" {
+		t.Fatalf("traceparent missing: claim=%q complete=%q", store.claimTraceparent, store.completeTraceparent)
+	}
+	claimParts := strings.Split(store.claimTraceparent, "-")
+	completeParts := strings.Split(store.completeTraceparent, "-")
+	if len(claimParts) < 2 || len(completeParts) < 2 || claimParts[1] != completeParts[1] {
+		t.Fatalf("claim and completion trace IDs differ: claim=%q complete=%q", store.claimTraceparent, store.completeTraceparent)
 	}
 }
 

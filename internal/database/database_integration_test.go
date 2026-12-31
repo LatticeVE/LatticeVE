@@ -1318,6 +1318,10 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, execPool.ID).Scan(&reservedAfterCreate); err != nil || reservedAfterCreate != execVM.RootDiskBytes {
 		t.Fatalf("reserved_bytes after create = %d, want %d (err=%v)", reservedAfterCreate, execVM.RootDiskBytes, err)
 	}
+	// Existing VMs remain startable while a template is transitioning during an update.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.templates SET state = 'preparing' WHERE id = $1`, vmTemplateID); err != nil {
+		t.Fatal("mark template preparing:", err)
+	}
 	for _, action := range []string{"start", "stop", "delete"} {
 		if _, _, err := vmCatalog.QueueVMAction(ctx, adminIdentity, vmProjectID, execVM.ID, action, "exec-vm-"+action); err != nil {
 			t.Fatalf("queue %s: %v", action, err)
@@ -1329,6 +1333,9 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		if err := catalogStore.CompleteHostVMTask(ctx, host.ID, renewedFingerprint[:], actionTask.JobID, actionTask.FencingToken); err != nil {
 			t.Fatalf("CompleteHostVMTask %s: %v", action, err)
 		}
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.templates SET state = 'ready' WHERE id = $1`, vmTemplateID); err != nil {
+		t.Fatal("restore template ready:", err)
 	}
 	var reservedAfterDelete int64
 	if err := pool.QueryRow(ctx, `SELECT reserved_bytes FROM latticeve.storage_pools WHERE id=$1`, execPool.ID).Scan(&reservedAfterDelete); err != nil || reservedAfterDelete != 0 {

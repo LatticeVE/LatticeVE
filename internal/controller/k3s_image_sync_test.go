@@ -102,6 +102,54 @@ func TestK3sImageSyncerPartialFailure(t *testing.T) {
 	}
 }
 
+type lockingFakeStore struct {
+	fakeOfficialTemplateStore
+	locked int
+}
+
+func (s *lockingFakeStore) WithK3sImageSyncLock(ctx context.Context, fn func(context.Context) error) error {
+	s.locked++
+	return fn(ctx)
+}
+
+func TestK3sImageSyncerUsesExternalLock(t *testing.T) {
+	store := &lockingFakeStore{}
+	syncer := &K3sImageSyncer{
+		Store:       store,
+		ManifestURL: "https://images.example.test/index.json",
+		AutoImport:  "all",
+		HTTPClient:  imageManifestResponse(t, []k3s.ImageManifestEntry{testImageEntry("v1.37.4+k3s1", "almalinux10-k3s-v1.37.4-k3s1-amd64")}),
+	}
+	if count, err := syncer.SyncOnce(context.Background()); err != nil || count != 1 || store.locked != 1 {
+		t.Fatalf("SyncOnce locked=%d count=%d err=%v", store.locked, count, err)
+	}
+}
+
+func TestK3sImageSyncerImportRejectsAmbiguousVersion(t *testing.T) {
+	amdEntry := testImageEntry("v1.37.4+k3s1", "almalinux10-k3s-v1.37.4-k3s1-amd64")
+	armEntry := testImageEntry("v1.37.4+k3s1", "almalinux10-k3s-v1.37.4-k3s1-arm64")
+	armEntry.Arch = "arm64"
+	store := &fakeOfficialTemplateStore{}
+	syncer := &K3sImageSyncer{
+		Store:       store,
+		ManifestURL: "https://images.example.test/index.json",
+		HTTPClient:  imageManifestResponse(t, []k3s.ImageManifestEntry{amdEntry, armEntry}),
+	}
+
+	if _, err := syncer.ImportImage(context.Background(), "", "v1.37.4+k3s1", ""); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("ambiguous ImportImage error = %v, want ErrInvalidSpecification", err)
+	}
+	if len(store.specs) != 0 {
+		t.Fatalf("ambiguous ImportImage upserted %d specs", len(store.specs))
+	}
+	if _, err := syncer.ImportImage(context.Background(), "", "v1.37.4+k3s1", "arm64"); err != nil {
+		t.Fatalf("architecture-qualified ImportImage: %v", err)
+	}
+	if len(store.specs) != 1 || store.specs[0].Architecture != "arm64" || store.specs[0].Name != armEntry.Name {
+		t.Fatalf("imported specs = %#v", store.specs)
+	}
+}
+
 func TestK3sImageSyncerDisabled(t *testing.T) {
 	store := &fakeOfficialTemplateStore{}
 	syncer := &K3sImageSyncer{Store: store, ManifestURL: "off", HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -215,6 +263,16 @@ func TestK3sCatalogListImportAndAutoImportModes(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusAccepted || len(store.specs) != 1 || store.specs[0].Architecture != "arm64" {
 		t.Fatalf("POST import = %d body=%s specs=%#v", rec.Code, rec.Body.String(), store.specs)
+	}
+
+	// Ambiguous k3s_version without architecture -> 400
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cluster/k3s-images/import", strings.NewReader(`{"k3s_version":"v1.37.4+k3s1"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST ambiguous import = %d, want 400", rec.Code)
 	}
 
 	// Unknown image -> 404

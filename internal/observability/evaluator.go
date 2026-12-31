@@ -144,7 +144,8 @@ func (e *AlertEvaluator) Run(ctx context.Context, interval time.Duration, onErro
 	runTick := func() {
 		tickCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		if err := e.EvaluateOnce(tickCtx); err != nil && onError != nil {
+		err := e.EvaluateOnce(tickCtx)
+		if ctx.Err() == nil && onError != nil {
 			onError(err)
 		}
 	}

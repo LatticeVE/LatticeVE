@@ -85,6 +85,10 @@ func (f *fakeImportCatalog) ListPendingTemplateImports(context.Context) ([]catal
 	return f.pending, nil
 }
 
+func (f *fakeImportCatalog) ListReadyTemplatesWithKernels(context.Context) ([]catalog.TemplateImport, error) {
+	return nil, nil
+}
+
 func (f *fakeImportCatalog) RecordTemplateImportError(_ context.Context, templateID, message string) error {
 	f.errorsByID[templateID] = message
 	return nil
@@ -177,6 +181,57 @@ func TestTemplateImporterProcessedPendingImport(t *testing.T) {
 	}
 	if len(store.limits) != 1 || store.limits[0] != 512 {
 		t.Fatalf("quota-limited store limits=%v, want [512]", store.limits)
+	}
+}
+
+func TestTemplateImporterImportsPairedKernel(t *testing.T) {
+	rawPayload := bytes.Repeat([]byte("R"), 512)
+	rawDigest := sha256.Sum256(rawPayload)
+	kernelPayload := []byte("fake-firecracker-kernel-payload")
+	kernelDigest := sha256.Sum256(kernelPayload)
+	templateID := "00000000-0000-4000-8000-000000000905"
+	store, err := templates.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	cat := newFakeImportCatalog(catalog.TemplateImport{
+		TemplateID:   templateID,
+		SourceURL:    "https://objects.example.com/base.raw",
+		SourceSHA256: hex.EncodeToString(rawDigest[:]),
+		KernelURL:    "https://objects.example.com/vmlinux",
+		KernelSHA256: hex.EncodeToString(kernelDigest[:]),
+	})
+	cat.limit = 4096
+	importer := &TemplateImporter{
+		Store:    store,
+		Catalog:  cat,
+		MaxBytes: 4096,
+		Downloader: &templates.Downloader{Client: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/vmlinux") {
+				return okDownloadResponse(string(kernelPayload)), nil
+			}
+			return okDownloadResponse(string(rawPayload)), nil
+		})}},
+	}
+	if err := importer.ProcessPending(context.Background()); err != nil {
+		t.Fatalf("ProcessPending: %v", err)
+	}
+	if cat.verified[templateID] != rawDigest {
+		t.Fatalf("verified raw digest=%x, want %x", cat.verified[templateID], rawDigest)
+	}
+	kernelSHA := hex.EncodeToString(kernelDigest[:])
+	if !store.HasKernel(kernelSHA) {
+		t.Fatalf("paired kernel %s was not cached", kernelSHA)
+	}
+	kernelFile, _, err := store.OpenKernel(kernelSHA)
+	if err != nil {
+		t.Fatalf("OpenKernel: %v", err)
+	}
+	gotKernel, err := io.ReadAll(kernelFile)
+	_ = kernelFile.Close()
+	if err != nil || !bytes.Equal(gotKernel, kernelPayload) {
+		t.Fatalf("cached kernel mismatch: err=%v got=%q", err, gotKernel)
 	}
 }
 

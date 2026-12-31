@@ -219,9 +219,14 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 			AND j.vm_generation IS NOT NULL
 			AND vm.desired_generation = j.vm_generation
 			AND (
-				(j.action = 'create' AND vm.state = 'queued' AND (
-					(i.id IS NOT NULL AND i.host_id = $1::uuid AND i.released_at IS NULL)
-					OR (
+						(j.action = 'create' AND vm.state = 'queued' AND (
+							(i.id IS NOT NULL AND i.host_id = $1::uuid AND i.released_at IS NULL
+								AND EXISTS (
+									SELECT 1 FROM latticeve.templates t
+									WHERE t.id = vm.template_id AND t.state = 'ready'
+										AND ($5 = '' OR t.architecture = $5)
+								))
+							OR (
 						(i.id IS NULL OR NOT EXISTS (
 							SELECT 1 FROM latticeve.hosts ih
 							WHERE ih.id = i.host_id AND ih.state = 'enabled' AND ih.last_heartbeat_at IS NOT NULL
@@ -258,7 +263,12 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 						)
 					)
 				))
-				OR (j.action IN ('start', 'stop', 'delete', 'migrate') AND COALESCE(vm.host_id, i.host_id) = $1::uuid)
+					OR (j.action IN ('start', 'stop', 'delete', 'migrate') AND COALESCE(vm.host_id, i.host_id) = $1::uuid
+						AND (j.action IN ('stop', 'delete') OR EXISTS (
+							SELECT 1 FROM latticeve.templates t
+							WHERE t.id = vm.template_id
+								AND ($5 = '' OR t.architecture = $5)
+						)))
 			)
 		ORDER BY j.available_at, j.created_at, j.id
 		FOR UPDATE OF j SKIP LOCKED LIMIT 1

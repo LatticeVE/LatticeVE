@@ -27,6 +27,11 @@ type K3sCatalogHostLister interface {
 	ListHosts(context.Context, string) ([]catalog.Host, error)
 }
 
+// K3sImageSyncLocker serializes catalog syncs across controller replicas.
+type K3sImageSyncLocker interface {
+	WithK3sImageSyncLock(context.Context, func(context.Context) error) error
+}
+
 // K3sImageSyncer fetches the upstream K3s image catalog (index.json published by
 // LatticeVE-k3s-images), caches it for operator browsing/selection, and
 // optionally auto-imports images according to AutoImport ("off", "matching-arch",
@@ -42,10 +47,23 @@ type K3sImageSyncer struct {
 	AutoImport  string
 	Logf        func(string, ...any)
 
+	syncMu        sync.Mutex
 	mu            sync.RWMutex
 	cached        k3s.ImageManifest
 	cachedAt      time.Time
 	hasCachedData bool
+}
+
+func (s *K3sImageSyncer) withSyncLock(ctx context.Context, fn func(context.Context) error) error {
+	if s == nil {
+		return errors.New("k3s image syncer is not configured")
+	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
+	if locker, ok := s.Store.(K3sImageSyncLocker); ok {
+		return locker.WithK3sImageSyncLock(ctx, fn)
+	}
+	return fn(ctx)
 }
 
 func (s *K3sImageSyncer) effectiveManifestURL() (string, bool) {
@@ -85,7 +103,6 @@ func (s *K3sImageSyncer) Run(ctx context.Context, report func(error)) error {
 	if interval <= 0 {
 		interval = 5 * time.Minute
 	}
-	lastErr := ""
 	for {
 		select {
 		case <-ctx.Done():
@@ -99,16 +116,17 @@ func (s *K3sImageSyncer) Run(ctx context.Context, report func(error)) error {
 		}
 		count, err := s.SyncOnce(syncCtx)
 		cancel()
-		if err != nil {
-			if report != nil && err.Error() != lastErr {
-				report(err)
-			}
-			lastErr = err.Error()
-		} else {
-			lastErr = ""
-			if s.Logf != nil && count > 0 {
-				s.Logf("synced %d official k3s image(s)", count)
-			}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if report != nil {
+			report(err)
+		}
+		if err == nil && s.Logf != nil && count > 0 {
+			s.Logf("synced %d official k3s image(s)", count)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		timer := time.NewTimer(interval)
 		select {
@@ -208,31 +226,34 @@ func (s *K3sImageSyncer) SyncOnce(ctx context.Context) (int, error) {
 	if _, enabled := s.effectiveManifestURL(); !enabled {
 		return 0, nil
 	}
-	manifest, _, err := s.FetchCatalog(ctx, true)
-	if err != nil {
-		return 0, err
-	}
-	mode := s.autoImportMode()
-	if mode == "off" {
-		return 0, nil
-	}
-	var allowedArches map[string]bool
-	if mode == "matching-arch" {
-		allowedArches = s.enabledHostArches(ctx)
-	}
 	count := 0
-	var errs []error
-	for _, image := range manifest.Images {
-		if mode == "matching-arch" && !allowedArches[image.Arch] {
-			continue
+	err := s.withSyncLock(ctx, func(ctx context.Context) error {
+		manifest, _, err := s.FetchCatalog(ctx, true)
+		if err != nil {
+			return err
 		}
-		if _, err := s.Store.UpsertOfficialK3sTemplate(ctx, manifestEntryToSpec(image)); err != nil {
-			errs = append(errs, fmt.Errorf("template %s: %w", image.Name, err))
-			continue
+		mode := s.autoImportMode()
+		if mode == "off" {
+			return nil
 		}
-		count++
-	}
-	return count, errors.Join(errs...)
+		var allowedArches map[string]bool
+		if mode == "matching-arch" {
+			allowedArches = s.enabledHostArches(ctx)
+		}
+		var errs []error
+		for _, image := range manifest.Images {
+			if mode == "matching-arch" && !allowedArches[image.Arch] {
+				continue
+			}
+			if _, err := s.Store.UpsertOfficialK3sTemplate(ctx, manifestEntryToSpec(image)); err != nil {
+				errs = append(errs, fmt.Errorf("template %s: %w", image.Name, err))
+				continue
+			}
+			count++
+		}
+		return errors.Join(errs...)
+	})
+	return count, err
 }
 
 // ListCatalog returns upstream K3s catalog images annotated with local import
@@ -328,32 +349,55 @@ func (s *K3sImageSyncer) ImportImage(ctx context.Context, name, k3sVersion, arch
 	if arch != "" && arch != "amd64" && arch != "arm64" {
 		return catalog.Template{}, catalog.ErrInvalidSpecification
 	}
-	find := func(manifest k3s.ImageManifest) (k3s.ImageManifestEntry, bool) {
+	find := func(manifest k3s.ImageManifest) (k3s.ImageManifestEntry, bool, bool) {
+		var matched k3s.ImageManifestEntry
+		matches := 0
 		for _, img := range manifest.Images {
-			if name != "" && img.Name == name {
-				return img, true
+			if name != "" {
+				if img.Name != name || (k3sVersion != "" && img.K3sVersion != k3sVersion) || (arch != "" && img.Arch != arch) {
+					continue
+				}
+			} else if img.K3sVersion != k3sVersion || (arch != "" && img.Arch != arch) {
+				continue
 			}
-			if name == "" && img.K3sVersion == k3sVersion && (arch == "" || img.Arch == arch) {
-				return img, true
-			}
+			matched = img
+			matches++
 		}
-		return k3s.ImageManifestEntry{}, false
+		if matches == 0 {
+			return k3s.ImageManifestEntry{}, false, false
+		}
+		if matches > 1 {
+			return k3s.ImageManifestEntry{}, false, true
+		}
+		return matched, true, false
 	}
 
 	manifest, _, err := s.FetchCatalog(ctx, false)
 	if err != nil {
 		return catalog.Template{}, err
 	}
-	entry, ok := find(manifest)
+	entry, ok, ambiguous := find(manifest)
+	if ambiguous {
+		return catalog.Template{}, catalog.ErrInvalidSpecification
+	}
 	if !ok {
 		manifest, _, err = s.FetchCatalog(ctx, true)
 		if err != nil {
 			return catalog.Template{}, err
 		}
-		entry, ok = find(manifest)
+		entry, ok, ambiguous = find(manifest)
+		if ambiguous {
+			return catalog.Template{}, catalog.ErrInvalidSpecification
+		}
 		if !ok {
 			return catalog.Template{}, catalog.ErrNotFound
 		}
 	}
-	return s.Store.UpsertOfficialK3sTemplate(ctx, manifestEntryToSpec(entry))
+	var tpl catalog.Template
+	err = s.withSyncLock(ctx, func(ctx context.Context) error {
+		var upsertErr error
+		tpl, upsertErr = s.Store.UpsertOfficialK3sTemplate(ctx, manifestEntryToSpec(entry))
+		return upsertErr
+	})
+	return tpl, err
 }

@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type TaskClient struct {
@@ -247,14 +248,19 @@ func runTaskOnce(ctx context.Context, store TaskStore, executor TaskExecutor, le
 }
 
 func runTaskOnceWithMetrics(ctx context.Context, store TaskStore, executor TaskExecutor, leaseDuration time.Duration, metrics *telemetry.AgentMetrics) (bool, error) {
+	tracer := otel.Tracer("latticeve/agent")
 	claimCtx, claimCancel := context.WithTimeout(ctx, 10*time.Second)
+	claimCtx, claimSpan := tracer.Start(claimCtx, "hostagent.task.claim")
 	task, ok, err := store.Claim(claimCtx, leaseDuration)
-	claimCancel()
 	if err != nil || !ok {
+		claimCancel()
+		claimSpan.End()
 		return ok, err
 	}
 	start := time.Now()
-	taskCtx, span := otel.Tracer("latticeve/agent").Start(ctx, "hostagent.task."+task.Action)
+	taskCtx, span := tracer.Start(trace.ContextWithSpan(ctx, claimSpan), "hostagent.task."+task.Action)
+	claimCancel()
+	claimSpan.End()
 	span.SetAttributes(
 		attribute.String("latticeve.job_id", task.JobID),
 		attribute.String("latticeve.action", task.Action),
@@ -289,7 +295,7 @@ func runTaskOnceWithMetrics(ctx context.Context, store TaskStore, executor TaskE
 	if ctx.Err() != nil {
 		return true, ctx.Err()
 	}
-	reportCtx, reportCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	reportCtx, reportCancel := context.WithTimeout(context.WithoutCancel(taskCtx), 10*time.Second)
 	defer reportCancel()
 	if execErr != nil {
 		if err := store.Fail(reportCtx, task.JobID, task.FencingToken, execErr, 5*time.Second); err != nil {

@@ -49,7 +49,7 @@ func (i *TemplateImporter) Run(ctx context.Context, report func(error)) error {
 	}
 	if report == nil {
 		report = func(err error) {
-			if i.Logf != nil {
+			if i.Logf != nil && err != nil {
 				i.Logf("template import loop error: %v", err)
 			}
 		}
@@ -60,7 +60,11 @@ func (i *TemplateImporter) Run(ctx context.Context, report func(error)) error {
 			return ctx.Err()
 		default:
 		}
-		if err := i.ProcessPending(ctx); err != nil && ctx.Err() == nil {
+		err := i.ProcessPending(ctx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if report != nil {
 			report(err)
 		}
 		timer := time.NewTimer(interval)
