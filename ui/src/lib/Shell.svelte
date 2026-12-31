@@ -10,7 +10,7 @@
   import type { ConsoleClient } from './consoleClient';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
-  import { keyOf, projectKinds, sectionOf, teamAccessKinds, zoneKinds, views } from './model';
+  import { bytes, keyOf, projectKinds, sectionOf, teamAccessKinds, zoneKinds, views } from './model';
   import type { Action, Kind, Row, Scope } from './model';
   import { otherPoolIPUsages } from './providerIPs';
   import { scopedHref } from './scopeLinks';
@@ -318,7 +318,7 @@
           <img class="welcome-mark" src="/mark.svg" width="44" height="44" alt=""/>
           <h1 id="welcome-heading">Welcome to LatticeVE</h1>
           <p class="welcome-subtitle">No compute zones are configured yet. Follow the guided setup wizard to create your workspace, configure networking, register your first compute host and storage, and launch everything in one step.</p>
-          <p class="welcome-note">Default instance types (<code>small</code>, <code>medium</code>, <code>large</code>) and network profiles (<code>default-routed</code>, <code>default-l2</code>) are already ready.</p>
+          <p class="welcome-note">Default instance types (<code>small</code>, <code>medium</code>, <code>large</code>) are already ready.</p>
           <div class="welcome-actions">
             <a class="welcome-primary" href={scopedHref('/setup', catalog.scope)}>Continue with Initial Setup</a>
             <button type="button" class="welcome-secondary" onclick={dismissWelcome}>I have used LatticeVE before, skip to Overview</button>
@@ -531,6 +531,43 @@
             </div>
           {:else if kind === 'jobs'}
             <p class="text-xs muted mb-4">Recent operations in this project (persisted on the controller).</p>
+          {:else if kind === 'storage-pools' && catalog.secondaryStorage}
+            {const ss = $derived(catalog.secondaryStorage!)}
+            {const ssPct = $derived(ss.total_bytes > 0 ? Math.min(100, Math.round((ss.used_bytes / ss.total_bytes) * 100)) : 0)}
+            <section class="panel p-4 mb-4" aria-label="Secondary storage">
+              <div class="row justify-between flex-wrap gap-3 mb-2">
+                <div class="row gap-2 flex-wrap">
+                  <h2 class="text-sm font-semibold">Secondary storage (Templates, ISOs &amp; Kernels)</h2>
+                  <Badge value={ss.state}/>
+                  {#if ss.configured && ss.filesystem_type}
+                    <span class="badge">{ss.remote ? `Remote · ${ss.filesystem_type}` : `Local · ${ss.filesystem_type}`}</span>
+                  {/if}
+                </div>
+                <div class="row gap-3 text-xs">
+                  <a class="link" href={scopedHref('/templates', catalog.scope)}>Templates ({ss.templates_count})</a>
+                  <a class="link" href={scopedHref('/isos', catalog.scope)}>ISOs ({ss.isos_count})</a>
+                </div>
+              </div>
+              {#if ss.configured && ss.state === 'ready'}
+                <div class="row justify-between flex-wrap gap-2 text-xs muted mb-2">
+                  <span>Controller path: <code class="mono text-ink">{ss.path}</code></span>
+                  <span>{bytes(ss.used_bytes)} used · {bytes(ss.available_bytes)} free · {bytes(ss.total_bytes)} total ({ssPct}%)</span>
+                </div>
+                <div class="h-1.5 w-full rounded bg-border/60 overflow-hidden mb-2" aria-hidden="true">
+                  <div class="h-full bg-accent transition-all" style:width={ssPct + '%'}></div>
+                </div>
+                <div class="row flex-wrap gap-4 text-xs muted">
+                  <span>Templates: <strong class="text-ink">{ss.templates_count}</strong> ({bytes(ss.templates_bytes)})</span>
+                  <span>ISOs: <strong class="text-ink">{ss.isos_count}</strong> ({bytes(ss.isos_bytes)})</span>
+                  <span>Firecracker kernels: <strong class="text-ink">{ss.kernels_count}</strong> ({bytes(ss.kernels_bytes)})</span>
+                  <span>Total artifacts: <strong class="text-ink">{bytes(ss.artifacts_bytes)}</strong></span>
+                </div>
+              {:else if !ss.configured}
+                <p class="text-xs muted">Not configured. Set <code class="mono">LATTICEVE_TEMPLATE_STORE_DIR</code> on the controller (for example, an NFS mount of <code class="mono">/export/secondary</code>) to enable template and ISO storage.</p>
+              {:else}
+                <p class="text-xs text-error">{ss.error || 'Secondary storage filesystem is unreachable.'}</p>
+              {/if}
+            </section>
           {/if}
           {#if catalog.errors[kind]}
             {#if catalog.stale[kind] && catalog.data[kind].length}
