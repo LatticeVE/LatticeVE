@@ -657,10 +657,20 @@ func (c *Client) EnsureSecurityGroup(ctx context.Context, sg SecurityGroupDesire
 			acls = append(acls, aclSpec{dir: dir, priority: rule.Priority, match: match, verdict: verdict})
 		}
 	}
-	// pg-add has no --may-exist in older OVN; ignore "already exists" errors.
-	if out, err := c.runner.Run(ctx, "pg-add", pg); err != nil {
-		if !strings.Contains(strings.ToLower(string(out)), "already exists") {
-			return fmt.Errorf("ovn-nbctl pg-add: %w (%s)", err, strings.TrimSpace(string(out)))
+	// Check whether the Port_Group exists before calling pg-add; older OVN has
+	// no --may-exist on pg-add and modern OVN rejects duplicates with a
+	// "constraint violation" / "identical values" transaction error rather than
+	// "already exists".
+	existingPG, err := c.runner.Run(ctx, "--if-exists", "get", "Port_Group", pg, "_uuid")
+	if err != nil {
+		return fmt.Errorf("ovn-nbctl get Port_Group %s: %w (%s)", pg, err, strings.TrimSpace(string(existingPG)))
+	}
+	if strings.TrimSpace(string(existingPG)) == "" {
+		if out, err := c.runner.Run(ctx, "pg-add", pg); err != nil {
+			msg := strings.ToLower(string(out))
+			if !strings.Contains(msg, "already exists") && !strings.Contains(msg, "constraint violation") && !strings.Contains(msg, "identical values") {
+				return fmt.Errorf("ovn-nbctl pg-add: %w (%s)", err, strings.TrimSpace(string(out)))
+			}
 		}
 	}
 	// Update ports and replace all ACLs in one ovn-nbctl transaction (commands

@@ -277,6 +277,7 @@ type TemplateSpec struct {
 	OSType             string
 	Format             string
 	Architecture       string
+	K3sVersion         string
 	MinimumCPUs        int
 	MinimumMemoryBytes int64
 	SourceURL          string

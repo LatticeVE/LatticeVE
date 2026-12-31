@@ -257,7 +257,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
         import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },
         file: { type: 'file', required: false }
       }, {
-        Image: ['name', 'image_ref', 'os_type', 'format', 'architecture'],
+        Image: ['name', 'image_ref', 'os_type', 'format', 'architecture', 'k3s_version'],
         Source: ['import_source', 'source_url', 'source_sha256', 'file'],
         Requirements: ['minimum_cpus', 'minimum_memory_bytes']
       });
@@ -347,7 +347,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
       import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },
       file: { type: 'file', required: false }
     }, {
-      Image: ['name', 'image_ref', 'os_type', 'format', 'architecture'],
+      Image: ['name', 'image_ref', 'os_type', 'format', 'architecture', 'k3s_version'],
       Source: ['import_source', 'source_url', 'source_sha256', 'file'],
       Requirements: ['minimum_cpus', 'minimum_memory_bytes']
     });
@@ -368,7 +368,9 @@ export function initialValues(plan: Plan, action: Action, scope: Scope, row: Row
   const values: Values = {};
   for (const { fields } of plan.steps) {
     for (const { key, rule } of fields) {
-      if (action === 'edit' || action === 'scale') values[key] = String(row?.[key] ?? '');
+      if (action === 'edit' || action === 'scale') {
+        values[key] = (action === 'scale' && key === 'template_id') ? '' : String(row?.[key] ?? '');
+      }
       else if (action === 'update-backends') {
         values[key] = Array.isArray(row?.backends) ? row.backends.map((b: { ip: string; port: number }) => `${b.ip}:${b.port}`).join('\n') : '';
       }

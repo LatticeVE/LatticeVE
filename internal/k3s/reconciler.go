@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -56,6 +57,7 @@ type Reconciler struct {
 	loadBalancerStore      LoadBalancerStore
 	loadBalancerClient     LoadBalancerClient
 	healthFailureThreshold int
+	nodeHealthGracePeriod  time.Duration
 	healthFailures         map[string]int
 	upgradeClient          UpgradeClient
 	pendingPodsFn          func(ctx context.Context, kubeconfigYAML string) (int, error)
@@ -71,6 +73,7 @@ func NewReconciler(store Store) (*Reconciler, error) {
 	r := &Reconciler{
 		store:                  store,
 		healthFailureThreshold: 3,
+		nodeHealthGracePeriod:  5 * time.Minute,
 		healthFailures:         make(map[string]int),
 		upgradeClient:          HTTPUpgradeClient{},
 		loadBalancerClient:     HTTPLoadBalancerClient{},
@@ -193,14 +196,35 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 	if threshold <= 0 {
 		threshold = 3
 	}
+	grace := r.nodeHealthGracePeriod
+	if grace <= 0 {
+		grace = 5 * time.Minute
+	}
+	nowFn := r.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
 	if r.healthFailures == nil {
 		r.healthFailures = make(map[string]int)
 	}
+	nodeLister, hasNodeLister := r.upgradeClient.(NodeHealthLister)
+
 	for _, c := range clusters {
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		ready, probeErr := r.upgradeClient.IsServerAPIReady(probeCtx, c.KubeconfigYAML, "")
+		var unhealthyReason string
+		switch {
+		case probeErr != nil:
+			unhealthyReason = probeErr.Error()
+		case !ready:
+			unhealthyReason = "Kubernetes API server /readyz check failed"
+		case len(c.Nodes) > 0:
+			unhealthyReason = evaluateK3sNodeHealth(probeCtx, c, nodeLister, hasNodeLister, now, grace)
+		}
 		cancel()
-		if probeErr == nil && ready {
+
+		if unhealthyReason == "" {
 			r.healthFailures[c.ID] = 0
 			if c.State == "degraded" {
 				if err := r.healthStore.ReportK3sClusterHealth(ctx, c.ID, true, ""); err != nil {
@@ -210,17 +234,80 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 			continue
 		}
 		r.healthFailures[c.ID]++
-		if r.healthFailures[c.ID] >= threshold && c.State != "degraded" {
-			reason := "Kubernetes API server /readyz check failed"
-			if probeErr != nil {
-				reason = probeErr.Error()
-			}
-			if err := r.healthStore.ReportK3sClusterHealth(ctx, c.ID, false, reason); err != nil {
+		if r.healthFailures[c.ID] >= threshold {
+			if err := r.healthStore.ReportK3sClusterHealth(ctx, c.ID, false, unhealthyReason); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister NodeHealthLister, hasLister bool, now time.Time, grace time.Duration) string {
+	var problems []string
+	var checkK8s []HealthNodeState
+	for _, n := range c.Nodes {
+		label := n.NodeName
+		if label == "" {
+			label = fmt.Sprintf("%s-%d", n.Role, n.Ordinal)
+		}
+		if n.State == "error" || n.VMState == "error" {
+			problems = append(problems, fmt.Sprintf("%s (VM error)", label))
+			continue
+		}
+		if !n.CreatedAt.IsZero() && now.Sub(n.CreatedAt) < grace {
+			continue
+		}
+		if n.VMState == "stopped" {
+			problems = append(problems, fmt.Sprintf("%s (VM stopped)", label))
+			continue
+		}
+		checkK8s = append(checkK8s, n)
+	}
+
+	if len(checkK8s) > 0 && hasLister && lister != nil {
+		liveNodes, err := lister.ListNodeHealth(ctx, c.KubeconfigYAML)
+		if err != nil {
+			return fmt.Sprintf("failed to list Kubernetes nodes: %v", err)
+		}
+		byIP := make(map[string]NodeHealthStatus, len(liveNodes))
+		byName := make(map[string]NodeHealthStatus, len(liveNodes))
+		for _, ln := range liveNodes {
+			if ln.InternalIP != "" {
+				byIP[ln.InternalIP] = ln
+			}
+			if ln.Name != "" {
+				byName[strings.ToLower(ln.Name)] = ln
+			}
+		}
+		for _, n := range checkK8s {
+			label := n.NodeName
+			if label == "" {
+				label = fmt.Sprintf("%s-%d", n.Role, n.Ordinal)
+			}
+			var (
+				ln    NodeHealthStatus
+				found bool
+			)
+			if n.NodeIP != "" {
+				ln, found = byIP[n.NodeIP]
+			}
+			if !found && n.NodeName != "" {
+				ln, found = byName[strings.ToLower(n.NodeName)]
+			}
+			switch {
+			case !found:
+				problems = append(problems, fmt.Sprintf("%s (not joined)", label))
+			case !ln.Ready:
+				problems = append(problems, fmt.Sprintf("%s (NotReady)", label))
+			}
+		}
+	}
+
+	if len(problems) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%d of %d K3s node(s) unhealthy: %s", len(problems), len(c.Nodes), strings.Join(problems, ", "))
 }
 
 func (r *Reconciler) reconcileAutoUpgrade(ctx context.Context) error {

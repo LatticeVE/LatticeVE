@@ -283,3 +283,32 @@ test('non-GiB instance-type root disks are not sent as implicit overrides', () =
   assert.equal(customized, 2 * GiB);
   assert.equal(isCustomRootDisk(customized, offeringBytes), true);
 });
+
+test('K3s scale modal defaults template_id to auto and filters templates by runtime and architecture', () => {
+  const clusterRow: Row = {
+    id: 'c-1',
+    name: 'fc-k3s',
+    runtime: 'firecracker',
+    architecture: 'amd64',
+    k3s_version: 'v1.37.4+k3s1',
+    template_id: 'tpl-fc-amd64'
+  };
+  const scalePlan = workflow('clusters', 'scale', [clusterRow], defaultScope);
+  const init = initialValues(scalePlan, 'scale', defaultScope, clusterRow, '');
+  assert.equal(init.template_id, '');
+
+  const templateField = scalePlan.steps.flatMap(s => s.fields).find(f => f.key === 'template_id')!;
+  const data = emptyData({
+    templates: [
+      { id: 'tpl-alpine', name: 'alpine-3.21', format: 'raw', architecture: 'amd64', state: 'ready', minimum_cpus: 1, minimum_memory_bytes: 512 << 20 },
+      { id: 'tpl-fc-arm64', name: 'k3s-arm64', format: 'firecracker_ext4', architecture: 'arm64', official_k3s: true, k3s_version: 'v1.37.4+k3s1', state: 'ready', minimum_cpus: 2, minimum_memory_bytes: 1024 << 20 },
+      { id: 'tpl-fc-custom', name: 'custom-fc', format: 'firecracker_ext4', architecture: 'amd64', state: 'ready', minimum_cpus: 2, minimum_memory_bytes: 1024 << 20 },
+      { id: 'tpl-fc-amd64', name: 'k3s-amd64', format: 'firecracker_ext4', architecture: 'amd64', official_k3s: true, k3s_version: 'v1.37.4+k3s1', state: 'ready', minimum_cpus: 2, minimum_memory_bytes: 1024 << 20 },
+      { id: 'tpl-fc-prep', name: 'k3s-prep', format: 'firecracker_ext4', architecture: 'amd64', state: 'preparing', minimum_cpus: 2, minimum_memory_bytes: 1024 << 20 }
+    ]
+  });
+  const opts = choices(templateField, 'clusters', data, {}, clusterRow) ?? [];
+  assert.deepEqual(opts.map(o => o.value), ['tpl-fc-amd64', 'tpl-fc-custom']);
+  assert.match(opts[0].label, /Official K3s v1\.37\.4\+k3s1/);
+  assert.match(opts[1].label, /Custom firecracker_ext4/);
+});

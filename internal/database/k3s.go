@@ -1764,6 +1764,7 @@ func (c *Catalog) ListK3sClustersForHealthCheck(ctx context.Context) ([]k3s.Heal
 	}
 	defer rows.Close()
 	out := make([]k3s.HealthClusterState, 0)
+	byID := make(map[string]int)
 	for rows.Next() {
 		var item k3s.HealthClusterState
 		if err := rows.Scan(&item.ID, &item.Name, &item.State, &item.KubeconfigYAML); err != nil {
@@ -1776,9 +1777,40 @@ func (c *Catalog) ListK3sClustersForHealthCheck(ctx context.Context) ([]k3s.Heal
 			}
 			item.KubeconfigYAML = decrypted
 		}
+		byID[item.ID] = len(out)
 		out = append(out, item)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	ids := make([]string, 0, len(out))
+	for _, cItem := range out {
+		ids = append(ids, cItem.ID)
+	}
+	nRows, err := c.pool.Query(ctx, `SELECT n.cluster_id::text, n.id::text, n.role, n.ordinal,
+			coalesce(vm.name, ''), coalesce(host(n.node_ip), ''), n.state, coalesce(vm.state, ''), n.created_at
+		FROM latticeve.k3s_nodes n
+		LEFT JOIN latticeve.virtual_machines vm ON vm.id = n.vm_id
+		WHERE n.cluster_id = ANY($1::uuid[]) AND n.state NOT IN ('deleted', 'deleting')
+		ORDER BY n.cluster_id, n.role DESC, n.ordinal ASC`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer nRows.Close()
+	for nRows.Next() {
+		var clusterID string
+		var node k3s.HealthNodeState
+		if err := nRows.Scan(&clusterID, &node.ID, &node.Role, &node.Ordinal, &node.NodeName, &node.NodeIP, &node.State, &node.VMState, &node.CreatedAt); err != nil {
+			return nil, err
+		}
+		if idx, ok := byID[clusterID]; ok {
+			out[idx].Nodes = append(out[idx].Nodes, node)
+		}
+	}
+	return out, nRows.Err()
 }
 
 func (c *Catalog) ReportK3sClusterHealth(ctx context.Context, clusterID string, healthy bool, reason string) error {
@@ -1836,6 +1868,13 @@ func (c *Catalog) ReportK3sClusterHealth(ctx context.Context, clusterID string, 
 				return err
 			}
 			emitted = &alert
+		} else {
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.alerts
+				SET message = $2, updated_at = clock_timestamp()
+				WHERE category = 'k3s' AND resource_type = 'k3s_cluster' AND resource_id = $1 AND state = 'open' AND message <> $2`,
+				clusterID, msg); err != nil {
+				return err
+			}
 		}
 	} else {
 		if state == "degraded" {

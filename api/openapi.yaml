@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: LatticeVE API
-  version: 0.1.0
+  version: 0.3.0
   description: >-
     Initial control-plane API. This contract describes implemented routes only;
     it does not imply VM, OVN, or Kubernetes lifecycle support.
@@ -7452,6 +7452,7 @@ components:
         os_type: { type: string, minLength: 1, maxLength: 128 }
         format: { type: string, enum: [raw, firecracker_ext4], default: raw }
         architecture: { type: string, enum: [amd64, arm64], default: amd64 }
+        k3s_version: { type: string, maxLength: 64, description: Optional K3s version baked into a custom K3s template (e.g. v1.32.2+k3s1) so it appears as an upgrade target. }
         minimum_cpus: { type: integer, minimum: 1 }
         minimum_memory_bytes: { type: integer, format: int64, minimum: 1 }
         source_url: { type: string, format: uri, maxLength: 2048, description: Optional public HTTPS URL to import asynchronously; requires the controller template store. }

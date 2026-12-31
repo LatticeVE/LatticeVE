@@ -57,6 +57,44 @@ func (HTTPUpgradeClient) IsServerAPIReady(ctx context.Context, kubeconfigYAML, s
 	return code == http.StatusOK, nil
 }
 
+func (HTTPUpgradeClient) ListNodeHealth(ctx context.Context, kubeconfigYAML string) ([]NodeHealthStatus, error) {
+	server, client, token, err := ParseKubeconfigClient(kubeconfigYAML)
+	if err != nil {
+		return nil, err
+	}
+	code, data, err := k8sRequest(ctx, client, http.MethodGet, server+"/api/v1/nodes", token, "", nil)
+	if err != nil {
+		return nil, err
+	}
+	if code != http.StatusOK {
+		return nil, fmt.Errorf("kubernetes nodes API returned HTTP %d", code)
+	}
+	var list struct {
+		Items []k8sNodeItem `json:"items"`
+	}
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, err
+	}
+	out := make([]NodeHealthStatus, 0, len(list.Items))
+	for _, item := range list.Items {
+		st := NodeHealthStatus{Name: item.Metadata.Name}
+		for _, addr := range item.Status.Addresses {
+			if addr.Type == "InternalIP" && addr.Address != "" {
+				st.InternalIP = addr.Address
+				break
+			}
+		}
+		for _, c := range item.Status.Conditions {
+			if c.Type == "Ready" && c.Status == "True" {
+				st.Ready = true
+				break
+			}
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
 func (HTTPUpgradeClient) IsNodeReadyAtVersion(ctx context.Context, kubeconfigYAML, nodeIP, nodeName, wantVersion string) (bool, error) {
 	server, client, token, err := ParseKubeconfigClient(kubeconfigYAML)
 	if err != nil {
