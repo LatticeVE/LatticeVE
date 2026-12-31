@@ -92,7 +92,7 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 	if err != nil {
 		return catalog.VM{}, err
 	}
-	if cpus < minCPUs || memoryBytes < minMemoryBytes || diskBytes < srcRootDiskBytes {
+	if cpus < minCPUs || memoryBytes < minMemoryBytes {
 		return catalog.VM{}, catalog.ErrOfferingUnavailable
 	}
 
@@ -106,6 +106,14 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 		}
 	}
 	if rootDisk == nil || !catalog.ValidUUID(rootDisk.StoragePoolID) {
+		return catalog.VM{}, catalog.ErrConflict
+	}
+	if rootDisk.SizeBytes > 0 {
+		diskBytes = rootDisk.SizeBytes
+	} else if srcRootDiskBytes > 0 {
+		diskBytes = srcRootDiskBytes
+	}
+	if diskBytes <= 0 || diskBytes%512 != 0 {
 		return catalog.VM{}, catalog.ErrConflict
 	}
 	rootPoolID := rootDisk.StoragePoolID
