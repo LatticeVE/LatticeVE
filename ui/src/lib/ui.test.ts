@@ -81,6 +81,18 @@ test('template registration validates URL mode vs file upload mode', () => {
   const delPlan = workflow('templates', 'delete', [{ id: 't1', name: 'proj-priv-tpl', state: 'preparing' }], defaultScope);
   assert.equal(delPlan.title, 'Delete template');
   assert.equal(delPlan.confirm, 'proj-priv-tpl');
+
+  // Instance type delete and bulk multi-row delete require explicit confirmation.
+  const itDelPlan = workflow('instance-types', 'delete', [{ id: 'it1', name: 'small', state: 'enabled' }], defaultScope);
+  assert.equal(itDelPlan.title, 'Delete instance type');
+  assert.equal(itDelPlan.confirm, 'small');
+  const runningVMDel = workflow('vms', 'delete', [{ id: 'vm1', name: 'web-01', state: 'running' }], defaultScope);
+  assert.match(runningVMDel.warning ?? '', /currently running/);
+  const bulkDel = workflow('networks', 'delete', [
+    { id: 'n1', name: 'net-a', state: 'ready' },
+    { id: 'n2', name: 'net-b', state: 'ready' }
+  ], defaultScope);
+  assert.equal(bulkDel.confirm, 'DELETE 2');
 });
 
 test('routed networks require vpc_id while L2 networks reject vpc_id', () => {

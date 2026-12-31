@@ -68,8 +68,11 @@ func (c *Catalog) DeleteTemplate(ctx context.Context, projectID, templateID stri
 	return tx.Commit(ctx)
 }
 
-func (c *Catalog) DeleteProjectVMOffering(ctx context.Context, projectID, offeringID string) error {
-	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(offeringID) {
+// DeleteVMOffering removes an unused global (projectID == "") or project-private
+// instance type. Active references from virtual_machines, k3s_clusters, or
+// autoscale_groups are rejected with catalog.ErrConflict.
+func (c *Catalog) DeleteVMOffering(ctx context.Context, projectID, offeringID string) error {
+	if !catalog.ValidUUID(offeringID) || (projectID != "" && !catalog.ValidUUID(projectID)) {
 		return catalog.ErrInvalidSpecification
 	}
 	tx, err := c.pool.Begin(ctx)
@@ -114,6 +117,13 @@ func (c *Catalog) DeleteProjectVMOffering(ctx context.Context, projectID, offeri
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+func (c *Catalog) DeleteProjectVMOffering(ctx context.Context, projectID, offeringID string) error {
+	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(offeringID) {
+		return catalog.ErrInvalidSpecification
+	}
+	return c.DeleteVMOffering(ctx, projectID, offeringID)
 }
 
 func (c *Catalog) DeleteProjectNetworkOffering(ctx context.Context, projectID, offeringID string) error {

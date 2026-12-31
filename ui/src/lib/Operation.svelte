@@ -68,7 +68,7 @@
   const queued = $state<Record<string, boolean>>({});
   const failures = $state<Record<string, string>>({});
   const count = $derived(Object.keys(queued).length);
-  const batch = $derived(rows.length > 1 && (action === 'start' || action === 'stop') ? action : undefined);
+  const batch = $derived(rows.length > 1 && (action === 'start' || action === 'stop' || action === 'delete') ? action : undefined);
   const current = $derived(plan.steps[step]);
   const last = $derived(step === plan.steps.length - 1);
   const review = $derived(last && step > 0);
@@ -243,7 +243,14 @@
           if (queued[id]) continue;
           delete failures[id];
           try {
-            await queueVMAction(client, scope.projectID, row.id, batch, requestKey(id), track);
+            if (batch === 'delete') {
+              await submit({
+                ...context, row, client, upload, scope, track,
+                requestKey: () => requestKey(id)
+              });
+            } else {
+              await queueVMAction(client, scope.projectID, row.id, batch, requestKey(id), track);
+            }
             queued[id] = true;
           } catch (err) {
             failures[id] = message(err);
@@ -251,7 +258,14 @@
         }
         if (count > previous || Object.keys(failures).length > 0) refresh();
         if (count < rows.length) {
-          error = `${count} of ${rows.length} jobs queued. Retry submits only the failed requests.`;
+          error = batch === 'delete'
+            ? `${count} of ${rows.length} items deleted. Retry attempts only the failed items.`
+            : `${count} of ${rows.length} jobs queued. Retry submits only the failed requests.`;
+          return;
+        }
+        if (batch === 'delete' && kind !== 'vms') {
+          notify(`Deleted ${count} ${views[kind][0].toLowerCase()}`);
+          close();
           return;
         }
         await showReceipt({
@@ -428,7 +442,7 @@
             <button type="submit" class={['btn', plan.danger ? 'danger' : 'primary']} disabled={busy || (!!plan.confirm && values.confirm !== plan.confirm)}>
               {#if busy}
                 <LoaderCircle class="animate-spin" size={15} />
-                {batch ? `${count} / ${rows.length} queued` : action === 'import' ? 'Uploading…' : 'Submitting…'}
+                {batch ? `${count} / ${rows.length} ${batch === 'delete' ? 'deleted' : 'queued'}` : action === 'import' ? 'Uploading…' : 'Submitting…'}
               {:else if !last}Continue <ArrowRight size={14} />
               {:else if batch && error}Retry failed
               {:else}{plan.title}{/if}

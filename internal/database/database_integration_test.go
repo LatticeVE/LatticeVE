@@ -5495,4 +5495,24 @@ func testRemainingFeaturesPostgres(
 	if !reconcileFound {
 		t.Fatal("ListNetworksToReconcile did not include bridgeL2 (offering_id IS NULL)")
 	}
+
+	// Global instance type deletion safeguards: reject when referenced, succeed when unused.
+	tempGlobalType, err := catalogStore.CreateVMOffering(ctx, catalog.VMOfferingSpec{
+		Name: "temp-global-delete-test", CPUs: 1, MemoryBytes: 1 << 30, RootDiskBytes: 10 << 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateVMOffering temp-global-delete-test: %v", err)
+	}
+	if err := catalogStore.DeleteVMOffering(ctx, "", tempGlobalType.ID); err != nil {
+		t.Fatalf("DeleteVMOffering unused global type: %v", err)
+	}
+	// Attempting to delete a global instance type still referenced by an active VM must fail with ErrConflict.
+	var busyOfferingID string
+	if err := pool.QueryRow(ctx, `SELECT o.id::text FROM latticeve.vm_offerings o
+		JOIN latticeve.virtual_machines vm ON vm.offering_id = o.id
+		WHERE o.project_id IS NULL AND vm.state <> 'deleted' LIMIT 1`).Scan(&busyOfferingID); err == nil {
+		if err := catalogStore.DeleteVMOffering(ctx, "", busyOfferingID); !errors.Is(err, catalog.ErrConflict) {
+			t.Fatalf("DeleteVMOffering referenced global type err = %v, want ErrConflict", err)
+		}
+	}
 }
