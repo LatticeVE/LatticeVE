@@ -24,8 +24,11 @@ func RunHostLiveness(ctx context.Context, store HostLivenessStore, unreachableAf
 		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_, err := store.MarkStaleHostsUnreachable(checkCtx, unreachableAfter)
 		cancel()
-		if err != nil && reportError != nil {
+		if ctx.Err() == nil && reportError != nil {
 			reportError(err)
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		select {
 		case <-ctx.Done():

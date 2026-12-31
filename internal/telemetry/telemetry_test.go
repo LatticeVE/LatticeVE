@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -174,11 +176,108 @@ func TestAgentMetricsAndHTTPServer(t *testing.T) {
 func TestConfigureLoggingJSON(t *testing.T) {
 	t.Setenv("LATTICEVE_LOG_FORMAT", "json")
 	t.Setenv("LATTICEVE_LOG_LEVEL", "debug")
+	oldLogWriter, oldLogFlags := log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		log.SetOutput(oldLogWriter)
+		log.SetFlags(oldLogFlags)
+	})
 	var buf bytes.Buffer
 	logger := ConfigureLogging(&buf)
 	logger.Debug("telemetry_ready", "role", "controller")
+	log.Printf("standard_event %d", 7)
 	out := buf.String()
 	if !strings.Contains(out, `"msg":"telemetry_ready"`) || !strings.Contains(out, `"role":"controller"`) {
 		t.Fatalf("expected JSON slog output, got %q", out)
+	}
+	if !strings.Contains(out, `"msg":"standard_event 7"`) {
+		t.Fatalf("expected standard logger output in configured slog format, got %q", out)
+	}
+}
+
+func TestOTLPEndpointParsingAndHeaders(t *testing.T) {
+	if _, _, insecure, err := parseOTLPEndpoint("https://collector.example:4318", true); err != nil || insecure {
+		t.Fatalf("parseOTLPEndpoint(https, insecure=true) = insecure=%v err=%v", insecure, err)
+	}
+	if _, _, insecure, err := parseOTLPEndpoint("http://collector.example:4318", false); err != nil || !insecure {
+		t.Fatalf("parseOTLPEndpoint(http) = insecure=%v err=%v", insecure, err)
+	}
+	t.Setenv("OTEL_EXPORTER_OTLP_HEADERS", "Authorization=Bearer%20secret,X-Encoded=a%2Cb")
+	cfg := ConfigFromEnv("test", "controller", "", "")
+	if cfg.Headers["Authorization"] != "Bearer secret" || cfg.Headers["X-Encoded"] != "a,b" {
+		t.Fatalf("decoded headers = %#v", cfg.Headers)
+	}
+}
+
+func TestSetupWithGenericOTLPEndpointPath(t *testing.T) {
+	var mu sync.Mutex
+	paths := map[string]bool{}
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths[r.URL.Path] = true
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer collector.Close()
+	p, err := Setup(context.Background(), Config{
+		ServiceName:    "latticeve-test",
+		OTLPEndpoint:   collector.URL + "/otlp",
+		SampleRatio:    1.0,
+		MetricInterval: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Setup(generic path): %v", err)
+	}
+	_, span := p.Tracer("test").Start(context.Background(), "test-op")
+	span.End()
+	cm := NewControllerMetrics(p.Meter("test"))
+	cm.RecordLoop(context.Background(), "test_loop", nil)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !paths["/otlp/v1/traces"] || !paths["/otlp/v1/metrics"] {
+		t.Fatalf("generic OTLP paths = %#v", paths)
+	}
+}
+
+func TestSetupWithSignalSpecificOTLPEndpoints(t *testing.T) {
+	var mu sync.Mutex
+	paths := map[string]bool{}
+	collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths[r.URL.Path] = true
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer collector.Close()
+	p, err := Setup(context.Background(), Config{
+		ServiceName:     "latticeve-test",
+		TracesEndpoint:  collector.URL + "/custom/traces",
+		MetricsEndpoint: collector.URL + "/custom/metrics",
+		SampleRatio:     1.0,
+		MetricInterval:  time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Setup(signal endpoints): %v", err)
+	}
+	_, span := p.Tracer("test").Start(context.Background(), "test-op")
+	span.End()
+	cm := NewControllerMetrics(p.Meter("test"))
+	cm.RecordLoop(context.Background(), "test_loop", nil)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := p.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !paths["/custom/traces"] || !paths["/custom/metrics"] {
+		t.Fatalf("signal-specific OTLP paths = %#v", paths)
+	}
+	if paths["/custom/traces/v1/traces"] || paths["/custom/metrics/v1/metrics"] {
+		t.Fatalf("signal-specific OTLP endpoint paths were rewritten: %#v", paths)
 	}
 }

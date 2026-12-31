@@ -165,8 +165,11 @@ func (r *Reconciler) Run(ctx context.Context, interval time.Duration, reportErro
 		reconcileCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		err := r.ReconcileOnce(reconcileCtx)
 		cancel()
-		if err != nil && ctx.Err() == nil && reportError != nil {
+		if ctx.Err() == nil && reportError != nil {
 			reportError(err)
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		select {
 		case <-ctx.Done():

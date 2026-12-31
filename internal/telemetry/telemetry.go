@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -101,7 +102,10 @@ func parseHeaders(raw string) map[string]string {
 			continue
 		}
 		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
+		v, err := url.PathUnescape(strings.TrimSpace(v))
+		if err != nil {
+			continue
+		}
 		if k != "" {
 			out[k] = v
 		}
@@ -182,12 +186,14 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 	}
 	res := resource.NewWithAttributes(semconv.SchemaURL, attrs...)
 
+	traceSignalEndpoint := strings.TrimSpace(cfg.TracesEndpoint) != ""
+	metricSignalEndpoint := strings.TrimSpace(cfg.MetricsEndpoint) != ""
 	traceEndpoint := cfg.TracesEndpoint
-	if traceEndpoint == "" {
+	if !traceSignalEndpoint {
 		traceEndpoint = cfg.OTLPEndpoint
 	}
 	metricEndpoint := cfg.MetricsEndpoint
-	if metricEndpoint == "" {
+	if !metricSignalEndpoint {
 		metricEndpoint = cfg.OTLPEndpoint
 	}
 
@@ -206,7 +212,7 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 
 	otlpEnabled := false
 	if !cfg.Disabled && traceEndpoint != "" {
-		opts, err := buildOTLPTraceOptions(traceEndpoint, cfg.Insecure, cfg.Headers)
+		opts, err := buildOTLPTraceOptions(traceEndpoint, cfg.Insecure, cfg.Headers, traceSignalEndpoint)
 		if err != nil {
 			return nil, fmt.Errorf("configure OTLP trace exporter: %w", err)
 		}
@@ -219,7 +225,7 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 	}
 
 	if !cfg.Disabled && metricEndpoint != "" {
-		opts, err := buildOTLPMetricOptions(metricEndpoint, cfg.Insecure, cfg.Headers)
+		opts, err := buildOTLPMetricOptions(metricEndpoint, cfg.Insecure, cfg.Headers, metricSignalEndpoint)
 		if err != nil {
 			return nil, fmt.Errorf("configure OTLP metric exporter: %w", err)
 		}
@@ -249,28 +255,38 @@ func Setup(ctx context.Context, cfg Config) (*Provider, error) {
 
 func parseOTLPEndpoint(raw string, insecure bool) (hostPort, path string, isInsecure bool, err error) {
 	isInsecure = insecure
+	raw = strings.TrimSpace(raw)
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
 		if err != nil || u.Host == "" {
 			return "", "", false, fmt.Errorf("invalid OTLP endpoint %q", raw)
 		}
-		if u.Scheme == "http" {
+		switch u.Scheme {
+		case "http":
 			isInsecure = true
-		} else if u.Scheme != "https" {
+		case "https":
+			isInsecure = false
+		default:
 			return "", "", false, fmt.Errorf("unsupported OTLP scheme %q", u.Scheme)
 		}
-		return u.Host, strings.TrimRight(u.Path, "/"), isInsecure, nil
+		return u.Host, u.Path, isInsecure, nil
 	}
 	return strings.TrimRight(raw, "/"), "", isInsecure, nil
 }
 
-func buildOTLPTraceOptions(endpoint string, insecure bool, headers map[string]string) ([]otlptracehttp.Option, error) {
+func buildOTLPTraceOptions(endpoint string, insecure bool, headers map[string]string, signalSpecific bool) ([]otlptracehttp.Option, error) {
 	hostPort, path, isInsecure, err := parseOTLPEndpoint(endpoint, insecure)
 	if err != nil {
 		return nil, err
 	}
 	opts := []otlptracehttp.Option{otlptracehttp.WithEndpoint(hostPort)}
-	if path != "" {
+	if signalSpecific {
+		if path == "" {
+			path = "/"
+		}
+		opts = append(opts, otlptracehttp.WithURLPath(path))
+	} else if path != "" {
+		path = strings.TrimRight(path, "/")
 		if !strings.HasSuffix(path, "/v1/traces") {
 			path += "/v1/traces"
 		}
@@ -285,13 +301,19 @@ func buildOTLPTraceOptions(endpoint string, insecure bool, headers map[string]st
 	return opts, nil
 }
 
-func buildOTLPMetricOptions(endpoint string, insecure bool, headers map[string]string) ([]otlpmetrichttp.Option, error) {
+func buildOTLPMetricOptions(endpoint string, insecure bool, headers map[string]string, signalSpecific bool) ([]otlpmetrichttp.Option, error) {
 	hostPort, path, isInsecure, err := parseOTLPEndpoint(endpoint, insecure)
 	if err != nil {
 		return nil, err
 	}
 	opts := []otlpmetrichttp.Option{otlpmetrichttp.WithEndpoint(hostPort)}
-	if path != "" {
+	if signalSpecific {
+		if path == "" {
+			path = "/"
+		}
+		opts = append(opts, otlpmetrichttp.WithURLPath(path))
+	} else if path != "" {
+		path = strings.TrimRight(path, "/")
 		if !strings.HasSuffix(path, "/v1/metrics") {
 			path += "/v1/metrics"
 		}
@@ -304,6 +326,23 @@ func buildOTLPMetricOptions(endpoint string, insecure bool, headers map[string]s
 		opts = append(opts, otlpmetrichttp.WithHeaders(headers))
 	}
 	return opts, nil
+}
+
+type standardLogWriter struct {
+	logger *slog.Logger
+}
+
+func (w standardLogWriter) Write(p []byte) (int, error) {
+	if w.logger == nil {
+		return len(p), nil
+	}
+	for _, line := range strings.Split(strings.TrimRight(string(p), "\r\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			w.logger.Info(line)
+		}
+	}
+	return len(p), nil
 }
 
 // ConfigureLogging configures the default slog logger based on LATTICEVE_LOG_FORMAT
@@ -330,6 +369,8 @@ func ConfigureLogging(w io.Writer) *slog.Logger {
 	}
 	logger := slog.New(handler)
 	slog.SetDefault(logger)
+	log.SetOutput(standardLogWriter{logger: logger})
+	log.SetFlags(0)
 	return logger
 }
 
