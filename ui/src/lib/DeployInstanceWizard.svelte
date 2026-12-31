@@ -1,8 +1,9 @@
 <script lang="ts">
   import {
-    ArrowLeft, ArrowRight, Check, ChevronDown, ChevronRight, CircleCheck,
+    ArrowLeft, ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck,
     Cpu, Disc3, KeyRound, LoaderCircle, Monitor, Network, Plus, Search, TriangleAlert
   } from '@lucide/svelte';
+  import type { Snippet } from 'svelte';
   import { unwrap, type Client } from './api';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
@@ -37,7 +38,7 @@
   const vpcMap = $derived(new Map((catalog.data.vpcs as VPC[]).map(v => [v.id, v.name])));
   const storagePools = $derived((catalog.data['storage-pools'] as StoragePool[]).filter(p => p.state === 'enabled' && (!scope.zoneID || p.zone_id === scope.zoneID)));
 
-  let templateSearch = $state('');
+  const cardsPerPage = 5;
   let name = $state('');
   let templateID = $state('');
   let offeringID = $state('');
@@ -66,11 +67,40 @@
     return undefined;
   }
 
-  const filteredTemplates = $derived.by(() => {
-    const q = templateSearch.trim().toLowerCase();
-    if (!q) return templates;
-    return templates.filter(t => [t.name, t.os_type, t.format, t.architecture].some(v => v?.toLowerCase().includes(q)));
-  });
+  function cardPicker<T>(getItems: () => T[], matches: (item: T, query: string) => boolean) {
+    let search = $state('');
+    let pageIndex = $state(0);
+    const filtered = $derived.by(() => {
+      const query = search.trim().toLowerCase();
+      const items = getItems();
+      return query ? items.filter(item => matches(item, query)) : items;
+    });
+    const page = $derived.by(() => {
+      const total = filtered.length;
+      const count = Math.max(1, Math.ceil(total / cardsPerPage));
+      const index = Math.min(pageIndex, count - 1);
+      const offset = index * cardsPerPage;
+      return { index, count, offset, total, rows: filtered.slice(offset, offset + cardsPerPage) };
+    });
+    return {
+      get search() { return search; },
+      get page() { return page; },
+      setSearch(value: string) {
+        search = value;
+        pageIndex = 0;
+      },
+      movePage(step: -1 | 1) {
+        pageIndex = page.index + step;
+      }
+    };
+  }
+
+  type CardPicker = ReturnType<typeof cardPicker<unknown>>;
+  const bootImages = cardPicker(() => templates, (t, query) =>
+    t.name.toLowerCase().includes(query) || t.os_type.toLowerCase().includes(query) ||
+    t.format.includes(query) || (t.architecture ?? 'amd64').includes(query));
+  const keypairs = cardPicker(() => sshKeys, (k, query) =>
+    k.name.toLowerCase().includes(query) || k.fingerprint.toLowerCase().includes(query));
 
   const selectedTemplate = $derived(templates.find(t => t.id === templateID));
   const selectedOffering = $derived(offerings.find(o => o.id === offeringID));
@@ -175,6 +205,52 @@
   }
 </script>
 
+{#snippet cardHeading(Icon: typeof Cpu, label: string, selected: boolean, compact = false)}
+  <span class="card-heading font-medium">
+    <Icon size={15} class="muted" aria-hidden="true"/>
+    <span class={compact ? 'line-clamp-2' : undefined} title={compact ? label : undefined}>{label}</span>
+    {#if selected}<Check size={15} color="var(--accent)" aria-hidden="true"/>{/if}
+  </span>
+{/snippet}
+
+{#snippet pickerSearch(picker: CardPicker, item: string)}
+  <div class="search-box">
+    <Search size={14}/>
+    <input class="input search-input" type="search" aria-label={`Search ${item}s`} placeholder={`Search ${item}s…`}
+      bind:value={() => picker.search, picker.setSearch}
+      onkeydown={event => { if (event.key === 'Enter' && !event.isComposing) event.preventDefault(); }}/>
+  </div>
+{/snippet}
+
+{#snippet pickerCards(picker: CardPicker, item: string, cards: Snippet)}
+  {const page = $derived(picker.page)}
+  {#if !page.total}
+    <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
+      <p class="text-sm muted" role="status">No {item}s match your search.</p>
+      <button type="button" class="btn small" onclick={() => picker.setSearch('')}>Clear search</button>
+    </div>
+  {:else}
+    <div class="card-grid">
+      {@render cards()}
+    </div>
+    <div class="row flex-wrap justify-between gap-2">
+      <p class="text-xs muted" role="status">
+        Showing {page.offset + 1}–{page.offset + page.rows.length} of {page.total} {item}{page.total === 1 ? '' : 's'}
+      </p>
+      {#if page.count > 1}
+        <div class="row">
+          <button type="button" class="btn small" aria-label={`Previous ${item} page`} disabled={page.index === 0} onclick={() => picker.movePage(-1)}>
+            <ChevronLeft size={14}/>Previous
+          </button>
+          <button type="button" class="btn small" aria-label={`Next ${item} page`} disabled={page.index === page.count - 1} onclick={() => picker.movePage(1)}>
+            Next<ChevronRight size={14}/>
+          </button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 <div class="wizard-page">
   <div class="wizard-header">
     <nav class="breadcrumb" aria-label="Breadcrumb">
@@ -215,10 +291,7 @@
               <span class="step-num">1</span>
               <div><h2>Boot image</h2><p class="text-xs muted">Select a verified template for the root disk</p></div>
             </div>
-            <div class="search-box">
-              <Search size={14}/>
-              <input class="input search-input" type="search" placeholder="Filter templates…" bind:value={templateSearch}/>
-            </div>
+            {#if templates.length}{@render pickerSearch(bootImages, 'boot image')}{/if}
           </div>
           {#if !templates.length}
             <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
@@ -226,24 +299,18 @@
               <a class="btn small" href={scopedHref('/templates', scope)}>Manage templates <ArrowRight size={13}/></a>
             </div>
           {:else}
-            <div class="card-grid">
-              {#each filteredTemplates as t (t.id)}
+            {#snippet imageCards()}
+              {#each bootImages.page.rows as t (t.id)}
                 {const selected = $derived(templateID === t.id)}
-                <button type="button" class={['pick-card', { selected }]} onclick={() => { templateID = t.id; idempotencyKey = newKey(); }}>
-                  <div class="row justify-between gap-2">
-                    <span class="row font-medium truncate"><Disc3 size={15} class="muted shrink-0"/>{t.name}</span>
-                    {#if selected}<Check size={15} color="var(--accent)"/>{/if}
-                  </div>
-                  <div class="row flex-wrap gap-1.5 text-xs muted mt-1">
-                    <span class="pill mono">{t.architecture ?? 'amd64'}</span>
-                    <span class="pill">{t.os_type}</span>
-                    <span class="pill mono">{t.format}</span>
-                    <span class="mono">{t.raw_size_bytes ? bytes(t.raw_size_bytes) : '—'}</span>
-                  </div>
-                  <div class="text-xs muted mt-1">Min {t.minimum_cpus} vCPU · {bytes(t.minimum_memory_bytes)} · {t.project_id ? 'Project' : 'Global'}</div>
+                <button type="button" class={['pick-card', { selected }]} aria-pressed={selected} onclick={() => { templateID = t.id; idempotencyKey = newKey(); }}>
+                  {@render cardHeading(Disc3, t.name, selected, true)}
+                  <span class="text-xs muted mt-1">{t.os_type} · <span class="mono">{t.architecture ?? 'amd64'}</span> · {t.project_id ? 'Project' : 'Global'}</span>
+                  <span class="text-xs muted"><span class="mono">{t.format}</span>{#if t.raw_size_bytes} · {bytes(t.raw_size_bytes)} image{/if}</span>
+                  <span class="text-xs muted">Min {t.minimum_cpus} vCPU · {bytes(t.minimum_memory_bytes)} RAM</span>
                 </button>
               {/each}
-            </div>
+            {/snippet}
+            {@render pickerCards(bootImages, 'boot image', imageCards)}
           {/if}
         </section>
 
@@ -263,14 +330,11 @@
               {#each offerings as o (o.id)}
                 {const selected = $derived(offeringID === o.id)}
                 {const bad = $derived(incompatibleReason(o, selectedTemplate))}
-                <button type="button" class={['pick-card', { selected, disabled: !!bad }]} disabled={!!bad} onclick={() => { offeringID = o.id; idempotencyKey = newKey(); }}>
-                  <div class="row justify-between gap-2">
-                    <span class="row font-medium truncate"><Cpu size={15} class="muted shrink-0"/>{o.name}</span>
-                    {#if selected}<Check size={15} color="var(--accent)"/>{/if}
-                  </div>
-                  <div class="mono text-sm mt-1">{o.cpus} vCPU · {bytes(o.memory_bytes)}</div>
-                  <div class="text-xs muted mt-0.5">Root disk: <span class="mono">{bytes(o.root_disk_bytes)}</span></div>
-                  {#if bad}<div class="text-xs text-error mt-1">{bad}</div>{/if}
+                <button type="button" class={['pick-card', { selected, disabled: !!bad }]} aria-pressed={selected} disabled={!!bad} onclick={() => { offeringID = o.id; idempotencyKey = newKey(); }}>
+                  {@render cardHeading(Cpu, o.name, selected)}
+                  <span class="mono text-sm mt-1">{o.cpus} vCPU · {bytes(o.memory_bytes)} RAM</span>
+                  <span class="text-xs muted">Root disk: <span class="mono">{bytes(o.root_disk_bytes)}</span></span>
+                  {#if bad}<span class="text-xs text-error mt-1">{bad}</span>{/if}
                 </button>
               {/each}
             </div>
@@ -285,22 +349,17 @@
           </div>
           <div class="card-grid">
             <button type="button" class={['pick-card', { selected: !networkID }]} aria-pressed={!networkID} onclick={() => { networkID = ''; idempotencyKey = newKey(); }}>
-              <div class="row justify-between gap-2">
-                <span class="row font-medium"><Network size={15} class="muted"/>No network (isolated)</span>
-                {#if !networkID}<Check size={15} color="var(--accent)"/>{/if}
-              </div>
-              <div class="text-xs muted mt-1">Launch without a network interface</div>
+              {@render cardHeading(Network, 'No network (isolated)', !networkID)}
+              <span class="text-xs muted mt-1">Launch without a network interface</span>
             </button>
             {#each networks as n (n.id)}
               {const selected = $derived(networkID === n.id)}
               {const vpcName = $derived(n.vpc_id ? vpcMap.get(n.vpc_id) : undefined)}
               <button type="button" class={['pick-card', { selected }]} aria-pressed={selected} onclick={() => { networkID = n.id; idempotencyKey = newKey(); }}>
-                <div class="row justify-between gap-2">
-                  <span class="row font-medium truncate"><Network size={15} class="muted shrink-0"/>{n.name}</span>
-                  {#if selected}<Check size={15} color="var(--accent)"/>{/if}
-                </div>
-                <div class="mono text-xs muted mt-1">{n.ipv4_cidr || 'L2 / Dual-stack'}</div>
-                <div class="text-xs muted mt-0.5">{vpcName ? `VPC: ${vpcName}` : 'Standalone network'}{n.snat_ip ? ` · SNAT ${n.snat_ip}` : ''}</div>
+                {@render cardHeading(Network, n.name, selected)}
+                <span class="mono text-xs muted mt-1">{n.ipv4_cidr || 'L2 / Dual-stack'}</span>
+                <span class="text-xs muted">{vpcName ? `VPC: ${vpcName}` : 'Standalone network'}</span>
+                {#if n.snat_ip}<span class="text-xs muted">SNAT <span class="mono">{n.snat_ip}</span></span>{/if}
               </button>
             {/each}
           </div>
@@ -311,28 +370,28 @@
 
         <!-- 4. SSH Keypairs -->
         <section class="panel p-5 grid gap-4">
-          <div class="row justify-between gap-2 flex-wrap">
+          <div class="row flex-wrap justify-between gap-2">
             <div class="row gap-2.5">
               <span class="step-num">4</span>
-              <div><h2>SSH keypairs</h2><p class="text-xs muted">Optional keys injected via cloud-init</p></div>
+              <div>
+                <h2>SSH keypairs</h2>
+                <p class="text-xs muted">Optional keys injected via cloud-init{#if selectedKeys.length} · {selectedKeys.length} selected{/if}</p>
+              </div>
             </div>
-            <a class="link" href={scopedHref('/ssh-keys', scope)}>Manage SSH keys <ArrowRight size={13}/></a>
+            {#if sshKeys.length}{@render pickerSearch(keypairs, 'SSH keypair')}{/if}
           </div>
           {#if !sshKeys.length}
             <p class="text-xs muted">No SSH keypairs in this project yet.</p>
           {:else}
-            <div class="card-grid">
-              {#each sshKeys as k (k.id)}
+            {#snippet keyCards()}
+              {#each keypairs.page.rows as k (k.id)}
                 {const active = $derived(selectedKeys.includes(k.id))}
-                <button type="button" class={['pick-card', { selected: active }]} onclick={() => toggleKey(k.id)}>
-                  <div class="row justify-between gap-2">
-                    <span class="row font-medium truncate"><KeyRound size={14} class="muted shrink-0"/>{k.name}</span>
-                    {#if active}<Check size={15} color="var(--accent)"/>{/if}
-                  </div>
-                  <div class="mono text-xs muted truncate mt-1">{k.fingerprint}</div>
+                <button type="button" class={['pick-card', { selected: active }]} aria-pressed={active} onclick={() => toggleKey(k.id)}>
+                  {@render cardHeading(KeyRound, k.name, active, true)}
                 </button>
               {/each}
-            </div>
+            {/snippet}
+            {@render pickerCards(keypairs, 'SSH keypair', keyCards)}
           {/if}
           {#if scope.projectID}
             <SSHKeyQuickCreate {client} projectID={scope.projectID} {notify} onCreated={key => {
@@ -446,13 +505,27 @@
   .step-num { width: 26px; height: 26px; border-radius: 50%; background: var(--active); color: var(--accent); display: grid; place-items: center; font-size: 12px; font-weight: 650; flex: none; }
   .search-box { position: relative; color: var(--muted); width: min(240px, 100%); }
   .search-box :global(svg) { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); pointer-events: none; }
-  .search-input { padding-left: 30px; height: 32px; font-size: 12.5px; }
-  .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
-  .pick-card { text-align: left; padding: 12px 13px; border-radius: 8px; border: 1px solid var(--line); background: var(--raised); transition: border-color .13s, background .13s; display: grid; gap: 2px; align-content: start; }
+  .search-input { width: 100%; padding-left: 30px; height: 32px; font-size: 12.5px; }
+  .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: 10px; }
+  .pick-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-content: start;
+    gap: 2px;
+    min-width: 0;
+    padding: 12px 13px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--raised);
+    text-align: left;
+    overflow-wrap: anywhere;
+    transition: border-color .13s, background .13s;
+  }
+  .card-heading { display: grid; grid-template-columns: 15px minmax(0, 1fr) 15px; align-items: start; gap: 8px; }
+  .card-heading :global(svg) { margin-top: 2px; }
   .pick-card:hover:not(:disabled) { border-color: var(--border-strong); background: var(--hover); }
   .pick-card.selected { border-color: var(--accent); background: color-mix(in srgb, var(--active) 65%, var(--panel)); }
   .pick-card.disabled { opacity: .52; cursor: not-allowed; }
-  .pill { padding: 1px 6px; border-radius: 4px; background: var(--panel); border: 1px solid var(--line); }
   .summary-card { position: sticky; top: 80px; }
   .summary-icon, .receipt-icon { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; background: var(--active); color: var(--accent); flex: none; }
   .receipt-icon { color: var(--success); background: color-mix(in srgb, var(--success) 14%, transparent); }
