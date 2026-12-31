@@ -13,7 +13,7 @@
   import SSHKeyQuickCreate from './SSHKeyQuickCreate.svelte';
 
   type Template = components['schemas']['Template'];
-  type VMOffer = components['schemas']['VMOffering'];
+  type VMOffer = components['schemas']['InstanceType'];
   type Net = components['schemas']['Network'];
   type SSHKey = components['schemas']['SSHKey'];
   type VPC = components['schemas']['VPC'];
@@ -37,7 +37,7 @@
     }
     return b.localeCompare(a);
   }
-  const offerings = $derived((catalog.data['vm-offerings'] as VMOffer[]).filter(o => o.state === 'enabled'));
+  const offerings = $derived((catalog.data['instance-types'] as VMOffer[]).filter(o => o.state === 'enabled'));
   const sshKeys = $derived(catalog.data['ssh-keys'] as SSHKey[]);
   const vpcMap = $derived(new Map((catalog.data.vpcs as VPC[]).map(v => [v.id, v.name])));
   const storagePools = $derived((catalog.data['storage-pools'] as StoragePool[]).filter(p => p.state === 'enabled' && (!scope.zoneID || p.zone_id === scope.zoneID)));
@@ -381,11 +381,11 @@
           </div>
         </section>
 
-        <!-- 3. Topology & Offerings -->
+        <!-- 3. Topology & Instance Types -->
         <section class="panel p-5 grid gap-4">
           <div class="row gap-2.5">
             <span class="step-num">3</span>
-            <div><h2>Node topology &amp; offerings</h2><p class="text-xs muted">Size control plane and worker node pools</p></div>
+            <div><h2>Node topology &amp; instance types</h2><p class="text-xs muted">Size control plane and worker node pools</p></div>
           </div>
 
           <div class="grid gap-3">

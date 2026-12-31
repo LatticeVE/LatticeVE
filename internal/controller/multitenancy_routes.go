@@ -556,7 +556,7 @@ func importProjectTemplate(pc catalog.ProjectCatalog, store TemplateContentStore
 	}
 }
 
-func listProjectVMOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
+func listProjectInstanceTypes(pc catalog.ProjectCatalog) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
@@ -564,16 +564,19 @@ func listProjectVMOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
 		}
 		items, err := pc.ListProjectVMOfferings(r.Context(), r.PathValue("projectID"))
 		if err != nil {
-			writeProblem(w, "VM offering catalog unavailable", http.StatusInternalServerError)
+			writeProblem(w, "instance type catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		if items == nil {
+			items = []catalog.VMOffering{}
+		}
 		writeJSON(w, http.StatusOK, struct {
-			Offerings []catalog.VMOffering `json:"offerings"`
+			InstanceTypes []catalog.VMOffering `json:"instance_types"`
 		}{items})
 	}
 }
 
-func createProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+func createProjectInstanceType(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
@@ -595,6 +598,71 @@ func createProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter
 		}
 		item, err := pc.CreateProjectVMOffering(r.Context(), catalog.VMOfferingSpec{
 			ProjectID:     r.PathValue("projectID"),
+			Name:          input.Name,
+			CPUs:          input.CPUs,
+			MemoryBytes:   input.MemoryBytes,
+			RootDiskBytes: input.RootDiskBytes,
+		})
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "instance type name already exists in project", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "instance type catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+item.ProjectID+"/instance-types/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			InstanceType catalog.VMOffering `json:"instance_type"`
+		}{item})
+	}
+}
+
+func listProjectVMOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		projectID := r.PathValue("projectID")
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/instance-types>; rel="successor-version"`)
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		items, err := pc.ListProjectVMOfferings(r.Context(), projectID)
+		if err != nil {
+			writeProblem(w, "VM offering catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Offerings []catalog.VMOffering `json:"offerings"`
+		}{items})
+	}
+}
+
+func createProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		projectID := r.PathValue("projectID")
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/instance-types>; rel="successor-version"`)
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		var input struct {
+			Name          string `json:"name"`
+			CPUs          int    `json:"cpus"`
+			MemoryBytes   int64  `json:"memory_bytes"`
+			RootDiskBytes int64  `json:"root_disk_bytes"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if !validText(input.Name, 128, true) || input.CPUs <= 0 || input.MemoryBytes <= 0 || input.RootDiskBytes <= 0 {
+			writeProblem(w, "valid name, cpus, memory_bytes, and root_disk_bytes are required", http.StatusBadRequest)
+			return
+		}
+		item, err := pc.CreateProjectVMOffering(r.Context(), catalog.VMOfferingSpec{
+			ProjectID:     projectID,
 			Name:          input.Name,
 			CPUs:          input.CPUs,
 			MemoryBytes:   input.MemoryBytes,
@@ -685,19 +753,55 @@ type projectOfferingDeleter interface {
 	DeleteProjectNetworkOffering(context.Context, string, string) error
 }
 
+func deleteProjectInstanceType(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		deleter, ok := pc.(projectOfferingDeleter)
+		if !ok || deleter == nil {
+			writeProblem(w, "project instance type deletion is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		instanceTypeID := r.PathValue("instanceTypeID")
+		if !catalog.ValidUUID(instanceTypeID) {
+			writeProblem(w, "instanceTypeID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		err := deleter.DeleteProjectVMOffering(r.Context(), r.PathValue("projectID"), instanceTypeID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "project instance type not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "project instance type is still referenced by active resources", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid project instance type ID", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "project instance type could not be deleted", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func deleteProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		projectID := r.PathValue("projectID")
+		offeringID := r.PathValue("offeringID")
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/instance-types/`+offeringID+`>; rel="successor-version"`)
 		deleter, ok := pc.(projectOfferingDeleter)
 		if !ok || deleter == nil {
 			writeProblem(w, "project offering deletion is not configured", http.StatusServiceUnavailable)
 			return
 		}
-		offeringID := r.PathValue("offeringID")
 		if !catalog.ValidUUID(offeringID) {
 			writeProblem(w, "offeringID must be a UUID", http.StatusBadRequest)
 			return
 		}
-		err := deleter.DeleteProjectVMOffering(r.Context(), r.PathValue("projectID"), offeringID)
+		err := deleter.DeleteProjectVMOffering(r.Context(), projectID, offeringID)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "project VM offering not found", http.StatusNotFound)
 			return

@@ -604,9 +604,13 @@ func TestCreateNetworkOfferingChecksIPFamilyDependencies(t *testing.T) {
 
 func TestTemplateAndVMOfferingCatalogRoutes(t *testing.T) {
 	store := &zoneStore{}
-	for _, tc := range []struct{ path, body, want string }{
-		{"/api/v1/templates", `{"name":"ubuntu","image_ref":"sha256:abc","os_type":"linux","minimum_cpus":1,"minimum_memory_bytes":1073741824}`, `"state":"preparing"`},
-		{"/api/v1/vm-offerings", `{"name":"small","cpus":2,"memory_bytes":2147483648,"root_disk_bytes":10737418240}`, `"state":"enabled"`},
+	for _, tc := range []struct {
+		path, body, want, locationPrefix string
+		deprecated                       bool
+	}{
+		{"/api/v1/templates", `{"name":"ubuntu","image_ref":"sha256:abc","os_type":"linux","minimum_cpus":1,"minimum_memory_bytes":1073741824}`, `"state":"preparing"`, "/api/v1/templates/", false},
+		{"/api/v1/instance-types", `{"name":"small","cpus":2,"memory_bytes":2147483648,"root_disk_bytes":10737418240}`, `"instance_type":{"id":`, "/api/v1/instance-types/", false},
+		{"/api/v1/vm-offerings", `{"name":"small","cpus":2,"memory_bytes":2147483648,"root_disk_bytes":10737418240}`, `"offering":{"id":`, "/api/v1/vm-offerings/", true},
 	} {
 		request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 		request.Header.Set("Content-Type", "application/json")
@@ -616,6 +620,32 @@ func TestTemplateAndVMOfferingCatalogRoutes(t *testing.T) {
 		if w.Code != http.StatusCreated || !strings.Contains(w.Body.String(), tc.want) {
 			t.Fatalf("%s: status=%d body=%s", tc.path, w.Code, w.Body.String())
 		}
+		if !strings.HasPrefix(w.Header().Get("Location"), tc.locationPrefix) {
+			t.Fatalf("%s: Location=%q want prefix %q", tc.path, w.Header().Get("Location"), tc.locationPrefix)
+		}
+		if tc.deprecated && w.Header().Get("Deprecation") != "true" {
+			t.Fatalf("%s: expected Deprecation=true header, got %q", tc.path, w.Header().Get("Deprecation"))
+		}
+		if !tc.deprecated && w.Header().Get("Deprecation") != "" {
+			t.Fatalf("%s: unexpected Deprecation header %q", tc.path, w.Header().Get("Deprecation"))
+		}
+	}
+
+	// Verify GET /api/v1/instance-types returns instance_types and deprecated GET /api/v1/vm-offerings returns offerings + Deprecation header.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/instance-types", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w := httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"instance_types":`) || w.Header().Get("Deprecation") != "" {
+		t.Fatalf("GET /api/v1/instance-types: status=%d dep=%q body=%s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/vm-offerings", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"offerings":`) || w.Header().Get("Deprecation") != "true" {
+		t.Fatalf("GET /api/v1/vm-offerings: status=%d dep=%q body=%s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
 	}
 }
 

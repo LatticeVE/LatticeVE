@@ -43,17 +43,17 @@
         ? { state: 'Action needed', detail: 'Import and verify the disk image for a registered template.', href: href('templates', pending.id), action: 'Open template' }
         : { state: 'Action needed', detail: 'Register a template and import its image.', href: href('templates'), action: 'View templates' };
     });
-    check('Instance offering', 'vm-offerings', () => {
-      const enabled = data['vm-offerings'].filter(offering => offering.state === 'enabled');
-      if (!enabled.length) return { state: 'Action needed', detail: 'Create or enable an instance offering.', href: href('vm-offerings'), action: 'View offerings' };
+    check('Instance type', 'instance-types', () => {
+      const enabled = data['instance-types'].filter(offering => offering.state === 'enabled');
+      if (!enabled.length) return { state: 'Action needed', detail: 'Create or enable an instance type.', href: href('instance-types'), action: 'View instance types' };
       const images = readyImages;
-      if (!images?.length) return { state: 'Needs image', detail: 'An enabled offering exists. Add a verified image to check the fit.' };
+      if (!images?.length) return { state: 'Needs image', detail: 'An enabled instance type exists. Add a verified image to check the fit.' };
       const fits = enabled.some(offering => images.some(template =>
         offering.cpus >= template.minimum_cpus && offering.memory_bytes >= template.minimum_memory_bytes &&
         offering.root_disk_bytes >= template.raw_size_bytes && offering.root_disk_bytes % 512 === 0));
       return fits
-        ? { state: 'Ready', detail: 'An enabled offering meets an available image’s CPU, memory, and disk requirements.' }
-        : { state: 'Action needed', detail: 'No enabled offering fits a verified image. Review CPU, memory, and disk size.', href: href('vm-offerings'), action: 'View offerings' };
+        ? { state: 'Ready', detail: 'An enabled instance type meets an available image’s CPU, memory, and disk requirements.' }
+        : { state: 'Action needed', detail: 'No enabled instance type fits a verified image. Review CPU, memory, and disk size.', href: href('instance-types'), action: 'View instance types' };
     });
     check('Project network', 'networks', () => data.networks.some(network => network.state === 'ready' && (!scope.zoneID || network.zone_id === scope.zoneID))
       ? { state: 'Ready', detail: 'A ready network is available in this context.' }

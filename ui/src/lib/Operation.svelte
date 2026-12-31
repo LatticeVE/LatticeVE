@@ -74,7 +74,7 @@
     }
     if (zoneKinds.includes(kind)) return `Zone · ${data.zones.find(row => row.id === scope.zoneID)?.name ?? scope.zoneID}`;
     if (kind === 'ports' && action === 'create') return `Network · ${data.networks.find(row => row.id === (values.network_id || scope.networkID))?.name ?? (values.network_id || scope.networkID)}`;
-    if ((projectKinds.includes(kind) || (['templates', 'vm-offerings', 'network-offerings'].includes(kind) && scope.projectID && action === 'create')) && scope.projectID) {
+    if ((projectKinds.includes(kind) || (['templates', 'instance-types', 'network-offerings'].includes(kind) && scope.projectID && action === 'create')) && scope.projectID) {
       return `Project · ${data.projects.find(row => row.id === scope.projectID)?.name ?? scope.projectID}`;
     }
     return views[kind][0];

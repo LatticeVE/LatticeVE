@@ -31,7 +31,7 @@ export const sections = {
     isos: ['ISOs', Disc, 'Register ISO']
   },
   Offerings: {
-    'vm-offerings': ['Compute offerings', CircuitBoard, 'Create offering'],
+    'instance-types': ['Instance types', CircuitBoard, 'Create instance type'],
     'network-offerings': ['Network offerings', Layers3, 'Create offering']
   },
   Projects: {

@@ -230,7 +230,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
         Source: ['import_source', 'source_url', 'source_sha256', 'file'],
         Requirements: ['minimum_cpus', 'minimum_memory_bytes']
       });
-      if (kind === 'vm-offerings') return form('Create global VM offering', 'Define a global VM offering visible to all projects.', schemas.createVMOffering);
+      if (kind === 'instance-types') return form('Create global instance type', 'Define a global instance type visible to all projects.', schemas.createInstanceType);
       return form('Create global network offering', 'Define a global network offering visible to all projects.', schemas.createNetworkOffering);
     case 'scale':
       if (kind === 'autoscale-groups') return form('Scale AutoScale group', 'Adjust desired, min, max members or enable/disable scaling.', schemas.scaleAutoScaleGroup);
@@ -298,7 +298,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
     case 'members': return memberForm(scope, false);
     case 'hosts': return form('Register host', 'Register inventory only. The host starts as discovered without enrollment or capacity.', schemas.registerZoneHost);
     case 'storage-pools': return form('Register storage pool', 'Available capacity remains zero until an agent verifies the pool.', schemas.registerZoneStoragePool);
-    case 'vm-offerings': return form('Create VM offering', 'Define requested resources. This does not reserve host capacity.', schemas.createVMOffering);
+    case 'instance-types': return form('Create instance type', 'Define requested compute resources. This does not reserve host capacity.', schemas.createInstanceType);
     case 'templates': return form('Register template', 'Register a template and import its image from an HTTPS URL or upload a local raw disk image.', {
       ...schemas.createTemplate,
       import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },

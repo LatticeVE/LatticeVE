@@ -5,7 +5,8 @@
   import Session from '$lib/Session.svelte';
   import Shell from '$lib/Shell.svelte';
 
-  const current = $derived(kinds.find(k => k === page.params.view));
+  const viewParam = $derived(page.params.view === 'vm-offerings' ? 'instance-types' : page.params.view);
+  const current = $derived(kinds.find(k => k === viewParam));
   const setup = $derived(page.params.view === 'setup');
   const profile = $derived(page.params.view === 'profile');
   const resourceID = $derived(page.params.id || undefined);

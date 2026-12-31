@@ -14,7 +14,7 @@ type QuotaReport =
 const isActive = (job: Row) => job.status === 'queued' || job.status === 'running';
 const byLatestJob = (a: Row, b: Row) => b.updated_at.localeCompare(a.updated_at);
 const emptyData = () => Object.fromEntries(kinds.map(k => [k, [] as Row[]])) as Data;
-const scopedOfferings: Kind[] = ['templates', 'vm-offerings', 'network-offerings'];
+const scopedOfferings: Kind[] = ['templates', 'instance-types', 'network-offerings'];
 const membersKinds: Kind[] = ['members', 'invites'];
 type ScopeCatalog = 'projects' | 'zones' | 'networks';
 const scopeNames: Record<ScopeCatalog, string> = { projects: 'project', zones: 'zone', networks: 'network' };
@@ -342,9 +342,9 @@ export class Catalog {
         case 'templates': return projectID
           ? (await unwrap(c.GET('/api/v1/projects/{projectID}/templates', project))).templates
           : (await unwrap(c.GET('/api/v1/templates'))).templates;
-        case 'vm-offerings': return projectID
-          ? (await unwrap(c.GET('/api/v1/projects/{projectID}/vm-offerings', project))).offerings
-          : (await unwrap(c.GET('/api/v1/vm-offerings'))).offerings;
+        case 'instance-types': return projectID
+          ? (await unwrap(c.GET('/api/v1/projects/{projectID}/instance-types', project))).instance_types
+          : (await unwrap(c.GET('/api/v1/instance-types'))).instance_types;
         case 'network-offerings': return projectID
           ? (await unwrap(c.GET('/api/v1/projects/{projectID}/network-offerings', project))).offerings
           : (await unwrap(c.GET('/api/v1/network-offerings'))).offerings;

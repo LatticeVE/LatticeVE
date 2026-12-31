@@ -246,6 +246,26 @@ func (f *fakeProjCatalog) CreateProjectVMOffering(_ context.Context, spec catalo
 	return o, nil
 }
 
+func (f *fakeProjCatalog) DeleteProjectVMOffering(_ context.Context, projectID, offeringID string) error {
+	for i, o := range f.vmOfferings {
+		if o.ID == offeringID && o.ProjectID == projectID {
+			f.vmOfferings = append(f.vmOfferings[:i], f.vmOfferings[i+1:]...)
+			return nil
+		}
+	}
+	return catalog.ErrNotFound
+}
+
+func (f *fakeProjCatalog) DeleteProjectNetworkOffering(_ context.Context, projectID, offeringID string) error {
+	for i, o := range f.netOfferings {
+		if o.ID == offeringID && o.ProjectID == projectID {
+			f.netOfferings = append(f.netOfferings[:i], f.netOfferings[i+1:]...)
+			return nil
+		}
+	}
+	return catalog.ErrNotFound
+}
+
 func (f *fakeProjCatalog) ListProjectNetworkOfferings(context.Context, string) ([]catalog.NetworkOffering, error) {
 	return f.netOfferings, nil
 }
@@ -376,10 +396,24 @@ func TestHardMultiTenancyRoutes(t *testing.T) {
 	if w := req(http.MethodGet, "/api/v1/projects/"+projID+"/templates", nil); w.Code != http.StatusOK || len(projCat.templates) != 1 {
 		t.Fatalf("list project templates status = %d: %s", w.Code, w.Body.String())
 	}
+	if w := req(http.MethodPost, "/api/v1/projects/"+projID+"/instance-types", map[string]any{
+		"name": "priv-it", "cpus": 2, "memory_bytes": 1 << 30, "root_disk_bytes": 10 << 30,
+	}); w.Code != http.StatusCreated || !bytes.Contains(w.Body.Bytes(), []byte(`"instance_type":`)) || w.Header().Get("Deprecation") != "" {
+		t.Fatalf("create project instance-type status = %d dep=%q: %s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
+	}
+	if w := req(http.MethodGet, "/api/v1/projects/"+projID+"/instance-types", nil); w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"instance_types":`)) {
+		t.Fatalf("list project instance-types status = %d: %s", w.Code, w.Body.String())
+	}
+	if w := req(http.MethodDelete, "/api/v1/projects/"+projID+"/instance-types/00000000-0000-4000-8000-000000000302", nil); w.Code != http.StatusNoContent {
+		t.Fatalf("delete project instance-type status = %d: %s", w.Code, w.Body.String())
+	}
 	if w := req(http.MethodPost, "/api/v1/projects/"+projID+"/vm-offerings", map[string]any{
 		"name": "priv-vm", "cpus": 2, "memory_bytes": 1 << 30, "root_disk_bytes": 10 << 30,
-	}); w.Code != http.StatusCreated {
-		t.Fatalf("create project vm-offering status = %d: %s", w.Code, w.Body.String())
+	}); w.Code != http.StatusCreated || w.Header().Get("Deprecation") != "true" {
+		t.Fatalf("create project vm-offering status = %d dep=%q: %s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
+	}
+	if w := req(http.MethodDelete, "/api/v1/projects/"+projID+"/vm-offerings/00000000-0000-4000-8000-000000000302", nil); w.Code != http.StatusNoContent || w.Header().Get("Deprecation") != "true" {
+		t.Fatalf("delete project vm-offering status = %d dep=%q: %s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
 	}
 	if w := req(http.MethodPost, "/api/v1/projects/"+projID+"/network-offerings", map[string]any{
 		"name": "priv-net", "topology": "routed", "ipv4_enabled": true, "dhcp4_enabled": true,

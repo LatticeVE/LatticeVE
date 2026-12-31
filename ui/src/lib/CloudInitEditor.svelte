@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { BookmarkPlus, Download, FileCode2, Trash2, TriangleAlert, Upload, X } from '@lucide/svelte';
+  import { Bookmark, BookmarkPlus, ChevronDown, Download, FileCode2, Search, Trash2, TriangleAlert, Upload, X } from '@lucide/svelte';
+  import { Popover } from 'bits-ui';
   import Copy from './Copy.svelte';
 
   const STORAGE_KEY = 'latticeve:cloud-init-snippets:v1';
@@ -7,30 +8,35 @@
 
   type Snippet = { name: string; content: string };
 
-  const PRESETS: Array<{ id: string; label: string; content: string }> = [
+  const PRESETS: Array<{ id: string; label: string; description: string; content: string }> = [
     {
       id: 'base',
       label: 'Base packages',
+      description: 'Install curl, htop, jq, git and set UTC timezone',
       content: `#cloud-config\npackage_update: true\npackages:\n  - curl\n  - htop\n  - jq\n  - git\ntimezone: UTC\n`
     },
     {
       id: 'docker',
       label: 'Docker host',
+      description: 'Install docker.io and enable the Docker daemon',
       content: `#cloud-config\npackage_update: true\npackages:\n  - ca-certificates\n  - curl\n  - docker.io\nruncmd:\n  - systemctl enable --now docker\n`
     },
     {
       id: 'admin-user',
       label: 'Admin user + sudo',
+      description: 'Create an ops user with passwordless sudo and key-only SSH',
       content: `#cloud-config\nssh_pwauth: false\nusers:\n  - default\n  - name: ops\n    groups: [sudo, wheel]\n    shell: /bin/bash\n    sudo: ALL=(ALL) NOPASSWD:ALL\n`
     },
     {
       id: 'nginx',
       label: 'Nginx web server',
+      description: 'Install nginx with a sample landing page',
       content: `#cloud-config\npackage_update: true\npackages:\n  - nginx\nwrite_files:\n  - path: /var/www/html/index.html\n    permissions: '0644'\n    content: |\n      <h1>LatticeVE Instance</h1>\nruncmd:\n  - systemctl enable --now nginx\n`
     },
     {
       id: 'bash',
       label: 'Bash script',
+      description: 'Starter #!/usr/bin/env bash bootstrap script',
       content: `#!/usr/bin/env bash\nset -euo pipefail\necho "Bootstrapped by LatticeVE on $(hostname)"\n`
     }
   ];
@@ -44,8 +50,39 @@
   let snippets = $state<Snippet[]>(loadSnippets());
   let savingSnippet = $state(false);
   let snippetName = $state('');
+  let presetsOpen = $state(false);
+  let presetQuery = $state('');
   let fileError = $state('');
   let fileInput: HTMLInputElement | undefined = $state();
+
+  const normalizedQuery = $derived(presetQuery.trim().toLowerCase());
+  const filteredSnippets = $derived(
+    normalizedQuery
+      ? snippets.filter(s => s.name.toLowerCase().includes(normalizedQuery) || s.content.toLowerCase().includes(normalizedQuery))
+      : snippets
+  );
+  const filteredPresets = $derived(
+    normalizedQuery
+      ? PRESETS.filter(p =>
+        p.label.toLowerCase().includes(normalizedQuery) ||
+        p.description.toLowerCase().includes(normalizedQuery) ||
+        p.content.toLowerCase().includes(normalizedQuery))
+      : PRESETS
+  );
+
+  function applyPreset(content: string) {
+    fileError = '';
+    onchange(content);
+    presetsOpen = false;
+    presetQuery = '';
+  }
+
+  function snippetFormatLabel(content: string): string {
+    const first = content.split(/\r?\n/).find(l => l.trim().length > 0)?.trim() ?? '';
+    if (first === '#cloud-config' || first.startsWith('#cloud-config ')) return 'cloud-config';
+    if (first.startsWith('#!')) return 'script';
+    return `${new TextEncoder().encode(content).length.toLocaleString()} B`;
+  }
 
   function loadSnippets(): Snippet[] {
     try {
@@ -137,10 +174,81 @@
 
 <div class="grid gap-2.5" role="region" aria-label="Cloud-init user-data editor">
   <div class="row flex-wrap gap-1.5">
-    <span class="text-xs muted row gap-1 mr-1"><FileCode2 size={13}/>Presets:</span>
-    {#each PRESETS as preset (preset.id)}
-      <button type="button" class="btn small" onclick={() => { fileError = ''; onchange(preset.content); }}>{preset.label}</button>
-    {/each}
+    <Popover.Root bind:open={presetsOpen} onOpenChange={(open) => { if (!open) presetQuery = ''; }}>
+      <Popover.Trigger class="btn small" aria-label="Choose a cloud-init preset or saved snippet">
+        <FileCode2 size={13}/>
+        <span>Presets</span>
+        {#if snippets.length > 0}
+          <span class="muted mono text-[11px]">({PRESETS.length + snippets.length})</span>
+        {/if}
+        <ChevronDown size={12} class="muted"/>
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Content class="floating dropdown w-80 max-w-[90vw] p-2 grid gap-2" align="start" sideOffset={6}>
+          <div class="relative">
+            <Search size={13} class="muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"/>
+            <input
+              type="search"
+              class="input text-xs w-full"
+              style="padding-left: 1.85rem;"
+              placeholder="Search presets & saved snippets..."
+              aria-label="Search cloud-init presets and saved snippets"
+              bind:value={presetQuery}
+            />
+          </div>
+          <div class="max-h-64 overflow-y-auto grid gap-1.5">
+            {#if filteredSnippets.length > 0}
+              <div class="grid gap-0.5">
+                <div class="px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider muted row justify-between">
+                  <span>Saved snippets</span>
+                  <span class="mono">{filteredSnippets.length}</span>
+                </div>
+                {#each filteredSnippets as s (s.name)}
+                  <div class="row gap-1 rounded hover:bg-(--active) pr-1">
+                    <button
+                      type="button"
+                      class="option flex-1 text-left grid gap-0.5 min-w-0 hover:bg-transparent"
+                      onclick={() => applyPreset(s.content)}
+                    >
+                      <span class="row gap-1.5 text-xs font-medium truncate"><Bookmark size={12} class="muted shrink-0"/>{s.name}</span>
+                      <span class="text-[11px] muted mono truncate">{snippetFormatLabel(s.content)}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn small ghost muted hover:text-danger shrink-0"
+                      aria-label={`Delete snippet ${s.name}`}
+                      title={`Delete snippet ${s.name}`}
+                      onclick={(e) => { e.stopPropagation(); deleteSnippet(s.name); }}
+                    ><Trash2 size={12}/></button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            {#if filteredPresets.length > 0}
+              <div class={['grid gap-0.5', filteredSnippets.length > 0 ? 'pt-1.5 border-t border-border' : '']}>
+                <div class="px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider muted">Built-in presets</div>
+                {#each filteredPresets as preset (preset.id)}
+                  <button
+                    type="button"
+                    class="option text-left grid gap-0.5"
+                    onclick={() => applyPreset(preset.content)}
+                  >
+                    <span class="text-xs font-medium">{preset.label}</span>
+                    <span class="text-[11px] muted leading-snug">{preset.description}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
+            {#if filteredSnippets.length === 0 && filteredPresets.length === 0}
+              <div class="px-2 py-4 text-center text-xs muted">No presets match “{presetQuery}”.</div>
+            {/if}
+          </div>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+
     <span class="spacer"></span>
     <input bind:this={fileInput} type="file" accept=".yaml,.yml,.sh,.txt,.cfg" class="hidden" onchange={uploadFile}/>
     <button type="button" class="btn small" onclick={() => fileInput?.click()}><Upload size={12}/>Upload</button>
@@ -157,18 +265,6 @@
       <input class="input flex-1 min-w-[160px]" bind:value={snippetName} maxlength="48" placeholder="Snippet name (e.g. k8s-prereqs)"/>
       <button type="button" class="btn small primary" disabled={!snippetName.trim()} onclick={saveCurrentSnippet}>Save</button>
       <button type="button" class="btn small" onclick={() => { savingSnippet = false; snippetName = ''; }}>Cancel</button>
-    </div>
-  {/if}
-
-  {#if snippets.length}
-    <div class="row flex-wrap gap-1.5 text-xs">
-      <span class="muted">Saved:</span>
-      {#each snippets as s (s.name)}
-        <span class="pill row gap-1">
-          <button type="button" class="link" onclick={() => { fileError = ''; onchange(s.content); }}>{s.name}</button>
-          <button type="button" class="muted hover:text-danger" aria-label={`Delete snippet ${s.name}`} onclick={() => deleteSnippet(s.name)}><Trash2 size={11}/></button>
-        </span>
-      {/each}
     </div>
   {/if}
 

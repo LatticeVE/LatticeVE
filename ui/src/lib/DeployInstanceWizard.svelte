@@ -15,7 +15,7 @@
   import SSHKeyQuickCreate from './SSHKeyQuickCreate.svelte';
 
   type Template = components['schemas']['Template'];
-  type VMOffer = components['schemas']['VMOffering'];
+  type VMOffer = components['schemas']['InstanceType'];
   type Net = components['schemas']['Network'];
   type SSHKey = components['schemas']['SSHKey'];
   type VPC = components['schemas']['VPC'];
@@ -31,7 +31,7 @@
   } = $props();
 
   const templates = $derived((catalog.data.templates as Template[]).filter(t => t.state === 'ready'));
-  const offerings = $derived((catalog.data['vm-offerings'] as VMOffer[]).filter(o => o.state === 'enabled'));
+  const offerings = $derived((catalog.data['instance-types'] as VMOffer[]).filter(o => o.state === 'enabled'));
   const networks = $derived((catalog.data.networks as Net[]).filter(n => n.state === 'ready'));
   const sshKeys = $derived(catalog.data['ssh-keys'] as SSHKey[]);
   const vpcMap = $derived(new Map((catalog.data.vpcs as VPC[]).map(v => [v.id, v.name])));
@@ -247,16 +247,16 @@
           {/if}
         </section>
 
-        <!-- 2. Compute Offering -->
+        <!-- 2. Instance Type -->
         <section class="panel p-5 grid gap-4">
           <div class="row gap-2.5">
             <span class="step-num">2</span>
-            <div><h2>Compute offering</h2><p class="text-xs muted">CPU, memory, and root disk allocation</p></div>
+            <div><h2>Instance type</h2><p class="text-xs muted">CPU, memory, and root disk allocation</p></div>
           </div>
           {#if !offerings.length}
             <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
-              <span class="text-sm muted">No enabled offerings found.</span>
-              <a class="btn small" href={scopedHref('/vm-offerings', scope)}>View offerings <ArrowRight size={13}/></a>
+              <span class="text-sm muted">No enabled instance types found.</span>
+              <a class="btn small" href={scopedHref('/instance-types', scope)}>View instance types <ArrowRight size={13}/></a>
             </div>
           {:else}
             <div class="card-grid">
@@ -391,7 +391,7 @@
         <dl class="summary-list">
           <div><dt>Name</dt><dd class="mono">{name.trim() || '—'}</dd></div>
           <div><dt>Template</dt><dd>{selectedTemplate?.name ?? '—'}</dd></div>
-          <div><dt>Offering</dt><dd>{selectedOffering ? `${selectedOffering.name} (${selectedOffering.cpus}c / ${bytes(selectedOffering.memory_bytes)})` : '—'}</dd></div>
+          <div><dt>Instance type</dt><dd>{selectedOffering ? `${selectedOffering.name} (${selectedOffering.cpus}c / ${bytes(selectedOffering.memory_bytes)})` : '—'}</dd></div>
           <div><dt>Root disk</dt><dd class="mono">{selectedOffering ? bytes(selectedOffering.root_disk_bytes) : '—'}</dd></div>
           <div><dt>Network</dt><dd>{selectedNetwork?.name ?? (networkUnavailable ? 'Selection unavailable' : 'Isolated (no NIC)')}</dd></div>
           <div><dt>SSH keys</dt><dd>{selectedKeys.length ? `${selectedKeys.length} selected` : 'None'}</dd></div>

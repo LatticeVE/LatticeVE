@@ -91,7 +91,7 @@
   const vpcBlocked = $derived(activeVPC?.state === 'deleting' ? 'VPC deletion is in progress.'
     : catalog.stale.vpcs ? 'Refresh VPCs before making changes.' : undefined);
   const inventories = new Map<string, InventoryMemory>();
-  const scopedOfferings: Kind[] = ['templates', 'vm-offerings', 'network-offerings'];
+  const scopedOfferings: Kind[] = ['templates', 'instance-types', 'network-offerings'];
 
   function inventoryMemory(kind: Kind, scope: Scope): InventoryMemory {
     const key = JSON.stringify([
@@ -318,7 +318,7 @@
           <img class="welcome-mark" src="/mark.svg" width="44" height="44" alt=""/>
           <h1 id="welcome-heading">Welcome to LatticeVE</h1>
           <p class="welcome-subtitle">No compute zones are configured yet. Follow the guided setup wizard to create your workspace, configure networking, register your first compute host and storage, and launch everything in one step.</p>
-          <p class="welcome-note">Default VM offerings (<code>small</code>, <code>medium</code>, <code>large</code>) and network offerings (<code>default-routed</code>, <code>default-l2</code>) are already ready.</p>
+          <p class="welcome-note">Default instance types (<code>small</code>, <code>medium</code>, <code>large</code>) and network offerings (<code>default-routed</code>, <code>default-l2</code>) are already ready.</p>
           <div class="welcome-actions">
             <a class="welcome-primary" href={scopedHref('/setup', catalog.scope)}>Continue with Initial Setup</a>
             <button type="button" class="welcome-secondary" onclick={dismissWelcome}>I have used LatticeVE before, skip to Overview</button>

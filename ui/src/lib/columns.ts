@@ -5,7 +5,7 @@ type Schemas = components['schemas'];
 type Resources = {
   vms: 'VM'; clusters: 'K3sCluster'; 'instance-groups': 'InstanceGroup'; 'affinity-groups': 'AffinityGroup'; 'autoscale-groups': 'AutoScaleGroup'; 'ssh-keys': 'SSHKey';
   volumes: 'Volume'; 'volume-snapshots': 'VolumeSnapshot'; 'vm-snapshots': 'VMSnapshot';
-  hosts: 'Host'; templates: 'Template'; isos: 'ISO'; 'vm-offerings': 'VMOffering';
+  hosts: 'Host'; templates: 'Template'; isos: 'ISO'; 'instance-types': 'InstanceType';
   networks: 'Network'; ports: 'Port'; vpcs: 'VPC'; 'vpc-peerings': 'VPCPeering'; 'load-balancers': 'LoadBalancer';
   'security-groups': 'SecurityGroup'; 'floating-ips': 'FloatingIP';
   'port-forwarding': 'PortForwardingRule'; 'vpn-tunnels': 'VPNTunnel'; 'bgp-peers': 'BGPPeer'; usage: 'UsageRecord';
@@ -53,7 +53,7 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'storage_pool_id', label: 'Storage pool', format: 'id', reference: 'storage-pools', defaultHidden: true },
     runtime,
     { key: 'template_id', label: 'Template', format: 'id', reference: 'templates', defaultHidden: true },
-    { key: 'offering_id', label: 'Offering', format: 'id', reference: 'vm-offerings', defaultHidden: true }, created],
+    { key: 'offering_id', label: 'Instance type', format: 'id', reference: 'instance-types', defaultHidden: true }, created],
   clusters: [name, state, { key: 'k3s_version', label: 'K3s version', format: 'mono' }, network,
     { key: 'architecture', label: 'Arch', format: 'mono' },
     { key: 'control_plane_count', label: 'Control plane', format: 'number' },
@@ -77,7 +77,7 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'last_scale_action', label: 'Last action', format: 'enum', defaultHidden: true },
     { key: 'storage_pool_id', label: 'Storage pool', format: 'id', reference: 'storage-pools', defaultHidden: true },
     { key: 'template_id', label: 'Template', format: 'id', reference: 'templates', defaultHidden: true },
-    { key: 'offering_id', label: 'Offering', format: 'id', reference: 'vm-offerings', defaultHidden: true }, updated],
+    { key: 'offering_id', label: 'Instance type', format: 'id', reference: 'instance-types', defaultHidden: true }, updated],
   isos: [name, state, { key: 'os_type', label: 'OS' }, { key: 'bootable', label: 'Bootable', format: 'boolean' },
     { key: 'attached_vm_id', label: 'Attached instance', format: 'id', reference: 'vms' },
     { key: 'size_bytes', label: 'Size', format: 'bytes', defaultHidden: true },
@@ -106,7 +106,7 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'minimum_cpus', label: 'Min. CPUs', format: 'number' },
     { key: 'minimum_memory_bytes', label: 'Min. memory', format: 'bytes' },
     { key: 'raw_size_bytes', label: 'Raw size', format: 'bytes' }, updated],
-  'vm-offerings': [name, state, { key: 'project_id', label: 'Project', format: 'id', reference: 'projects' }, cpus, memory, disk, created],
+  'instance-types': [name, state, { key: 'project_id', label: 'Project', format: 'id', reference: 'projects' }, cpus, memory, disk, created],
   networks: [name, state, { key: 'zone_id', label: 'Zone', format: 'id', reference: 'zones' },
     { key: 'vpc_id', label: 'VPC', format: 'id', reference: 'vpcs' }, ...ipv4Addresses, ...ipv6Addresses,
     { key: 'offering_id', label: 'Offering', format: 'id', reference: 'network-offerings', defaultHidden: true },
