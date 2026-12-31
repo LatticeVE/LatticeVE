@@ -179,6 +179,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("POST /api/v1/cluster/agent-ca/promote", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, promoteAgentCA(opts.AgentCARotation)))
 		mux.Handle("POST /api/v1/cluster/agent-ca/retire", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, retireAgentCA(opts.AgentCARotation, opts.HostTasks, consoleHub)))
 	}
+	mux.Handle("GET /api/v1/secondary-storage", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, getSecondaryStorage(opts.TemplateStore)))
 	if opts.OIDCProviders != nil {
 		mux.Handle("GET /api/v1/cluster/oidc-providers", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listOIDCProviders(opts.OIDCProviders)))
 		mux.Handle("POST /api/v1/cluster/oidc-providers", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createOIDCProvider(opts.OIDCProviders, opts.OnOIDCChange)))

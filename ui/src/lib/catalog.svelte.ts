@@ -7,6 +7,7 @@ import { routeContext } from './scopeLinks';
 
 type Job = components['schemas']['Job'];
 type QuotaUsage = components['schemas']['QuotaUsage'];
+type SecondaryStorageStatus = components['schemas']['SecondaryStorageStatus'];
 type QuotaReport =
   | { status: 'idle' | 'loading' | 'empty' | 'forbidden' }
   | { status: 'ready'; rows: QuotaUsage[] }
@@ -34,6 +35,8 @@ export class Catalog {
   jobBusy = $state<Record<string, boolean>>({});
   private loaded = $state<Partial<Record<Kind, boolean>>>({});
   health = $state<{controller?: string; database?: string}>({});
+  secondaryStorage = $state<SecondaryStorageStatus | undefined>(undefined);
+  secondaryStorageError = $state<string | undefined>(undefined);
   active = $derived(this.data.jobs.filter(isActive).length);
   loading = $derived(this.quota.status === 'loading' || Object.values(this.busy).some(Boolean));
   project = $derived(this.data.projects.find(p => p.id === this.scope.projectID));
@@ -92,10 +95,24 @@ export class Catalog {
     this.health = { controller, database };
   }
 
+  async loadSecondaryStorage() {
+    if (!this.systemView) return;
+    try {
+      const { secondary_storage } = await unwrap(this.client.GET('/api/v1/secondary-storage'));
+      if (!this.closed) {
+        this.secondaryStorage = secondary_storage;
+        this.secondaryStorageError = undefined;
+      }
+    } catch (e) {
+      if (!this.closed) this.secondaryStorageError = message(e);
+    }
+  }
+
   async refresh() {
     const version = ++this.sequence;
     const catalogs = ['accounts', 'projects', 'zones', 'agent-ca', 'oidc-providers', 'local-users', 'alerts', 'api-keys'] as const;
     const health = this.checkHealth();
+    const secondary = this.loadSecondaryStorage();
     await Promise.all(catalogs.map(k => this.load(k)));
     if (version !== this.sequence || this.closed) return;
 
@@ -118,7 +135,7 @@ export class Catalog {
     }
     if (this.scope.memberScope === 'project') this.scope.accountID = this.project?.account_id ?? '';
 
-    await Promise.all([this.reloadProject(), this.reloadZone(), health]);
+    await Promise.all([this.reloadProject(), this.reloadZone(), health, secondary]);
     if (version === this.sequence && !this.closed) this.updated = new Date();
   }
 

@@ -105,11 +105,30 @@
     { label: 'Hosts enabled', percent: capacity.hostPct, bar: true, detail: data.hosts.length > 0 ? `${capacity.enabledHosts} enabled | ${data.hosts.length} total` : 'No hosts registered' }
   ]);
 
-  const storageMetrics = $derived([
-    { label: 'Primary storage used', percent: capacity.storagePct, bar: true, detail: capacity.storage > 0 ? `${bytes(capacity.usedStorage)} used | ${bytes(capacity.storage)} total` : 'No storage capacity reported' },
-    { label: 'Primary storage available', percent: capacity.storageAvailPct, bar: true, detail: capacity.storage > 0 ? `${bytes(capacity.available)} available | ${bytes(capacity.storage)} total` : 'No storage capacity reported' },
-    { label: 'Storage pools enabled', percent: capacity.poolPct, bar: true, detail: capacity.totalPools > 0 ? `${capacity.enabledPools} enabled | ${capacity.totalPools} total` : 'No storage pools registered' }
-  ]);
+  const storageMetrics = $derived.by(() => {
+    const items: { label: string; percent?: number; bar?: boolean; detail: string }[] = [
+      { label: 'Primary storage used', percent: capacity.storagePct, bar: true, detail: capacity.storage > 0 ? `${bytes(capacity.usedStorage)} used | ${bytes(capacity.storage)} total` : 'No storage capacity reported' },
+      { label: 'Primary storage available', percent: capacity.storageAvailPct, bar: true, detail: capacity.storage > 0 ? `${bytes(capacity.available)} available | ${bytes(capacity.storage)} total` : 'No storage capacity reported' },
+      { label: 'Storage pools enabled', percent: capacity.poolPct, bar: true, detail: capacity.totalPools > 0 ? `${capacity.enabledPools} enabled | ${capacity.totalPools} total` : 'No storage pools registered' }
+    ];
+    const ss = catalog.secondaryStorage;
+    if (ss) {
+      if (ss.configured && ss.state === 'ready') {
+        const fsLabel = ss.filesystem_type ? `${ss.remote ? 'remote ' : ''}${ss.filesystem_type}` : (ss.remote ? 'remote' : 'local');
+        items.push({
+          label: 'Secondary storage used',
+          percent: pct(ss.used_bytes, ss.total_bytes),
+          bar: true,
+          detail: `${bytes(ss.used_bytes)} used | ${bytes(ss.total_bytes)} total · ${fsLabel} (${ss.templates_count} templates, ${ss.isos_count} ISOs)`
+        });
+      } else if (!ss.configured) {
+        items.push({ label: 'Secondary storage', bar: false, detail: 'Not configured (set LATTICEVE_TEMPLATE_STORE_DIR)' });
+      } else {
+        items.push({ label: 'Secondary storage', bar: false, detail: ss.error || 'Filesystem unreachable' });
+      }
+    }
+    return items;
+  });
 
   const networkMetrics = $derived([
     {

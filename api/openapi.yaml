@@ -2181,6 +2181,26 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/secondary-storage:
+    get:
+      tags: [Infrastructure]
+      operationId: getSecondaryStorage
+      summary: Get controller secondary storage status
+      description: Reports live filesystem capacity, mount type (local vs remote NFS/CIFS/Ceph), and stored artifact breakdown (templates, ISOs, Firecracker kernels) for the controller's secondary storage directory (LATTICEVE_TEMPLATE_STORE_DIR). Requires system_reader or system_admin.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Secondary storage status returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [secondary_storage]
+                properties:
+                  secondary_storage: { $ref: '#/components/schemas/SecondaryStorageStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/network-profiles:
     get:
       tags: [Infrastructure]
@@ -7393,6 +7413,39 @@ components:
         minimum_memory_bytes: { type: integer, format: int64, minimum: 1 }
         source_url: { type: string, format: uri, maxLength: 2048, description: Optional public HTTPS URL to import asynchronously; requires the controller template store. }
         source_sha256: { type: string, pattern: '^[0-9a-fA-F]{64}$', description: Optional SHA-256 checksum verified before the import becomes ready. }
+    SecondaryStorageStatus:
+      type: object
+      required:
+        - configured
+        - state
+        - remote
+        - total_bytes
+        - used_bytes
+        - available_bytes
+        - artifacts_bytes
+        - templates_count
+        - templates_bytes
+        - isos_count
+        - isos_bytes
+        - kernels_count
+        - kernels_bytes
+      properties:
+        configured: { type: boolean, description: True when the controller secondary storage store is configured. }
+        state: { type: string, enum: [ready, unconfigured, error] }
+        path: { type: string, description: Controller filesystem directory backing Secondary Storage (LATTICEVE_TEMPLATE_STORE_DIR). }
+        filesystem_type: { type: string, description: Detected filesystem or mount type (for example nfs4, ext4, xfs, zfs). }
+        remote: { type: boolean, description: True when the directory is mounted from a network filesystem (such as NFS, CIFS, or CephFS). }
+        total_bytes: { type: integer, format: int64, minimum: 0 }
+        used_bytes: { type: integer, format: int64, minimum: 0 }
+        available_bytes: { type: integer, format: int64, minimum: 0 }
+        artifacts_bytes: { type: integer, format: int64, minimum: 0, description: Total bytes stored across templates, ISOs, and Firecracker kernels. }
+        templates_count: { type: integer, minimum: 0 }
+        templates_bytes: { type: integer, format: int64, minimum: 0 }
+        isos_count: { type: integer, minimum: 0 }
+        isos_bytes: { type: integer, format: int64, minimum: 0 }
+        kernels_count: { type: integer, minimum: 0 }
+        kernels_bytes: { type: integer, format: int64, minimum: 0 }
+        error: { type: string, description: Bounded error summary when state is error. }
     Template:
       type: object
       required: [id, name, image_ref, os_type, format, minimum_cpus, minimum_memory_bytes, state, created_at, updated_at]

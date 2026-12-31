@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -20,6 +21,7 @@ import (
 // Store persists verified, sector-aligned raw template images inside an
 // agent/controller-controlled directory using os.Root to prevent path traversal.
 type Store struct {
+	dir  string
 	root *os.Root
 }
 
@@ -27,14 +29,23 @@ func OpenStore(dir string) (*Store, error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("template store directory is required")
 	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	cleanDir := filepath.Clean(dir)
+	if err := os.MkdirAll(cleanDir, 0700); err != nil {
 		return nil, fmt.Errorf("create template store directory: %w", err)
 	}
-	root, err := os.OpenRoot(dir)
+	root, err := os.OpenRoot(cleanDir)
 	if err != nil {
 		return nil, fmt.Errorf("open template store root: %w", err)
 	}
-	return &Store{root: root}, nil
+	return &Store{dir: cleanDir, root: root}, nil
+}
+
+// Dir returns the cleaned filesystem path backing Secondary Storage.
+func (s *Store) Dir() string {
+	if s == nil {
+		return ""
+	}
+	return s.dir
 }
 
 func (s *Store) Close() error {
