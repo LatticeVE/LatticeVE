@@ -4,6 +4,7 @@ export const sections = {
   Compute: {
     vms: ['Instances', Monitor, 'Create instance'],
     clusters: ['Kubernetes', Boxes, 'Create cluster'],
+    'instance-types': ['Instance types', CircuitBoard, 'Create instance type'],
     'instance-groups': ['Instance groups', Tags, 'Create group'],
     'affinity-groups': ['Affinity groups', Split, 'Create affinity group'],
     'autoscale-groups': ['AutoScale groups', Scaling, 'Create AutoScale group'],
@@ -24,15 +25,12 @@ export const sections = {
     'port-forwarding': ['Port forwarding', Share2, 'Create rule'],
     'vpn-tunnels': ['Site-to-site VPN', Lock, 'Create VPN tunnel'],
     'bgp-peers': ['BGP peers', GitBranch, 'Add BGP peer'],
-    'vpc-peerings': ['VPC peerings', ArrowLeftRight, 'Create peering']
+    'vpc-peerings': ['VPC peerings', ArrowLeftRight, 'Create peering'],
+    'network-profiles': ['Network profiles', Layers3, 'Create profile']
   },
   Images: {
     templates: ['Templates', Disc3, 'Register template'],
     isos: ['ISOs', Disc, 'Register ISO']
-  },
-  Offerings: {
-    'instance-types': ['Instance types', CircuitBoard, 'Create instance type'],
-    'network-offerings': ['Network offerings', Layers3, 'Create offering']
   },
   Projects: {
     projects: ['Projects', FolderKanban, 'Create project']
@@ -68,7 +66,6 @@ export const views = {
   ...sections.Storage,
   ...sections.Network,
   ...sections.Images,
-  ...sections.Offerings,
   ...sections.Projects,
   ...sections.Infrastructure,
   ...sections.Configuration,
@@ -82,7 +79,6 @@ export const sectionIcons: Record<keyof typeof sections, typeof Monitor> = {
   Storage: HardDrive,
   Network: Network,
   Images: Disc3,
-  Offerings: Layers3,
   Projects: FolderKanban,
   Infrastructure: Server,
   Configuration: SlidersHorizontal,

@@ -204,7 +204,7 @@
     vpc_id: 'vpcs', vpc_a_id: 'vpcs', vpc_b_id: 'vpcs',
     k3s_cluster_id: 'clusters',
     volume_id: 'volumes', vm_id: 'vms', attached_vm_id: 'vms', source_snapshot_id: 'volume-snapshots',
-    offering_id: kind === 'networks' ? 'network-offerings' : 'instance-types',
+    offering_id: kind === 'networks' ? 'network-profiles' : 'instance-types',
     worker_offering_id: 'instance-types', control_plane_offering_id: 'instance-types', resource_id: 'vms'
   });
 

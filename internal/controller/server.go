@@ -170,6 +170,8 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("POST /api/v1/instance-types", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createInstanceType(zones)))
 		mux.Handle("GET /api/v1/vm-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listVMOfferings(zones)))
 		mux.Handle("POST /api/v1/vm-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createVMOffering(zones)))
+		mux.Handle("GET /api/v1/network-profiles", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listNetworkProfiles(zones)))
+		mux.Handle("POST /api/v1/network-profiles", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createNetworkProfile(zones)))
 		mux.Handle("GET /api/v1/network-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listNetworkOfferings(zones)))
 		mux.Handle("POST /api/v1/network-offerings", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createNetworkOffering(zones)))
 		mux.Handle("GET /api/v1/cluster/agent-ca", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listAgentCAs(opts.AgentCARotation)))
@@ -323,6 +325,11 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/vm-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createProjectVMOffering(opts.ProjectCatalog)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vm-offerings/{offeringID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProjectVMOffering(opts.ProjectCatalog)))
+		mux.Handle("GET /api/v1/projects/{projectID}/network-profiles", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listProjectNetworkProfiles(opts.ProjectCatalog)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/network-profiles", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, createProjectNetworkProfile(opts.ProjectCatalog)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/network-profiles/{networkProfileID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProjectNetworkProfile(opts.ProjectCatalog)))
 		mux.Handle("GET /api/v1/projects/{projectID}/network-offerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listProjectNetworkOfferings(opts.ProjectCatalog)(w, r)
 		}))
@@ -1086,8 +1093,62 @@ func createProviderNetwork(store catalog.ProviderNetworks) http.HandlerFunc {
 	}
 }
 
+func listNetworkProfiles(store catalog.NetworkOfferings) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		items, err := store.ListNetworkOfferings(r.Context())
+		if err != nil {
+			writeProblem(w, "network profile catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		if items == nil {
+			items = []catalog.NetworkOffering{}
+		}
+		writeJSON(w, http.StatusOK, struct {
+			NetworkProfiles []catalog.NetworkOffering `json:"network_profiles"`
+		}{items})
+	}
+}
+
+func createNetworkProfile(store catalog.NetworkOfferings) http.HandlerFunc {
+	type request struct {
+		Name         string `json:"name"`
+		Topology     string `json:"topology"`
+		IPv4Enabled  bool   `json:"ipv4_enabled"`
+		IPv6Enabled  bool   `json:"ipv6_enabled"`
+		DHCP4Enabled bool   `json:"dhcp4_enabled"`
+		DHCP6Enabled bool   `json:"dhcp6_enabled"`
+		RAEnabled    bool   `json:"ra_enabled"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		var input request
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if !validText(input.Name, 128, true) || input.Topology != "l2" && input.Topology != "routed" || !input.IPv4Enabled && !input.IPv6Enabled || input.DHCP4Enabled && !input.IPv4Enabled || input.DHCP6Enabled && !input.IPv6Enabled || input.RAEnabled && !input.IPv6Enabled {
+			writeProblem(w, "name, topology, and compatible IP-family and DHCP/RA settings are required", http.StatusBadRequest)
+			return
+		}
+		item, err := store.CreateNetworkOffering(r.Context(), catalog.NetworkOfferingSpec{Name: input.Name, Topology: input.Topology, IPv4Enabled: input.IPv4Enabled, IPv6Enabled: input.IPv6Enabled, DHCP4Enabled: input.DHCP4Enabled, DHCP6Enabled: input.DHCP6Enabled, RAEnabled: input.RAEnabled})
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "network profile name already exists", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "network profile catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/network-profiles/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			NetworkProfile catalog.NetworkOffering `json:"network_profile"`
+		}{item})
+	}
+}
+
 func listNetworkOfferings(store catalog.NetworkOfferings) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Link", `</api/v1/network-profiles>; rel="successor-version"`)
 		items, err := store.ListNetworkOfferings(r.Context())
 		if err != nil {
 			writeProblem(w, "network offering catalog unavailable", http.StatusInternalServerError)
@@ -1110,6 +1171,8 @@ func createNetworkOffering(store catalog.NetworkOfferings) http.HandlerFunc {
 		RAEnabled    bool   `json:"ra_enabled"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Link", `</api/v1/network-profiles>; rel="successor-version"`)
 		var input request
 		if !decodeJSON(w, r, &input) {
 			return

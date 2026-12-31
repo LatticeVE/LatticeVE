@@ -18,7 +18,7 @@
   type Zone = components['schemas']['Zone'];
   type Host = components['schemas']['Host'];
   type StoragePool = components['schemas']['StoragePool'];
-  type NetworkOffering = components['schemas']['NetworkOffering'];
+  type NetworkProfile = components['schemas']['NetworkProfile'];
   type Template = components['schemas']['Template'];
   type ReadinessReport = components['schemas']['SetupReadinessReport'];
 
@@ -53,9 +53,9 @@
   const zones = $derived(catalog.data.zones as Zone[]);
   const hosts = $derived(catalog.data.hosts as Host[]);
   const storagePools = $derived(catalog.data['storage-pools'] as StoragePool[]);
-  let globalOfferings = $state<NetworkOffering[]>([]);
+  let globalOfferings = $state<NetworkProfile[]>([]);
   const networkOfferings = $derived(
-    ((catalog.data['network-offerings'].length ? catalog.data['network-offerings'] : globalOfferings) as NetworkOffering[])
+    ((catalog.data['network-profiles'].length ? catalog.data['network-profiles'] : globalOfferings) as NetworkProfile[])
       .filter(o => o.state === 'enabled')
   );
 
@@ -197,8 +197,8 @@
   });
 
   $effect(() => {
-    void unwrap(client.GET('/api/v1/network-offerings'))
-      .then(({ offerings }) => { globalOfferings = offerings; })
+    void unwrap(client.GET('/api/v1/network-profiles'))
+      .then(({ network_profiles }) => { globalOfferings = network_profiles; })
       .catch(() => {});
   });
 
@@ -276,7 +276,7 @@
       }
       if (enableProjectNet) {
         if (!netName.trim()) return 'Enter a project network name.';
-        if (!netOfferingID) return 'Select a network offering.';
+        if (!netOfferingID) return 'Select a network profile.';
       }
     } else if (n === 4) {
       if (enableHost) {
@@ -692,7 +692,7 @@
           {#if enableProjectNet}
             <div class="form-grid">
               <label>Network name <input class="input" type="text" bind:value={netName}/></label>
-              <label>Network offering
+              <label>Network profile
                 <select class="input" bind:value={netOfferingID}>
                   {#each networkOfferings as o}
                     <option value={o.id}>{o.name} ({o.topology})</option>
@@ -907,7 +907,7 @@
             <tr><th>Account</th><td>{summaryAccount}</td></tr>
             <tr><th>Project</th><td>{summaryProject}</td></tr>
             <tr><th>Zone</th><td>{summaryZone}</td></tr>
-            <tr><th>Project Network</th><td>{enableProjectNet ? `${netName.trim()} (${selectedOffering?.name ?? 'offering'})` : 'Skipped'}</td></tr>
+            <tr><th>Project Network</th><td>{enableProjectNet ? `${netName.trim()} (${selectedOffering?.name ?? 'profile'})` : 'Skipped'}</td></tr>
             <tr><th>Provider Network</th><td>{enableProviderNet ? `${provNetName.trim()} (${provPhysNet.trim()}, VLAN ${provVlan})` : 'Skipped'}</td></tr>
             <tr><th>Compute Host</th><td>{enableHost ? `${hostName.trim()} (${hostMgmtAddr.trim()})` : 'Skipped'}</td></tr>
             <tr><th>Storage Pool</th><td>{enableStorage ? `${poolName.trim()} (${poolBackend}, ${poolCapacityGB} GiB)` : 'Skipped'}</td></tr>

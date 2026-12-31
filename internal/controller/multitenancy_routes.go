@@ -683,7 +683,7 @@ func createProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter
 	}
 }
 
-func listProjectNetworkOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
+func listProjectNetworkProfiles(pc catalog.ProjectCatalog) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
@@ -691,16 +691,19 @@ func listProjectNetworkOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
 		}
 		items, err := pc.ListProjectNetworkOfferings(r.Context(), r.PathValue("projectID"))
 		if err != nil {
-			writeProblem(w, "network offering catalog unavailable", http.StatusInternalServerError)
+			writeProblem(w, "network profile catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		if items == nil {
+			items = []catalog.NetworkOffering{}
+		}
 		writeJSON(w, http.StatusOK, struct {
-			Offerings []catalog.NetworkOffering `json:"offerings"`
+			NetworkProfiles []catalog.NetworkOffering `json:"network_profiles"`
 		}{items})
 	}
 }
 
-func createProjectNetworkOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+func createProjectNetworkProfile(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
@@ -725,6 +728,77 @@ func createProjectNetworkOffering(pc catalog.ProjectCatalog) func(http.ResponseW
 		}
 		item, err := pc.CreateProjectNetworkOffering(r.Context(), catalog.NetworkOfferingSpec{
 			ProjectID:    r.PathValue("projectID"),
+			Name:         input.Name,
+			Topology:     input.Topology,
+			IPv4Enabled:  input.IPv4Enabled,
+			IPv6Enabled:  input.IPv6Enabled,
+			DHCP4Enabled: input.DHCP4Enabled,
+			DHCP6Enabled: input.DHCP6Enabled,
+			RAEnabled:    input.RAEnabled,
+		})
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "network profile name already exists in project", http.StatusConflict)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "network profile catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+item.ProjectID+"/network-profiles/"+item.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			NetworkProfile catalog.NetworkOffering `json:"network_profile"`
+		}{item})
+	}
+}
+
+func listProjectNetworkOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		projectID := r.PathValue("projectID")
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/network-profiles>; rel="successor-version"`)
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		items, err := pc.ListProjectNetworkOfferings(r.Context(), projectID)
+		if err != nil {
+			writeProblem(w, "network offering catalog unavailable", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Offerings []catalog.NetworkOffering `json:"offerings"`
+		}{items})
+	}
+}
+
+func createProjectNetworkOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		projectID := r.PathValue("projectID")
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/network-profiles>; rel="successor-version"`)
+		if pc == nil {
+			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		var input struct {
+			Name         string `json:"name"`
+			Topology     string `json:"topology"`
+			IPv4Enabled  bool   `json:"ipv4_enabled"`
+			IPv6Enabled  bool   `json:"ipv6_enabled"`
+			DHCP4Enabled bool   `json:"dhcp4_enabled"`
+			DHCP6Enabled bool   `json:"dhcp6_enabled"`
+			RAEnabled    bool   `json:"ra_enabled"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		input.Name = strings.TrimSpace(input.Name)
+		if !validText(input.Name, 128, true) || input.Topology != "l2" && input.Topology != "routed" || !input.IPv4Enabled && !input.IPv6Enabled || input.DHCP4Enabled && !input.IPv4Enabled || input.DHCP6Enabled && !input.IPv6Enabled || input.RAEnabled && !input.IPv6Enabled {
+			writeProblem(w, "name, topology, and compatible IP-family and DHCP/RA settings are required", http.StatusBadRequest)
+			return
+		}
+		item, err := pc.CreateProjectNetworkOffering(r.Context(), catalog.NetworkOfferingSpec{
+			ProjectID:    projectID,
 			Name:         input.Name,
 			Topology:     input.Topology,
 			IPv4Enabled:  input.IPv4Enabled,
@@ -822,19 +896,55 @@ func deleteProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter
 	}
 }
 
+func deleteProjectNetworkProfile(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		deleter, ok := pc.(projectOfferingDeleter)
+		if !ok || deleter == nil {
+			writeProblem(w, "project network profile deletion is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		networkProfileID := r.PathValue("networkProfileID")
+		if !catalog.ValidUUID(networkProfileID) {
+			writeProblem(w, "networkProfileID must be a UUID", http.StatusBadRequest)
+			return
+		}
+		err := deleter.DeleteProjectNetworkOffering(r.Context(), r.PathValue("projectID"), networkProfileID)
+		if errors.Is(err, catalog.ErrNotFound) {
+			writeProblem(w, "project network profile not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "project network profile is still referenced by active networks", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid project network profile ID", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			writeProblem(w, "project network profile could not be deleted", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func deleteProjectNetworkOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		projectID := r.PathValue("projectID")
+		offeringID := r.PathValue("offeringID")
+		w.Header().Set("Deprecation", "true")
+		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/network-profiles/`+offeringID+`>; rel="successor-version"`)
 		deleter, ok := pc.(projectOfferingDeleter)
 		if !ok || deleter == nil {
 			writeProblem(w, "project offering deletion is not configured", http.StatusServiceUnavailable)
 			return
 		}
-		offeringID := r.PathValue("offeringID")
 		if !catalog.ValidUUID(offeringID) {
 			writeProblem(w, "offeringID must be a UUID", http.StatusBadRequest)
 			return
 		}
-		err := deleter.DeleteProjectNetworkOffering(r.Context(), r.PathValue("projectID"), offeringID)
+		err := deleter.DeleteProjectNetworkOffering(r.Context(), projectID, offeringID)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "project network offering not found", http.StatusNotFound)
 			return

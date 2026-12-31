@@ -61,7 +61,7 @@ export function choices(field: Field, kind: Kind, data: Data, values: Values): C
     case 'network_id': rows = data.networks; break;
     case 'template_id': rows = data.templates; break;
     case 'offering_id': case 'control_plane_offering_id': case 'worker_offering_id':
-      rows = data[kind === 'networks' ? 'network-offerings' : 'instance-types'];
+      rows = data[kind === 'networks' ? 'network-profiles' : 'instance-types'];
       if (kind === 'networks' && values.vpc_id) {
         rows = rows.filter(o => o.topology === 'routed' && o.ipv4_enabled && o.state === 'enabled');
       }
@@ -148,8 +148,8 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
       return 'Enter a public HTTPS image URL (or switch Image source to Upload local raw image).';
     }
     if (kind === 'networks' && key === 'vpc_id') {
-      const off = data['network-offerings'].find(row => row.id === values.offering_id);
-      if (off?.topology === 'routed') return 'Routed networks must belong to a VPC. Create a VPC first or choose an L2 offering.';
+      const off = data['network-profiles'].find(row => row.id === values.offering_id);
+      if (off?.topology === 'routed') return 'Routed networks must belong to a VPC. Create a VPC first or choose an L2 profile.';
     }
     return rule.required ? 'Required.' : undefined;
   }
@@ -199,7 +199,7 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
     case 'vpc_id': {
       const vpc = data.vpcs.find(row => row.id === value);
       if (vpc && values.zone_id && vpc.zone_id !== values.zone_id) return 'Select a VPC in the chosen zone.';
-      const off = kind === 'networks' ? data['network-offerings'].find(row => row.id === values.offering_id) : undefined;
+      const off = kind === 'networks' ? data['network-profiles'].find(row => row.id === values.offering_id) : undefined;
       if (off?.topology === 'l2') return 'L2 networks cannot belong to a VPC.';
       if (kind === 'networks' && (values.provider_network_id || values.external_provider_network_id)) {
         return 'A VPC subnet cannot set a direct or external provider network.';
@@ -279,8 +279,8 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
       } else if (key === 'runtime') {
         if (template && value !== runtimeFor(template)) return `This template requires ${runtimeFor(template)}.`;
       } else {
-        const offering = data[kind === 'networks' ? 'network-offerings' : 'instance-types'].find(row => row.id === value);
-        if (offering && offering.state !== 'enabled') return kind === 'networks' ? 'Choose an enabled offering.' : 'Choose an enabled instance type.';
+        const offering = data[kind === 'networks' ? 'network-profiles' : 'instance-types'].find(row => row.id === value);
+        if (offering && offering.state !== 'enabled') return kind === 'networks' ? 'Choose an enabled network profile.' : 'Choose an enabled instance type.';
         if (template && offering && (offering.cpus < template.minimum_cpus || offering.memory_bytes < template.minimum_memory_bytes)) {
           return `Instance type too small. ${templateInfo(template)}.`;
         }

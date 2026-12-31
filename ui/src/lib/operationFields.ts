@@ -231,7 +231,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
         Requirements: ['minimum_cpus', 'minimum_memory_bytes']
       });
       if (kind === 'instance-types') return form('Create global instance type', 'Define a global instance type visible to all projects.', schemas.createInstanceType);
-      return form('Create global network offering', 'Define a global network offering visible to all projects.', schemas.createNetworkOffering);
+      return form('Create global network profile', 'Define a global network profile visible to all projects.', schemas.createNetworkProfile);
     case 'scale':
       if (kind === 'autoscale-groups') return form('Scale AutoScale group', 'Adjust desired, min, max members or enable/disable scaling.', schemas.scaleAutoScaleGroup);
       return {
@@ -290,7 +290,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
       Mapping: ['name', 'physical_network', 'vlan_id', 'mtu'],
       Addressing: ['ipv4_cidr', 'ipv4_gateway', 'ipv4_allocation_start', 'ipv4_allocation_end', 'ipv6_prefix', 'ipv6_gateway']
     });
-    case 'network-offerings': return form('Create network offering', 'Set the topology and address services available to project networks.', schemas.createNetworkOffering);
+    case 'network-profiles': return form('Create network profile', 'Set the topology and address services available to project networks.', schemas.createNetworkProfile);
     case 'ports': return form('Create port', 'Attach a network port to an owner in the selected network.', schemas.createNetworkPort);
     case 'projects': return form('Create project', 'Set optional hard limits. Leave a limit blank for no explicit quota.', { account_id: idRule, ...schemas.createProject }, {
       Project: ['account_id', 'name'], Quotas: Object.keys(schemas.createProject).filter(key => key !== 'name')

@@ -611,6 +611,8 @@ func TestTemplateAndVMOfferingCatalogRoutes(t *testing.T) {
 		{"/api/v1/templates", `{"name":"ubuntu","image_ref":"sha256:abc","os_type":"linux","minimum_cpus":1,"minimum_memory_bytes":1073741824}`, `"state":"preparing"`, "/api/v1/templates/", false},
 		{"/api/v1/instance-types", `{"name":"small","cpus":2,"memory_bytes":2147483648,"root_disk_bytes":10737418240}`, `"instance_type":{"id":`, "/api/v1/instance-types/", false},
 		{"/api/v1/vm-offerings", `{"name":"small","cpus":2,"memory_bytes":2147483648,"root_disk_bytes":10737418240}`, `"offering":{"id":`, "/api/v1/vm-offerings/", true},
+		{"/api/v1/network-profiles", `{"name":"routed","topology":"routed","ipv4_enabled":true,"ipv6_enabled":false,"dhcp4_enabled":true,"dhcp6_enabled":false,"ra_enabled":false}`, `"network_profile":{"id":`, "/api/v1/network-profiles/", false},
+		{"/api/v1/network-offerings", `{"name":"routed","topology":"routed","ipv4_enabled":true,"ipv6_enabled":false,"dhcp4_enabled":true,"dhcp6_enabled":false,"ra_enabled":false}`, `"offering":{"id":`, "/api/v1/network-offerings/", true},
 	} {
 		request := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
 		request.Header.Set("Content-Type", "application/json")
@@ -646,6 +648,22 @@ func TestTemplateAndVMOfferingCatalogRoutes(t *testing.T) {
 	authorizedHandler(store, nil, true).ServeHTTP(w, req)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"offerings":`) || w.Header().Get("Deprecation") != "true" {
 		t.Fatalf("GET /api/v1/vm-offerings: status=%d dep=%q body=%s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/network-profiles", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"network_profiles":`) || w.Header().Get("Deprecation") != "" {
+		t.Fatalf("GET /api/v1/network-profiles: status=%d dep=%q body=%s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/network-offerings", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	authorizedHandler(store, nil, true).ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"offerings":`) || w.Header().Get("Deprecation") != "true" {
+		t.Fatalf("GET /api/v1/network-offerings: status=%d dep=%q body=%s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
 	}
 }
 

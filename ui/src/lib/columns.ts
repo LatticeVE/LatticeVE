@@ -10,7 +10,7 @@ type Resources = {
   'security-groups': 'SecurityGroup'; 'floating-ips': 'FloatingIP';
   'port-forwarding': 'PortForwardingRule'; 'vpn-tunnels': 'VPNTunnel'; 'bgp-peers': 'BGPPeer'; usage: 'UsageRecord';
   'provider-networks': 'ProviderNetwork';
-  'network-offerings': 'NetworkOffering'; 'storage-pools': 'StoragePool';
+  'network-profiles': 'NetworkProfile'; 'storage-pools': 'StoragePool';
   accounts: 'Account'; projects: 'Project';
   members: 'Member'; invites: 'Invite'; roles: 'Member'; 'api-keys': 'APIKey'; 'oidc-providers': 'OIDCProvider'; 'local-users': 'LocalUser'; smtp: 'SMTPSettings';
   zones: 'Zone'; 'agent-ca': 'AgentCARecord'; jobs: 'Job'; events: 'Event'; alerts: 'Alert';
@@ -109,7 +109,7 @@ export const columns: Record<Kind, Field[]> = {
   'instance-types': [name, state, { key: 'project_id', label: 'Project', format: 'id', reference: 'projects' }, cpus, memory, disk, created],
   networks: [name, state, { key: 'zone_id', label: 'Zone', format: 'id', reference: 'zones' },
     { key: 'vpc_id', label: 'VPC', format: 'id', reference: 'vpcs' }, ...ipv4Addresses, ...ipv6Addresses,
-    { key: 'offering_id', label: 'Offering', format: 'id', reference: 'network-offerings', defaultHidden: true },
+    { key: 'offering_id', label: 'Network profile', format: 'id', reference: 'network-profiles', defaultHidden: true },
     { key: 'provider_network_id', label: 'Provider network', format: 'id', reference: 'provider-networks', defaultHidden: true },
     { key: 'external_provider_network_id', label: 'External provider', format: 'id', reference: 'provider-networks', defaultHidden: true },
     { key: 'snat_ip', label: 'SNAT IP', format: 'address' }],
@@ -152,7 +152,7 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'ipv4_allocation_start', label: 'Pool start', format: 'address' },
     { key: 'ipv4_allocation_end', label: 'Pool end', format: 'address' },
     ...ipv6Addresses],
-  'network-offerings': [name, state, { key: 'project_id', label: 'Project', format: 'id', reference: 'projects' },
+  'network-profiles': [name, state, { key: 'project_id', label: 'Project', format: 'id', reference: 'projects' },
     { key: 'topology', label: 'Topology' },
     { key: 'ipv4_enabled', label: 'IPv4', format: 'boolean' }, { key: 'ipv6_enabled', label: 'IPv6', format: 'boolean' },
     { key: 'dhcp4_enabled', label: 'DHCPv4', format: 'boolean' }, { key: 'dhcp6_enabled', label: 'DHCPv6', format: 'boolean' },

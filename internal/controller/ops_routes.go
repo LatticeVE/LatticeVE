@@ -208,7 +208,7 @@ func auditCategory(resourceType string) string {
 		return "network"
 	case "usage":
 		return "billing"
-	case "templates", "instance-types", "vm-offerings", "network-offerings", "isos":
+	case "templates", "instance-types", "vm-offerings", "network-profiles", "network-offerings", "isos":
 		return "catalog"
 	case "accounts", "projects", "members", "invites", "api-keys", "oidc-providers":
 		return "iam"
