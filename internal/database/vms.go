@@ -118,18 +118,19 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		}
 	} else {
 		var isoBootable, isoStored bool
-		err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, i.bootable, (i.raw_sha256 IS NOT NULL)
-			FROM latticeve.vm_offerings o CROSS JOIN latticeve.isos i
-			WHERE o.id=$1 AND o.state='enabled' AND (o.project_id IS NULL OR o.project_id=$3)
-				AND i.id=$2 AND i.state='ready' AND (i.project_id IS NULL OR i.project_id=$3) FOR SHARE OF o,i`,
-			spec.OfferingID, spec.ISOID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &isoBootable, &isoStored)
+		var isoAttachedVM string
+		err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, i.bootable, (i.raw_sha256 IS NOT NULL), coalesce(i.attached_vm_id::text, '')
+				FROM latticeve.vm_offerings o CROSS JOIN latticeve.isos i
+				WHERE o.id=$1 AND o.state='enabled' AND (o.project_id IS NULL OR o.project_id=$3)
+					AND i.id=$2 AND i.state='ready' AND (i.project_id IS NULL OR i.project_id=$3) FOR UPDATE OF o,i`,
+			spec.OfferingID, spec.ISOID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &isoBootable, &isoStored, &isoAttachedVM)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.VM{}, "", catalog.ErrNotFound
 		}
 		if err != nil {
 			return catalog.VM{}, "", err
 		}
-		if !isoBootable || !isoStored {
+		if !isoBootable || !isoStored || isoAttachedVM != "" {
 			return catalog.VM{}, "", catalog.ErrConflict
 		}
 		if spec.RootDiskBytes > 0 {
@@ -258,6 +259,17 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 			if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET cloud_init_network_config = $2 WHERE id = $1`, vmID, netConfig); err != nil {
 				return catalog.VM{}, "", err
 			}
+		}
+	}
+	if spec.ISOID != "" {
+		tag, err := tx.Exec(ctx, `UPDATE latticeve.isos
+			SET attached_vm_id = $1, updated_at = now()
+			WHERE id = $2 AND attached_vm_id IS NULL`, vmID, spec.ISOID)
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		if tag.RowsAffected() != 1 {
+			return catalog.VM{}, "", catalog.ErrConflict
 		}
 	}
 	job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vm.ID, Action: "create", IdempotencyKey: spec.IdempotencyKey, Request: request})
