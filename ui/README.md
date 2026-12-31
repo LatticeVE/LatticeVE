@@ -4,7 +4,7 @@ Run `npm ci` in `ui/`, then `npm run dev`. The development and preview servers p
 
 `npm run check` checks the Svelte components and TypeScript. `npm run build` writes a static SPA to `build/`. Both commands regenerate API types and form rules from `../api/openapi.yaml`. Serve the **entire** build directory at the origin root, including `_app/` (use Go's `all:` embed pattern to include underscore-prefixed entries). Reserve `/api/`, `/auth/`, `/healthz` and `/readyz` for the controller. No Node runtime or deep-link rewrites are required. Use HTTPS for live deployments.
 
-On a fresh installation with no system administrator yet, the dashboard opens **Set up LatticeVE** and guides you to run `latticeve create-admin --username admin` on the controller shell (with collapsible options for a one-time `latticeve setup-token` code or an OAuth2 access token). Once an admin exists, sign in with a local username/password account, an OIDC provider, a bearer token, or a break-glass code from `latticeve login-token`. See [Authentication](../docs/AUTHENTICATION.md).
+On a fresh installation with no system administrator yet, the dashboard opens **Set up LatticeVE** and guides you to run `latticeve create-admin --username admin` on the controller shell (with a collapsible option for a one-time `latticeve setup-token` code). Once an admin exists, sign in with a local username/password account, an OIDC provider, or a break-glass code from `latticeve login-token`. See [Authentication](../docs/AUTHENTICATION.md).
 
 ## Screen map
 
