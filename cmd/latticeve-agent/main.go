@@ -17,7 +17,10 @@ import (
 	"time"
 
 	"github.com/latticeve/latticeve/internal/hostagent"
+	"github.com/latticeve/latticeve/internal/telemetry"
 	buildversion "github.com/latticeve/latticeve/internal/version"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 const agentUsage = "usage: latticeve-agent [version | enroll [--controller <url>] [--token <token>] ... | doctor [--json] | bootstrap [flags] | fc-console --socket <path> [--lock <path>] -- <cmd...>]"
@@ -195,6 +198,28 @@ func run() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	telemetry.ConfigureLogging(os.Stderr)
+	telProvider, err := telemetry.Setup(ctx, telemetry.ConfigFromEnv("latticeve-agent", "agent", version, buildversion.Commit))
+	if err != nil {
+		return fmt.Errorf("initialize telemetry: %w", err)
+	}
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := telProvider.Shutdown(shutdownCtx); err != nil {
+			log.Printf("telemetry shutdown error: %v", err)
+		}
+	}()
+	agentMetrics := telemetry.NewAgentMetrics(telProvider.Meter("latticeve/agent"), client.HostID(), version, buildversion.Commit)
+	if metricsAddr := strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_METRICS_ADDR")); metricsAddr != "" {
+		boundAddr, metricsDone, metricsErr := telemetry.StartAgentMetricsServer(ctx, metricsAddr, strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_METRICS_TOKEN")), agentMetrics, log.Printf)
+		if metricsErr != nil {
+			return fmt.Errorf("start agent metrics server: %w", metricsErr)
+		}
+		log.Printf("agent metrics listening on %s", boundAddr)
+		defer func() { <-metricsDone }()
+	}
+
 	selfFenceAfter := 60 * time.Second
 	if raw := strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_SELF_FENCE_AFTER")); raw != "" {
 		parsed, err := time.ParseDuration(raw)
@@ -239,7 +264,7 @@ func run() error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_ = hostagent.RunTaskLoop(ctx, taskClient, executor, 60*time.Second, 5*time.Second, func(err error) {
+			_ = hostagent.RunTaskLoopWithMetrics(ctx, taskClient, executor, 60*time.Second, 5*time.Second, agentMetrics, func(err error) {
 				log.Printf("host task loop error: %v", err)
 			})
 		}()
@@ -256,8 +281,10 @@ func run() error {
 	var lastHeartbeatOK time.Time
 	var fenced bool
 	for {
+		hbStart := time.Now()
+		hbCycleCtx, hbSpan := telProvider.Tracer("latticeve/agent").Start(ctx, "hostagent.heartbeat")
 		var forceRenew bool
-		bundleCtx, bundleStop := context.WithTimeout(ctx, 5*time.Second)
+		bundleCtx, bundleStop := context.WithTimeout(hbCycleCtx, 5*time.Second)
 		bundle, bundleErr := client.FetchCABundle(bundleCtx)
 		bundleStop()
 		if bundleErr == nil {
@@ -271,34 +298,49 @@ func run() error {
 			}
 		}
 		var renewErr error
-		certificate, renewErr = maybeRenewCertificate(ctx, client, certificate, certificateFile, keyFile, privateKey, agentRoots, forceRenew)
+		certificate, renewErr = maybeRenewCertificate(hbCycleCtx, client, certificate, certificateFile, keyFile, privateKey, agentRoots, forceRenew)
 		if renewErr != nil && ctx.Err() == nil {
 			log.Printf("host certificate renewal failed: %v", renewErr)
 		}
-		probeCtx, stop := context.WithTimeout(ctx, libvirtProbeTimeout+3*time.Second)
+		if len(certificate.Certificate) > 0 {
+			if leaf, parseErr := x509.ParseCertificate(certificate.Certificate[0]); parseErr == nil {
+				agentMetrics.SetCertExpiry(time.Until(leaf.NotAfter))
+			}
+		}
+		probeCtx, stop := context.WithTimeout(hbCycleCtx, libvirtProbeTimeout+3*time.Second)
 		capabilities, probeErr := hostagent.ProbeCapabilities(probeCtx)
 		stop()
+		vmCount := 0
 		if probeErr == nil {
 			if len(configuredPools) > 0 {
 				capabilities.StoragePools = hostagent.ProbeStoragePools(configuredPools)
 			}
-			metricsCtx, metricsStop := context.WithTimeout(ctx, 5*time.Second)
+			metricsCtx, metricsStop := context.WithTimeout(hbCycleCtx, 5*time.Second)
 			capabilities.VMMetrics = metricsCollector.Collect(metricsCtx)
 			metricsStop()
-			heartbeatCtx, stop := context.WithTimeout(ctx, 12*time.Second)
+			vmCount = len(capabilities.VMMetrics)
+			heartbeatCtx, stop := context.WithTimeout(hbCycleCtx, 12*time.Second)
 			resp, hbErr := client.SendWithResponse(heartbeatCtx, version, capabilities)
 			stop()
 			probeErr = hbErr
 			if hbErr == nil {
 				lastHeartbeatOK = time.Now()
 				fenced = false
+				agentMetrics.SetFenced(false)
 				if vmReconciler != nil && resp.AssignedVMIDs != nil {
-					reconcileCtx, reconcileStop := context.WithTimeout(ctx, 15*time.Second)
+					reconcileCtx, reconcileStop := context.WithTimeout(hbCycleCtx, 15*time.Second)
 					vmReconciler.ReconcileAssigned(reconcileCtx, resp.AssignedVMIDs)
 					reconcileStop()
 				}
 			}
 		}
+		agentMetrics.RecordHeartbeat(hbCycleCtx, time.Since(hbStart), probeErr, vmCount)
+		hbSpan.SetAttributes(attribute.Int("latticeve.vms_monitored", vmCount))
+		if probeErr != nil {
+			hbSpan.RecordError(probeErr)
+			hbSpan.SetStatus(codes.Error, probeErr.Error())
+		}
+		hbSpan.End()
 		if probeErr != nil && ctx.Err() == nil {
 			log.Printf("host heartbeat failed: %v", probeErr)
 			if vmReconciler != nil && selfFenceAfter > 0 && !lastHeartbeatOK.IsZero() && !fenced && time.Since(lastHeartbeatOK) >= selfFenceAfter {
@@ -307,6 +349,7 @@ func run() error {
 				vmReconciler.FenceAllRunning(fenceCtx)
 				fenceStop()
 				fenced = true
+				agentMetrics.SetFenced(true)
 			}
 		}
 		timer := time.NewTimer(interval)

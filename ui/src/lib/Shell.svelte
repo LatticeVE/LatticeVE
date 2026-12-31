@@ -47,6 +47,21 @@
   let detailTick = $state(0);
   let openOIDCCreate = $state(false);
   let openLocalUserCreate = $state(false);
+  let syncingK3sImages = $state(false);
+
+  async function triggerK3sImageSync() {
+    if (syncingK3sImages) return;
+    syncingK3sImages = true;
+    try {
+      const res = await unwrap(client.POST('/api/v1/cluster/k3s-images/sync'));
+      notify(res.synced > 0 ? `Synced ${res.synced} official K3s image(s)` : 'Official K3s image catalog is up to date');
+      void catalog.refresh();
+    } catch (err) {
+      notify(message(err));
+    } finally {
+      syncingK3sImages = false;
+    }
+  }
   let changePWOpen = $state(false);
   let changePWCurrent = $state('');
   let changePWNew = $state('');
@@ -395,6 +410,12 @@
           {#if current==='hosts'}<button class="btn" disabled={!!unavailable} onclick={()=>request('join')}>Join host</button>{/if}
           {#if current==='projects' && (!me.capabilities || me.capabilities.system_admin)}<button class="btn" onclick={()=>request('account')}>Create account</button>{/if}
           {#if current==='invites'}<button class="btn" onclick={()=>request('accept-invite')}>Accept invite</button>{/if}
+          {#if current==='templates' && (!me.capabilities || me.capabilities.system_admin)}
+            <button class="btn" disabled={syncingK3sImages} onclick={() => void triggerK3sImageSync()}>
+              <RefreshCw size={14} class={syncingK3sImages ? 'animate-spin' : ''}/>
+              {syncingK3sImages ? 'Syncing K3s images…' : 'Sync K3s images'}
+            </button>
+          {/if}
           {#if current && scopedOfferings.includes(current) && catalog.project && (!me.capabilities || me.capabilities.system_admin)}
             <button class="btn" onclick={()=>request('create-global')}>Create global</button>
           {/if}

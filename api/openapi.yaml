@@ -1174,6 +1174,28 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/cluster/k3s-images/sync:
+    post:
+      tags: [Cluster]
+      operationId: syncK3sImageCatalog
+      summary: Sync official K3s image templates immediately
+      description: Requires a system administrator principal. Fetches the configured LatticeVE-k3s-images catalog manifest and upserts official global K3s templates.
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Official K3s image catalog synced.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [synced, manifest_url]
+                properties:
+                  synced: { type: integer }
+                  manifest_url: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '502': { description: Failed to fetch or parse upstream K3s image manifest. }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/cluster/smtp:
     get:
       tags: [Cluster]

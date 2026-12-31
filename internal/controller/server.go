@@ -20,6 +20,7 @@ import (
 	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/jobs"
 	"github.com/latticeve/latticeve/internal/k3s"
+	"github.com/latticeve/latticeve/internal/telemetry"
 	"github.com/latticeve/latticeve/internal/templates"
 )
 
@@ -449,7 +450,10 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("DELETE /api/v1/cluster/alert-webhooks/{webhookID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteAlertWebhook(obsStore)))
 		mux.Handle("POST /api/v1/cluster/alert-webhooks/{webhookID}/test", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, testAlertWebhook(obsStore)))
 		metricsLimiter := newIPRateLimiter(120, time.Minute)
-		mux.Handle("GET /metrics", metricsLimiter.wrapHandler(metricsHandler(obsStore, opts.MetricsToken, authenticator, sessions, authorizer)))
+		mux.Handle("GET /metrics", metricsLimiter.wrapHandler(metricsHandler(obsStore, opts.MetricsToken, opts.TelemetryMetrics, authenticator, sessions, authorizer)))
+	}
+	if authorizer != nil {
+		mux.Handle("POST /api/v1/cluster/k3s-images/sync", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, syncK3sImageCatalog(opts.K3sImageSyncer)))
 	}
 	if opts.Storage != nil && accountAuthorizer != nil {
 		mux.Handle("GET /api/v1/projects/{projectID}/volumes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
@@ -554,7 +558,37 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if opts.UI != nil {
 		mux.Handle("/", uiHandler(opts.UI))
 	}
-	return securityHeadersMiddleware(withLocalPasswordPolicy(localUsers, auditMiddleware(opts.Ops, mux)))
+	handler := securityHeadersMiddleware(withLocalPasswordPolicy(localUsers, auditMiddleware(opts.Ops, mux)))
+	return telemetry.WrapHTTPHandler(handler, opts.TelemetryMetrics)
+}
+
+func syncK3sImageCatalog(syncer *K3sImageSyncer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if syncer == nil || syncer.Store == nil {
+			writeProblem(w, "official K3s image catalog sync is disabled or template store is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		manifestURL := strings.TrimSpace(syncer.ManifestURL)
+		if manifestURL == "" {
+			manifestURL = k3s.DefaultImageCatalogURL
+		}
+		switch strings.ToLower(manifestURL) {
+		case "off", "disabled":
+			writeProblem(w, "official K3s image catalog sync is disabled", http.StatusServiceUnavailable)
+			return
+		}
+		syncCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		count, err := syncer.SyncOnce(syncCtx)
+		if err != nil {
+			writeProblem(w, "failed to sync official K3s image catalog: "+err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Synced      int    `json:"synced"`
+			ManifestURL string `json:"manifest_url"`
+		}{Synced: count, ManifestURL: manifestURL})
+	}
 }
 
 func securityHeadersMiddleware(next http.Handler) http.Handler {
