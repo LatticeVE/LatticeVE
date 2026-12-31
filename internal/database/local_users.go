@@ -621,3 +621,64 @@ func (c *Catalog) BootstrapLocalAdmin(ctx context.Context, spec catalog.LocalUse
 	}
 	return user, nil
 }
+
+// ResetLocalUserPasswordCLI resets an existing local user's password from the
+// controller CLI (`latticeve reset-password`), clears any lockout, and revokes
+// all active browser sessions and API keys for that user.
+func (c *Catalog) ResetLocalUserPasswordCLI(ctx context.Context, username, newPassword string, mustChange bool) (catalog.LocalUser, error) {
+	normUser, err := authn.ValidateUsername(username)
+	if err != nil {
+		return catalog.LocalUser{}, catalog.ErrInvalidSpecification
+	}
+	newHash, err := authn.HashPassword(newPassword)
+	if err != nil {
+		return catalog.LocalUser{}, catalog.ErrInvalidSpecification
+	}
+
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return catalog.LocalUser{}, err
+	}
+	defer tx.Rollback(context.Background())
+
+	var userID, storedUsername string
+	err = tx.QueryRow(ctx, `SELECT u.id::text, u.username
+		FROM latticeve.local_users u
+		WHERE lower(u.username) = $1 FOR UPDATE OF u`, normUser).
+		Scan(&userID, &storedUsername)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.LocalUser{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.LocalUser{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.local_users
+		SET password_hash = $2, must_change_password = $3, failed_attempts = 0, locked_until = NULL,
+			password_updated_at = clock_timestamp(), updated_at = clock_timestamp()
+		WHERE id = $1`, userID, newHash, mustChange); err != nil {
+		return catalog.LocalUser{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.browser_sessions
+		SET revoked_at = clock_timestamp()
+		WHERE issuer = $1 AND subject = $2 AND revoked_at IS NULL`,
+		authn.LocalAdminIssuer, storedUsername); err != nil {
+		return catalog.LocalUser{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.api_keys
+		SET state = 'revoked'
+		WHERE issuer = $1 AND subject = $2 AND state = 'active'`,
+		authn.LocalAdminIssuer, storedUsername); err != nil {
+		return catalog.LocalUser{}, err
+	}
+	user, err := scanLocalUser(tx.QueryRow(ctx, `SELECT `+localUserSelectColumns+`
+		FROM latticeve.local_users u
+		JOIN latticeve.principals p ON p.id = u.principal_id
+		WHERE u.id = $1`, userID))
+	if err != nil {
+		return catalog.LocalUser{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return catalog.LocalUser{}, err
+	}
+	return user, nil
+}

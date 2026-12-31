@@ -242,6 +242,38 @@ func TestLocalAccessPostgres(t *testing.T) {
 		t.Fatalf("BootstrapLocalAdmin with allowExisting=true = %#v err=%v", bootAdmin2, err)
 	}
 
+	// ResetLocalUserPasswordCLI clears lockout, rotates password, sets must_change_password,
+	// and revokes active browser sessions and API keys.
+	admin2SessHash := digest("admin2-before-cli-reset")
+	if _, _, err := store.AuthenticateLocalPassword(ctx, "admin2", "second-admin-pw-2026", admin2SessHash, csrfToken, expiresAt); err != nil {
+		t.Fatalf("AuthenticateLocalPassword admin2: %v", err)
+	}
+	_, admin2APIKey, err := store.CreateAPIKey(ctx, catalog.Principal{Issuer: authn.LocalAdminIssuer, Subject: "admin2", Type: "user"}, catalog.APIKeySpec{Name: "admin2-cli-reset"})
+	if err != nil {
+		t.Fatalf("CreateAPIKey admin2: %v", err)
+	}
+	exec(`UPDATE latticeve.local_users SET failed_attempts = 5, locked_until = clock_timestamp() + interval '10 minutes' WHERE id = $1`, bootAdmin2.ID)
+	resetUser, err := store.ResetLocalUserPasswordCLI(ctx, "ADMIN2", "recovered-admin2-pw-2026", true)
+	if err != nil || resetUser.Username != "admin2" || !resetUser.MustChangePassword || resetUser.FailedAttempts != 0 || resetUser.LockedUntil != nil {
+		t.Fatalf("ResetLocalUserPasswordCLI = %#v err=%v", resetUser, err)
+	}
+	if _, err := store.GetBrowserSession(ctx, admin2SessHash); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected browser session revoked after CLI reset, err=%v", err)
+	}
+	if _, err := store.AuthenticateAPIKey(ctx, admin2APIKey); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected API key revoked after CLI reset, err=%v", err)
+	}
+	admin2SessAfter := digest("admin2-after-cli-reset")
+	if _, _, err := store.AuthenticateLocalPassword(ctx, "admin2", "second-admin-pw-2026", admin2SessAfter, csrfToken, expiresAt); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected old password rejected after CLI reset, err=%v", err)
+	}
+	if _, _, err := store.AuthenticateLocalPassword(ctx, "admin2", "recovered-admin2-pw-2026", admin2SessAfter, csrfToken, expiresAt); err != nil {
+		t.Fatalf("expected new password accepted after CLI reset, err=%v", err)
+	}
+	if _, err := store.ResetLocalUserPasswordCLI(ctx, "no-such-user", "recovered-admin2-pw-2026", false); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("ResetLocalUserPasswordCLI unknown user err = %v, want ErrNotFound", err)
+	}
+
 	// Removing the local administrator roles must not reopen initial setup
 	// because create-admin recorded a permanent completion marker.
 	exec(`DELETE FROM latticeve.system_role_bindings srb USING latticeve.principals p
