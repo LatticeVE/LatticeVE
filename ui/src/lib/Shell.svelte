@@ -22,14 +22,15 @@
   import SetupWizard from './SetupWizard.svelte';
   import OIDCSettings from './OIDCSettings.svelte';
   import LocalUsersSettings from './LocalUsersSettings.svelte';
+  import ProfileSettings from './ProfileSettings.svelte';
   import SMTPSettings from './SMTPSettings.svelte';
   import WebhookSettings from './WebhookSettings.svelte';
   import Roles from './Roles.svelte';
   import Operation from './Operation.svelte';
   import ConsoleFooter from './ConsoleFooter.svelte';
 
-  let { current, setup = false, resourceID, routeScope, initialTab, catalog, client, upload, consoleClient, me, signOut }: {
-    current?: Kind; setup?: boolean; resourceID?: string; routeScope?: Partial<Scope>; initialTab?: string;
+  let { current, setup = false, profile = false, resourceID, routeScope, initialTab, catalog, client, upload, consoleClient, me, signOut }: {
+    current?: Kind; setup?: boolean; profile?: boolean; resourceID?: string; routeScope?: Partial<Scope>; initialTab?: string;
     catalog: Catalog; client: Client;
     upload: (path: string, file: File, onProgress?: (loaded: number, total: number) => void) => Promise<Record<string, unknown>>;
     consoleClient: ConsoleClient; me: Principal; signOut: () => Promise<void>;
@@ -257,6 +258,21 @@
   <main>
     {#if setup}
       <SetupWizard {catalog} {client} {upload} scope={catalog.scope} back={() => { dismissWelcome(); void goto(scopedHref('/', catalog.scope)); }} {notify}/>
+    {:else if profile}
+      <div class="heading panel">
+        <div class="heading-left">
+          <nav class="crumbs page-crumbs muted text-xs" aria-label="Breadcrumb">
+            <a href={scopedHref('/', catalog.scope)} class="crumb-home"><Home size={12}/>Dashboard</a>
+            <ChevronRight size={12}/>
+            <span class="crumb-current">Profile &amp; settings</span>
+          </nav>
+          <div class="heading-title">
+            <h1>Profile &amp; settings</h1>
+            <span class="context muted text-xs">Personal</span>
+          </div>
+        </div>
+      </div>
+      <ProfileSettings {me} {catalog} {client} {notify}/>
     {:else if showWelcome}
       <section class="welcome-gate" aria-labelledby="welcome-heading">
         <div class="welcome-card panel">
@@ -455,9 +471,11 @@
               {/if}
               <span class="spacer"></span>
               <span class="text-xs muted">
-                {kind === 'members'
-                  ? 'Assigning a role replaces any existing role for the same principal.'
-                  : 'One-time tokens — no email is sent; share through a trusted channel.'}
+                {#if kind === 'members'}
+                  System administrators have implicit access to all accounts and projects{#if canViewSystem} (<a class="underline" href={scopedHref('/local-users', catalog.scope)}>manage local users</a>){/if}.
+                {:else}
+                  One-time tokens — no email is sent; share through a trusted channel.
+                {/if}
               </span>
             </div>
           {:else if kind === 'api-keys'}
