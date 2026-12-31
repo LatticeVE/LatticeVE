@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
     Activity, Bell, ChevronsUpDown, Check, ChevronDown, ChevronRight, FolderKanban, Globe,
-    KeyRound, LayoutDashboard, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Sun, Users, X
+    KeyRound, KeySquare, LayoutDashboard, LogOut, Menu, Moon, PanelLeftClose, PanelLeftOpen, Search, Sun, UserCog, Users, X
   } from '@lucide/svelte';
   import { Dialog, DropdownMenu } from 'bits-ui';
   import { untrack } from 'svelte';
@@ -24,6 +24,18 @@
   let dark = $state(document.documentElement.dataset.theme === 'dark');
   const searchShortcut = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? '⌘ K' : 'Ctrl K';
   const canViewSystem = $derived(!me.capabilities || me.capabilities.system_view);
+  const profileRole = $derived(
+    me.capabilities?.system_admin
+      ? 'System admin'
+      : me.capabilities?.system_view
+        ? 'System reader'
+        : 'Member'
+  );
+  const profileSource = $derived.by(() => {
+    if (me.local_user) return 'Local account';
+    if (me.issuer === 'urn:latticeve:local') return 'Break-glass CLI';
+    try { return new URL(me.issuer).host; } catch { return me.issuer || 'SSO'; }
+  });
   const openAlerts = $derived(catalog.data.alerts.filter(a => a.state === 'open').length);
   const activityCount = $derived(catalog.active + (canViewSystem ? openAlerts : 0));
   const visible = (route: string) => !systemOnlyKinds.has(route as Kind) || canViewSystem;
@@ -79,8 +91,16 @@
   $effect(() => {
     const desktop = matchMedia('(width > 1050px)');
     const closeDrawer = () => { if (desktop.matches) mobile = false; };
+    const syncTheme = (e: Event) => {
+      const next = (e as CustomEvent<string>).detail;
+      if (next === 'dark' || next === 'light') dark = next === 'dark';
+    };
     desktop.addEventListener('change', closeDrawer);
-    return () => desktop.removeEventListener('change', closeDrawer);
+    window.addEventListener('lattice-theme-change', syncTheme);
+    return () => {
+      desktop.removeEventListener('change', closeDrawer);
+      window.removeEventListener('lattice-theme-change', syncTheme);
+    };
   });
 
   function toggleGroup(group: string) {
@@ -246,14 +266,15 @@
         <ChevronsUpDown size={14} class="muted profile-chevron"/>
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content class="floating dropdown max-w-xs" align="end" side="bottom" sideOffset={8}>
+        <DropdownMenu.Content class="floating dropdown min-w-52 max-w-xs" align="end" side="bottom" sideOffset={8}>
           <div class="p-2 break-all">
             <p class="font-medium">{me.subject}</p>
-            <p class="text-xs muted capitalize">{me.principal_type} · {me.issuer}</p>
-            {#if me.expires_at}<p class="text-xs muted">Expires {new Date(me.expires_at).toLocaleString()}</p>{/if}
+            <p class="text-xs muted">{profileRole} · {profileSource}</p>
           </div>
+          <DropdownMenu.Item class="option border-t border-border" onSelect={() => { location.hash = scopedHref('/profile', catalog.scope); }}><UserCog size={15}/>Profile &amp; settings</DropdownMenu.Item>
+          <DropdownMenu.Item class="option" onSelect={() => { location.hash = scopedHref('/api-keys', catalog.scope); }}><KeySquare size={15}/>API keys</DropdownMenu.Item>
           {#if me.local_user && onChangePassword}
-            <DropdownMenu.Item class="option border-t border-border" onSelect={onChangePassword}><KeyRound size={15}/>Change password</DropdownMenu.Item>
+            <DropdownMenu.Item class="option" onSelect={onChangePassword}><KeyRound size={15}/>Change password</DropdownMenu.Item>
           {/if}
           <DropdownMenu.Item class="option border-t border-border" onSelect={signOut}><LogOut size={15}/>Sign out</DropdownMenu.Item>
         </DropdownMenu.Content>

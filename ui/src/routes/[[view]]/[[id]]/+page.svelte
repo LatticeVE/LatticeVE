@@ -7,12 +7,13 @@
 
   const current = $derived(kinds.find(k => k === page.params.view));
   const setup = $derived(page.params.view === 'setup');
+  const profile = $derived(page.params.view === 'profile');
   const resourceID = $derived(page.params.id || undefined);
   const ctx = $derived(routeContext(page.url));
 </script>
-<svelte:head><title>{setup ? 'Setup Wizard' : current ? views[current][0] : 'Overview'} · LatticeVE</title></svelte:head>
+<svelte:head><title>{setup ? 'Setup Wizard' : profile ? 'Profile & settings' : current ? views[current][0] : 'Overview'} · LatticeVE</title></svelte:head>
 <Session>
   {#snippet children(session)}
-    <Shell {current} {setup} {resourceID} routeScope={ctx.scope} initialTab={ctx.tab} {...session}/>
+    <Shell {current} {setup} {profile} {resourceID} routeScope={ctx.scope} initialTab={ctx.tab} {...session}/>
   {/snippet}
 </Session>
