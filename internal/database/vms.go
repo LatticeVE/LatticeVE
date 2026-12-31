@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -37,6 +38,7 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		(hasTemplate && !catalog.ValidUUID(spec.TemplateID)) ||
 		(hasISO && !catalog.ValidUUID(spec.ISOID)) ||
 		spec.RootDiskBytes < 0 || (spec.RootDiskBytes > 0 && spec.RootDiskBytes%512 != 0) ||
+		len(spec.DataDisks) > 8 ||
 		(spec.NetworkID != "" && !catalog.ValidUUID(spec.NetworkID)) ||
 		(spec.StoragePoolID != "" && !catalog.ValidUUID(spec.StoragePoolID)) ||
 		!utf8.ValidString(spec.CloudInitUserData) || strings.ContainsRune(spec.CloudInitUserData, '\x00') || len(spec.CloudInitUserData) > 32768 ||
@@ -44,21 +46,54 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		!utf8.ValidString(spec.IdempotencyKey) || strings.ContainsRune(spec.IdempotencyKey, '\x00') || strings.TrimSpace(spec.IdempotencyKey) == "" || len([]rune(spec.IdempotencyKey)) > 200 {
 		return catalog.VM{}, "", errors.New("invalid VM identity, project, boot source, offering, root disk size, or name")
 	}
+	normalizedDisks := make([]catalog.VMDataDiskSpec, 0, len(spec.DataDisks))
+	var dataDisksBytes int64
+	for _, d := range spec.DataDisks {
+		if d.SizeBytes < (1<<30) || d.SizeBytes%512 != 0 {
+			return catalog.VM{}, "", catalog.ErrInvalidSpecification
+		}
+		if d.SizeBytes > (1<<62)-dataDisksBytes {
+			return catalog.VM{}, "", catalog.ErrInvalidSpecification
+		}
+		fmtName := strings.TrimSpace(d.Format)
+		if fmtName == "" {
+			fmtName = "raw"
+		}
+		if fmtName != "raw" && fmtName != "qcow2" {
+			return catalog.VM{}, "", catalog.ErrInvalidSpecification
+		}
+		diskName := strings.TrimSpace(d.Name)
+		if diskName != "" && (!utf8.ValidString(diskName) || strings.ContainsRune(diskName, '\x00') || len([]rune(diskName)) > 128) {
+			return catalog.VM{}, "", catalog.ErrInvalidSpecification
+		}
+		poolID := strings.TrimSpace(d.StoragePoolID)
+		if poolID != "" && !catalog.ValidUUID(poolID) {
+			return catalog.VM{}, "", catalog.ErrInvalidSpecification
+		}
+		dataDisksBytes += d.SizeBytes
+		normalizedDisks = append(normalizedDisks, catalog.VMDataDiskSpec{
+			Name:          diskName,
+			SizeBytes:     d.SizeBytes,
+			Format:        fmtName,
+			StoragePoolID: poolID,
+		})
+	}
 	var cloudInitHash string
 	if spec.CloudInitUserData != "" {
 		sum := sha256.Sum256([]byte(spec.CloudInitUserData))
 		cloudInitHash = hex.EncodeToString(sum[:])
 	}
 	request, err := json.Marshal(struct {
-		Name            string `json:"name"`
-		TemplateID      string `json:"template_id,omitempty"`
-		ISOID           string `json:"iso_id,omitempty"`
-		OfferingID      string `json:"offering_id"`
-		RootDiskBytes   int64  `json:"root_disk_bytes,omitempty"`
-		NetworkID       string `json:"network_id,omitempty"`
-		StoragePoolID   string `json:"storage_pool_id,omitempty"`
-		CloudInitSHA256 string `json:"cloud_init_sha256,omitempty"`
-	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.ISOID, spec.OfferingID, spec.RootDiskBytes, spec.NetworkID, spec.StoragePoolID, cloudInitHash})
+		Name            string                   `json:"name"`
+		TemplateID      string                   `json:"template_id,omitempty"`
+		ISOID           string                   `json:"iso_id,omitempty"`
+		OfferingID      string                   `json:"offering_id"`
+		RootDiskBytes   int64                    `json:"root_disk_bytes,omitempty"`
+		DataDisks       []catalog.VMDataDiskSpec `json:"data_disks,omitempty"`
+		NetworkID       string                   `json:"network_id,omitempty"`
+		StoragePoolID   string                   `json:"storage_pool_id,omitempty"`
+		CloudInitSHA256 string                   `json:"cloud_init_sha256,omitempty"`
+	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.ISOID, spec.OfferingID, spec.RootDiskBytes, normalizedDisks, spec.NetworkID, spec.StoragePoolID, cloudInitHash})
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
@@ -173,7 +208,7 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	}
 	rows.Close()
 	if quotaExceeded(limits, "instances", usedInstances, 1) || quotaExceeded(limits, "vcpus", usedCPUs, int64(cpus)) ||
-		quotaExceeded(limits, "memory_bytes", usedMemory, memoryBytes) || quotaExceeded(limits, "storage_bytes", usedDisk, diskBytes) {
+		quotaExceeded(limits, "memory_bytes", usedMemory, memoryBytes) || quotaExceeded(limits, "storage_bytes", usedDisk, diskBytes+dataDisksBytes) {
 		return catalog.VM{}, "", catalog.ErrQuotaExceeded
 	}
 	vmID, err := newUUID()
@@ -182,9 +217,10 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	}
 	var netConfig string
 	var portID, portMAC string
+	var vmZoneID string
 	if spec.NetworkID != "" {
-		var netState string
-		err = tx.QueryRow(ctx, `SELECT state FROM latticeve.networks WHERE id = $1 AND project_id = $2 FOR SHARE`, spec.NetworkID, projectID).Scan(&netState)
+		var netState, netZoneID string
+		err = tx.QueryRow(ctx, `SELECT state, zone_id::text FROM latticeve.networks WHERE id = $1 AND project_id = $2 FOR SHARE`, spec.NetworkID, projectID).Scan(&netState, &netZoneID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.VM{}, "", catalog.ErrNotFound
 		}
@@ -194,6 +230,7 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		if netState == "deleting" || netState == "error" {
 			return catalog.VM{}, "", catalog.ErrConflict
 		}
+		vmZoneID = netZoneID
 		portID, err = newUUID()
 		if err != nil {
 			return catalog.VM{}, "", err
@@ -202,8 +239,8 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	}
 	var preferredPool *string
 	if spec.StoragePoolID != "" {
-		var poolState string
-		err = tx.QueryRow(ctx, `SELECT state FROM latticeve.storage_pools WHERE id = $1 FOR SHARE`, spec.StoragePoolID).Scan(&poolState)
+		var poolState, poolZoneID string
+		err = tx.QueryRow(ctx, `SELECT state, zone_id::text FROM latticeve.storage_pools WHERE id = $1 FOR SHARE`, spec.StoragePoolID).Scan(&poolState, &poolZoneID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.VM{}, "", catalog.ErrNotFound
 		}
@@ -213,7 +250,62 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		if poolState != "enabled" {
 			return catalog.VM{}, "", catalog.ErrConflict
 		}
+		if vmZoneID != "" && !strings.EqualFold(vmZoneID, poolZoneID) {
+			return catalog.VM{}, "", catalog.ErrConflict
+		}
+		vmZoneID = poolZoneID
 		preferredPool = &spec.StoragePoolID
+	}
+	runtime := "libvirt"
+	if tplFormat == "firecracker_ext4" {
+		runtime = "firecracker"
+	}
+	if len(normalizedDisks) > 0 {
+		for _, d := range normalizedDisks {
+			if runtime == "firecracker" && d.Format != "raw" {
+				return catalog.VM{}, "", catalog.ErrInvalidSpecification
+			}
+			if d.StoragePoolID != "" {
+				var pState, pZone string
+				err = tx.QueryRow(ctx, `SELECT state, zone_id::text FROM latticeve.storage_pools WHERE id = $1 FOR SHARE`, d.StoragePoolID).Scan(&pState, &pZone)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return catalog.VM{}, "", catalog.ErrNotFound
+				}
+				if err != nil {
+					return catalog.VM{}, "", err
+				}
+				if pState != "enabled" {
+					return catalog.VM{}, "", catalog.ErrConflict
+				}
+				if vmZoneID != "" && !strings.EqualFold(vmZoneID, pZone) {
+					return catalog.VM{}, "", catalog.ErrConflict
+				}
+				vmZoneID = pZone
+			}
+		}
+		if vmZoneID == "" {
+			zRows, err := tx.Query(ctx, `SELECT id::text FROM latticeve.zones WHERE state = 'enabled' ORDER BY created_at ASC LIMIT 2`)
+			if err != nil {
+				return catalog.VM{}, "", err
+			}
+			var enabledZones []string
+			for zRows.Next() {
+				var zid string
+				if err := zRows.Scan(&zid); err != nil {
+					zRows.Close()
+					return catalog.VM{}, "", err
+				}
+				enabledZones = append(enabledZones, zid)
+			}
+			zRows.Close()
+			if err := zRows.Err(); err != nil {
+				return catalog.VM{}, "", err
+			}
+			if len(enabledZones) != 1 {
+				return catalog.VM{}, "", catalog.ErrInvalidSpecification
+			}
+			vmZoneID = enabledZones[0]
+		}
 	}
 	userData := spec.CloudInitUserData
 	if len(spec.SSHKeyIDs) > 0 {
@@ -231,16 +323,44 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		}
 		cloudInitEncrypted = true
 	}
-	runtime := "libvirt"
-	if tplFormat == "firecracker_ext4" {
-		runtime = "firecracker"
-	}
 	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
 		(id,project_id,name,template_id,iso_id,offering_id,runtime,cpus,memory_bytes,root_disk_bytes,preferred_storage_pool_id,cloud_init_user_data,cloud_init_encrypted,cloud_init_network_config)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING `+vmColumns,
 		vmID, projectID, strings.TrimSpace(spec.Name), nullableText(spec.TemplateID), nullableText(spec.ISOID), spec.OfferingID, runtime, cpus, memoryBytes, diskBytes, preferredPool, userData, cloudInitEncrypted, netConfig))
 	if err != nil {
 		return catalog.VM{}, "", mapConflict(err)
+	}
+	if len(normalizedDisks) > 0 {
+		baseNameRunes := []rune(strings.TrimSpace(spec.Name))
+		if len(baseNameRunes) > 118 {
+			baseNameRunes = baseNameRunes[:118]
+		}
+		baseName := string(baseNameRunes)
+		for idx, d := range normalizedDisks {
+			volID, err := newUUID()
+			if err != nil {
+				return catalog.VM{}, "", err
+			}
+			volName := d.Name
+			if volName == "" {
+				volName = fmt.Sprintf("%s-disk-%d", baseName, idx+1)
+			}
+			devName := fmt.Sprintf("vd%c", 'b'+idx)
+			var volPool *string
+			if d.StoragePoolID != "" {
+				p := d.StoragePoolID
+				volPool = &p
+			} else if preferredPool != nil {
+				p := *preferredPool
+				volPool = &p
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.volumes
+				(id, project_id, zone_id, storage_pool_id, name, size_bytes, format, state, attached_vm_id, device_name)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, 'attached', $8, $9)`,
+				volID, projectID, vmZoneID, volPool, volName, d.SizeBytes, d.Format, vmID, devName); err != nil {
+				return catalog.VM{}, "", mapConflict(err)
+			}
+		}
 	}
 	if spec.NetworkID != "" {
 		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address)

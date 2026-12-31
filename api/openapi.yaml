@@ -6879,6 +6879,15 @@ components:
         members:
           type: array
           items: { $ref: '#/components/schemas/Member' }
+    VMDataDiskInput:
+      type: object
+      additionalProperties: false
+      required: [size_bytes]
+      properties:
+        name: { $ref: '#/components/schemas/ResourceName' }
+        size_bytes: { type: integer, format: int64, minimum: 1073741824, multipleOf: 512, description: Additional data disk size in bytes (minimum 1 GiB, 512-byte aligned). }
+        format: { type: string, enum: [raw, qcow2], default: raw, description: Disk image format (Firecracker requires raw). }
+        storage_pool_id: { type: string, format: uuid, description: Optional storage pool UUID (defaults to the VM storage pool). }
     CreateVMInput:
       type: object
       additionalProperties: false
@@ -6889,6 +6898,11 @@ components:
         iso_id: { type: string, format: uuid, description: Bootable ISO UUID stored in Secondary Storage for KVM OS installation (mutually exclusive with template_id). }
         offering_id: { type: string, format: uuid }
         root_disk_bytes: { type: integer, format: int64, minimum: 0, multipleOf: 512, description: Optional custom root disk size in bytes (512-byte aligned; 0 uses the instance type root_disk_bytes). }
+        data_disks:
+          type: array
+          maxItems: 8
+          description: Optional additional data disks provisioned as attached project volumes (vdb..vdi) on initial boot.
+          items: { $ref: '#/components/schemas/VMDataDiskInput' }
         network_id: { type: string, format: uuid }
         storage_pool_id: { type: string, format: uuid }
         cloud_init_user_data: { type: string, maxLength: 32768 }

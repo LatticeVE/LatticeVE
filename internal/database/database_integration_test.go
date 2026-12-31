@@ -3755,8 +3755,10 @@ func testRemainingFeaturesPostgres(
 		t.Fatalf("RecordVerifiedISO: %v", err)
 	}
 	const customRootDisk = int64(2) << 30
+	const dataDiskSize = int64(2) << 30
 	isoVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, projID, catalog.VMCreateSpec{
 		Name: "iso-install-vm", ISOID: secISO.ID, OfferingID: vmOfferingID, RootDiskBytes: customRootDisk,
+		DataDisks:     []catalog.VMDataDiskSpec{{SizeBytes: dataDiskSize, Format: "qcow2"}},
 		StoragePoolID: poolID, IdempotencyKey: "iso-install-vm-create",
 	})
 	if err != nil {
@@ -3795,6 +3797,9 @@ func testRemainingFeaturesPostgres(
 		if claim.VMID == isoVM.ID && claim.Action == "create" {
 			if claim.BootISOID != secISO.ID || claim.TemplateID != "" || claim.RootDiskBytes != customRootDisk {
 				t.Fatalf("isoVM create task = %#v, want boot_iso_id=%s empty template_id root_disk=%d", claim, secISO.ID, customRootDisk)
+			}
+			if len(claim.DataVolumes) != 1 || claim.DataVolumes[0].DeviceName != "vdb" || claim.DataVolumes[0].SizeBytes != dataDiskSize || claim.DataVolumes[0].Format != "qcow2" || claim.DataVolumes[0].StoragePoolID != poolID {
+				t.Fatalf("isoVM DataVolumes = %#v, want 1 vdb 2GiB qcow2 on pool %s", claim.DataVolumes, poolID)
 			}
 			if err := catalogStore.HostCanDownloadISO(ctx, hostID, hostFP, secISO.ID); err != nil {
 				t.Fatalf("HostCanDownloadISO: %v", err)

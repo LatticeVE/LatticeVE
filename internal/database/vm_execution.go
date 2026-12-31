@@ -307,6 +307,14 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 							JOIN latticeve.affinity_group_members peer ON peer.affinity_group_id = ag.id AND peer.vm_id <> vm.id
 							JOIN latticeve.virtual_machines pvm ON pvm.id = peer.vm_id AND pvm.state <> 'deleted'
 							WHERE agm.vm_id = vm.id AND ag.type = 'host_affinity' AND pvm.host_id IS NOT NULL AND pvm.host_id <> $1::uuid
+						) AND NOT EXISTS (
+							SELECT 1 FROM latticeve.volumes v
+							WHERE v.attached_vm_id = vm.id AND v.state = 'attached'
+								AND (v.zone_id <> $2::uuid
+									OR (v.storage_pool_id IS NOT NULL AND NOT EXISTS (
+										SELECT 1 FROM latticeve.host_storage_pools vhsp
+										WHERE vhsp.host_id = $1::uuid AND vhsp.storage_pool_id = v.storage_pool_id AND vhsp.state = 'enabled'
+									)))
 						)
 					)
 				))
@@ -541,6 +549,13 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		}
 
 		if (action == "create" || action == "start") && task.StoragePoolID != "" {
+			if action == "create" {
+				if _, err := tx.Exec(ctx, `UPDATE latticeve.volumes
+					SET storage_pool_id = $2::uuid, updated_at = now()
+					WHERE attached_vm_id = $1::uuid AND state = 'attached' AND storage_pool_id IS NULL`, vmID, task.StoragePoolID); err != nil {
+					return catalog.HostVMTask{}, false, err
+				}
+			}
 			vRows, err := tx.Query(ctx, `SELECT v.id::text, v.name, v.device_name, v.size_bytes, v.format,
 				COALESCE(v.storage_pool_id::text, $2::text),
 				COALESCE(hsp.local_path, $3::text)
