@@ -30,25 +30,12 @@ export const sections = {
     templates: ['Templates', Disc3, 'Register template'],
     isos: ['ISOs', Disc, 'Register ISO']
   },
-  Events: {
-    events: ['Events', ScrollText, ''],
-    alerts: ['Alerts', Bell, 'Create alert'],
-    jobs: ['Jobs', Activity, 'Track job'],
-    usage: ['Usage', Gauge, 'Capture snapshot']
-  },
-  Projects: {
-    projects: ['Projects', FolderKanban, 'Create project']
-  },
-  Accounts: {
-    accounts: ['Tenant accounts', Building2, 'Create account'],
-    members: ['Members', Users, 'Assign role'],
-    invites: ['Invites', Mail, 'Create invite'],
-    roles: ['Roles', Shield, ''],
-    'api-keys': ['API keys', KeySquare, 'Create API key']
-  },
   Offerings: {
     'vm-offerings': ['Compute offerings', CircuitBoard, 'Create offering'],
     'network-offerings': ['Network offerings', Layers3, 'Create offering']
+  },
+  Projects: {
+    projects: ['Projects', FolderKanban, 'Create project']
   },
   Infrastructure: {
     zones: ['Zones', MapPin, 'Create zone'],
@@ -61,6 +48,19 @@ export const sections = {
     'oidc-providers': ['SSO / OIDC', SlidersHorizontal, 'Add provider'],
     'local-users': ['Local users', Users, 'Create user'],
     smtp: ['Email / SMTP', Mail, '']
+  },
+  Events: {
+    events: ['Events', ScrollText, ''],
+    alerts: ['Alerts', Bell, 'Create alert'],
+    jobs: ['Jobs', Activity, 'Track job'],
+    usage: ['Usage', Gauge, 'Capture snapshot']
+  },
+  Accounts: {
+    accounts: ['Tenant accounts', Building2, 'Create account'],
+    members: ['Members', Users, 'Assign role'],
+    invites: ['Invites', Mail, 'Create invite'],
+    roles: ['Roles', Shield, ''],
+    'api-keys': ['API keys', KeySquare, 'Create API key']
   }
 } as const;
 export const views = {
@@ -68,12 +68,12 @@ export const views = {
   ...sections.Storage,
   ...sections.Network,
   ...sections.Images,
-  ...sections.Events,
-  ...sections.Projects,
-  ...sections.Accounts,
   ...sections.Offerings,
+  ...sections.Projects,
   ...sections.Infrastructure,
-  ...sections.Configuration
+  ...sections.Configuration,
+  ...sections.Events,
+  ...sections.Accounts
 };
 export type Kind = keyof typeof views;
 export const kinds = Object.keys(views) as Kind[];
@@ -82,12 +82,12 @@ export const sectionIcons: Record<keyof typeof sections, typeof Monitor> = {
   Storage: HardDrive,
   Network: Network,
   Images: Disc3,
-  Events: Activity,
-  Projects: FolderKanban,
-  Accounts: Users,
   Offerings: Layers3,
+  Projects: FolderKanban,
   Infrastructure: Server,
-  Configuration: SlidersHorizontal
+  Configuration: SlidersHorizontal,
+  Events: Activity,
+  Accounts: Users
 };
 export const systemOnlyKinds = new Set<Kind>(['hosts', 'zones', 'storage-pools', 'provider-networks', 'agent-ca', 'accounts', 'oidc-providers', 'local-users', 'smtp', 'alerts']);
 export const teamAccessKinds: Kind[] = ['members', 'invites', 'roles'];

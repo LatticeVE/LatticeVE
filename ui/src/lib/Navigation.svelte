@@ -90,6 +90,8 @@
     } catch { /* ignore storage errors */ }
   }
 
+  const dividerBefore = new Set<string>(['Compute', 'Projects', 'Events']);
+
   function toggleTheme() {
     dark = !dark;
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
@@ -118,6 +120,7 @@
     {#each Object.entries(sections) as [group, items]}
       {const entries = $derived(navEntries(group, items))}
       {#if entries.length}
+        {#if dividerBefore.has(group)}<div class="nav-divider" aria-hidden="true"></div>{/if}
         {const GroupIcon = $derived(sectionIcons[group as keyof typeof sections])}
         {const hasActive = $derived(entries.some((e) => e.active))}
         {#if entries.length === 1 && group !== 'Configuration'}
@@ -155,7 +158,6 @@
             <button type="button" class={['group-toggle', { 'has-active': hasActive && !isOpen }]} aria-expanded={isOpen} onclick={() => toggleGroup(group)}>
               <GroupIcon size={16} class="group-icon"/>
               <span>{group}</span>
-              {#if hasActive && !isOpen}<span class="dot ml-1" style:color="var(--primary)" aria-hidden="true"></span>{/if}
               <span class="spacer"></span>
               {#if isOpen}<ChevronDown size={14}/>{:else}<ChevronRight size={14}/>{/if}
             </button>
@@ -279,9 +281,12 @@
   .nav-item.active{color:var(--side-active-fg);background:var(--side-active-bg);font-weight:530;box-shadow:inset -3px 0 0 var(--side-active-border)}
   .nav-item.active :global(svg){color:var(--side-active-fg)}
   .group{margin-top:2px}
+  .nav-divider{height:1px;margin:8px 16px;background:var(--side-line)}
+  nav.collapsed .nav-divider{margin:6px 12px}
   .group-toggle{width:100%;display:flex;align-items:center;gap:10px;padding:0 20px;min-height:40px;font-size:13.5px;font-weight:500;color:var(--side-fg);transition:background .15s,color .15s}
   .group-toggle :global(svg){color:var(--side-muted)}
   .group-toggle.has-active{color:var(--side-active-fg)}
+  .group-toggle.has-active :global(svg){color:var(--side-active-fg)}
   .group-items{background:var(--side-sub);padding:4px 0}
   .side-badge{border-radius:999px;padding:0 6px;font-size:11px;font-weight:600;line-height:18px;background:var(--primary);color:#fff}
   .side-badge.warn{background:var(--warning);color:#111}
