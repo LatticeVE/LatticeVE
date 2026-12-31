@@ -162,3 +162,78 @@ func runCreateAdmin(args []string) error {
 	}
 	return nil
 }
+
+func parseResetPasswordFlags(args []string) (createAdminConfig, error) {
+	var cfg createAdminConfig
+	fs := flag.NewFlagSet("reset-password", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.StringVar(&cfg.username, "username", "", "Local username whose password to reset")
+	fs.BoolVar(&cfg.mustChangePassword, "must-change-password", false, "Require password change on next sign-in")
+	fs.BoolVar(&cfg.passwordStdin, "password-stdin", false, "Read new password from stdin instead of prompting interactively")
+	fs.StringVar(&cfg.passwordFile, "password-file", "", "Read new password from a file instead of prompting interactively")
+	if err := fs.Parse(args); err != nil {
+		return createAdminConfig{}, err
+	}
+	if fs.NArg() > 0 {
+		return createAdminConfig{}, fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if strings.TrimSpace(cfg.username) == "" {
+		return createAdminConfig{}, errors.New("--username is required")
+	}
+	if _, err := authn.ValidateUsername(cfg.username); err != nil {
+		return createAdminConfig{}, fmt.Errorf("invalid --username: %w", err)
+	}
+	if cfg.passwordStdin && strings.TrimSpace(cfg.passwordFile) != "" {
+		return createAdminConfig{}, errors.New("specify at most one of --password-stdin or --password-file")
+	}
+	return cfg, nil
+}
+
+func runResetPassword(args []string) error {
+	cfg, err := parseResetPasswordFlags(args)
+	if err != nil {
+		return err
+	}
+	dsn := os.Getenv("LATTICEVE_DATABASE_URL")
+	if dsn == "" {
+		return errors.New("LATTICEVE_DATABASE_URL is required")
+	}
+	password, err := readCreateAdminPassword(
+		cfg,
+		os.Stdin,
+		os.Stderr,
+		func() bool { return term.IsTerminal(int(os.Stdin.Fd())) },
+		func() ([]byte, error) { return term.ReadPassword(int(os.Stdin.Fd())) },
+	)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	poolCfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return errors.New("invalid PostgreSQL configuration")
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	if err != nil {
+		return errors.New("invalid PostgreSQL configuration")
+	}
+	defer pool.Close()
+
+	opCtx, opCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer opCancel()
+	user, err := database.NewCatalog(pool).ResetLocalUserPasswordCLI(opCtx, cfg.username, password, cfg.mustChangePassword)
+	if err != nil {
+		return err
+	}
+	msg := fmt.Sprintf("Reset password for local user %q (cleared lockout and revoked active sessions and API keys).", user.Username)
+	if user.MustChangePassword {
+		msg += " Password change required on next sign-in."
+	}
+	if user.State != "active" {
+		msg += fmt.Sprintf(" Note: account state is currently %q.", user.State)
+	}
+	fmt.Println(msg)
+	return nil
+}

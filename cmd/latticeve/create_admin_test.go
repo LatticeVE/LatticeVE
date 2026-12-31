@@ -34,6 +34,25 @@ func TestParseCreateAdminFlags(t *testing.T) {
 	}
 }
 
+func TestParseResetPasswordFlags(t *testing.T) {
+	if _, err := parseResetPasswordFlags(nil); err == nil {
+		t.Fatal("expected error when --username is missing")
+	}
+	if _, err := parseResetPasswordFlags([]string{"--username", "installation-admin"}); err == nil {
+		t.Fatal("expected error for reserved username")
+	}
+	if _, err := parseResetPasswordFlags([]string{"--username", "admin", "--password-stdin", "--password-file", "/tmp/pw"}); err == nil {
+		t.Fatal("expected error when both --password-stdin and --password-file are set")
+	}
+	cfg, err := parseResetPasswordFlags([]string{"--username", "Admin", "--must-change-password", "--password-stdin"})
+	if err != nil {
+		t.Fatalf("parseResetPasswordFlags: %v", err)
+	}
+	if cfg.username != "Admin" || !cfg.mustChangePassword || !cfg.passwordStdin {
+		t.Fatalf("unexpected cfg: %+v", cfg)
+	}
+}
+
 func TestReadCreateAdminPassword(t *testing.T) {
 	// Stdin mode trims trailing newline and enforces min length.
 	pw, err := readCreateAdminPassword(
