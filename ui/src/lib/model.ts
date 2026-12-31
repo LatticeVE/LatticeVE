@@ -46,7 +46,6 @@ export const sections = {
   },
   Configuration: {
     'oidc-providers': ['SSO / OIDC', SlidersHorizontal, 'Add provider'],
-    'local-users': ['Local users', Users, 'Create user'],
     smtp: ['Email / SMTP', Mail, '']
   },
   Events: {
@@ -58,6 +57,7 @@ export const sections = {
   Accounts: {
     accounts: ['Tenant accounts', Building2, 'Create account'],
     members: ['Members', Users, 'Assign role'],
+    'local-users': ['Local users', Users, 'Create user'],
     invites: ['Invites', Mail, 'Create invite'],
     roles: ['Roles', Shield, ''],
     'api-keys': ['API keys', KeySquare, 'Create API key']
@@ -90,7 +90,7 @@ export const sectionIcons: Record<keyof typeof sections, typeof Monitor> = {
   Accounts: Users
 };
 export const systemOnlyKinds = new Set<Kind>(['hosts', 'zones', 'storage-pools', 'provider-networks', 'agent-ca', 'accounts', 'oidc-providers', 'local-users', 'smtp', 'alerts']);
-export const teamAccessKinds: Kind[] = ['members', 'invites', 'roles'];
+export const teamAccessKinds: Kind[] = ['members', 'local-users', 'invites', 'roles'];
 export const nestedNetworkKinds = new Set<Kind>(['ports', 'port-forwarding', 'vpn-tunnels', 'bgp-peers', 'vpc-peerings']);
 export const networkParentKind: Partial<Record<Kind, Kind>> = {
   ports: 'networks',

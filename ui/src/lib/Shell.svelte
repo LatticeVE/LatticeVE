@@ -1,11 +1,12 @@
 <script lang="ts">
   import { afterNavigate, goto } from '$app/navigation';
   import { untrack } from 'svelte';
-  import { ArrowLeft, ChevronRight, Home, KeyRound, LoaderCircle, Plus, RefreshCw, X } from '@lucide/svelte';
+  import { ArrowLeft, ChevronRight, Home, KeyRound, LoaderCircle, Plus, RefreshCw, Shield, X } from '@lucide/svelte';
   import { Dialog } from 'bits-ui';
   import VpcHeader from './VpcHeader.svelte';
   import type { Client, Principal } from './api';
   import { unwrap } from './api';
+  import type { components } from './schema';
   import type { ConsoleClient } from './consoleClient';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
@@ -114,6 +115,37 @@
   }
 
   const canViewSystem = $derived(!me.capabilities || me.capabilities.system_view);
+  type LocalUser = components['schemas']['LocalUser'];
+  const inheritedSystemAccess = $derived.by(() => {
+    const items: { id: string; subject: string; displayName: string; role: string; source: string }[] = [];
+    const localUsers = (catalog.data['local-users'] ?? []) as LocalUser[];
+    for (const u of localUsers) {
+      if (u.state === 'active' && (u.system_role === 'system_admin' || u.system_role === 'system_reader')) {
+        items.push({
+          id: u.id,
+          subject: u.username,
+          displayName: u.display_name || '',
+          role: u.system_role,
+          source: 'Local account'
+        });
+      }
+    }
+    const meSystemRole = me.capabilities?.system_admin ? 'system_admin' : me.capabilities?.system_view ? 'system_reader' : '';
+    if (meSystemRole && !me.local_user && !items.some(i => i.subject === me.subject)) {
+      let source = me.issuer === 'urn:latticeve:local' ? 'Break-glass CLI' : me.issuer || 'SSO';
+      if (me.issuer && me.issuer !== 'urn:latticeve:local') {
+        try { source = new URL(me.issuer).host; } catch { /* keep raw */ }
+      }
+      items.push({
+        id: `self:${me.subject}`,
+        subject: me.subject,
+        displayName: '',
+        role: meSystemRole,
+        source
+      });
+    }
+    return items;
+  });
   let welcomeDismissed = $state(
     (() => {
       try { return localStorage.getItem('lattice-welcome-dismissed') === '1'; }
@@ -158,7 +190,8 @@
     if (projectKinds.includes(current)) return `Project · ${catalog.project?.name ?? 'None selected'}`;
     if (zoneKinds.includes(current)) return `Zone · ${catalog.zone?.name ?? 'None selected'}`;
     if (current === 'projects' || current === 'accounts') return 'Tenancy';
-    if (current === 'oidc-providers' || current === 'local-users') return 'Cluster';
+    if (current === 'oidc-providers') return 'Cluster';
+    if (current === 'local-users') return 'System accounts';
     if (current === 'roles') return 'Access control';
     if (current === 'api-keys') return 'Personal';
     return 'Infrastructure';
@@ -396,8 +429,6 @@
         <Overview {catalog} {canViewSystem} createFirstResource={me.capabilities?.system_admin ? kind=>requestKind(kind, 'create') : undefined}/>
       {:else if current === 'oidc-providers'}
         <OIDCSettings {catalog} {client} {me} {notify} bind:openCreate={openOIDCCreate}/>
-      {:else if current === 'local-users'}
-        <LocalUsersSettings {catalog} {client} {me} {notify} bind:openCreate={openLocalUserCreate}/>
       {:else if current === 'smtp'}
         <SMTPSettings {client} {me} {notify}/>
         <WebhookSettings {client} {me} {notify}/>
@@ -435,12 +466,17 @@
         {#if teamAccessKinds.includes(current)}
           <nav class="access-tabs" aria-label="Team and access sections">
             <a href={scopedHref('/members', catalog.scope)} class={['access-tab', { active: current === 'members' }]}>Members <span class="tab-count">{catalog.data.members.length}</span></a>
+            {#if canViewSystem}
+              <a href={scopedHref('/local-users', catalog.scope)} class={['access-tab', { active: current === 'local-users' }]}>Local users <span class="tab-count">{catalog.data['local-users'].length}</span></a>
+            {/if}
             <a href={scopedHref('/invites', catalog.scope)} class={['access-tab', { active: current === 'invites' }]}>Invites <span class="tab-count">{catalog.data.invites.filter(i => i.state === 'pending').length}</span></a>
             <a href={scopedHref('/roles', catalog.scope)} class={['access-tab', { active: current === 'roles' }]}>Role catalog</a>
           </nav>
         {/if}
         {#if current === 'roles'}
           <Roles/>
+        {:else if current === 'local-users'}
+          <LocalUsersSettings {catalog} {client} {me} {notify} bind:openCreate={openLocalUserCreate}/>
         {:else}
           {const kind = $derived(current)}
           {#if kind === 'members' || kind === 'invites'}
@@ -472,7 +508,7 @@
               <span class="spacer"></span>
               <span class="text-xs muted">
                 {#if kind === 'members'}
-                  System administrators have implicit access to all accounts and projects{#if canViewSystem} (<a class="underline" href={scopedHref('/local-users', catalog.scope)}>manage local users</a>){/if}.
+                  Explicit bindings for this {catalog.scope.memberScope}. System administrators inherit access across all accounts and projects.
                 {:else}
                   One-time tokens — no email is sent; share through a trusted channel.
                 {/if}
@@ -509,6 +545,43 @@
               {/snippet}
               <Inventory {kind} {memory} rows={catalog.data[kind]} data={catalog.data} toolbar={kind === 'ports' ? scopedToolbar : undefined} {request} inspect={(item,tab)=>inspect(kind,item,tab)}/>
             {/key}
+          {/if}
+          {#if kind === 'members' && canViewSystem && inheritedSystemAccess.length}
+            <section class="panel mt-4 overflow-hidden">
+              <div class="row justify-between px-4 py-3 border-b border-border bg-canvas/50">
+                <div class="row gap-2">
+                  <Shield size={15} class="muted"/>
+                  <h2 class="text-sm font-semibold">Inherited system access</h2>
+                  <span class="badge">{inheritedSystemAccess.length}</span>
+                </div>
+                <a class="text-xs underline muted hover:text-ink" href={scopedHref('/local-users', catalog.scope)}>Manage local users</a>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                  <thead>
+                    <tr class="border-b border-border text-left text-xs muted">
+                      <th class="p-3">Principal</th>
+                      <th class="p-3">System role</th>
+                      <th class="p-3">Sign-in method</th>
+                      <th class="p-3">Effective scope</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each inheritedSystemAccess as principal (principal.id)}
+                      <tr class="border-b border-border last:border-b-0">
+                        <td class="p-3">
+                          <span class="mono font-medium">{principal.subject}</span>
+                          {#if principal.displayName}<span class="text-xs muted ml-2">{principal.displayName}</span>{/if}
+                        </td>
+                        <td class="p-3"><span class="badge mono">{principal.role}</span></td>
+                        <td class="p-3 text-xs muted">{principal.source}</td>
+                        <td class="p-3 text-xs muted">All accounts &amp; projects (inherited)</td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           {/if}
         {/if}
       {/if}
