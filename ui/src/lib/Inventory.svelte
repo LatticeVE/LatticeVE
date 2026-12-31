@@ -93,9 +93,9 @@
     if (!query || keyOf(row).toLowerCase().includes(query)) return true;
     return fields.some((field) => {
       const value = row[field.key];
-      if (value == null || value === '') return false;
-      if (String(value).toLowerCase().includes(query)) return true;
-      const label = referencedName(field, row, names) ?? display(field, row);
+      const label = referencedName(field, row, names, data) ?? display(field, row);
+      if ((value == null || value === '') && label === '—') return false;
+      if (value != null && String(value).toLowerCase().includes(query)) return true;
       return label.toLowerCase().includes(query);
     });
   }
@@ -112,9 +112,10 @@
     header: field.label,
     accessorFn: (row) => {
       const value = row[field.key];
-      if (value == null || value === '') return undefined;
+      const ref = referencedName(field, row, names, data);
+      if (value == null || value === '') return ref || undefined;
       if (field.format === 'date') return Date.parse(value);
-      return referencedName(field, row, names) ?? value;
+      return ref ?? value;
     },
     sortFn: numeric(field) || field.format === 'date' || field.format === 'boolean' ? 'basic' : 'alphanumeric',
     sortUndefined: 'last',
@@ -417,7 +418,7 @@
                 </td>
                 {#each visibleFields as field, i (field.key)}
                   {const value = $derived(row[field.key])}
-                  {const reference = $derived(referencedName(field, row, names))}
+                  {const reference = $derived(referencedName(field, row, names, data))}
                   <td class={{primary:i === 0, number:numeric(field)}}>
                     {#if i === 0}
                       <div class="inline-value">
@@ -438,12 +439,12 @@
                       </div>
                     {:else if field.format === 'role'}
                       <Badge {value} />
-                    {:else if value == null || value === ''}
+                    {:else if (value == null || value === '') && !reference}
                       <span class="muted">—</span>
                     {:else if field.format === 'address' || field.format === 'id'}
                       <div class="inline-value">
-                        <span class={['clip', {mono:!reference}]} title={value}>{reference ?? display(field, row)}</span>
-                        {#if field.format === 'address' || !reference}<Copy {value} />{/if}
+                        <span class={['clip', {mono:!reference}]} title={value || reference}>{reference ?? display(field, row)}</span>
+                        {#if value && (field.format === 'address' || !reference)}<Copy {value} />{/if}
                       </div>
                     {:else}
                       <span class={['clip', {mono:numeric(field) || field.format === 'mono' || field.format === 'date',

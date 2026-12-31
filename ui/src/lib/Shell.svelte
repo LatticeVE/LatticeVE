@@ -1,7 +1,7 @@
 <script lang="ts">
   import { afterNavigate, goto } from '$app/navigation';
   import { untrack } from 'svelte';
-  import { ArrowLeft, ChevronRight, Home, KeyRound, LoaderCircle, Plus, RefreshCw, Shield, X } from '@lucide/svelte';
+  import { ArrowLeft, ChevronRight, Globe, Home, KeyRound, LoaderCircle, Plus, RefreshCw, Shield, X } from '@lucide/svelte';
   import { Dialog } from 'bits-ui';
   import VpcHeader from './VpcHeader.svelte';
   import type { Client, Principal } from './api';
@@ -12,7 +12,10 @@
   import { message } from './catalog.svelte';
   import { keyOf, projectKinds, sectionOf, teamAccessKinds, zoneKinds, views } from './model';
   import type { Action, Kind, Row, Scope } from './model';
+  import { otherPoolIPUsages } from './providerIPs';
   import { scopedHref } from './scopeLinks';
+  import Badge from './Badge.svelte';
+  import Copy from './Copy.svelte';
   import Navigation from './Navigation.svelte';
   import Overview from './Overview.svelte';
   import Inventory, { type InventoryMemory } from './Inventory.svelte';
@@ -146,6 +149,7 @@
     }
     return items;
   });
+  const otherPoolIPs = $derived(current === 'floating-ips' ? otherPoolIPUsages(catalog.data) : []);
   let welcomeDismissed = $state(
     (() => {
       try { return localStorage.getItem('lattice-welcome-dismissed') === '1'; }
@@ -545,6 +549,54 @@
               {/snippet}
               <Inventory {kind} {memory} rows={catalog.data[kind]} data={catalog.data} toolbar={kind === 'ports' ? scopedToolbar : undefined} {request} inspect={(item,tab)=>inspect(kind,item,tab)}/>
             {/key}
+          {/if}
+          {#if kind === 'floating-ips' && otherPoolIPs.length}
+            <section class="panel mt-4 overflow-hidden">
+              <div class="row justify-between px-4 py-3 border-b border-border bg-canvas/50">
+                <div class="row gap-2">
+                  <Globe size={15} class="muted"/>
+                  <h2 class="text-sm font-semibold">Other pool IPs in use</h2>
+                  <span class="badge">{otherPoolIPs.length}</span>
+                </div>
+                <span class="text-xs muted">Managed by their owning VPC, load balancer, or VM</span>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                  <thead>
+                    <tr class="border-b border-border text-left text-xs muted">
+                      <th class="p-3">IP address</th>
+                      <th class="p-3">Usage</th>
+                      <th class="p-3">Resource</th>
+                      <th class="p-3">Provider network</th>
+                      <th class="p-3">State</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each otherPoolIPs as item (item.id)}
+                      <tr class="border-b border-border last:border-b-0">
+                        <td class="p-3">
+                          <div class="row gap-1.5">
+                            <span class="mono font-medium">{item.address}</span>
+                            <Copy value={item.address} />
+                          </div>
+                        </td>
+                        <td class="p-3">
+                          <span class="badge">{item.usage}</span>
+                          {#if item.detail}<span class="text-xs muted mono ml-1.5">{item.detail}</span>{/if}
+                        </td>
+                        <td class="p-3">
+                          <a class="underline hover:text-primary font-medium" href={scopedHref(`/${item.resourceKind}/${encodeURIComponent(item.resourceID)}`, catalog.scope)}>
+                            {item.resourceName}
+                          </a>
+                        </td>
+                        <td class="p-3 text-xs muted">{item.providerNetworkName || '—'}</td>
+                        <td class="p-3"><Badge value={item.state} /></td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            </section>
           {/if}
           {#if kind === 'members' && canViewSystem && inheritedSystemAccess.length}
             <section class="panel mt-4 overflow-hidden">
