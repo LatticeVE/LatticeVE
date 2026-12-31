@@ -384,6 +384,11 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 			WHERE project_id = $2 AND attached_vm_id = $1 AND state IN ('attached', 'attaching', 'detaching')`, vmID, projectID); err != nil {
 			return catalog.VM{}, "", err
 		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.isos
+			SET attached_vm_id = NULL, updated_at = clock_timestamp()
+			WHERE attached_vm_id = $1 AND (project_id = $2 OR project_id IS NULL)`, vmID, projectID); err != nil {
+			return catalog.VM{}, "", err
+		}
 		job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vmID, Action: action, IdempotencyKey: idempotencyKey, Request: request})
 		if err != nil {
 			return catalog.VM{}, "", err

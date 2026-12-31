@@ -517,15 +517,15 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	rawDigest := sha256.Sum256([]byte("verified raw fixture"))
 	const rawBytes = 8 << 20
-	if err := catalogStore.RecordVerifiedRawTemplate(ctx, vmTemplateID, 513, rawDigest); err != catalog.ErrInvalidSpecification {
+	if err := catalogStore.RecordVerifiedRawTemplate(ctx, vmTemplateID, 513, rawDigest, "", ""); err != catalog.ErrInvalidSpecification {
 		t.Fatalf("accepted a non-sector-aligned template: %v", err)
 	}
 	for range 2 {
-		if err := catalogStore.RecordVerifiedRawTemplate(ctx, vmTemplateID, rawBytes, rawDigest); err != nil {
+		if err := catalogStore.RecordVerifiedRawTemplate(ctx, vmTemplateID, rawBytes, rawDigest, "", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := catalogStore.RecordVerifiedRawTemplate(ctx, vmTemplateID, rawBytes, sha256.Sum256([]byte("changed fixture"))); err != catalog.ErrInvalidState {
+	if err := catalogStore.RecordVerifiedRawTemplate(ctx, vmTemplateID, rawBytes, sha256.Sum256([]byte("changed fixture")), "", ""); err != catalog.ErrInvalidState {
 		t.Fatalf("replaced a verified template: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.vm_offerings (id,name,cpus,memory_bytes,root_disk_bytes,state)
@@ -2362,7 +2362,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	const officialRawBytes = 16 << 20
 	makeOfficialReady := func(tpl catalog.Template) catalog.Template {
 		t.Helper()
-		if err := catalogStore.RecordVerifiedRawTemplate(ctx, tpl.ID, officialRawBytes, officialRawDigest); err != nil {
+		if err := catalogStore.RecordVerifiedRawTemplate(ctx, tpl.ID, officialRawBytes, officialRawDigest, tpl.SourceURL, tpl.SourceSHA256); err != nil {
 			t.Fatalf("record official template %s ready: %v", tpl.Name, err)
 		}
 		return tpl
@@ -3289,7 +3289,7 @@ func testRemainingFeaturesPostgres(
 		fcTplID, projID); err != nil {
 		t.Fatal(err)
 	}
-	if err := catalogStore.RecordVerifiedRawTemplate(ctx, fcTplID, 512, rawDigest); err != nil {
+	if err := catalogStore.RecordVerifiedRawTemplate(ctx, fcTplID, 512, rawDigest, "", ""); err != nil {
 		t.Fatalf("RecordVerifiedRawTemplate fc-ext4: %v", err)
 	}
 	fcVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, projID, catalog.VMCreateSpec{
@@ -3705,13 +3705,17 @@ func testRemainingFeaturesPostgres(
 	if pending, err := catalogStore.ListPendingTemplateImports(ctx); err != nil || len(pending) == 0 {
 		t.Fatalf("ListPendingTemplateImports = %#v err=%v", pending, err)
 	}
-	if err := catalogStore.RecordTemplateImportError(ctx, impTplID, "transient 503"); err != nil {
+	if err := catalogStore.RecordVerifiedRawTemplate(ctx, impTplID, 512, rawDigest, "https://images.example.com/other.raw", ""); err != catalog.ErrInvalidState {
+		t.Fatalf("RecordVerifiedRawTemplate with stale source = %v, want ErrInvalidState", err)
+	}
+	if err := catalogStore.RecordTemplateImportError(ctx, impTplID, impTpl.SourceURL, impTpl.SourceSHA256, "transient 503"); err != nil {
 		t.Fatalf("RecordTemplateImportError: %v", err)
 	}
-	if _, err := catalogStore.SetTemplateImportSource(ctx, projID, impTplID, "https://images.example.com/os.raw", ""); err != nil {
+	impTpl, err = catalogStore.SetTemplateImportSource(ctx, projID, impTplID, "https://images.example.com/os.raw", "")
+	if err != nil {
 		t.Fatalf("SetTemplateImportSource retry: %v", err)
 	}
-	if err := catalogStore.RecordVerifiedRawTemplate(ctx, impTplID, 512, rawDigest); err != nil {
+	if err := catalogStore.RecordVerifiedRawTemplate(ctx, impTplID, 512, rawDigest, impTpl.SourceURL, impTpl.SourceSHA256); err != nil {
 		t.Fatalf("RecordVerifiedRawTemplate import: %v", err)
 	}
 	projectTemplates, err := catalogStore.ListProjectTemplates(ctx, projID)
@@ -3744,7 +3748,10 @@ func testRemainingFeaturesPostgres(
 	if err != nil || secISO.State != "preparing" || secISO.Stored {
 		t.Fatalf("CreateISO upload_pending = %#v err=%v", secISO, err)
 	}
-	if err := catalogStore.RecordVerifiedISO(ctx, secISO.ID, 4096, rawDigest); err != nil {
+	if err := catalogStore.RecordVerifiedISO(ctx, secISO.ID, 4096, rawDigest, "https://images.example.com/other.iso", ""); err != catalog.ErrInvalidState {
+		t.Fatalf("RecordVerifiedISO with stale source = %v, want ErrInvalidState", err)
+	}
+	if err := catalogStore.RecordVerifiedISO(ctx, secISO.ID, 4096, rawDigest, "", ""); err != nil {
 		t.Fatalf("RecordVerifiedISO: %v", err)
 	}
 	const customRootDisk = int64(2) << 30
@@ -3757,6 +3764,22 @@ func testRemainingFeaturesPostgres(
 	}
 	if isoVM.Runtime != "libvirt" || isoVM.ISOID != secISO.ID || isoVM.TemplateID != "" || isoVM.RootDiskBytes != customRootDisk {
 		t.Fatalf("isoVM = %#v, want libvirt iso_id=%s empty template_id root_disk=%d", isoVM, secISO.ID, customRootDisk)
+	}
+	if isos, err := catalogStore.ListISOs(ctx, projID); err != nil {
+		t.Fatalf("ListISOs after ISO VM create: %v", err)
+	} else {
+		attached := false
+		for _, item := range isos {
+			if item.ID == secISO.ID && item.AttachedVMID == isoVM.ID {
+				attached = true
+			}
+		}
+		if !attached {
+			t.Fatalf("created ISO VM did not mark ISO attached: %#v", isos)
+		}
+	}
+	if _, err := catalogStore.DetachVMISO(ctx, projID, isoVM.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DetachVMISO while VM is queued = %v, want ErrConflict", err)
 	}
 	// Claim isoVM's create job (draining any earlier queued jobs on hostID) to verify
 	// BootISOID, empty TemplateID, custom RootDiskBytes, and real root_disk_id creation.
@@ -3794,18 +3817,27 @@ func testRemainingFeaturesPostgres(
 	if _, err := catalogStore.DetachVMISO(ctx, projID, isoVM.ID); err != nil {
 		t.Fatalf("DetachVMISO: %v", err)
 	}
-	// Legacy ISO attach/detach/delete on the libvirt VM.
-	if _, err := catalogStore.AttachISO(ctx, projID, iso.ID, isoVM.ID); err != nil {
+	// Stored ISO attachment updates both the ISO and VM records atomically.
+	if _, err := catalogStore.AttachISO(ctx, projID, secISO.ID, isoVM.ID); err != nil {
 		t.Fatalf("AttachISO on libvirt VM: %v", err)
 	}
-	if err := catalogStore.DeleteISO(ctx, projID, iso.ID); !errors.Is(err, catalog.ErrConflict) {
+	if err := catalogStore.DeleteISO(ctx, projID, secISO.ID); !errors.Is(err, catalog.ErrConflict) {
 		t.Fatalf("DeleteISO while attached = %v, want ErrConflict", err)
 	}
-	if _, err := catalogStore.DetachISO(ctx, projID, iso.ID); err != nil {
+	if _, err := catalogStore.DetachISO(ctx, projID, secISO.ID); err != nil {
 		t.Fatalf("DetachISO: %v", err)
 	}
+	// Legacy URL-only ISOs cannot be mounted as a CD-ROM.
+	if _, err := catalogStore.AttachISO(ctx, projID, iso.ID, isoVM.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("AttachISO legacy URL-only ISO = %v, want ErrConflict", err)
+	}
 	if err := catalogStore.DeleteISO(ctx, projID, iso.ID); err != nil {
-		t.Fatalf("DeleteISO: %v", err)
+		t.Fatalf("DeleteISO legacy URL-only ISO: %v", err)
+	}
+	if _, err := catalogStore.CreateTemplateFromVM(ctx, adminIdentity, catalog.CreateTemplateFromVMSpec{
+		ProjectID: projID, VMID: isoVM.ID, Name: "wrong-arch", OSType: "windows", Architecture: "arm64",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("CreateTemplateFromVM with mismatched architecture = %v, want ErrInvalidSpecification", err)
 	}
 	// Export the stopped isoVM into a reusable template.
 	exportedTpl, err := catalogStore.CreateTemplateFromVM(ctx, adminIdentity, catalog.CreateTemplateFromVMSpec{
@@ -3822,7 +3854,7 @@ func testRemainingFeaturesPostgres(
 	if err := catalogStore.HostCanUploadExportTemplate(ctx, hostID, hostFP, stTask.JobID, stTask.FencingToken, exportedTpl.ID); err != nil {
 		t.Fatalf("HostCanUploadExportTemplate: %v", err)
 	}
-	if err := catalogStore.RecordVerifiedRawTemplate(ctx, exportedTpl.ID, 4096, rawDigest); err != nil {
+	if err := catalogStore.RecordVerifiedRawTemplate(ctx, exportedTpl.ID, 4096, rawDigest, "", ""); err != nil {
 		t.Fatalf("RecordVerifiedRawTemplate exported: %v", err)
 	}
 	if err := catalogStore.CompleteHostVMTask(ctx, hostID, hostFP, stTask.JobID, stTask.FencingToken); err != nil {

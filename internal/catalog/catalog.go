@@ -652,7 +652,7 @@ type HostTasks interface {
 }
 
 type RawTemplateRecorder interface {
-	RecordVerifiedRawTemplate(context.Context, string, int64, [32]byte) error
+	RecordVerifiedRawTemplate(context.Context, string, int64, [32]byte, string, string) error
 }
 
 type AgentCARecord struct {

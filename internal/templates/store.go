@@ -399,6 +399,12 @@ func (s *Store) ImportISOVerified(ctx context.Context, isoID string, src io.Read
 	if err := s.ensureISOsDir(); err != nil {
 		return 0, zero, false, err
 	}
+	finalRel := isoRelPath(isoID)
+	if _, err := s.root.Stat(finalRel); err == nil {
+		return 0, zero, false, catalog.ErrConflict
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return 0, zero, false, err
+	}
 
 	tmpRel := isosSubdir + "/.import-" + rand.Text()
 	file, err := s.root.OpenFile(tmpRel, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
@@ -432,8 +438,10 @@ func (s *Store) ImportISOVerified(ctx context.Context, isoID string, src io.Read
 		return sizeBytes, digest, false, ErrChecksumMismatch
 	}
 
-	finalRel := isoRelPath(isoID)
-	if err := s.root.Rename(tmpRel, finalRel); err != nil {
+	if err := s.root.Link(tmpRel, finalRel); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return 0, zero, false, catalog.ErrConflict
+		}
 		return 0, zero, false, err
 	}
 	if idir, err := s.root.Open(isosSubdir); err == nil {

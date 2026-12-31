@@ -168,7 +168,7 @@ func importRawTemplate(store TemplateContentStore, recorder catalog.RawTemplateR
 			return
 		}
 		dbCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		err = recorder.RecordVerifiedRawTemplate(dbCtx, templateID, sizeBytes, digest)
+		err = recorder.RecordVerifiedRawTemplate(dbCtx, templateID, sizeBytes, digest, "", "")
 		cancel()
 		if err != nil {
 			if created {

@@ -38,6 +38,10 @@ func TestStoreImportOpenDeleteISO(t *testing.T) {
 		t.Fatalf("ImportISOVerified = (%d, %x, %v, %v)", size, digest, created, err)
 	}
 
+	if _, _, created, err := store.ImportISOVerified(context.Background(), isoID, bytes.NewReader([]byte("replacement-payload-of-same-or-other-size")), 1<<20, ""); !errors.Is(err, catalog.ErrConflict) || created {
+		t.Fatalf("duplicate ImportISOVerified = (%v, %v), want ErrConflict and created=false", created, err)
+	}
+
 	f, openSize, err := store.OpenISO(isoID)
 	if err != nil || openSize != size {
 		t.Fatalf("OpenISO = (%d, %v)", openSize, err)

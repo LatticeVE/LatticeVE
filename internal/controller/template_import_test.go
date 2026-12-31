@@ -89,12 +89,12 @@ func (f *fakeImportCatalog) ListReadyTemplatesWithKernels(context.Context) ([]ca
 	return nil, nil
 }
 
-func (f *fakeImportCatalog) RecordTemplateImportError(_ context.Context, templateID, message string) error {
+func (f *fakeImportCatalog) RecordTemplateImportError(_ context.Context, templateID, sourceURL, sourceSHA256, message string) error {
 	f.errorsByID[templateID] = message
 	return nil
 }
 
-func (f *fakeImportCatalog) RecordVerifiedRawTemplate(_ context.Context, templateID string, sizeBytes int64, digest [32]byte) error {
+func (f *fakeImportCatalog) RecordVerifiedRawTemplate(_ context.Context, templateID string, sizeBytes int64, digest [32]byte, sourceURL, sourceSHA256 string) error {
 	f.verified[templateID] = digest
 	f.verifiedSizes[templateID] = sizeBytes
 	return nil

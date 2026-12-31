@@ -27,7 +27,9 @@ func storageUsedBytesTx(ctx context.Context, tx pgx.Tx, projectID string) (int64
 	err := tx.QueryRow(ctx, `SELECT
 		COALESCE((SELECT sum(root_disk_bytes) FROM latticeve.virtual_machines WHERE project_id = $1 AND state <> 'deleted'), 0)
 		+ COALESCE((SELECT sum(GREATEST(size_bytes, pending_size_bytes)) FROM latticeve.volumes WHERE project_id = $1 AND state <> 'deleted'), 0)
-		+ COALESCE((SELECT sum(raw_size_bytes) FROM latticeve.templates WHERE project_id = $1 AND raw_size_bytes IS NOT NULL), 0)`, projectID).Scan(&used)
+		+ COALESCE((SELECT sum(raw_size_bytes) FROM latticeve.templates WHERE project_id = $1 AND raw_size_bytes IS NOT NULL), 0)
+		+ COALESCE((SELECT sum(size_bytes) FROM latticeve.isos
+			WHERE project_id = $1 AND state <> 'deleted' AND raw_sha256 IS NOT NULL), 0)`, projectID).Scan(&used)
 	return used, err
 }
 

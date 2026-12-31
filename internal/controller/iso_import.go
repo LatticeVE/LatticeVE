@@ -21,7 +21,7 @@ import (
 type projectISOCatalog interface {
 	ISOOwnedByProject(ctx context.Context, projectID, isoID string) (bool, error)
 	ISOUploadLimit(ctx context.Context, isoID string) (int64, error)
-	RecordVerifiedISO(ctx context.Context, isoID string, sizeBytes int64, digest [sha256.Size]byte) error
+	RecordVerifiedISO(ctx context.Context, isoID string, sizeBytes int64, digest [sha256.Size]byte, sourceURL, sourceSHA256 string) error
 	SetISOImportSource(ctx context.Context, projectID, isoID, sourceURL, sourceSHA256 string) (catalog.ISO, error)
 }
 
@@ -107,13 +107,17 @@ func importProjectISO(groups catalog.ComputeGroupsStore, store TemplateContentSt
 			writeProblem(w, "ISO upload must be non-empty and within size limits", http.StatusBadRequest)
 			return
 		}
+		if errors.Is(err, catalog.ErrConflict) {
+			writeProblem(w, "ISO already has stored content", http.StatusConflict)
+			return
+		}
 		if err != nil {
 			writeProblem(w, "ISO could not be staged into secondary storage", http.StatusInternalServerError)
 			return
 		}
 
 		dbCtx, dbCancel := context.WithTimeout(r.Context(), 10*time.Second)
-		err = isoCat.RecordVerifiedISO(dbCtx, isoID, sizeBytes, digest)
+		err = isoCat.RecordVerifiedISO(dbCtx, isoID, sizeBytes, digest, "", "")
 		dbCancel()
 		if err != nil {
 			if created {
@@ -430,7 +434,7 @@ func uploadAgentTemplate(tasks catalog.HostTasks, store TemplateContentStore, re
 		}
 
 		dbCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		err = recorder.RecordVerifiedRawTemplate(dbCtx, templateID, sizeBytes, digest)
+		err = recorder.RecordVerifiedRawTemplate(dbCtx, templateID, sizeBytes, digest, "", "")
 		cancel()
 		if err != nil {
 			if created {
