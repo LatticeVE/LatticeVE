@@ -65,7 +65,7 @@ flowchart LR
 ### Multi-Tenancy, Security & Operations
 - **Tenancy & RBAC:** Accounts, Projects, transactional resource quotas (`instances`, `vcpus`, `memory_bytes`, `storage_bytes`, `public_ipv4`), project/account invites, and scoped role bindings.
 - **SSO & Authentication:** Dynamic **OIDC / SSO** providers (Authorization Code + PKCE `S256` with PostgreSQL sessions and CSRF protection, live-reloaded via UI/API), **local username/password accounts** (Argon2id with unique salts, 5-attempt lockout, server-side `must_change_password` enforcement, and automatic session/API-key revocation), local JWT/JWKS validation, RFC 7662 introspection, and principal-scoped `lve_ak_` **API keys**.
-- **CA Rotation & Observability:** Zero-downtime in-place host-agent CA rotation (`stage` / `promote` / `retire`), automatic audit **Events**, **Alerts**, **Usage metering** snapshots, and an embedded **SvelteKit 5** web console.
+- **CA Rotation & Observability:** Zero-downtime in-place host-agent CA rotation (`stage` / `promote` / `retire`), OpenTelemetry OTLP traces & metrics (controller + host agent via standard `OTEL_EXPORTER_OTLP_*` env vars, structured `slog` logging, plus Prometheus `/metrics` on controller and optional `LATTICEVE_AGENT_METRICS_ADDR` on host agents), automatic audit **Events**, **Alerts**, **Usage metering** snapshots, and an embedded **SvelteKit 5** web console.
 
 ---
 

@@ -20,6 +20,7 @@ import (
 	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/jobs"
 	"github.com/latticeve/latticeve/internal/k3s"
+	"github.com/latticeve/latticeve/internal/telemetry"
 )
 
 const defaultMaxTemplateBytes int64 = 32 << 30 // 32 GiB
@@ -78,6 +79,8 @@ type HandlerOptions struct {
 	SMTP               catalog.SMTPStore
 	Mailer             MailSender
 	Observability      catalog.ObservabilityStore
+	TelemetryMetrics   *telemetry.ControllerMetrics
+	K3sImageSyncer     *K3sImageSyncer
 	MetricsToken       string
 	PublicURL          string
 	Console            *ConsoleHub

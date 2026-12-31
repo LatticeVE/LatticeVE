@@ -12,6 +12,10 @@ import (
 	"time"
 
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/telemetry"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 )
 
 type TaskClient struct {
@@ -184,13 +188,17 @@ type TaskExecutor interface {
 }
 
 func RunTaskLoop(ctx context.Context, store TaskStore, executor TaskExecutor, leaseDuration, pollInterval time.Duration, reportError func(error)) error {
+	return RunTaskLoopWithMetrics(ctx, store, executor, leaseDuration, pollInterval, nil, reportError)
+}
+
+func RunTaskLoopWithMetrics(ctx context.Context, store TaskStore, executor TaskExecutor, leaseDuration, pollInterval time.Duration, metrics *telemetry.AgentMetrics, reportError func(error)) error {
 	if store == nil || executor == nil || leaseDuration < 10*time.Second || pollInterval <= 0 {
 		return errors.New("task loop requires store, executor, >=10s lease, and positive poll interval")
 	}
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
-		claimed, err := runTaskOnce(ctx, store, executor, leaseDuration)
+		claimed, err := runTaskOnceWithMetrics(ctx, store, executor, leaseDuration, metrics)
 		if err != nil && ctx.Err() == nil && reportError != nil {
 			reportError(err)
 		}
@@ -209,13 +217,26 @@ func RunTaskLoop(ctx context.Context, store TaskStore, executor TaskExecutor, le
 }
 
 func runTaskOnce(ctx context.Context, store TaskStore, executor TaskExecutor, leaseDuration time.Duration) (bool, error) {
+	return runTaskOnceWithMetrics(ctx, store, executor, leaseDuration, nil)
+}
+
+func runTaskOnceWithMetrics(ctx context.Context, store TaskStore, executor TaskExecutor, leaseDuration time.Duration, metrics *telemetry.AgentMetrics) (bool, error) {
 	claimCtx, claimCancel := context.WithTimeout(ctx, 10*time.Second)
 	task, ok, err := store.Claim(claimCtx, leaseDuration)
 	claimCancel()
 	if err != nil || !ok {
 		return ok, err
 	}
-	execCtx, cancel := context.WithCancel(ctx)
+	start := time.Now()
+	taskCtx, span := otel.Tracer("latticeve/agent").Start(ctx, "hostagent.task."+task.Action)
+	span.SetAttributes(
+		attribute.String("latticeve.job_id", task.JobID),
+		attribute.String("latticeve.action", task.Action),
+		attribute.String("latticeve.runtime", task.Runtime),
+	)
+	defer span.End()
+
+	execCtx, cancel := context.WithCancel(taskCtx)
 	defer cancel()
 	renewDone := make(chan error, 1)
 	go renewTaskWhileRunning(execCtx, cancel, store, task, leaseDuration, renewDone)
@@ -229,6 +250,13 @@ func runTaskOnce(ctx context.Context, store TaskStore, executor TaskExecutor, le
 		execErr = executor.Execute(execCtx, task)
 	}
 	cancel()
+	if metrics != nil {
+		metrics.RecordTask(taskCtx, task.Action, task.Runtime, time.Since(start), execErr)
+	}
+	if execErr != nil {
+		span.RecordError(execErr)
+		span.SetStatus(codes.Error, execErr.Error())
+	}
 	if renewErr := <-renewDone; renewErr != nil {
 		return true, fmt.Errorf("task lease renewal failed: %w", renewErr)
 	}

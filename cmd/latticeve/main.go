@@ -35,6 +35,7 @@ import (
 	"github.com/latticeve/latticeve/internal/mailer"
 	"github.com/latticeve/latticeve/internal/observability"
 	"github.com/latticeve/latticeve/internal/ovn"
+	"github.com/latticeve/latticeve/internal/telemetry"
 	"github.com/latticeve/latticeve/internal/templates"
 	"github.com/latticeve/latticeve/internal/version"
 	"github.com/latticeve/latticeve/internal/worker"
@@ -115,6 +116,19 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	telemetry.ConfigureLogging(os.Stderr)
+	telProvider, err := telemetry.Setup(ctx, telemetry.ConfigFromEnv("latticeve-controller", "controller", version.Version, version.Commit))
+	if err != nil {
+		return fmt.Errorf("initialize telemetry: %w", err)
+	}
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		if err := telProvider.Shutdown(shutdownCtx); err != nil {
+			log.Printf("telemetry shutdown error: %v", err)
+		}
+	}()
+	controllerMetrics := telemetry.NewControllerMetrics(telProvider.Meter("latticeve/controller"))
 	controllerCAPEM, controllerCASHA256, err := controllerEnrollmentCA(os.Getenv("LATTICEVE_TLS_CERT_FILE"), tlsConfig)
 	if err != nil {
 		return err
@@ -364,11 +378,14 @@ func run() error {
 	go func() {
 		defer close(leaderDone)
 		err := controller.RunAsLeader(ctx, catalogStore, "controller-loops", controllerID, 15*time.Second, func(leadCtx context.Context) {
+			controllerMetrics.SetLeader(true)
+			defer controllerMetrics.SetLeader(false)
 			var loops sync.WaitGroup
 			loops.Add(1)
 			go func() {
 				defer loops.Done()
 				if err := controller.RunHostLiveness(leadCtx, catalogStore, unreachableAfter, func(err error) {
+					controllerMetrics.RecordLoop(leadCtx, "host_liveness", err)
 					log.Printf("host liveness sweep failed: %v", err)
 				}); err != nil {
 					log.Printf("host liveness monitor stopped: %v", err)
@@ -378,6 +395,7 @@ func run() error {
 			go func() {
 				defer loops.Done()
 				if err := k3sReconciler.Run(leadCtx, 10*time.Second, func(err error) {
+					controllerMetrics.RecordLoop(leadCtx, "k3s_reconciler", err)
 					log.Printf("k3s reconciliation failed: %v", err)
 				}); err != nil {
 					log.Printf("k3s reconciler stopped: %v", err)
@@ -387,6 +405,7 @@ func run() error {
 			go func() {
 				defer loops.Done()
 				if err := autoscaleReconciler.Run(leadCtx, 15*time.Second, func(err error) {
+					controllerMetrics.RecordLoop(leadCtx, "autoscale", err)
 					log.Printf("autoscale reconciliation failed: %v", err)
 				}); err != nil {
 					log.Printf("autoscale reconciler stopped: %v", err)
@@ -397,6 +416,7 @@ func run() error {
 				go func() {
 					defer loops.Done()
 					if err := templateImporter.Run(leadCtx, func(err error) {
+						controllerMetrics.RecordLoop(leadCtx, "template_importer", err)
 						log.Printf("template import loop error: %v", err)
 					}); err != nil && leadCtx.Err() == nil {
 						log.Printf("template importer stopped: %v", err)
@@ -408,6 +428,7 @@ func run() error {
 				go func() {
 					defer loops.Done()
 					if err := k3sImageSyncer.Run(leadCtx, func(err error) {
+						controllerMetrics.RecordLoop(leadCtx, "k3s_image_sync", err)
 						log.Printf("k3s image catalog sync error: %v", err)
 					}); err != nil && leadCtx.Err() == nil {
 						log.Printf("k3s image catalog syncer stopped: %v", err)
@@ -419,6 +440,7 @@ func run() error {
 				go func() {
 					defer loops.Done()
 					if err := ovnReconciler.Run(leadCtx, 10*time.Second, func(err error) {
+						controllerMetrics.RecordLoop(leadCtx, "ovn_reconciler", err)
 						log.Printf("OVN reconciliation failed: %v", err)
 					}); err != nil {
 						log.Printf("OVN reconciler stopped: %v", err)
@@ -429,6 +451,7 @@ func run() error {
 			go func() {
 				defer loops.Done()
 				if err := snapshotScheduler.Run(leadCtx, 30*time.Second, func(err error) {
+					controllerMetrics.RecordLoop(leadCtx, "snapshot_scheduler", err)
 					log.Printf("snapshot scheduler failed: %v", err)
 				}); err != nil {
 					log.Printf("snapshot scheduler stopped: %v", err)
@@ -438,6 +461,7 @@ func run() error {
 			go func() {
 				defer loops.Done()
 				if err := alertEvaluator.Run(leadCtx, time.Minute, func(err error) {
+					controllerMetrics.RecordLoop(leadCtx, "alert_evaluator", err)
 					log.Printf("alert evaluator failed: %v", err)
 				}); err != nil {
 					log.Printf("alert evaluator stopped: %v", err)
@@ -500,6 +524,8 @@ func run() error {
 	opts.SMTP = catalogStore
 	opts.Mailer = mailer.New()
 	opts.Observability = catalogStore
+	opts.TelemetryMetrics = controllerMetrics
+	opts.K3sImageSyncer = k3sImageSyncer
 	opts.MetricsToken = strings.TrimSpace(os.Getenv("LATTICEVE_METRICS_TOKEN"))
 	opts.PublicURL = os.Getenv("LATTICEVE_PUBLIC_URL")
 	opts.SetupReadiness = &controller.SetupReadinessDependencies{

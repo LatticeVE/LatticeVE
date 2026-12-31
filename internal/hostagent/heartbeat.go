@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/telemetry"
 )
 
 type HeartbeatClient struct {
@@ -48,7 +49,7 @@ func NewHeartbeatClient(controllerURL string, certificate tls.Certificate, roots
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{certificate}, RootCAs: roots}
-	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: telemetry.WrapTransport(transport), Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	baseURL := strings.TrimSuffix(base.String(), "/")
 	return &HeartbeatClient{endpoint: baseURL + "/api/agent/v1/heartbeat", base: baseURL, hostID: hostID, client: client}, nil
 }
@@ -141,7 +142,11 @@ func (c *HeartbeatClient) Renew(ctx context.Context, certificateFile string, pri
 	if c == nil || httpClient == nil || certificateFile == "" || privateKey == nil || agentRoots == nil || agentRoots.Equal(x509.NewCertPool()) {
 		return errors.New("invalid host-agent renewal configuration")
 	}
-	transport, ok := httpClient.Transport.(*http.Transport)
+	rawTransport := httpClient.Transport
+	if tt, ok := rawTransport.(*telemetry.TracingTransport); ok {
+		rawTransport = tt.Base
+	}
+	transport, ok := rawTransport.(*http.Transport)
 	if !ok {
 		return errors.New("host-agent renewal requires the configured TLS transport")
 	}
@@ -197,7 +202,7 @@ func (c *HeartbeatClient) Renew(ctx context.Context, certificateFile string, pri
 	updated.TLSClientConfig = tlsConfig
 	c.mu.Lock()
 	previousClient := c.client
-	c.client = &http.Client{Transport: updated, Timeout: previousClient.Timeout, CheckRedirect: previousClient.CheckRedirect}
+	c.client = &http.Client{Transport: telemetry.WrapTransport(updated), Timeout: previousClient.Timeout, CheckRedirect: previousClient.CheckRedirect}
 	c.mu.Unlock()
 	previousClient.CloseIdleConnections()
 	return nil

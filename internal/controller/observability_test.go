@@ -11,6 +11,7 @@ import (
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/telemetry"
 )
 
 type fakeObservabilityStore struct {
@@ -83,12 +84,15 @@ func TestObservabilityMetricsAndWebhooks(t *testing.T) {
 		},
 	}
 	isAdmin := false
+	cm := telemetry.NewControllerMetrics(nil)
+	cm.SetLeader(true)
 	handler := HandlerWithOptions(HandlerOptions{
-		Ready:         func(context.Context) error { return nil },
-		Authorizer:    dynamicSysAuth{allowFn: func() bool { return isAdmin }},
-		Authenticator: fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.test", Subject: "u1", Type: "human"}},
-		Observability: obs,
-		MetricsToken:  "scrape-secret-token",
+		Ready:            func(context.Context) error { return nil },
+		Authorizer:       dynamicSysAuth{allowFn: func() bool { return isAdmin }},
+		Authenticator:    fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.test", Subject: "u1", Type: "human"}},
+		Observability:    obs,
+		TelemetryMetrics: cm,
+		MetricsToken:     "scrape-secret-token",
 	})
 
 	// 1. /metrics rejects unauthorized user, allows scrape token, and allows system_admin.
@@ -103,7 +107,7 @@ func TestObservabilityMetricsAndWebhooks(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer scrape-secret-token")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `latticeve_hosts_total{state="enabled"} 2`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `latticeve_hosts_total{state="enabled"} 2`) || !strings.Contains(rec.Body.String(), "latticeve_controller_leader 1") || !strings.Contains(rec.Body.String(), "latticeve_http_requests_total") {
 		t.Fatalf("token GET /metrics = %d, body=%s", rec.Code, rec.Body.String())
 	}
 

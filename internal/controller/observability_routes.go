@@ -11,12 +11,13 @@ import (
 	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/observability"
+	"github.com/latticeve/latticeve/internal/telemetry"
 	"github.com/latticeve/latticeve/internal/version"
 )
 
-func metricsHandler(store catalog.ObservabilityStore, metricsToken string, authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer) http.Handler {
+func metricsHandler(store catalog.ObservabilityStore, metricsToken string, controllerMetrics *telemetry.ControllerMetrics, authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer) http.Handler {
 	adminHandler := requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		servePrometheusMetrics(w, r, store)
+		servePrometheusMetrics(w, r, store, controllerMetrics)
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if metricsToken != "" {
@@ -24,7 +25,7 @@ func metricsHandler(store catalog.ObservabilityStore, metricsToken string, authe
 			if len(authzHeader) > 7 && strings.EqualFold(authzHeader[:7], "Bearer ") {
 				tok := strings.TrimSpace(authzHeader[7:])
 				if len(tok) == len(metricsToken) && subtle.ConstantTimeCompare([]byte(tok), []byte(metricsToken)) == 1 {
-					servePrometheusMetrics(w, r, store)
+					servePrometheusMetrics(w, r, store, controllerMetrics)
 					return
 				}
 			}
@@ -33,7 +34,7 @@ func metricsHandler(store catalog.ObservabilityStore, metricsToken string, authe
 	})
 }
 
-func servePrometheusMetrics(w http.ResponseWriter, r *http.Request, store catalog.ObservabilityStore) {
+func servePrometheusMetrics(w http.ResponseWriter, r *http.Request, store catalog.ObservabilityStore, controllerMetrics *telemetry.ControllerMetrics) {
 	if store == nil {
 		writeProblem(w, "observability metrics store is not configured", http.StatusServiceUnavailable)
 		return
@@ -47,6 +48,9 @@ func servePrometheusMetrics(w http.ResponseWriter, r *http.Request, store catalo
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(observability.RenderPrometheus(snap, version.Version, version.Commit)))
+	if controllerMetrics != nil {
+		_, _ = w.Write([]byte(controllerMetrics.RenderPrometheus()))
+	}
 }
 
 func listAlertWebhooks(store catalog.ObservabilityStore) http.HandlerFunc {

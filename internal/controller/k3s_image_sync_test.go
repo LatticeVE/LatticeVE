@@ -6,9 +6,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/k3s"
 )
@@ -109,5 +111,56 @@ func TestK3sImageSyncerDisabled(t *testing.T) {
 	count, err := syncer.SyncOnce(context.Background())
 	if err != nil || count != 0 || len(store.specs) != 0 {
 		t.Fatalf("disabled SyncOnce = count=%d err=%v specs=%d", count, err, len(store.specs))
+	}
+}
+
+func TestSyncK3sImageCatalogRoute(t *testing.T) {
+	store := &fakeOfficialTemplateStore{}
+	syncer := &K3sImageSyncer{
+		Store:       store,
+		ManifestURL: "https://images.example.test/index.json",
+		HTTPClient: imageManifestResponse(t, []k3s.ImageManifestEntry{
+			testImageEntry("v1.37.4+k3s1", "almalinux10-k3s-v1.37.4-k3s1-amd64"),
+		}),
+	}
+	isAdmin := false
+	h := HandlerWithOptions(HandlerOptions{
+		Ready:          func(context.Context) error { return nil },
+		Authorizer:     dynamicSysAuth{allowFn: func() bool { return isAdmin }},
+		Authenticator:  fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.test", Subject: "admin", Type: "user"}},
+		K3sImageSyncer: syncer,
+	})
+
+	// Non-admin -> 403
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/cluster/k3s-images/sync", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin sync = %d, want 403", rec.Code)
+	}
+
+	// Admin -> 200 with synced count
+	isAdmin = true
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cluster/k3s-images/sync", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"synced":1`) {
+		t.Fatalf("admin sync = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Unconfigured syncer -> 503
+	hDisabled := HandlerWithOptions(HandlerOptions{
+		Ready:         func(context.Context) error { return nil },
+		Authorizer:    dynamicSysAuth{allowFn: func() bool { return true }},
+		Authenticator: fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.test", Subject: "admin", Type: "user"}},
+	})
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/cluster/k3s-images/sync", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	hDisabled.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("disabled sync = %d, want 503", rec.Code)
 	}
 }
