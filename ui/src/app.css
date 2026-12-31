@@ -213,7 +213,8 @@
   .modal { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); z-index:70; width:min(calc(100vw - 24px), 100%); max-height:calc(100dvh - 32px); overflow-y:auto; box-shadow:var(--cs-shadow-overlay); outline:none; }
   .dropdown { min-width:200px; padding:5px; max-height:min(70vh,400px);overflow:auto; }
   .option { display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:5px;font-size:13px;outline:none;cursor:pointer; }
-  .option[data-highlighted], .option[data-selected='true'] { background:var(--hover); }
+  .option[data-highlighted], .option[data-selected], .option[aria-selected='true'] { background:var(--hover); }
+  .option[data-command-item][data-selected], .option[data-command-item][aria-selected='true'] { background:var(--active); color:var(--fg); }
   .key { font:11px/18px var(--mono);color:var(--muted);padding:0 5px;border-radius:4px;border:1px solid var(--border-strong); }
   .link { display:inline-flex;gap:5px;align-items:center;font-weight:500;color:var(--accent);font-size:12px; }
   .link:hover { text-decoration:underline; }
