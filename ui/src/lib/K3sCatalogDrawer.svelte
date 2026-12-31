@@ -97,7 +97,7 @@
         <div>
           <Dialog.Title class="text-lg font-semibold">Official K3s image catalog</Dialog.Title>
           <Dialog.Description class="text-xs muted mt-0.5">
-            Select K3s Firecracker images to download onto the controller (includes paired Firecracker kernel verification).
+            Import into the controller template store (<span class="mono">LATTICEVE_TEMPLATE_STORE_DIR</span>) — compute hosts pull verified images and paired Firecracker kernels automatically over mTLS when launching nodes.
             {#if fetchedAt}<span class="ml-1">Fetched <span class="mono">{new Date(fetchedAt).toLocaleTimeString('en-GB')}</span></span>{/if}
           </Dialog.Description>
         </div>
