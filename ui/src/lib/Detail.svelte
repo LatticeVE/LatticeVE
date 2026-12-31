@@ -143,8 +143,9 @@
     const mapped = normalizeTab(initialTab);
     return mapped && tabs.includes(mapped) ? mapped : defaultTab(kind);
   }));
+  const hasExtraTabs = $derived(tabs.length > 2);
   const isConsoleTab = $derived(kind === 'vms' && tab === consoleTabLabel);
-  const hideInfoCard = $derived(isConsoleTab || (kind === 'vpcs' && tab !== 'Details'));
+  const hideInfoCard = $derived(!hasExtraTabs || isConsoleTab || (kind === 'vpcs' && tab !== 'Details'));
   let lastResource = untrack(() => `${kind}:${keyOf(row)}:${initialTab ?? ''}`);
   $effect(() => {
     const marker = `${kind}:${keyOf(row)}:${initialTab ?? ''}`;
@@ -214,6 +215,16 @@
       .filter(f => f.key !== 'k3s_cluster_id' || !!row.k3s_cluster_id)
       .slice(0, kind === 'vms' && row.k3s_cluster_id ? 9 : 8)
   );
+
+  // Deduplicate Details tab attributes already shown in the persistent info-card.
+  const detailFields = $derived.by(() => {
+    if (hideInfoCard) return fields;
+    const coreKeys = new Set<string>(['id', 'created_at', 'updated_at', ...(kind === 'agent-ca' ? ['fingerprint'] : [])]);
+    const infoKeys = new Set<string>(coreKeys);
+    for (const f of summaryFields) infoKeys.add(f.key);
+    const deduped = fields.filter(([key]) => !infoKeys.has(key));
+    return deduped.length > 0 ? deduped : fields.filter(([key]) => !coreKeys.has(key));
+  });
 
   function refreshAll() {
     localTick++;
@@ -1664,7 +1675,7 @@
                   {/if}
                 {/await}
               {/if}
-              {@render properties(fields)}
+              {@render properties(detailFields)}
             {:else if kind === 'vms' && label === consoleTabLabel && tab === consoleTabLabel}
               <VmConsole vmID={row.id} projectID={row.project_id} name={row.name} {unavailable} {consoleClient}/>
             {:else if label === 'Security groups'}
