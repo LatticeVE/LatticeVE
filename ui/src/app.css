@@ -210,6 +210,7 @@
   .error { color:var(--danger); background:color-mix(in srgb, var(--danger) 7%,transparent); padding:12px; border:1px solid color-mix(in srgb,var(--danger) 25%,transparent); border-radius:6px; overflow-wrap:anywhere;white-space:pre-line; }
   .overlay { position:fixed; inset:0; z-index:60; background:#0305099c; }
   .floating { background:var(--panel);border:1px solid var(--border-strong);border-radius:var(--cs-radius-panel);box-shadow:var(--cs-shadow-overlay);z-index:70; }
+  .modal { position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); z-index:70; width:min(calc(100vw - 24px), 100%); max-height:calc(100dvh - 32px); overflow-y:auto; box-shadow:var(--cs-shadow-overlay); outline:none; }
   .dropdown { min-width:200px; padding:5px; max-height:min(70vh,400px);overflow:auto; }
   .option { display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:5px;font-size:13px;outline:none;cursor:pointer; }
   .option[data-highlighted], .option[data-selected='true'] { background:var(--hover); }

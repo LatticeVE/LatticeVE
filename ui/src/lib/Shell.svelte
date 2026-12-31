@@ -398,7 +398,7 @@
           {#if current==='projects' && (!me.capabilities || me.capabilities.system_admin)}<button class="btn" onclick={()=>request('account')}>Create account</button>{/if}
           {#if current==='invites'}<button class="btn" onclick={()=>request('accept-invite')}>Accept invite</button>{/if}
           {#if current==='templates' && canViewSystem}
-            <button class="btn" onclick={() => k3sCatalogOpen = true}>
+            <button class="btn" type="button" onclick={() => k3sCatalogOpen = true}>
               Official K3s catalog
             </button>
           {/if}
@@ -654,13 +654,15 @@
   <Operation {...operation} data={catalog.data} {client} {upload} issuer={me.issuer} close={()=>operation=undefined} refresh={handleOperationRefresh} track={(id,job)=>catalog.track(target,id,job)} {notify}/>
 {/if}
 {#if toast}<div class="floating toast row" role="status">{toast}<button class="icon" aria-label="Dismiss notification" onclick={()=>toast=''}><X size={15}/></button></div>{/if}
-<K3sCatalogDrawer
-  bind:open={k3sCatalogOpen}
-  {client}
-  canImport={!me.capabilities || me.capabilities.system_admin}
-  {notify}
-  onImported={() => void catalog.refresh()}
-/>
+{#if k3sCatalogOpen}
+  <K3sCatalogDrawer
+    onClose={() => k3sCatalogOpen = false}
+    {client}
+    canImport={!me.capabilities || me.capabilities.system_admin}
+    {notify}
+    onImported={() => void catalog.refresh()}
+  />
+{/if}
 <Dialog.Root bind:open={changePWOpen}>
   <Dialog.Portal>
     <Dialog.Overlay class="overlay"/>

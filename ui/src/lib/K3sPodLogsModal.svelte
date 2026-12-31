@@ -159,6 +159,10 @@
 <style>
   :global(.pod-logs-modal) {
     --gutter: 24px;
+    position: fixed;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
     width: min(920px, calc(100vw - var(--gutter) * 2));
     max-height: calc(100dvh - var(--gutter) * 2);
     padding: 20px;

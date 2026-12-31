@@ -10,13 +10,13 @@
   type CatalogImage = components['schemas']['K3sCatalogImage'];
 
   let {
-    open = $bindable(false),
+    onClose,
     client,
     canImport = true,
     notify,
     onImported
   }: {
-    open?: boolean;
+    onClose: () => void;
     client: Client;
     canImport?: boolean;
     notify: (msg: string) => void;
@@ -76,7 +76,7 @@
   }
 
   $effect(() => {
-    if (open) void load(false);
+    void load(false);
   });
 
   const filtered = $derived(
@@ -89,24 +89,24 @@
   });
 </script>
 
-<Dialog.Root bind:open>
+<Dialog.Root open={true} onOpenChange={(next) => { if (!next) onClose(); }}>
   <Dialog.Portal>
     <Dialog.Overlay class="overlay"/>
-    <Dialog.Content class="modal panel stack max-w-4xl w-full p-6 max-h-[85vh] overflow-hidden flex flex-col">
+    <Dialog.Content class="floating fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[min(56rem,calc(100vw-24px))] max-h-[85dvh] p-6 flex flex-col overflow-hidden">
       <div class="row justify-between gap-3">
         <div>
           <Dialog.Title class="text-lg font-semibold">Official K3s image catalog</Dialog.Title>
-          <p class="text-xs muted mt-0.5">
+          <Dialog.Description class="text-xs muted mt-0.5">
             Select K3s Firecracker images to download onto the controller (includes paired Firecracker kernel verification).
             {#if fetchedAt}<span class="ml-1">Fetched <span class="mono">{new Date(fetchedAt).toLocaleTimeString('en-GB')}</span></span>{/if}
-          </p>
+          </Dialog.Description>
         </div>
         <div class="row gap-2">
           <button class="btn small" type="button" disabled={loading} onclick={() => void load(true)}>
             <RefreshCw size={14} class={loading ? 'animate-spin' : ''}/>
             Refresh
           </button>
-          <button class="icon" type="button" aria-label="Close catalog" onclick={() => open = false}><X size={16}/></button>
+          <button class="icon" type="button" aria-label="Close catalog" onclick={onClose}><X size={16}/></button>
         </div>
       </div>
 
@@ -164,7 +164,7 @@
                     <div class="row gap-1.5 flex-wrap">
                       <span class="badge mono">{img.architecture}</span>
                       {#if img.host_available}
-                        <span class="text-[11px] text-success">Host ready</span>
+                        <span class="text-[11px] text-healthy">Host ready</span>
                       {:else}
                         <span class="text-[11px] muted">No {img.architecture} host</span>
                       {/if}
@@ -185,12 +185,12 @@
                       <Badge value={img.status === 'preparing' ? 'importing' : img.status}/>
                     {/if}
                     {#if img.import_error}
-                      <div class="text-[11px] text-danger mt-1 max-w-xs truncate" title={img.import_error}>{img.import_error}</div>
+                      <div class="text-[11px] text-error mt-1 max-w-xs truncate" title={img.import_error}>{img.import_error}</div>
                     {/if}
                   </td>
                   <td class="p-3 text-right">
                     {#if img.status === 'ready'}
-                      <span class="inline-flex items-center gap-1 text-xs text-success font-medium"><Check size={14}/>Imported</span>
+                      <span class="inline-flex items-center gap-1 text-xs text-healthy font-medium"><Check size={14}/>Imported</span>
                     {:else if img.status === 'preparing' || importingNames[imageKey(img)]}
                       <span class="inline-flex items-center gap-1 text-xs muted"><LoaderCircle size={13} class="animate-spin"/>Importing…</span>
                     {:else if canImport}
