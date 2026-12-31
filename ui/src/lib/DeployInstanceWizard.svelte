@@ -9,6 +9,7 @@
   import { message } from './catalog.svelte';
   import { bytes, type Scope } from './model';
   import { scopedHref } from './scopeLinks';
+  import { GiB, effectiveRootDisk, isCustomRootDisk, rootDiskDefaults } from './rootDisk';
   import type { components } from './schema';
   import Badge from './Badge.svelte';
   import CloudInitEditor from './CloudInitEditor.svelte';
@@ -41,7 +42,6 @@
   const storagePools = $derived((catalog.data['storage-pools'] as StoragePool[]).filter(p => p.state === 'enabled' && (!scope.zoneID || p.zone_id === scope.zoneID)));
 
   const cardsPerPage = 5;
-  const GiB = 1024 ** 3;
   let name = $state('');
   let bootSource = $state<'template' | 'iso'>('template');
   let templateID = $state('');
@@ -118,17 +118,17 @@
   const minRootDiskGiB = $derived(
     selectedTemplate?.raw_size_bytes ? Math.max(1, Math.ceil(selectedTemplate.raw_size_bytes / GiB)) : 1
   );
-  const defaultRootDiskGiB = $derived(
-    selectedOffering ? Math.max(minRootDiskGiB, Math.ceil(selectedOffering.root_disk_bytes / GiB)) : minRootDiskGiB
-  );
+  const diskDefaults = $derived(rootDiskDefaults(selectedOffering?.root_disk_bytes, minRootDiskGiB));
+  const defaultRootDiskBytes = $derived(diskDefaults.defaultBytes);
+  const defaultRootDiskGiB = $derived(diskDefaults.inputGiB);
   const rootDiskValid = $derived(
     Number.isInteger(customRootDiskGiB) && customRootDiskGiB >= minRootDiskGiB && customRootDiskGiB <= 16384
   );
   const effectiveRootDiskBytes = $derived(
-    rootDiskValid ? customRootDiskGiB * GiB : (selectedOffering?.root_disk_bytes ?? minRootDiskGiB * GiB)
+    effectiveRootDisk(defaultRootDiskBytes, diskCustomized, customRootDiskGiB, rootDiskValid)
   );
   const rootDiskIsCustom = $derived(
-    !!selectedOffering && effectiveRootDiskBytes !== selectedOffering.root_disk_bytes
+    isCustomRootDisk(effectiveRootDiskBytes, selectedOffering?.root_disk_bytes)
   );
 
   // Auto-select first ready template/ISO & compatible offering when catalog loads

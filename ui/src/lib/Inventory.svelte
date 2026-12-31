@@ -546,7 +546,7 @@
                         <button class="icon" type="button" title="Upload ISO image" aria-label={`Upload image for ${row.name}`} onclick={() => request('import', [row])}><Upload size={14}/></button>
                       {/if}
                       {#if !row.attached_vm_id}
-                        {#if row.state === 'ready'}
+                        {#if row.state === 'ready' && row.stored}
                           <button class="icon" type="button" title="Attach ISO" aria-label={`Attach ${row.name}`} onclick={() => request('attach', [row])}><Link2 size={14}/></button>
                         {/if}
                         <button class="icon danger-icon" type="button" title="Delete ISO" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>

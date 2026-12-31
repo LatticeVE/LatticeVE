@@ -1071,7 +1071,7 @@
           {#if row.state === 'stopped'}
             <button class="btn" type="button" onclick={() => request('create-template', [row])}><Disc3 size={14}/>Create template</button>
           {/if}
-          {#if row.iso_id}
+          {#if row.iso_id && (row.state === 'running' || row.state === 'stopped' || row.state === 'error')}
             <button class="btn" type="button" onclick={() => request('eject-iso', [row])}><Disc size={14}/>Eject ISO</button>
           {/if}
           {#if row.state === 'stopped' || row.state === 'running'}
@@ -1159,7 +1159,7 @@
           <button class="btn primary" type="button" onclick={() => request('import', [row])}><Upload size={14}/>Upload ISO</button>
         {/if}
         {#if !row.attached_vm_id}
-          {#if row.state === 'ready'}
+          {#if row.state === 'ready' && row.stored}
             <button class="btn primary" type="button" onclick={() => request('attach', [row])}><Link2 size={14}/>Attach to instance</button>
           {/if}
           <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
@@ -1461,7 +1461,9 @@
                           {:else}
                             <span class="mono">{row.iso_id}</span>
                           {/if}
-                          <button type="button" class="btn small" onclick={() => request('eject-iso', [row])}>Eject ISO</button>
+                          {#if row.state === 'running' || row.state === 'stopped' || row.state === 'error'}
+                            <button type="button" class="btn small" onclick={() => request('eject-iso', [row])}>Eject ISO</button>
+                          {/if}
                         </div>
                       {/if}
                       {#if vmISOs.length}
@@ -1470,7 +1472,9 @@
                           {#each vmISOs as iso (iso.id)}
                             <span class="pill row gap-1.5">
                               <a class="link font-medium" href={resourceHref('isos', iso.id, iso)}>{iso.name}</a>
-                              <button type="button" class="muted hover:text-ink" aria-label={`Detach ${iso.name}`} onclick={() => request('detach', [iso])}>×</button>
+                              {#if row.state === 'running' || row.state === 'stopped' || row.state === 'error'}
+                                <button type="button" class="muted hover:text-ink" aria-label={`Detach ${iso.name}`} onclick={() => request('detach', [iso])}>×</button>
+                              {/if}
                             </span>
                           {/each}
                         </div>

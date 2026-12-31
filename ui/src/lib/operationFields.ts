@@ -259,7 +259,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
   switch (kind) {
     case 'vms': return form('Launch VM', 'Submit a VM request. A queued job does not mean the guest is running.',
       { ...schemas.createProjectVM, ssh_key_id: idRule }, {
-      Compute: ['name', 'template_id', 'offering_id'], Configuration: ['network_id', 'ssh_key_id', 'cloud_init_user_data']
+      Compute: ['name', 'template_id', 'iso_id', 'offering_id', 'root_disk_bytes'], Configuration: ['network_id', 'ssh_key_id', 'cloud_init_user_data']
     });
     case 'clusters': return form('Create K3s cluster', 'Configure the cluster and save the one-time join token after creation.',
       { ...schemas.createK3sCluster, ssh_key_id: idRule }, {
@@ -356,8 +356,7 @@ export function initialValues(plan: Plan, action: Action, scope: Scope, row: Row
         else if (key === 'minimum_memory_bytes') {
           values[key] = String(Math.max(1, Math.round((row?.memory_bytes ?? 536870912) / (1024 ** 2))));
           values['minimum_memory_bytes:unit'] = 'MiB';
-        } else if (key === 'architecture') values[key] = 'amd64';
-        else if (rule.type === 'boolean') values[key] = String(rule.default ?? false);
+        } else if (rule.type === 'boolean') values[key] = String(rule.default ?? false);
         else values[key] = String(rule.default ?? '');
       }
       else if (key === 'issuer') values[key] = issuer;

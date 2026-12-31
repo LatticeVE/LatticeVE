@@ -6888,7 +6888,7 @@ components:
         template_id: { type: string, format: uuid, description: Boot template UUID (mutually exclusive with iso_id). }
         iso_id: { type: string, format: uuid, description: Bootable ISO UUID stored in Secondary Storage for KVM OS installation (mutually exclusive with template_id). }
         offering_id: { type: string, format: uuid }
-        root_disk_bytes: { type: integer, format: int64, minimum: 1, description: Optional custom root disk size in bytes (512-byte aligned). Defaults to the instance type root_disk_bytes. }
+        root_disk_bytes: { type: integer, format: int64, minimum: 0, multipleOf: 512, description: Optional custom root disk size in bytes (512-byte aligned; 0 uses the instance type root_disk_bytes). }
         network_id: { type: string, format: uuid }
         storage_pool_id: { type: string, format: uuid }
         cloud_init_user_data: { type: string, maxLength: 32768 }

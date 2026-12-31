@@ -137,6 +137,12 @@ export type InputContext = {
 
 export function validationError({ key, rule }: Field, ctx: InputContext): string | undefined {
   const { values, data, file, kind } = ctx;
+  if (key === 'template_id' && kind === 'vms' && ctx.action === 'create') {
+    const hasTemplate = !!values.template_id?.trim();
+    const hasISO = !!values.iso_id?.trim();
+    if (!hasTemplate && !hasISO) return 'Choose a template or a boot ISO.';
+    if (hasTemplate && hasISO) return 'Choose only one boot source.';
+  }
   if (key === 'file') {
     const fileRequired = rule.required || ((kind === 'templates' || kind === 'isos') && values.import_source === 'file');
     if (!file) return fileRequired ? (kind === 'isos' ? 'Choose an ISO file.' : 'Choose a raw image.') : undefined;
