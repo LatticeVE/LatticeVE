@@ -149,11 +149,10 @@ func (c *Catalog) CreateFloatingIP(ctx context.Context, spec catalog.FloatingIPC
 func resolveRoutedPortTarget(ctx context.Context, tx pgx.Tx, projectID, zoneID, providerNetworkID, portID string) (string, string, error) {
 	var netID, netZoneID, topology, portState string
 	var extProv pgtype.Text
-	err := tx.QueryRow(ctx, `SELECT n.id::text, n.zone_id::text, o.topology,
+	err := tx.QueryRow(ctx, `SELECT n.id::text, n.zone_id::text, n.topology,
 			coalesce(n.external_provider_network_id::text, v.external_provider_network_id::text, ''), p.state
 		FROM latticeve.network_ports p
 		JOIN latticeve.networks n ON n.id = p.network_id AND n.project_id = p.project_id
-		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		LEFT JOIN latticeve.vpcs v ON v.id = n.vpc_id
 		WHERE p.id = $1 AND p.project_id = $2 FOR SHARE OF p`, portID, projectID).
 		Scan(&netID, &netZoneID, &topology, &extProv, &portState)

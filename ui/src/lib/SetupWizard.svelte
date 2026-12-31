@@ -53,11 +53,6 @@
   const zones = $derived(catalog.data.zones as Zone[]);
   const hosts = $derived(catalog.data.hosts as Host[]);
   const storagePools = $derived(catalog.data['storage-pools'] as StoragePool[]);
-  let globalOfferings = $state<NetworkProfile[]>([]);
-  const networkOfferings = $derived(
-    ((catalog.data['network-profiles'].length ? catalog.data['network-profiles'] : globalOfferings) as NetworkProfile[])
-      .filter(o => o.state === 'enabled')
-  );
 
   let step = $state(1);
   let error = $state('');
@@ -81,7 +76,8 @@
   let vpcName = $state('default-vpc');
   let vpcCidr = $state('10.20.0.0/16');
   let netName = $state('default-net');
-  let netOfferingID = $state('');
+  let netTopology = $state<'routed' | 'l2'>('routed');
+  let netDHCP4 = $state(true);
   let netCidr = $state('10.20.0.0/24');
   let netGateway = $state('10.20.0.1');
   let createdVPCID = $state('');
@@ -172,7 +168,6 @@
       ? projects.filter(p => !existingAccountID || p.account_id === existingAccountID)
       : []
   );
-  const selectedOffering = $derived(networkOfferings.find(o => o.id === netOfferingID));
 
   let initializedDefaults = $state(false);
   $effect(() => {
@@ -193,19 +188,6 @@
         zoneMode = 'existing';
         existingZoneID = scope.zoneID || zones[0].id;
       }
-    }
-  });
-
-  $effect(() => {
-    void unwrap(client.GET('/api/v1/network-profiles'))
-      .then(({ network_profiles }) => { globalOfferings = network_profiles; })
-      .catch(() => {});
-  });
-
-  $effect(() => {
-    if (!netOfferingID && networkOfferings.length > 0) {
-      const routed = networkOfferings.find(o => o.topology === 'routed');
-      netOfferingID = (routed ?? networkOfferings[0]).id;
     }
   });
 
@@ -276,7 +258,7 @@
       }
       if (enableProjectNet) {
         if (!netName.trim()) return 'Enter a project network name.';
-        if (!netOfferingID) return 'Select a network profile.';
+        if (!netCidr.trim()) return 'Enter an IPv4 CIDR for the project network.';
       }
     } else if (n === 4) {
       if (enableHost) {
@@ -340,7 +322,7 @@
     if (projectMode === 'new') list.push({ id: 'project', label: `Create project "${projectName.trim()}"`, status: 'pending' });
     if (zoneMode === 'new') list.push({ id: 'zone', label: `Create zone "${zoneName.trim()}"`, status: 'pending' });
     if (enableProviderNet) list.push({ id: 'provider-net', label: `Register & enable provider network "${provNetName.trim()}"`, status: 'pending' });
-    if (enableProjectNet && selectedOffering?.topology === 'routed') {
+    if (enableProjectNet && netTopology === 'routed') {
       list.push({ id: 'project-vpc', label: `Create VPC "${vpcName.trim()}" (${vpcCidr.trim()})`, status: 'pending' });
     }
     if (enableProjectNet) list.push({ id: 'project-net', label: `Create project network "${netName.trim()}"`, status: 'pending' });
@@ -414,11 +396,12 @@
         params: { path: { projectID: resolvedProjectID } },
         body: {
           zone_id: resolvedZoneID,
-          offering_id: netOfferingID,
+          topology: netTopology,
+          dhcp4_enabled: netDHCP4,
           name: netName.trim(),
-          ...(selectedOffering?.topology === 'routed' && createdVPCID ? { vpc_id: createdVPCID } : {}),
-          ...(selectedOffering?.topology === 'routed' && netCidr.trim() ? { ipv4_cidr: netCidr.trim() } : {}),
-          ...(selectedOffering?.topology === 'routed' && netGateway.trim() ? { ipv4_gateway: netGateway.trim() } : {})
+          ...(netTopology === 'routed' && createdVPCID ? { vpc_id: createdVPCID } : {}),
+          ...(netCidr.trim() ? { ipv4_cidr: netCidr.trim() } : {}),
+          ...(netGateway.trim() ? { ipv4_gateway: netGateway.trim() } : {})
         }
       }));
     } else if (id === 'host') {
@@ -692,19 +675,22 @@
           {#if enableProjectNet}
             <div class="form-grid">
               <label>Network name <input class="input" type="text" bind:value={netName}/></label>
-              <label>Network profile
-                <select class="input" bind:value={netOfferingID}>
-                  {#each networkOfferings as o}
-                    <option value={o.id}>{o.name} ({o.topology})</option>
-                  {/each}
+              <label>Topology
+                <select class="input" bind:value={netTopology}>
+                  <option value="routed">Routed (VPC subnet)</option>
+                  <option value="l2">L2 (Isolated switch)</option>
                 </select>
               </label>
-              {#if selectedOffering?.topology === 'routed'}
+              {#if netTopology === 'routed'}
                 <label>VPC name <input class="input" type="text" bind:value={vpcName}/></label>
                 <label>VPC CIDR <input class="input" type="text" bind:value={vpcCidr}/></label>
-                <label>Subnet IPv4 CIDR <input class="input" type="text" bind:value={netCidr}/></label>
-                <label>Subnet IPv4 Gateway <input class="input" type="text" bind:value={netGateway}/></label>
               {/if}
+              <label>IPv4 CIDR <input class="input" type="text" bind:value={netCidr}/></label>
+              <label>IPv4 Gateway <input class="input" type="text" bind:value={netGateway}/></label>
+              <label class="checkbox-row">
+                <input type="checkbox" bind:checked={netDHCP4}/>
+                <span>Enable OVN DHCPv4</span>
+              </label>
             </div>
           {:else}
             <p class="hint">Skipped — you can create project networks later under Networking.</p>
@@ -907,7 +893,7 @@
             <tr><th>Account</th><td>{summaryAccount}</td></tr>
             <tr><th>Project</th><td>{summaryProject}</td></tr>
             <tr><th>Zone</th><td>{summaryZone}</td></tr>
-            <tr><th>Project Network</th><td>{enableProjectNet ? `${netName.trim()} (${selectedOffering?.name ?? 'profile'})` : 'Skipped'}</td></tr>
+            <tr><th>Project Network</th><td>{enableProjectNet ? `${netName.trim()} (${netTopology === 'routed' ? `routed · ${netCidr.trim()}` : `l2 · ${netCidr.trim()}`}${netDHCP4 ? ' · DHCPv4' : ''})` : 'Skipped'}</td></tr>
             <tr><th>Provider Network</th><td>{enableProviderNet ? `${provNetName.trim()} (${provPhysNet.trim()}, VLAN ${provVlan})` : 'Skipped'}</td></tr>
             <tr><th>Compute Host</th><td>{enableHost ? `${hostName.trim()} (${hostMgmtAddr.trim()})` : 'Skipped'}</td></tr>
             <tr><th>Storage Pool</th><td>{enableStorage ? `${poolName.trim()} (${poolBackend}, ${poolCapacityGB} GiB)` : 'Skipped'}</td></tr>

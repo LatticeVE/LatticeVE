@@ -2,7 +2,7 @@
   import { untrack } from 'svelte';
   import { Command, Dialog } from 'bits-ui';
   import { Search, ArrowUpRight, LayoutDashboard } from '@lucide/svelte';
-  import { kinds, views, keyOf, nameOf, systemOnlyKinds, type Data, type Kind, type Row, type Scope } from './model';
+  import { hiddenNavKinds, kinds, views, keyOf, nameOf, systemOnlyKinds, type Data, type Kind, type Row, type Scope } from './model';
   import { scopedHref } from './scopeLinks';
   let { data, scope, canViewSystem = true, close, inspect }: {
     data: Data; scope?: Partial<Scope>; canViewSystem?: boolean; close:()=>void; inspect:(k: Kind, r: Row)=>void;
@@ -10,7 +10,7 @@
   let query = $state('');
   let selected = $state('');
   let inputEl = $state<HTMLInputElement | null>(null);
-  const visibleKinds = $derived(kinds.filter(k => canViewSystem || !systemOnlyKinds.has(k)));
+  const visibleKinds = $derived(kinds.filter(k => !hiddenNavKinds.has(k) && (canViewSystem || !systemOnlyKinds.has(k))));
   const matches = $derived.by(() => {
     const q = query.trim().toLowerCase();
     const items: {kind:Kind;row:Row;value:string}[] = [];

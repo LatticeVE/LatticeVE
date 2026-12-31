@@ -42,6 +42,10 @@ type NetworkSpec struct {
 	OfferingID                string
 	VPCID                     string
 	Name                      string
+	Topology                  string
+	DHCP4Enabled              *bool
+	DHCP6Enabled              *bool
+	RAEnabled                 *bool
 	IPv4CIDR                  string
 	IPv4Gateway               string
 	IPv6Prefix                string
@@ -54,9 +58,15 @@ type Network struct {
 	ID                        string    `json:"id"`
 	ProjectID                 string    `json:"project_id"`
 	ZoneID                    string    `json:"zone_id"`
-	OfferingID                string    `json:"offering_id"`
+	OfferingID                string    `json:"offering_id,omitempty"`
 	VPCID                     string    `json:"vpc_id,omitempty"`
 	Name                      string    `json:"name"`
+	Topology                  string    `json:"topology"`
+	IPv4Enabled               bool      `json:"ipv4_enabled"`
+	IPv6Enabled               bool      `json:"ipv6_enabled"`
+	DHCP4Enabled              bool      `json:"dhcp4_enabled"`
+	DHCP6Enabled              bool      `json:"dhcp6_enabled"`
+	RAEnabled                 bool      `json:"ra_enabled"`
 	IPv4CIDR                  string    `json:"ipv4_cidr,omitempty"`
 	IPv4Gateway               string    `json:"ipv4_gateway,omitempty"`
 	IPv6Prefix                string    `json:"ipv6_prefix,omitempty"`
@@ -109,7 +119,8 @@ func (s *Store) ListNetworks(ctx context.Context, projectID string) ([]Network, 
 	if !catalog.ValidUUID(projectID) {
 		return nil, errors.New("project ID must be a UUID")
 	}
-	rows, err := s.pool.Query(ctx, `SELECT n.id::text, n.project_id::text, n.zone_id::text, n.offering_id::text, coalesce(n.vpc_id::text, ''), n.name,
+	rows, err := s.pool.Query(ctx, `SELECT n.id::text, n.project_id::text, n.zone_id::text, coalesce(n.offering_id::text, ''), coalesce(n.vpc_id::text, ''), n.name,
+		n.topology, n.ipv4_enabled, n.ipv6_enabled, n.dhcp4_enabled, n.dhcp6_enabled, n.ra_enabled,
 		coalesce(n.ipv4_cidr::text, ''), coalesce(host(n.ipv4_gateway), ''), coalesce(n.ipv6_prefix::text, ''), coalesce(host(n.ipv6_gateway), ''),
 		coalesce(b.provider_network_id::text, ''), coalesce(n.external_provider_network_id::text, ''), coalesce(host(n.snat_ip), ''), n.state, n.desired_generation, n.created_at
 		FROM latticeve.networks n LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
@@ -121,7 +132,9 @@ func (s *Store) ListNetworks(ctx context.Context, projectID string) ([]Network, 
 	items := make([]Network, 0)
 	for rows.Next() {
 		var item Network
-		if err := rows.Scan(&item.ID, &item.ProjectID, &item.ZoneID, &item.OfferingID, &item.VPCID, &item.Name, &item.IPv4CIDR, &item.IPv4Gateway, &item.IPv6Prefix, &item.IPv6Gateway, &item.ProviderNetworkID, &item.ExternalProviderNetworkID, &item.SNATIP, &item.State, &item.Generation, &item.CreatedAt); err != nil {
+		if err := rows.Scan(&item.ID, &item.ProjectID, &item.ZoneID, &item.OfferingID, &item.VPCID, &item.Name,
+			&item.Topology, &item.IPv4Enabled, &item.IPv6Enabled, &item.DHCP4Enabled, &item.DHCP6Enabled, &item.RAEnabled,
+			&item.IPv4CIDR, &item.IPv4Gateway, &item.IPv6Prefix, &item.IPv6Gateway, &item.ProviderNetworkID, &item.ExternalProviderNetworkID, &item.SNATIP, &item.State, &item.Generation, &item.CreatedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -133,8 +146,14 @@ func (s *Store) ListNetworks(ctx context.Context, projectID string) ([]Network, 
 }
 
 func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, error) {
-	if !catalog.ValidUUID(spec.ID) || !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.ZoneID) || !catalog.ValidUUID(spec.OfferingID) {
-		return Network{}, fmt.Errorf("%w: network, project, zone, and offering IDs must be UUIDs", ErrInvalidSpecification)
+	if !catalog.ValidUUID(spec.ID) || !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.ZoneID) {
+		return Network{}, fmt.Errorf("%w: network, project, and zone IDs must be UUIDs", ErrInvalidSpecification)
+	}
+	if spec.OfferingID != "" && !catalog.ValidUUID(spec.OfferingID) {
+		return Network{}, fmt.Errorf("%w: offering ID must be a UUID", ErrInvalidSpecification)
+	}
+	if spec.Topology != "" && spec.Topology != "routed" && spec.Topology != "l2" {
+		return Network{}, fmt.Errorf("%w: topology must be routed or l2", ErrInvalidSpecification)
 	}
 	if spec.ProviderNetworkID != "" && !catalog.ValidUUID(spec.ProviderNetworkID) {
 		return Network{}, fmt.Errorf("%w: provider network ID must be a UUID", ErrInvalidSpecification)
@@ -165,6 +184,15 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 	if ipv4 == nil && ipv6 == nil {
 		return Network{}, fmt.Errorf("%w: at least one IP family is required", ErrInvalidSpecification)
 	}
+	if spec.DHCP4Enabled != nil && *spec.DHCP4Enabled && ipv4 == nil {
+		return Network{}, fmt.Errorf("%w: dhcp4_enabled requires ipv4_cidr", ErrInvalidSpecification)
+	}
+	if spec.DHCP6Enabled != nil && *spec.DHCP6Enabled && ipv6 == nil {
+		return Network{}, fmt.Errorf("%w: dhcp6_enabled requires ipv6_prefix", ErrInvalidSpecification)
+	}
+	if spec.RAEnabled != nil && *spec.RAEnabled && ipv6 == nil {
+		return Network{}, fmt.Errorf("%w: ra_enabled requires ipv6_prefix", ErrInvalidSpecification)
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Network{}, err
@@ -184,22 +212,74 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 	} else if err != nil {
 		return Network{}, err
 	}
-	var topology, state string
-	var v4Enabled, v6Enabled bool
-	if err := tx.QueryRow(ctx, `SELECT topology, state, ipv4_enabled, ipv6_enabled
-		FROM latticeve.network_offerings WHERE id = $1 AND (project_id IS NULL OR project_id = $2) FOR SHARE`, spec.OfferingID, spec.ProjectID).Scan(&topology, &state, &v4Enabled, &v6Enabled); errors.Is(err, pgx.ErrNoRows) {
-		return Network{}, ErrOfferingUnavailable
-	} else if err != nil {
-		return Network{}, err
-	}
-	if state != "enabled" || (ipv4 != nil && !v4Enabled) || (ipv6 != nil && !v6Enabled) ||
-		(spec.ProviderNetworkID != "" && topology != "l2") ||
-		(spec.VPCID != "" && topology != "routed") {
-		return Network{}, ErrOfferingUnavailable
+	var topology string
+	var dhcp4Enabled, dhcp6Enabled, raEnabled bool
+	if spec.OfferingID != "" {
+		var state string
+		var v4Enabled, v6Enabled, offerDHCP4, offerDHCP6, offerRA bool
+		if err := tx.QueryRow(ctx, `SELECT topology, state, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled
+			FROM latticeve.network_offerings WHERE id = $1 AND (project_id IS NULL OR project_id = $2) FOR SHARE`, spec.OfferingID, spec.ProjectID).
+			Scan(&topology, &state, &v4Enabled, &v6Enabled, &offerDHCP4, &offerDHCP6, &offerRA); errors.Is(err, pgx.ErrNoRows) {
+			return Network{}, ErrOfferingUnavailable
+		} else if err != nil {
+			return Network{}, err
+		}
+		if spec.Topology != "" && spec.Topology != topology {
+			return Network{}, fmt.Errorf("%w: topology %q conflicts with offering topology %q", ErrInvalidSpecification, spec.Topology, topology)
+		}
+		if state != "enabled" || (ipv4 != nil && !v4Enabled) || (ipv6 != nil && !v6Enabled) ||
+			(spec.ProviderNetworkID != "" && topology != "l2") ||
+			(spec.VPCID != "" && topology != "routed") {
+			return Network{}, ErrOfferingUnavailable
+		}
+		dhcp4Enabled = offerDHCP4 && ipv4 != nil
+		dhcp6Enabled = offerDHCP6 && ipv6 != nil
+		raEnabled = offerRA && ipv6 != nil
+		if spec.DHCP4Enabled != nil {
+			dhcp4Enabled = *spec.DHCP4Enabled
+		}
+		if spec.DHCP6Enabled != nil {
+			dhcp6Enabled = *spec.DHCP6Enabled
+		}
+		if spec.RAEnabled != nil {
+			raEnabled = *spec.RAEnabled
+		}
+	} else {
+		topology = spec.Topology
+		if topology == "" {
+			if spec.VPCID != "" {
+				topology = "routed"
+			} else {
+				topology = "l2"
+			}
+		}
+		if topology == "l2" && spec.VPCID != "" {
+			return Network{}, fmt.Errorf("%w: l2 networks cannot belong to a VPC", ErrInvalidSpecification)
+		}
+		if topology == "routed" && spec.ProviderNetworkID != "" {
+			return Network{}, fmt.Errorf("%w: routed networks cannot set provider_network_id", ErrInvalidSpecification)
+		}
+		if spec.DHCP4Enabled != nil {
+			dhcp4Enabled = *spec.DHCP4Enabled
+		} else {
+			dhcp4Enabled = ipv4 != nil && spec.ProviderNetworkID == ""
+		}
+		if spec.DHCP6Enabled != nil {
+			dhcp6Enabled = *spec.DHCP6Enabled
+		} else {
+			dhcp6Enabled = ipv6 != nil && spec.ProviderNetworkID == ""
+		}
+		if spec.RAEnabled != nil {
+			raEnabled = *spec.RAEnabled
+		} else {
+			raEnabled = ipv6 != nil && topology == "routed"
+		}
 	}
 	if topology == "routed" && spec.VPCID == "" {
 		return Network{}, fmt.Errorf("%w: routed networks must belong to a VPC (vpc_id is required)", ErrInvalidSpecification)
 	}
+	ipv4Enabled := ipv4 != nil
+	ipv6Enabled := ipv6 != nil
 	if spec.VPCID != "" {
 		var vpcCIDR, vpcState string
 		if err := tx.QueryRow(ctx, `SELECT cidr::text, state FROM latticeve.vpcs
@@ -271,19 +351,23 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 	ipv4Text, gateway4Text := prefixText(ipv4), addrText(gateway4)
 	ipv6Text, gateway6Text := prefixText(ipv6), addrText(gateway6)
 	created, err := scanNetwork(tx.QueryRow(ctx, `INSERT INTO latticeve.networks
-		(id, project_id, zone_id, offering_id, vpc_id, name, ipv4_cidr, ipv4_gateway, ipv6_prefix, ipv6_gateway, external_provider_network_id, snat_ip)
-		VALUES ($1, $2, $3, $4, $5::uuid, $6, $7::cidr, $8::inet, $9::cidr, $10::inet, $11::uuid, $12::inet)
+		(id, project_id, zone_id, offering_id, vpc_id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, ipv4_cidr, ipv4_gateway, ipv6_prefix, ipv6_gateway, external_provider_network_id, snat_ip)
+		VALUES ($1, $2, $3, $4::uuid, $5::uuid, $6, $7, $8, $9, $10, $11, $12, $13::cidr, $14::inet, $15::cidr, $16::inet, $17::uuid, $18::inet)
 		ON CONFLICT (id) DO NOTHING
-		RETURNING id::text, project_id::text, zone_id::text, offering_id::text, coalesce(vpc_id::text, ''), name,
+		RETURNING id::text, project_id::text, zone_id::text, coalesce(offering_id::text, ''), coalesce(vpc_id::text, ''), name,
+			topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled,
 			coalesce(ipv4_cidr::text, ''), coalesce(host(ipv4_gateway), ''),
 			coalesce(ipv6_prefix::text, ''), coalesce(host(ipv6_gateway), ''),
 			coalesce(external_provider_network_id::text, ''), coalesce(host(snat_ip), ''),
 			state, desired_generation, created_at`, spec.ID, spec.ProjectID, spec.ZoneID,
-		spec.OfferingID, nullableTextVal(spec.VPCID), spec.Name, ipv4Text, gateway4Text, ipv6Text, gateway6Text,
+		nullableTextVal(spec.OfferingID), nullableTextVal(spec.VPCID), spec.Name,
+		topology, ipv4Enabled, ipv6Enabled, dhcp4Enabled, dhcp6Enabled, raEnabled,
+		ipv4Text, gateway4Text, ipv6Text, gateway6Text,
 		nullableTextVal(spec.ExternalProviderNetworkID), snatIPText))
 	createdNew := err == nil
 	if errors.Is(err, pgx.ErrNoRows) {
-		created, err = scanNetwork(tx.QueryRow(ctx, `SELECT id::text, project_id::text, zone_id::text, offering_id::text, coalesce(vpc_id::text, ''), name,
+		created, err = scanNetwork(tx.QueryRow(ctx, `SELECT id::text, project_id::text, zone_id::text, coalesce(offering_id::text, ''), coalesce(vpc_id::text, ''), name,
+			topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled,
 			coalesce(ipv4_cidr::text, ''), coalesce(host(ipv4_gateway), ''),
 			coalesce(ipv6_prefix::text, ''), coalesce(host(ipv6_gateway), ''),
 			coalesce(external_provider_network_id::text, ''), coalesce(host(snat_ip), ''),
@@ -291,7 +375,7 @@ func (s *Store) CreateNetwork(ctx context.Context, spec NetworkSpec) (Network, e
 		if err != nil {
 			return Network{}, err
 		}
-		if !networkMatches(created, spec, ipv4Text, gateway4Text, ipv6Text, gateway6Text) {
+		if !networkMatches(created, spec, topology, dhcp4Enabled, dhcp6Enabled, raEnabled, ipv4Text, gateway4Text, ipv6Text, gateway6Text) {
 			return Network{}, fmt.Errorf("%w: existing network differs from requested spec (existing=%+v requested=%+v)", ErrConflict, created, spec)
 		}
 	} else if err != nil {
@@ -367,7 +451,8 @@ func (s *Store) DeleteNetwork(ctx context.Context, projectID, networkID string) 
 	item, err := scanNetwork(tx.QueryRow(ctx, `UPDATE latticeve.networks
 		SET state = 'deleting', desired_generation = desired_generation + 1
 		WHERE id = $1 AND project_id = $2 AND state <> 'deleting'
-		RETURNING id::text, project_id::text, zone_id::text, offering_id::text, coalesce(vpc_id::text, ''), name,
+		RETURNING id::text, project_id::text, zone_id::text, coalesce(offering_id::text, ''), coalesce(vpc_id::text, ''), name,
+			topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled,
 			coalesce(ipv4_cidr::text, ''), coalesce(host(ipv4_gateway), ''),
 			coalesce(ipv6_prefix::text, ''), coalesce(host(ipv6_gateway), ''),
 			coalesce(external_provider_network_id::text, ''), coalesce(host(snat_ip), ''),
@@ -551,11 +636,10 @@ func (s *Store) AllocateAddress(ctx context.Context, portID, addressText, alloca
 	var providerBound, dhcp4Enabled bool
 	var ipv4, gw4, ipv6, gw6, pnState, pnStart, pnEnd pgtype.Text
 	err = tx.QueryRow(ctx, `SELECT p.network_id::text, p.project_id::text, p.state,
-		n.ipv4_cidr::text, host(n.ipv4_gateway), n.ipv6_prefix::text, host(n.ipv6_gateway), n.state, o.dhcp4_enabled,
+		n.ipv4_cidr::text, host(n.ipv4_gateway), n.ipv6_prefix::text, host(n.ipv6_gateway), n.state, n.dhcp4_enabled,
 		b.provider_network_id IS NOT NULL, coalesce(b.provider_network_id::text, ''), pn.state, host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end)
 		FROM latticeve.network_ports p
 		JOIN latticeve.networks n ON n.id = p.network_id
-		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
 		WHERE p.id = $1 FOR UPDATE OF p, n`, portID).
@@ -682,11 +766,10 @@ func (s *Store) AllocateNextPublicIPv4(ctx context.Context, portID string) (Allo
 	var providerBound, dhcp4Enabled bool
 	var ipv4, gw4, ipv6, gw6, pnState, pnStart, pnEnd pgtype.Text
 	err = tx.QueryRow(ctx, `SELECT p.network_id::text, p.project_id::text, p.state,
-		n.ipv4_cidr::text, host(n.ipv4_gateway), n.ipv6_prefix::text, host(n.ipv6_gateway), n.state, o.dhcp4_enabled,
+		n.ipv4_cidr::text, host(n.ipv4_gateway), n.ipv6_prefix::text, host(n.ipv6_gateway), n.state, n.dhcp4_enabled,
 		b.provider_network_id IS NOT NULL, coalesce(b.provider_network_id::text, ''), pn.state, host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end)
 		FROM latticeve.network_ports p
 		JOIN latticeve.networks n ON n.id = p.network_id
-		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
 		WHERE p.id = $1 FOR UPDATE OF p, n`, portID).
@@ -950,7 +1033,9 @@ func scanAllocation(row rowScanner) (Allocation, error) {
 func scanNetwork(row rowScanner) (Network, error) {
 	var network Network
 	err := row.Scan(&network.ID, &network.ProjectID, &network.ZoneID, &network.OfferingID,
-		&network.VPCID, &network.Name, &network.IPv4CIDR, &network.IPv4Gateway, &network.IPv6Prefix,
+		&network.VPCID, &network.Name,
+		&network.Topology, &network.IPv4Enabled, &network.IPv6Enabled, &network.DHCP4Enabled, &network.DHCP6Enabled, &network.RAEnabled,
+		&network.IPv4CIDR, &network.IPv4Gateway, &network.IPv6Prefix,
 		&network.IPv6Gateway, &network.ExternalProviderNetworkID, &network.SNATIP,
 		&network.State, &network.Generation, &network.CreatedAt)
 	return network, err
@@ -1004,10 +1089,12 @@ func allocateExternalSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, p
 	return netip.Addr{}, ErrConflict
 }
 
-func networkMatches(network Network, spec NetworkSpec, ipv4, gateway4, ipv6, gateway6 any) bool {
+func networkMatches(network Network, spec NetworkSpec, topology string, dhcp4Enabled, dhcp6Enabled, raEnabled bool, ipv4, gateway4, ipv6, gateway6 any) bool {
 	return strings.EqualFold(network.ProjectID, spec.ProjectID) && strings.EqualFold(network.ZoneID, spec.ZoneID) &&
 		strings.EqualFold(network.OfferingID, spec.OfferingID) && strings.EqualFold(network.VPCID, spec.VPCID) &&
 		network.Name == spec.Name &&
+		network.Topology == topology &&
+		network.DHCP4Enabled == dhcp4Enabled && network.DHCP6Enabled == dhcp6Enabled && network.RAEnabled == raEnabled &&
 		network.IPv4CIDR == stringValue(ipv4) && network.IPv4Gateway == stringValue(gateway4) &&
 		network.IPv6Prefix == stringValue(ipv6) && network.IPv6Gateway == stringValue(gateway6)
 }
@@ -1113,8 +1200,7 @@ func routedOverlap(ctx context.Context, tx pgx.Tx, networkID, zoneID string, ipv
 	var overlap bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM latticeve.networks n
-		JOIN latticeve.network_offerings o ON o.id = n.offering_id
-		WHERE n.zone_id = $1 AND n.id <> $2 AND n.vpc_id IS NULL AND n.state <> 'deleting' AND o.topology = 'routed'
+		WHERE n.zone_id = $1 AND n.id <> $2 AND n.vpc_id IS NULL AND n.state <> 'deleting' AND n.topology = 'routed'
 			AND (($3::cidr IS NOT NULL AND n.ipv4_cidr && $3::cidr)
 				OR ($4::cidr IS NOT NULL AND n.ipv6_prefix && $4::cidr))
 		UNION ALL

@@ -5,7 +5,7 @@
   } from '@lucide/svelte';
   import { Dialog, DropdownMenu } from 'bits-ui';
   import { untrack } from 'svelte';
-  import { nestedNetworkKinds, networkParentKind, sections, sectionIcons, sectionOf, systemOnlyKinds, teamAccessKinds, type Kind, type Scope } from './model';
+  import { hiddenNavKinds, nestedNetworkKinds, networkParentKind, sections, sectionIcons, sectionOf, systemOnlyKinds, teamAccessKinds, type Kind, type Scope } from './model';
   import { scopedHref } from './scopeLinks';
   import ActivityDrawer from './ActivityDrawer.svelte';
   import type { Catalog } from './catalog.svelte';
@@ -38,7 +38,7 @@
   });
   const openAlerts = $derived(catalog.data.alerts.filter(a => a.state === 'open').length);
   const activityCount = $derived(catalog.active + (canViewSystem ? openAlerts : 0));
-  const visible = (route: string) => !systemOnlyKinds.has(route as Kind) || canViewSystem;
+  const visible = (route: string) => !hiddenNavKinds.has(route as Kind) && (!systemOnlyKinds.has(route as Kind) || canViewSystem);
   function navEntries(group: string, items: Record<string, readonly [string, typeof Activity, string]>) {
     const raw = Object.entries(items).filter(([route]) => visible(route) && (group !== 'Network' || !nestedNetworkKinds.has(route as Kind)));
     if (group !== 'Accounts') {

@@ -638,9 +638,8 @@ func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalan
 	if err != nil || !usableLoadBalancerVIP(vip, prefix) {
 		return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
 	}
-	subRows, err := tx.Query(ctx, `SELECT n.ipv4_cidr::text, coalesce(host(n.ipv4_gateway), ''), o.dhcp4_enabled
+	subRows, err := tx.Query(ctx, `SELECT n.ipv4_cidr::text, coalesce(host(n.ipv4_gateway), ''), n.dhcp4_enabled
 		FROM latticeve.networks n
-		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		WHERE n.vpc_id = $1 AND n.state <> 'deleting' AND n.ipv4_cidr IS NOT NULL
 		ORDER BY n.id
 		FOR UPDATE OF n`, spec.VPCID)

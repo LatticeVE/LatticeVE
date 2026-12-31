@@ -1217,6 +1217,7 @@ func (c *Catalog) CreateNetwork(ctx context.Context, spec catalog.NetworkSpec) (
 	}
 	item, err := networking.NewStore(c.pool).CreateNetwork(ctx, networking.NetworkSpec{
 		ID: id, ProjectID: spec.ProjectID, ZoneID: spec.ZoneID, OfferingID: spec.OfferingID, VPCID: spec.VPCID, Name: spec.Name,
+		Topology: spec.Topology, DHCP4Enabled: spec.DHCP4Enabled, DHCP6Enabled: spec.DHCP6Enabled, RAEnabled: spec.RAEnabled,
 		IPv4CIDR: spec.IPv4CIDR, IPv4Gateway: spec.IPv4Gateway, IPv6Prefix: spec.IPv6Prefix, IPv6Gateway: spec.IPv6Gateway,
 		ProviderNetworkID: spec.ProviderNetworkID, ExternalProviderNetworkID: spec.ExternalProviderNetworkID,
 	})
@@ -1443,6 +1444,7 @@ func lastAddr(prefix netip.Prefix) netip.Addr {
 
 func catalogNetwork(item networking.Network) catalog.Network {
 	return catalog.Network{ID: item.ID, ProjectID: item.ProjectID, ZoneID: item.ZoneID, OfferingID: item.OfferingID, VPCID: item.VPCID, Name: item.Name,
+		Topology: item.Topology, IPv4Enabled: item.IPv4Enabled, IPv6Enabled: item.IPv6Enabled, DHCP4Enabled: item.DHCP4Enabled, DHCP6Enabled: item.DHCP6Enabled, RAEnabled: item.RAEnabled,
 		IPv4CIDR: item.IPv4CIDR, IPv4Gateway: item.IPv4Gateway, IPv6Prefix: item.IPv6Prefix, IPv6Gateway: item.IPv6Gateway,
 		ProviderNetworkID: item.ProviderNetworkID, ExternalProviderNetworkID: item.ExternalProviderNetworkID, SNATIP: item.SNATIP,
 		State: item.State, DesiredGeneration: item.Generation, CreatedAt: item.CreatedAt}

@@ -128,11 +128,14 @@ export function allNetworkRuleWarning(values: Values): string | undefined {
 
 export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, prefill?: Values): Plan {
   if (kind === 'networks' && action === 'create' && prefill?.vpc_id) {
-    const plan = form('Add subnet', 'Connect a routed network to this VPC. Review the suggested IPv4 range before creating it.', {
+    const plan = form('Add subnet', 'Connect a routed subnet to this VPC. Review the suggested IPv4 range and DHCP settings before creating it.', {
       ...schemas.createProjectNetwork,
+      topology: { ...schemas.createProjectNetwork.topology, default: 'routed' },
       ipv4_cidr: { ...schemas.createProjectNetwork.ipv4_cidr, required: true }
     }, {
-      Subnet: ['name', 'zone_id', 'vpc_id', 'offering_id'], Addressing: addressing
+      Subnet: ['name', 'zone_id', 'vpc_id'],
+      Addressing: addressing,
+      Services: ['dhcp4_enabled', 'dhcp6_enabled', 'ra_enabled']
     });
     for (const field of plan.steps[0].fields) field.locked = field.key === 'zone_id' || field.key === 'vpc_id';
     return plan;
@@ -288,8 +291,13 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
     case 'accounts': return form('Create account', 'Create a tenant account.', schemas.createAccount);
     case 'invites': return form('Create invite', `Create a one-time token for this ${scope.memberScope}. The email is for tracking only; no email is sent or verified. Any authenticated holder can redeem the token, so share it only through a trusted channel.`,
       scope.memberScope === 'account' ? schemas.createAccountInvite : schemas.createProjectInvite);
-    case 'networks': return form('Create network', 'Routed networks must belong to a VPC; L2 networks can be standalone or bound to a provider network.', schemas.createProjectNetwork, {
-      Network: ['name', 'zone_id', 'offering_id', 'vpc_id', 'provider_network_id'], Addressing: addressing
+    case 'networks': return form('Create network', 'Choose Routed for a VPC subnet, or L2 for a direct LAN/VLAN bridge or isolated L2 switch.', {
+      ...schemas.createProjectNetwork,
+      topology: { ...schemas.createProjectNetwork.topology, required: true, default: 'routed' }
+    }, {
+      Network: ['name', 'zone_id', 'topology', 'vpc_id', 'provider_network_id'],
+      Addressing: addressing,
+      Services: ['dhcp4_enabled', 'dhcp6_enabled', 'ra_enabled']
     });
     case 'vpcs': return form('Create VPC', 'Create a multi-subnet VPC with an isolated OVN logical router and optional SNAT gateway.', schemas.createVPC);
     case 'vpc-peerings': return form('Create VPC peering', 'Connect two non-overlapping VPCs in the same zone with a private /30 transit link.', schemas.createVPCPeering);

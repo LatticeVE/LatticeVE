@@ -414,9 +414,15 @@ type Network struct {
 	ID                        string    `json:"id"`
 	ProjectID                 string    `json:"project_id"`
 	ZoneID                    string    `json:"zone_id"`
-	OfferingID                string    `json:"offering_id"`
+	OfferingID                string    `json:"offering_id,omitempty"`
 	VPCID                     string    `json:"vpc_id,omitempty"`
 	Name                      string    `json:"name"`
+	Topology                  string    `json:"topology"`
+	IPv4Enabled               bool      `json:"ipv4_enabled"`
+	IPv6Enabled               bool      `json:"ipv6_enabled"`
+	DHCP4Enabled              bool      `json:"dhcp4_enabled"`
+	DHCP6Enabled              bool      `json:"dhcp6_enabled"`
+	RAEnabled                 bool      `json:"ra_enabled"`
 	IPv4CIDR                  string    `json:"ipv4_cidr,omitempty"`
 	IPv4Gateway               string    `json:"ipv4_gateway,omitempty"`
 	IPv6Prefix                string    `json:"ipv6_prefix,omitempty"`
@@ -435,6 +441,10 @@ type NetworkSpec struct {
 	OfferingID                string
 	VPCID                     string
 	Name                      string
+	Topology                  string
+	DHCP4Enabled              *bool
+	DHCP6Enabled              *bool
+	RAEnabled                 *bool
 	IPv4CIDR                  string
 	IPv4Gateway               string
 	IPv6Prefix                string

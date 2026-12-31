@@ -486,9 +486,16 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
         fields: { Address: floating_ip.address, State: floating_ip.state, 'Floating IP ID': floating_ip.id }
       };
     }
-    case 'networks':
-      await unwrap(client.POST('/api/v1/projects/{projectID}/networks', { params: project, body: body('createProjectNetwork', values) }));
+    case 'networks': {
+      const payload = body('createProjectNetwork', values);
+      if (!values.ipv4_cidr?.trim()) payload.dhcp4_enabled = false;
+      if (!values.ipv6_prefix?.trim()) {
+        payload.dhcp6_enabled = false;
+        payload.ra_enabled = false;
+      }
+      await unwrap(client.POST('/api/v1/projects/{projectID}/networks', { params: project, body: payload }));
       return 'Network requested';
+    }
     case 'vpcs': {
       const { vpc } = await unwrap(client.POST('/api/v1/projects/{projectID}/vpcs', { params: project, body: body('createVPC', values) }));
       return {

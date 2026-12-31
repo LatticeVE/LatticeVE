@@ -1227,6 +1227,10 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 		OfferingID                string `json:"offering_id"`
 		VPCID                     string `json:"vpc_id"`
 		Name                      string `json:"name"`
+		Topology                  string `json:"topology"`
+		DHCP4Enabled              *bool  `json:"dhcp4_enabled"`
+		DHCP6Enabled              *bool  `json:"dhcp6_enabled"`
+		RAEnabled                 *bool  `json:"ra_enabled"`
 		IPv4CIDR                  string `json:"ipv4_cidr"`
 		IPv4Gateway               string `json:"ipv4_gateway"`
 		IPv6Prefix                string `json:"ipv6_prefix"`
@@ -1241,11 +1245,13 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 		}
 		name, ok := validName(input.Name)
 		input.Name = name
-		if !ok || !catalog.ValidUUID(input.ZoneID) || !catalog.ValidUUID(input.OfferingID) ||
+		if !ok || !catalog.ValidUUID(input.ZoneID) ||
+			(input.OfferingID != "" && !catalog.ValidUUID(input.OfferingID)) ||
+			(input.Topology != "" && input.Topology != "routed" && input.Topology != "l2") ||
 			(input.VPCID != "" && !catalog.ValidUUID(input.VPCID)) ||
 			(input.ProviderNetworkID != "" && !catalog.ValidUUID(input.ProviderNetworkID)) ||
 			(input.ExternalProviderNetworkID != "" && !catalog.ValidUUID(input.ExternalProviderNetworkID)) {
-			writeProblem(w, "name, zone_id, offering_id, or provider_network_id is invalid", http.StatusBadRequest)
+			writeProblem(w, "name, zone_id, topology, offering_id, vpc_id, or provider_network_id is invalid", http.StatusBadRequest)
 			return
 		}
 		for _, item := range []struct {
@@ -1272,7 +1278,24 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 			writeProblem(w, "at least one IP prefix is required", http.StatusBadRequest)
 			return
 		}
-		item, err := projects.CreateNetwork(r.Context(), catalog.NetworkSpec{ProjectID: r.PathValue("projectID"), ZoneID: input.ZoneID, OfferingID: input.OfferingID, VPCID: input.VPCID, Name: input.Name, IPv4CIDR: input.IPv4CIDR, IPv4Gateway: input.IPv4Gateway, IPv6Prefix: input.IPv6Prefix, IPv6Gateway: input.IPv6Gateway, ProviderNetworkID: input.ProviderNetworkID, ExternalProviderNetworkID: input.ExternalProviderNetworkID})
+		if input.DHCP4Enabled != nil && *input.DHCP4Enabled && input.IPv4CIDR == "" {
+			writeProblem(w, "dhcp4_enabled requires ipv4_cidr", http.StatusBadRequest)
+			return
+		}
+		if input.DHCP6Enabled != nil && *input.DHCP6Enabled && input.IPv6Prefix == "" {
+			writeProblem(w, "dhcp6_enabled requires ipv6_prefix", http.StatusBadRequest)
+			return
+		}
+		if input.RAEnabled != nil && *input.RAEnabled && input.IPv6Prefix == "" {
+			writeProblem(w, "ra_enabled requires ipv6_prefix", http.StatusBadRequest)
+			return
+		}
+		item, err := projects.CreateNetwork(r.Context(), catalog.NetworkSpec{
+			ProjectID: r.PathValue("projectID"), ZoneID: input.ZoneID, OfferingID: input.OfferingID, VPCID: input.VPCID, Name: input.Name,
+			Topology: input.Topology, DHCP4Enabled: input.DHCP4Enabled, DHCP6Enabled: input.DHCP6Enabled, RAEnabled: input.RAEnabled,
+			IPv4CIDR: input.IPv4CIDR, IPv4Gateway: input.IPv4Gateway, IPv6Prefix: input.IPv6Prefix, IPv6Gateway: input.IPv6Gateway,
+			ProviderNetworkID: input.ProviderNetworkID, ExternalProviderNetworkID: input.ExternalProviderNetworkID,
+		})
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
 			detail := strings.TrimPrefix(err.Error(), catalog.ErrInvalidSpecification.Error()+": ")
 			if detail == "" || detail == err.Error() {

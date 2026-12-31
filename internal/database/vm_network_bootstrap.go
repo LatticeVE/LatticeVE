@@ -46,12 +46,11 @@ func allocateAutoPortIPsInTx(ctx context.Context, tx pgx.Tx, projectID, networkI
 	var providerBound, dhcp4Enabled, dhcp6Enabled, raEnabled bool
 	if err := tx.QueryRow(ctx, `SELECT n.ipv4_cidr::text, host(n.ipv4_gateway),
 			n.ipv6_prefix::text, host(n.ipv6_gateway),
-			o.dhcp4_enabled, o.dhcp6_enabled, o.ra_enabled,
+			n.dhcp4_enabled, n.dhcp6_enabled, n.ra_enabled,
 			b.provider_network_id IS NOT NULL, coalesce(b.provider_network_id::text, ''), pn.state,
 			host(pn.ipv4_allocation_start), host(pn.ipv4_allocation_end),
 			n.vpc_id::text
 		FROM latticeve.networks n
-		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
 		WHERE n.id = $1 FOR UPDATE OF n`, networkID).

@@ -33,14 +33,20 @@
   const Icon = $derived(views[kind][1]);
   const values = $state(untrack(() => {
     const init = { ...initialValues(plan, action, scope, rows[0], issuer), ...prefill };
-    if (kind === 'networks' && action === 'create' && prefill?.vpc_id) {
-      const vpc = data.vpcs.find(v => v.id === init.vpc_id);
-      const offerings = data['network-profiles'].filter(o => o.topology === 'routed' && o.ipv4_enabled && o.state === 'enabled');
-      if (!init.offering_id && offerings.length === 1) init.offering_id = offerings[0].id;
-      if (vpc && !init.ipv4_cidr) {
-        const subnets = data.networks.filter(s => s.vpc_id === vpc.id);
-        init.ipv4_cidr = addressPlan(vpc.cidr, subnets).suggestion ?? '';
+    if (kind === 'networks' && action === 'create') {
+      if (prefill?.vpc_id) {
+        init.topology = 'routed';
+        const vpc = data.vpcs.find(v => v.id === init.vpc_id);
+        if (vpc && !init.ipv4_cidr) {
+          const subnets = data.networks.filter(s => s.vpc_id === vpc.id);
+          init.ipv4_cidr = addressPlan(vpc.cidr, subnets).suggestion ?? '';
+        }
+      } else if (!init.topology) {
+        init.topology = 'routed';
       }
+      if (!init.dhcp4_enabled) init.dhcp4_enabled = init.provider_network_id ? 'false' : 'true';
+      if (!init.dhcp6_enabled) init.dhcp6_enabled = 'false';
+      if (!init.ra_enabled) init.ra_enabled = 'false';
     }
     if (kind === 'storage-pools' && action === 'create' && !init.shared) {
       const backend = init.backend || 'directory';
@@ -48,6 +54,8 @@
     }
     return init;
   }));
+  let dhcp4Touched = $state(false);
+  let ipv6Configured = $state(false);
   let step = $state(0);
   let attempted = $state(false);
   let busy = $state(false);
@@ -87,11 +95,11 @@
       if (field.key === 'source_url' || field.key === 'source_sha256') return mode === 'url';
     }
     if (kind === 'networks' && action === 'create') {
-      const off = data['network-profiles'].find(o => o.id === values.offering_id);
-      if (field.key === 'vpc_id' && off?.topology === 'l2') return false;
-      if (field.key === 'provider_network_id' && (prefill?.vpc_id || off?.topology === 'routed')) return false;
-      if (field.key.startsWith('ipv6_') && off && !off.ipv6_enabled) return false;
-      if (field.key.startsWith('ipv4_') && off && !off.ipv4_enabled) return false;
+      const topology = values.topology || 'routed';
+      if (field.key === 'vpc_id' && topology === 'l2') return false;
+      if (field.key === 'provider_network_id' && (prefill?.vpc_id || topology === 'routed')) return false;
+      if (field.key === 'dhcp4_enabled' && !values.ipv4_cidr?.trim() && !!values.ipv6_prefix?.trim()) return false;
+      if ((field.key === 'dhcp6_enabled' || field.key === 'ra_enabled') && !values.ipv6_prefix?.trim()) return false;
     }
     if (kind === 'storage-pools' && action === 'create') {
       return storagePoolFieldVisible(field.key, values.backend || 'directory');
@@ -128,10 +136,35 @@
         file = undefined;
       }
     }
-    if (kind === 'networks' && action === 'create' && key === 'offering_id') {
-      const off = data['network-profiles'].find(o => o.id === value);
-      if (off?.topology === 'l2') values.vpc_id = '';
-      if (off?.topology === 'routed') values.provider_network_id = '';
+    if (kind === 'networks' && action === 'create') {
+      if (key === 'dhcp4_enabled') dhcp4Touched = true;
+      if (key === 'topology') {
+        if (value === 'l2') {
+          values.vpc_id = '';
+          if (!dhcp4Touched) values.dhcp4_enabled = values.provider_network_id ? 'false' : 'true';
+        }
+        if (value === 'routed') {
+          values.provider_network_id = '';
+          if (!dhcp4Touched) values.dhcp4_enabled = 'true';
+        }
+      }
+      if (key === 'provider_network_id' && !dhcp4Touched) {
+        values.dhcp4_enabled = value ? 'false' : 'true';
+      }
+      if (key === 'ipv4_cidr' && !value.trim()) {
+        values.dhcp4_enabled = 'false';
+      }
+      if (key === 'ipv6_prefix') {
+        if (!value.trim()) {
+          values.dhcp6_enabled = 'false';
+          values.ra_enabled = 'false';
+          ipv6Configured = false;
+        } else if (!ipv6Configured) {
+          ipv6Configured = true;
+          values.ra_enabled = (values.topology || 'routed') === 'routed' ? 'true' : 'false';
+          values.dhcp6_enabled = values.provider_network_id ? 'false' : 'true';
+        }
+      }
     }
     if (kind === 'networks' && action === 'create' && key === 'vpc_id' && value && !values.ipv4_cidr) {
       const vpc = data.vpcs.find(v => v.id === value);

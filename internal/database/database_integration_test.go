@@ -5358,4 +5358,141 @@ func testRemainingFeaturesPostgres(
 	if err := mbTx.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
+
+	// Schema v59: Direct network topology and DHCP/RA configuration without offering_id.
+	directVPC, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: bfProj.ID,
+		ZoneID:    w1Zone.ID,
+		Name:      "direct-vpc",
+		CIDR:      "10.225.0.0/16",
+	})
+	if err != nil {
+		t.Fatalf("CreateVPC direct-vpc: %v", err)
+	}
+	// 1. Routed VPC subnet without offering_id -> defaults to topology=routed, dhcp4_enabled=true.
+	directSubnet, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID:   bfProj.ID,
+		ZoneID:      w1Zone.ID,
+		VPCID:       directVPC.ID,
+		Name:        "direct-routed-subnet",
+		IPv4CIDR:    "10.225.1.0/24",
+		IPv4Gateway: "10.225.1.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork direct routed subnet: %v", err)
+	}
+	if directSubnet.OfferingID != "" || directSubnet.Topology != "routed" || !directSubnet.IPv4Enabled || directSubnet.IPv6Enabled || !directSubnet.DHCP4Enabled || directSubnet.DHCP6Enabled || directSubnet.RAEnabled {
+		t.Fatalf("unexpected direct routed subnet fields: %+v", directSubnet)
+	}
+	// 2. Static-IP-only VPC subnet (dhcp4_enabled=false) + IPv6 RA enabled.
+	falseVal, trueVal := false, true
+	staticDualSubnet, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID:    bfProj.ID,
+		ZoneID:       w1Zone.ID,
+		VPCID:        directVPC.ID,
+		Name:         "direct-static-dual",
+		Topology:     "routed",
+		DHCP4Enabled: &falseVal,
+		DHCP6Enabled: &trueVal,
+		RAEnabled:    &trueVal,
+		IPv4CIDR:     "10.225.2.0/24",
+		IPv4Gateway:  "10.225.2.1",
+		IPv6Prefix:   "fd00:225:2::/64",
+		IPv6Gateway:  "fd00:225:2::1",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork static dual subnet: %v", err)
+	}
+	if staticDualSubnet.OfferingID != "" || staticDualSubnet.Topology != "routed" || staticDualSubnet.DHCP4Enabled || !staticDualSubnet.DHCP6Enabled || !staticDualSubnet.RAEnabled {
+		t.Fatalf("unexpected static dual subnet fields: %+v", staticDualSubnet)
+	}
+	// 3. Isolated L2 network without offering_id -> defaults to topology=l2, dhcp4_enabled=true.
+	isolatedL2, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID:   bfProj.ID,
+		ZoneID:      w1Zone.ID,
+		Name:        "direct-isolated-l2",
+		IPv4CIDR:    "10.226.0.0/24",
+		IPv4Gateway: "10.226.0.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork isolated l2: %v", err)
+	}
+	if isolatedL2.OfferingID != "" || isolatedL2.Topology != "l2" || !isolatedL2.DHCP4Enabled || isolatedL2.RAEnabled {
+		t.Fatalf("unexpected isolated l2 fields: %+v", isolatedL2)
+	}
+	// 4. Provider-bound L2 bridge without offering_id -> defaults to topology=l2, dhcp4_enabled=false (external DHCP/router).
+	bridgePN, err := catalogStore.CreateProviderNetwork(ctx, catalog.ProviderNetworkSpec{
+		ZoneID:              w1Zone.ID,
+		Name:                "direct-lan-pn",
+		PhysicalNetwork:     "phys-lan-v59",
+		VLANID:              59,
+		MTU:                 1500,
+		IPv4CIDR:            "192.168.59.0/24",
+		IPv4Gateway:         "192.168.59.1",
+		IPv4AllocationStart: "192.168.59.100",
+		IPv4AllocationEnd:   "192.168.59.200",
+	})
+	if err != nil {
+		t.Fatalf("CreateProviderNetwork direct-lan-pn: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.provider_networks SET state = 'enabled' WHERE id = $1`, bridgePN.ID); err != nil {
+		t.Fatal(err)
+	}
+	bridgeL2, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID:         bfProj.ID,
+		ZoneID:            w1Zone.ID,
+		ProviderNetworkID: bridgePN.ID,
+		Name:              "direct-lan-bridge",
+		IPv4CIDR:          "192.168.59.0/24",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork provider bridge l2: %v", err)
+	}
+	if bridgeL2.OfferingID != "" || bridgeL2.Topology != "l2" || bridgeL2.DHCP4Enabled {
+		t.Fatalf("expected provider L2 bridge to default dhcp4_enabled=false, got %+v", bridgeL2)
+	}
+	// 5. Validation rejections: routed without VPC, l2 with VPC, dhcp4 without ipv4.
+	if _, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID: bfProj.ID, ZoneID: w1Zone.ID, Name: "bad-routed-no-vpc", Topology: "routed", IPv4CIDR: "10.227.0.0/24",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("routed without vpc err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID: bfProj.ID, ZoneID: w1Zone.ID, VPCID: directVPC.ID, Name: "bad-l2-with-vpc", Topology: "l2", IPv4CIDR: "10.225.9.0/24",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("l2 with vpc err = %v, want ErrInvalidSpecification", err)
+	}
+	// 6. Verify ListNetworks & OVN reconciliation read direct fields cleanly with offering_id IS NULL.
+	listedNets, err := catalogStore.ListNetworks(ctx, bfProj.ID)
+	if err != nil {
+		t.Fatalf("ListNetworks after direct creates: %v", err)
+	}
+	foundDirect := false
+	for _, n := range listedNets {
+		if n.ID == staticDualSubnet.ID {
+			foundDirect = true
+			if n.Topology != "routed" || n.DHCP4Enabled || !n.DHCP6Enabled || !n.RAEnabled {
+				t.Fatalf("ListNetworks mismatch for staticDualSubnet: %+v", n)
+			}
+		}
+	}
+	if !foundDirect {
+		t.Fatal("ListNetworks did not return staticDualSubnet")
+	}
+	reconcileNets, err := catalogStore.ListNetworksToReconcile(ctx)
+	if err != nil {
+		t.Fatalf("ListNetworksToReconcile: %v", err)
+	}
+	reconcileFound := false
+	for _, rn := range reconcileNets {
+		if rn.ID == bridgeL2.ID {
+			reconcileFound = true
+			if rn.Topology != "l2" || rn.DHCP4Enabled {
+				t.Fatalf("ListNetworksToReconcile mismatch for bridgeL2: %+v", rn)
+			}
+		}
+	}
+	if !reconcileFound {
+		t.Fatal("ListNetworksToReconcile did not include bridgeL2 (offering_id IS NULL)")
+	}
 }
