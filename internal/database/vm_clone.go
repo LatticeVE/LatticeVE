@@ -55,7 +55,7 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 
 	var srcTemplateID, srcOfferingID, srcRuntime, srcPoolID string
 	var srcRootDiskBytes int64
-	err = tx.QueryRow(ctx, `SELECT template_id::text, offering_id::text, runtime, coalesce(storage_pool_id::text, ''), root_disk_bytes
+	err = tx.QueryRow(ctx, `SELECT coalesce(template_id::text, ''), offering_id::text, runtime, coalesce(storage_pool_id::text, ''), root_disk_bytes
 		FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2`,
 		snap.VMID, spec.ProjectID).Scan(&srcTemplateID, &srcOfferingID, &srcRuntime, &srcPoolID, &srcRootDiskBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -74,11 +74,18 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 	var memoryBytes, diskBytes, minMemoryBytes, tplRawSize int64
 	var tplFormat string
 	var tplRawSHA []byte
-	err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes, t.format, coalesce(t.raw_size_bytes, 0), t.raw_sha256
-		FROM latticeve.vm_offerings o CROSS JOIN latticeve.templates t
-		WHERE o.id = $1 AND o.state = 'enabled' AND (o.project_id IS NULL OR o.project_id = $3)
-			AND t.id = $2 AND (t.project_id IS NULL OR t.project_id = $3) FOR SHARE OF o, t`,
-		offeringID, srcTemplateID, spec.ProjectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes, &tplFormat, &tplRawSize, &tplRawSHA)
+	if srcTemplateID != "" {
+		err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes, t.format, coalesce(t.raw_size_bytes, 0), t.raw_sha256
+			FROM latticeve.vm_offerings o CROSS JOIN latticeve.templates t
+			WHERE o.id = $1 AND o.state = 'enabled' AND (o.project_id IS NULL OR o.project_id = $3)
+				AND t.id = $2 AND (t.project_id IS NULL OR t.project_id = $3) FOR SHARE OF o, t`,
+			offeringID, srcTemplateID, spec.ProjectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes, &tplFormat, &tplRawSize, &tplRawSHA)
+	} else {
+		err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes
+			FROM latticeve.vm_offerings o
+			WHERE o.id = $1 AND o.state = 'enabled' AND (o.project_id IS NULL OR o.project_id = $2) FOR SHARE OF o`,
+			offeringID, spec.ProjectID).Scan(&cpus, &memoryBytes, &diskBytes)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.VM{}, catalog.ErrNotFound
 	}
@@ -201,7 +208,7 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 			host_id, storage_pool_id, preferred_storage_pool_id, root_disk_id, cloud_init_user_data, cloud_init_encrypted, desired_generation, observed_generation)
 		VALUES ($1, $2, $3, $4, $5, $6, 'provisioning', $7, $8, $9, $10, $11, $11, $12, $13, $14, 1, 0)
 		RETURNING `+vmColumns,
-		newVMID, spec.ProjectID, name, srcTemplateID, offeringID, srcRuntime, cpus, memoryBytes, diskBytes,
+		newVMID, spec.ProjectID, name, nullableText(srcTemplateID), offeringID, srcRuntime, cpus, memoryBytes, diskBytes,
 		targetHostID, rootPoolID, newRootDiskID, userData, cloudInitEncrypted))
 	if err != nil {
 		return catalog.VM{}, mapConflict(err)
@@ -318,7 +325,7 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 		return catalog.VM{}, err
 	}
 	var tplIDArg, tplSizeArg, tplSHAArg any
-	if tplRawSize > 0 && len(tplRawSHA) == 32 {
+	if srcTemplateID != "" && tplRawSize > 0 && len(tplRawSHA) == 32 {
 		tplIDArg, tplSizeArg, tplSHAArg = srcTemplateID, tplRawSize, tplRawSHA
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.vm_root_disk_intents

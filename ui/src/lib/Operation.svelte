@@ -81,7 +81,7 @@
   });
 
   function fieldVisible(field: { key: string }) {
-    if (kind === 'templates' && (action === 'create' || action === 'create-global')) {
+    if ((kind === 'templates' || kind === 'isos') && (action === 'create' || action === 'create-global')) {
       const mode = values.import_source || 'url';
       if (field.key === 'file') return mode === 'file';
       if (field.key === 'source_url' || field.key === 'source_sha256') return mode === 'url';
@@ -120,7 +120,7 @@
         values.include_memory = 'false';
       }
     }
-    if (kind === 'templates' && (action === 'create' || action === 'create-global') && key === 'import_source') {
+    if ((kind === 'templates' || kind === 'isos') && (action === 'create' || action === 'create-global') && key === 'import_source') {
       if (value === 'file') {
         values.source_url = '';
         values.source_sha256 = '';
@@ -322,7 +322,7 @@
                     <div class="row">
                       <strong>{nameOf(row)}</strong><div class="spacer"></div>
                       {#if queued[id]}<Badge value="queued" />
-                      {:else if row.state}<Badge value={kind === 'templates' ? templateState(row) : row.state} />{/if}
+                      {:else if row.state}<Badge value={kind === 'templates' || kind === 'isos' ? templateState(row) : row.state} />{/if}
                     </div>
                     {#if nameOf(row) !== id}<div class="muted mono text-xs">{id}</div>{/if}
                     {#if row.issuer}<div class="muted text-xs">{row.issuer} · {row.principal_type}</div>{/if}

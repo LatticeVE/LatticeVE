@@ -364,6 +364,131 @@ func (s *Store) DeleteKernel(sha256Hex string) error {
 	return nil
 }
 
+const isosSubdir = "isos"
+
+func isoRelPath(isoID string) string {
+	return isosSubdir + "/" + strings.ToLower(isoID) + ".iso"
+}
+
+func isoDigestRelPath(isoID string) string {
+	return isosSubdir + "/" + strings.ToLower(isoID) + ".sha256"
+}
+
+func (s *Store) ensureISOsDir() error {
+	if err := s.root.Mkdir(isosSubdir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return nil
+}
+
+// ImportISOVerified streams an ISO image into Secondary Storage under
+// isos/<isoID>.iso, computes SHA-256 (verifying optional expectedSHA256), and
+// atomically publishes the file. Unlike raw VM templates, ISO images do not
+// require 512-byte sector alignment.
+func (s *Store) ImportISOVerified(ctx context.Context, isoID string, src io.Reader, maxBytes int64, expectedSHA256 string) (int64, [sha256.Size]byte, bool, error) {
+	var zero [sha256.Size]byte
+	if s == nil || s.root == nil || !catalog.ValidUUID(isoID) || src == nil || maxBytes <= 0 {
+		return 0, zero, false, catalog.ErrInvalidSpecification
+	}
+	var expected []byte
+	if normalized, ok := ValidSourceSHA256(expectedSHA256); !ok {
+		return 0, zero, false, catalog.ErrInvalidSpecification
+	} else if normalized != "" {
+		expected, _ = hex.DecodeString(normalized)
+	}
+	if err := s.ensureISOsDir(); err != nil {
+		return 0, zero, false, err
+	}
+
+	tmpRel := isosSubdir + "/.import-" + rand.Text()
+	file, err := s.root.OpenFile(tmpRel, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return 0, zero, false, err
+	}
+	defer s.root.Remove(tmpRel)
+	defer file.Close()
+
+	hasher := sha256.New()
+	reader := ctxReader{ctx: ctx, src: io.LimitReader(src, maxBytes+1)}
+	sizeBytes, err := io.Copy(io.MultiWriter(file, hasher), reader)
+	if err != nil {
+		return 0, zero, false, err
+	}
+	if sizeBytes == 0 {
+		return 0, zero, false, catalog.ErrInvalidSpecification
+	}
+	if sizeBytes > maxBytes {
+		return 0, zero, false, errors.Join(catalog.ErrInvalidSpecification, catalog.ErrTemplateTooLarge)
+	}
+	if err := file.Sync(); err != nil {
+		return 0, zero, false, err
+	}
+	if err := file.Close(); err != nil {
+		return 0, zero, false, err
+	}
+	var digest [sha256.Size]byte
+	copy(digest[:], hasher.Sum(nil))
+	if len(expected) == sha256.Size && subtle.ConstantTimeCompare(digest[:], expected) != 1 {
+		return sizeBytes, digest, false, ErrChecksumMismatch
+	}
+
+	finalRel := isoRelPath(isoID)
+	if err := s.root.Rename(tmpRel, finalRel); err != nil {
+		return 0, zero, false, err
+	}
+	if idir, err := s.root.Open(isosSubdir); err == nil {
+		_ = idir.Sync()
+		_ = idir.Close()
+	}
+	if info, statErr := s.root.Stat(finalRel); statErr == nil {
+		content := fmt.Sprintf("%x %d %d\n", digest, info.Size(), info.ModTime().UnixNano())
+		_ = s.root.WriteFile(isoDigestRelPath(isoID), []byte(content), 0600)
+	}
+	return sizeBytes, digest, true, nil
+}
+
+// OpenISO opens a stored ISO artifact from Secondary Storage.
+func (s *Store) OpenISO(isoID string) (*os.File, int64, error) {
+	if s == nil || s.root == nil || !catalog.ValidUUID(isoID) {
+		return nil, 0, catalog.ErrInvalidSpecification
+	}
+	file, err := s.root.Open(isoRelPath(isoID))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, 0, catalog.ErrNotFound
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return nil, 0, catalog.ErrConflict
+	}
+	return file, info.Size(), nil
+}
+
+// DeleteISO removes a stored ISO artifact from Secondary Storage if present.
+func (s *Store) DeleteISO(isoID string) error {
+	if s == nil || s.root == nil || !catalog.ValidUUID(isoID) {
+		return catalog.ErrInvalidSpecification
+	}
+	if err := s.root.Remove(isoRelPath(isoID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := s.root.Remove(isoDigestRelPath(isoID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if idir, err := s.root.Open(isosSubdir); err == nil {
+		_ = idir.Sync()
+		_ = idir.Close()
+	}
+	return nil
+}
+
 func (s *Store) cachedDigest(templateID string, info fs.FileInfo) ([sha256.Size]byte, bool) {
 	var zero [sha256.Size]byte
 	raw, err := s.root.ReadFile(digestFilename(templateID))

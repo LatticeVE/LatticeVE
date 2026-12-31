@@ -1,0 +1,208 @@
+package hostagent
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+type fakeISOAndUploadClient struct {
+	isoBytes       []byte
+	isoDownloads   int
+	uploadedJobID  string
+	uploadedFence  int64
+	uploadedTplID  string
+	uploadedBytes  []byte
+}
+
+func (f *fakeISOAndUploadClient) OpenRawTemplate(context.Context, string) (io.ReadCloser, error) {
+	return io.NopCloser(bytes.NewReader(nil)), nil
+}
+
+func (f *fakeISOAndUploadClient) OpenRawISO(context.Context, string) (io.ReadCloser, error) {
+	f.isoDownloads++
+	return io.NopCloser(bytes.NewReader(f.isoBytes)), nil
+}
+
+func (f *fakeISOAndUploadClient) UploadExportTemplate(_ context.Context, jobID string, fence int64, templateID string, src io.Reader, _ int64) error {
+	data, err := io.ReadAll(src)
+	if err != nil {
+		return err
+	}
+	f.uploadedJobID = jobID
+	f.uploadedFence = fence
+	f.uploadedTplID = templateID
+	f.uploadedBytes = data
+	return nil
+}
+
+func TestRenderDomainXMLWithBootISOAndCloudInit(t *testing.T) {
+	xmlBytes, err := RenderDomainXML(DomainSpec{
+		VMID:         "11111111-1111-4111-8111-111111111111",
+		Name:         "win-install",
+		Architecture: "amd64",
+		CPUs:         2,
+		MemoryBytes:  4 << 30,
+		DiskPath:     "/var/lib/latticeve/pools/p1/d1/root.qcow2",
+		BootISOPath:  "/mnt/secondary/isos/22222222-2222-4222-8222-222222222222.iso",
+		BootFromISO:  true,
+		CloudInitISO: "/var/lib/latticeve/pools/p1/d1/cidata.iso",
+	})
+	if err != nil {
+		t.Fatalf("RenderDomainXML: %v", err)
+	}
+	doc := string(xmlBytes)
+	cdIdx := strings.Index(doc, `<boot dev="cdrom"></boot>`)
+	hdIdx := strings.Index(doc, `<boot dev="hd"></boot>`)
+	if cdIdx < 0 || hdIdx < 0 || cdIdx > hdIdx {
+		t.Fatalf("expected cdrom boot before hd boot in XML:\n%s", doc)
+	}
+	if !strings.Contains(doc, `file="/mnt/secondary/isos/22222222-2222-4222-8222-222222222222.iso"`) ||
+		!strings.Contains(doc, `dev="sda"`) || !strings.Contains(doc, `dev="sdb"`) {
+		t.Fatalf("expected both boot ISO (sda) and cloud-init ISO (sdb) in XML:\n%s", doc)
+	}
+}
+
+func TestEnsureBootISOSecondaryFastPathAndCacheFallback(t *testing.T) {
+	isoID := "22222222-2222-4222-8222-222222222222"
+	isoBytes := []byte("ISO9660-test-image-content-non-512-aligned!")
+	sum := sha256.Sum256(isoBytes)
+	shaHex := hex.EncodeToString(sum[:])
+
+	secDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(secDir, "isos"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	directISO := filepath.Join(secDir, "isos", isoID+".iso")
+	if err := os.WriteFile(directISO, isoBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &fakeISOAndUploadClient{isoBytes: isoBytes}
+	poolDir := t.TempDir()
+	exec := &VMExecutor{
+		SecondaryStorageDir: secDir,
+		Templates:           client,
+	}
+	task := catalog.HostVMTask{
+		BootISOID:        isoID,
+		BootISOSHA256:    shaHex,
+		BootISOSizeBytes: int64(len(isoBytes)),
+		BootFromISO:      true,
+	}
+	gotPath, err := exec.ensureBootISO(context.Background(), poolDir, task)
+	if err != nil {
+		t.Fatalf("fast-path ensureBootISO: %v", err)
+	}
+	if gotPath != directISO || client.isoDownloads != 0 {
+		t.Fatalf("expected zero-copy secondary path %q (downloads=%d), got %q", directISO, client.isoDownloads, gotPath)
+	}
+
+	// Now disable SecondaryStorageDir and verify mTLS download + SHA-256 caching.
+	exec.SecondaryStorageDir = ""
+	exec.ISOCacheDir = filepath.Join(t.TempDir(), "iso-cache")
+	gotPath, err = exec.ensureBootISO(context.Background(), poolDir, task)
+	if err != nil {
+		t.Fatalf("fallback ensureBootISO: %v", err)
+	}
+	if client.isoDownloads != 1 || filepath.Base(gotPath) != shaHex+".iso" {
+		t.Fatalf("expected 1 mTLS download to %s.iso, got %q (downloads=%d)", shaHex, gotPath, client.isoDownloads)
+	}
+	// Second call hits cache with zero downloads.
+	gotPath2, err := exec.ensureBootISO(context.Background(), poolDir, task)
+	if err != nil || gotPath2 != gotPath || client.isoDownloads != 1 {
+		t.Fatalf("expected cache hit (downloads=%d), got %q err=%v", client.isoDownloads, gotPath2, err)
+	}
+}
+
+type fakeExportCmdRunner struct {
+	rawBytes []byte
+}
+
+func (f fakeExportCmdRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
+	if name == "qemu-img" && len(args) >= 6 && args[0] == "convert" {
+		return nil, os.WriteFile(args[len(args)-1], f.rawBytes, 0o600)
+	}
+	return nil, nil
+}
+
+type fakeExportLibvirtRunner struct {
+	state string
+}
+
+func (f fakeExportLibvirtRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	if len(args) > 0 && args[0] == "domstate" {
+		return []byte(f.state + "\n"), nil
+	}
+	return nil, nil
+}
+
+func TestStorageVMExportTemplate(t *testing.T) {
+	poolDir := t.TempDir()
+	poolRoot, err := os.OpenRoot(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer poolRoot.Close()
+
+	poolID := "11111111-1111-4111-8111-111111111111"
+	projectID := "22222222-2222-4222-8222-222222222222"
+	vmID := "33333333-3333-4333-8333-333333333333"
+	diskID := "44444444-4444-4444-8444-444444444444"
+	tplID := "55555555-5555-4555-8555-555555555555"
+	jobID := "66666666-6666-4666-8666-666666666666"
+
+	diskDir := filepath.Join(poolDir, "projects", projectID, diskID)
+	if err := os.MkdirAll(diskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(diskDir, "root.qcow2"), []byte("fake-qcow2"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rawImg := bytes.Repeat([]byte("A"), 4096)
+	client := &fakeISOAndUploadClient{}
+	exec := &VMExecutor{
+		Pools:     map[string]*os.Root{poolID: poolRoot},
+		PoolPaths: map[string]string{poolID: poolDir},
+		Libvirt:   NewLibvirtManager(fakeExportLibvirtRunner{state: "running"}),
+		Templates: client,
+		Runner:    fakeExportCmdRunner{rawBytes: rawImg},
+	}
+	task := catalog.HostVMTask{
+		JobID:        jobID,
+		FencingToken: 7,
+		Storage: &catalog.HostStorageTask{
+			Kind:          "vm_export_template",
+			ProjectID:     projectID,
+			VMID:          vmID,
+			Runtime:       "libvirt",
+			StoragePoolID: poolID,
+			PoolPath:      poolDir,
+			RootDiskID:    diskID,
+			TemplateID:    tplID,
+		},
+	}
+
+	// Must reject running VM.
+	if _, err := exec.ExecuteWithResult(context.Background(), task); err == nil || !strings.Contains(err.Error(), "must be stopped") {
+		t.Fatalf("expected stopped-VM guard error, got %v", err)
+	}
+
+	// Shut off VM exports and uploads raw image cleanly.
+	exec.Libvirt = NewLibvirtManager(fakeExportLibvirtRunner{state: "shut off"})
+	if _, err := exec.ExecuteWithResult(context.Background(), task); err != nil {
+		t.Fatalf("ExecuteWithResult(vm_export_template): %v", err)
+	}
+	if client.uploadedJobID != jobID || client.uploadedFence != 7 || client.uploadedTplID != tplID || !bytes.Equal(client.uploadedBytes, rawImg) {
+		t.Fatalf("unexpected upload metadata: job=%s fence=%d tpl=%s bytes=%d", client.uploadedJobID, client.uploadedFence, client.uploadedTplID, len(client.uploadedBytes))
+	}
+}

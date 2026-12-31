@@ -22,6 +22,10 @@ func (e *VMExecutor) executeStorage(ctx context.Context, task catalog.HostStorag
 }
 
 func (e *VMExecutor) executeStorageWithResult(ctx context.Context, task catalog.HostStorageTask) (string, error) {
+	return e.executeStorageWithJobResult(ctx, "", 0, task)
+}
+
+func (e *VMExecutor) executeStorageWithJobResult(ctx context.Context, jobID string, fence int64, task catalog.HostStorageTask) (string, error) {
 	if e == nil || !catalog.ValidUUID(task.ProjectID) || strings.TrimSpace(task.Kind) == "" {
 		return "", errors.New("invalid storage task")
 	}
@@ -48,9 +52,86 @@ func (e *VMExecutor) executeStorageWithResult(ctx context.Context, task catalog.
 		return "", e.storageVMSnapshotDelete(ctx, task)
 	case "vm_snapshot_clone":
 		return "", e.storageVMSnapshotClone(ctx, task)
+	case "vm_export_template":
+		return "", e.storageVMExportTemplate(ctx, jobID, fence, task)
 	default:
 		return "", fmt.Errorf("unsupported storage action %q", task.Kind)
 	}
+}
+
+func (e *VMExecutor) storageVMExportTemplate(ctx context.Context, jobID string, fence int64, task catalog.HostStorageTask) error {
+	if !catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.RootDiskID) || !catalog.ValidUUID(task.TemplateID) {
+		return errors.New("invalid vm_export_template task")
+	}
+	uploader, ok := e.Templates.(TemplateUploader)
+	if !ok || uploader == nil {
+		return errors.New("template uploader is not configured")
+	}
+	_, poolPath, err := e.storagePool(task.StoragePoolID, task.PoolPath)
+	if err != nil {
+		return err
+	}
+	if task.Runtime != "firecracker" {
+		if e.Libvirt == nil {
+			return errors.New("libvirt manager is not configured")
+		}
+		domState, err := e.Libvirt.DomainState(ctx, task.VMID)
+		if err != nil {
+			return err
+		}
+		if domState == "running" || domState == "paused" {
+			return fmt.Errorf("VM %s must be stopped before creating a template (state=%s)", task.VMID, domState)
+		}
+	}
+
+	fileName := "root.qcow2"
+	if task.Runtime == "firecracker" {
+		fileName = "root.ext4"
+	}
+	diskID := strings.ToLower(task.RootDiskID)
+	projPath := filepath.Join(poolPath, "projects", strings.ToLower(task.ProjectID), diskID, fileName)
+	legacyPath := filepath.Join(poolPath, diskID, fileName)
+	srcPath := projPath
+	if _, statErr := os.Stat(srcPath); errors.Is(statErr, fs.ErrNotExist) {
+		srcPath = legacyPath
+	}
+	if _, statErr := os.Stat(srcPath); statErr != nil {
+		return fmt.Errorf("source VM root disk not found: %w", statErr)
+	}
+
+	uploadPath := srcPath
+	if task.Runtime != "firecracker" {
+		tmpDir := filepath.Join(poolPath, ".export-tmp")
+		if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+			return fmt.Errorf("create export temp dir: %w", err)
+		}
+		tmpRaw := filepath.Join(tmpDir, strings.ToLower(task.TemplateID)+".raw")
+		defer os.Remove(tmpRaw)
+		runner := e.Runner
+		if runner == nil {
+			runner = SystemCmdRunner{}
+		}
+		if out, runErr := runner.Run(ctx, "qemu-img", "convert", "-f", "qcow2", "-O", "raw", srcPath, tmpRaw); runErr != nil {
+			return fmt.Errorf("convert VM root disk to raw: %w (%s)", runErr, strings.TrimSpace(string(out)))
+		}
+		uploadPath = tmpRaw
+	}
+
+	f, err := os.Open(uploadPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() <= 0 || info.Size()%512 != 0 {
+		return fmt.Errorf("exported root disk size %d is not positive and 512-byte aligned", info.Size())
+	}
+	uploadCtx, cancel := context.WithTimeout(ctx, 60*time.Minute)
+	defer cancel()
+	return uploader.UploadExportTemplate(uploadCtx, jobID, fence, task.TemplateID, f, info.Size())
 }
 
 func (e *VMExecutor) storageVolumeDelete(ctx context.Context, task catalog.HostStorageTask) error {

@@ -42,7 +42,12 @@ LatticeVE ships as a controller binary/package (`latticeve`), a pull-based host 
    sudo -u latticeve latticeve doctor --env-file /etc/latticeve/controller.env
    ```
 
-   Ensure `/var/lib/latticeve/templates`, `/var/lib/latticeve/pools`, and CA files are owned appropriately by the `latticeve` service user (private keys must be mode `0600` and never world-readable). For production, mount dedicated RAID, LVM, or NAS/NFS storage at `/var/lib/latticeve/templates` so raw VM images (up to 32 GiB each), K3s `firecracker_ext4` rootfs images, and paired Firecracker kernels (`kernels/<sha256>.vmlinux`) do not exhaust the controller's root disk. Because `latticeve.service` enables `ProtectSystem=strict` with `ReadWritePaths=/var/lib/latticeve /run/latticeve -/run/ovn`, mounting at `/var/lib/latticeve/templates` works out of the box; if you point `LATTICEVE_TEMPLATE_STORE_DIR` at another mount path (for example `/mnt/raid/templates`), add a systemd drop-in (`systemctl edit latticeve`) with `ReadWritePaths=/mnt/raid/templates`. If you do not set TLS files, the controller refuses non-loopback listeners; loopback-only development can omit TLS, but hosts cannot enroll over plain HTTP.
+   Ensure `/var/lib/latticeve/templates`, `/var/lib/latticeve/pools`, and CA files are owned appropriately by the `latticeve` service user (private keys must be mode `0600` and never world-readable). LatticeVE follows a two-tier **Primary vs Secondary Storage** model (similar to Apache CloudStack):
+
+   - **Primary Storage** (`LATTICEVE_AGENT_STORAGE_POOLS` on compute hosts, e.g. NFS `/export/primary` or local SSD): holds live VM root disks, standalone data volumes, and snapshots.
+   - **Secondary Storage** (`LATTICEVE_TEMPLATE_STORE_DIR` on the controller, default `/var/lib/latticeve/templates`, e.g. NFS `/export/secondary`): holds verified OS templates, K3s `firecracker_ext4` images, paired Firecracker kernels (`kernels/<sha256>.vmlinux`), and installer ISOs (`isos/<isoID>.iso`).
+
+   For production, mount dedicated RAID, LVM, or NAS/NFS storage at `/var/lib/latticeve/templates` so raw VM images (up to 32 GiB each), installer ISOs, K3s `firecracker_ext4` rootfs images, and paired Firecracker kernels do not exhaust the controller's root disk. Because `latticeve.service` enables `ProtectSystem=strict` with `ReadWritePaths=/var/lib/latticeve /run/latticeve -/run/ovn`, mounting at `/var/lib/latticeve/templates` works out of the box; if you point `LATTICEVE_TEMPLATE_STORE_DIR` at another mount path (for example `/mnt/raid/templates`), add a systemd drop-in (`systemctl edit latticeve`) with `ReadWritePaths=/mnt/raid/templates`. If you do not set TLS files, the controller refuses non-loopback listeners; loopback-only development can omit TLS, but hosts cannot enroll over plain HTTP.
 
 4. Enable the service and create the first local system administrator (sourcing `/etc/latticeve/controller.env` so `LATTICEVE_DATABASE_URL` is set):
 
@@ -94,7 +99,11 @@ The controller requires TLS 1.3 for remote listeners and validates host-agent cl
 
 4. Verify `systemctl status latticeve-agent` and return to the Setup Wizard. The wizard polls until the host reports `enabled` with KVM and a fresh heartbeat and the storage pool reports `enabled` with available capacity.
 
-For NFSv4 shared pools, mount the export at the same absolute path on every host **before** bootstrap (for example `/mnt/latticeve-nfs`) and pass `--storage-pool <pool-uuid>=/mnt/latticeve-nfs`. Ceph pools require host CephX/libvirt secret configuration.
+For NFSv4 shared primary pools, mount the primary export at the same absolute path on every host **before** bootstrap (for example `/export/primary` → `/mnt/latticeve-primary`) and pass `--storage-pool <pool-uuid>=/mnt/latticeve-primary`. Ceph pools require host CephX/libvirt secret configuration.
+
+### Optional Secondary Storage NFS fast path for ISOs
+
+If your Secondary Storage (`/export/secondary`) is on NFS, you can optionally mount it **read-only** on compute hosts (for example at `/mnt/latticeve-secondary`) and set `LATTICEVE_AGENT_SECONDARY_STORAGE_DIR=/mnt/latticeve-secondary` in `/etc/latticeve/agent.env`. When configured, KVM instances booting from an ISO attach `<dir>/isos/<isoID>.iso` directly with zero local disk copy. If omitted, `latticeve-agent` automatically downloads verified ISOs from the controller over mTLS (`GET /api/agent/v1/isos/{isoID}/raw`) and caches them by SHA-256 under `LATTICEVE_AGENT_ISO_CACHE_DIR` (default `/var/lib/latticeve/iso-cache`).
 
 ## 4. Storage, Volumes, and Snapshots
 

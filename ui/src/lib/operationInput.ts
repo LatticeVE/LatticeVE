@@ -37,7 +37,7 @@ export function choices(field: Field, kind: Kind, data: Data, values: Values): C
   if (field.rule.enum) return field.rule.enum.map(value => ({
     value: String(value),
     label: field.key === 'role' ? roleLabel(String(value))
-      : field.key === 'import_source' ? (value === 'url' ? 'Download from HTTPS URL' : 'Upload local raw image')
+      : field.key === 'import_source' ? (value === 'url' ? 'Download from HTTPS URL' : kind === 'isos' ? 'Upload local ISO file' : 'Upload local raw image')
       : field.key === 'principal_type' ? title(String(value))
       : String(value)
   }));
@@ -60,6 +60,7 @@ export function choices(field: Field, kind: Kind, data: Data, values: Values): C
       break;
     case 'network_id': rows = data.networks; break;
     case 'template_id': rows = data.templates; break;
+    case 'iso_id': rows = data.isos; break;
     case 'offering_id': case 'control_plane_offering_id': case 'worker_offering_id':
       rows = data[kind === 'networks' ? 'network-profiles' : 'instance-types'];
       if (kind === 'networks' && values.vpc_id) {
@@ -137,15 +138,21 @@ export type InputContext = {
 export function validationError({ key, rule }: Field, ctx: InputContext): string | undefined {
   const { values, data, file, kind } = ctx;
   if (key === 'file') {
-    const fileRequired = rule.required || (kind === 'templates' && values.import_source === 'file');
-    if (!file) return fileRequired ? 'Choose a raw image.' : undefined;
+    const fileRequired = rule.required || ((kind === 'templates' || kind === 'isos') && values.import_source === 'file');
+    if (!file) return fileRequired ? (kind === 'isos' ? 'Choose an ISO file.' : 'Choose a raw image.') : undefined;
+    if (kind === 'isos') {
+      if (!file.size) return 'Choose a non-empty ISO image.';
+      return;
+    }
     if (!file.size || file.size % 512 !== 0) return 'Use a non-empty, sector-aligned image (a multiple of 512 bytes).';
     return;
   }
   const value = parseValue(key, rule, values);
   if (value === undefined) {
-    if (kind === 'templates' && key === 'source_url' && (values.import_source || 'url') === 'url') {
-      return 'Enter a public HTTPS image URL (or switch Image source to Upload local raw image).';
+    if ((kind === 'templates' || kind === 'isos') && key === 'source_url' && (values.import_source || 'url') === 'url') {
+      return kind === 'isos'
+        ? 'Enter a public HTTPS ISO URL (or switch Image source to Upload local ISO file).'
+        : 'Enter a public HTTPS image URL (or switch Image source to Upload local raw image).';
     }
     if (kind === 'networks' && key === 'vpc_id') {
       const off = data['network-profiles'].find(row => row.id === values.offering_id);

@@ -33,7 +33,8 @@ type Plan = {
 type Fields = Record<string, Rule>;
 const labels: Values = {
   account_id: 'Account ID', job_id: 'Job ID', zone_id: 'Zone', network_id: 'Project network',
-  template_id: 'Template', offering_id: 'Offering', provider_network_id: 'Provider network',
+  template_id: 'Template', iso_id: 'Boot ISO', offering_id: 'Offering', provider_network_id: 'Provider network',
+  global: 'Share globally (all projects)',
   external_provider_network_id: 'External provider (SNAT)',
   vpc_id: 'VPC', cidr: 'VPC CIDR', destination_cidr: 'Destination CIDR', next_hop: 'Next hop',
   vpc_a_id: 'VPC A', vpc_b_id: 'VPC B', vip: 'Virtual IP', vip_port: 'VIP port', backends: 'Backends (ip:port per line)',
@@ -167,7 +168,16 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
       ...form('Issue enrollment token', 'Issue a new one-time token valid for 15 minutes. The controller needs HTTPS and a host-agent CA.'),
       warning: 'This supersedes prior enrollment tokens and certificates for this host. Be ready to re-enroll the agent.', danger: true
     };
-    case 'import': return form('Import image', 'Upload the raw disk image. The controller verifies its SHA-256 digest and marks the template ready.', { file: { type: 'file', required: true } });
+    case 'import':
+      if (kind === 'isos') return form('Upload ISO image', 'Upload an ISO image into Secondary Storage. The controller computes its SHA-256 digest and marks the ISO ready.', { file: { type: 'file', required: true } });
+      return form('Import image', 'Upload the raw disk image. The controller verifies its SHA-256 digest and marks the template ready.', { file: { type: 'file', required: true } });
+    case 'create-template':
+      return form('Create template from instance', 'Export this stopped instance’s root disk into Secondary Storage as a reusable template. The export runs in the background on the compute host.', schemas.createTemplateFromVM);
+    case 'eject-iso':
+      return {
+        ...form('Eject boot ISO', 'Detach the boot ISO from this instance so future boots start from the root hard disk.'),
+        warning: 'If the instance is currently running, restart it after ejecting so the guest boots from the hard disk.'
+      };
     case 'start': case 'stop': return {
       ...form(`${title(action)} ${rows.length > 1 ? `${rows.length} VMs` : 'VM'}`, 'Each VM receives a separate job. Follow progress in Jobs.'),
       warning: action === 'stop' ? 'Stopping a VM interrupts running workloads. Save any unsaved work before continuing.' : undefined
@@ -264,7 +274,14 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
       Group: ['name', 'template_id', 'offering_id', 'network_id', 'storage_pool_id'],
       Scaling: ['min_members', 'max_members', 'desired_members', 'cooldown_seconds', 'scale_up_cpu_percent', 'scale_down_cpu_percent']
     });
-    case 'isos': return form('Register ISO', 'Register a bootable or data ISO image URL for instances.', schemas.createISO);
+    case 'isos': return form('Register ISO', 'Import an ISO image into Secondary Storage from an HTTPS URL or upload a local .iso file.', {
+      ...schemas.createISO,
+      import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },
+      file: { type: 'file', required: false }
+    }, {
+      ISO: ['name', 'os_type', 'architecture', 'bootable'],
+      Source: ['import_source', 'source_url', 'source_sha256', 'file']
+    });
     case 'volumes': return form('Create volume', 'Create a standalone data volume (minimum 1 GiB, 512-byte aligned) in the selected zone.', schemas.createVolume);
     case 'volume-snapshots': return form('Create volume snapshot', 'Capture a point-in-time snapshot of a project volume.', schemas.createVolumeSnapshot);
     case 'vm-snapshots': return form('Create instance snapshot', 'Capture a point-in-time snapshot of an instance.', schemas.createVMSnapshot);
@@ -332,6 +349,16 @@ export function initialValues(plan: Plan, action: Action, scope: Scope, row: Row
       else if (action === 'add-rule') {
         const defaults: Values = { direction: 'ingress', priority: '1000', action: 'allow', protocol: 'tcp' };
         values[key] = defaults[key] ?? String(rule.default ?? '');
+      }
+      else if (action === 'create-template') {
+        if (key === 'name') values[key] = row?.name ? `${row.name}-template` : '';
+        else if (key === 'minimum_cpus') values[key] = String(row?.cpus ?? 1);
+        else if (key === 'minimum_memory_bytes') {
+          values[key] = String(Math.max(1, Math.round((row?.memory_bytes ?? 536870912) / (1024 ** 2))));
+          values['minimum_memory_bytes:unit'] = 'MiB';
+        } else if (key === 'architecture') values[key] = 'amd64';
+        else if (rule.type === 'boolean') values[key] = String(rule.default ?? false);
+        else values[key] = String(rule.default ?? '');
       }
       else if (key === 'issuer') values[key] = issuer;
       else if (key === 'account_id') values[key] = scope.accountID;

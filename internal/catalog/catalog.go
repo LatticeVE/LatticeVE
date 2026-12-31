@@ -248,6 +248,7 @@ type Template struct {
 	ImportError        string    `json:"import_error,omitempty"`
 	State              string    `json:"state"`
 	Importing          bool      `json:"importing,omitempty"`
+	SourceVMID         string    `json:"source_vm_id,omitempty"`
 	OfficialK3s        bool      `json:"official_k3s,omitempty"`
 	K3sVersion         string    `json:"k3s_version,omitempty"`
 	KernelVersion      string    `json:"kernel_version,omitempty"`
@@ -265,7 +266,7 @@ type Template struct {
 func (t Template) MarshalJSON() ([]byte, error) {
 	type templateAlias Template
 	out := templateAlias(t)
-	out.Importing = t.State == "preparing" && (t.Importing || strings.TrimSpace(t.SourceURL) != "")
+	out.Importing = t.State == "preparing" && (t.Importing || strings.TrimSpace(t.SourceURL) != "" || strings.TrimSpace(t.SourceVMID) != "")
 	return json.Marshal(out)
 }
 
@@ -504,7 +505,9 @@ type Job struct {
 type VMCreateSpec struct {
 	Name              string
 	TemplateID        string
+	ISOID             string
 	OfferingID        string
+	RootDiskBytes     int64
 	NetworkID         string
 	StoragePoolID     string
 	CloudInitUserData string
@@ -516,7 +519,8 @@ type VM struct {
 	ID                     string    `json:"id"`
 	ProjectID              string    `json:"project_id"`
 	Name                   string    `json:"name"`
-	TemplateID             string    `json:"template_id"`
+	TemplateID             string    `json:"template_id,omitempty"`
+	ISOID                  string    `json:"iso_id,omitempty"`
 	OfferingID             string    `json:"offering_id"`
 	Runtime                string    `json:"runtime"`
 	State                  string    `json:"state"`
@@ -580,9 +584,13 @@ type HostVMTask struct {
 	TemplateFormat string            `json:"template_format,omitempty"`
 	RawSizeBytes   int64             `json:"raw_size_bytes,omitempty"`
 	RawSHA256      string            `json:"raw_sha256,omitempty"`
-	KernelVersion  string            `json:"kernel_version,omitempty"`
-	KernelSHA256   string            `json:"kernel_sha256,omitempty"`
-	Interfaces     []HostVMInterface `json:"interfaces,omitempty"`
+	KernelVersion    string            `json:"kernel_version,omitempty"`
+	KernelSHA256     string            `json:"kernel_sha256,omitempty"`
+	BootISOID        string            `json:"boot_iso_id,omitempty"`
+	BootISOSHA256    string            `json:"boot_iso_sha256,omitempty"`
+	BootISOSizeBytes int64             `json:"boot_iso_size_bytes,omitempty"`
+	BootFromISO      bool              `json:"boot_from_iso,omitempty"`
+	Interfaces       []HostVMInterface `json:"interfaces,omitempty"`
 	DataVolumes    []HostVMVolume    `json:"data_volumes,omitempty"`
 	CloudInit      *HostVMCloudInit  `json:"cloud_init,omitempty"`
 	MMDSJSON       string            `json:"mmds_json,omitempty"`
@@ -624,6 +632,8 @@ type HostStorageTask struct {
 	SnapshotID       string            `json:"snapshot_id,omitempty"`
 	SourceSnapshotID string            `json:"source_snapshot_id,omitempty"`
 	SnapshotFormat   string            `json:"snapshot_format,omitempty"`
+	TemplateID       string            `json:"template_id,omitempty"`
+	RootDiskID       string            `json:"root_disk_id,omitempty"`
 	Quiesce          bool              `json:"quiesce,omitempty"`
 	PauseVM          bool              `json:"pause_vm,omitempty"`
 	WasRunning       bool              `json:"was_running,omitempty"`
@@ -1361,23 +1371,60 @@ type ISO struct {
 	ID           string    `json:"id"`
 	ProjectID    string    `json:"project_id,omitempty"`
 	Name         string    `json:"name"`
-	URL          string    `json:"url"`
+	URL          string    `json:"url,omitempty"`
 	OSType       string    `json:"os_type"`
+	Architecture string    `json:"architecture,omitempty"`
 	Bootable     bool      `json:"bootable"`
 	SizeBytes    int64     `json:"size_bytes"`
+	RawSHA256    string    `json:"raw_sha256,omitempty"`
+	Stored       bool      `json:"stored,omitempty"`
+	Importing    bool      `json:"importing,omitempty"`
+	ImportError  string    `json:"import_error,omitempty"`
+	SourceURL    string    `json:"-"`
+	SourceSHA256 string    `json:"-"`
 	State        string    `json:"state"`
 	AttachedVMID string    `json:"attached_vm_id,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
 }
 
+func (i ISO) MarshalJSON() ([]byte, error) {
+	type isoAlias ISO
+	out := isoAlias(i)
+	out.Importing = i.State == "preparing" && (i.Importing || strings.TrimSpace(i.SourceURL) != "")
+	out.Stored = i.Stored || strings.TrimSpace(i.RawSHA256) != ""
+	return json.Marshal(out)
+}
+
 type ISOSpec struct {
-	ProjectID string
-	Name      string
-	URL       string
-	OSType    string
-	Bootable  *bool
-	SizeBytes int64
+	ProjectID     string
+	Name          string
+	URL           string
+	SourceURL     string
+	SourceSHA256  string
+	OSType        string
+	Architecture  string
+	Bootable      *bool
+	SizeBytes     int64
+	UploadPending bool
+}
+
+type ISOImport struct {
+	ISOID        string
+	ProjectID    string
+	SourceURL    string
+	SourceSHA256 string
+}
+
+type CreateTemplateFromVMSpec struct {
+	ProjectID          string
+	VMID               string
+	Name               string
+	OSType             string
+	Architecture       string
+	MinimumCPUs        int
+	MinimumMemoryBytes int64
+	Global             bool
 }
 
 type ComputeGroupsStore interface {

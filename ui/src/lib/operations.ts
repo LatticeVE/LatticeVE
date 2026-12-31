@@ -133,12 +133,37 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       };
     }
     case 'import': {
+      if (kind === 'isos') {
+        if (!file) throw new Error('Choose an ISO image.');
+        const isoProjectID = row.project_id ?? projectID;
+        const path = `/api/v1/projects/${encodeURIComponent(isoProjectID)}/isos/${encodeURIComponent(row.id)}/import`;
+        const result = await upload(path, file, onProgress) as { raw_sha256: string; size_bytes: number };
+        return { title: 'ISO ready', description: 'The controller verified and stored the ISO in Secondary Storage.', fields: { 'SHA-256': result.raw_sha256, Size: bytes(result.size_bytes) } };
+      }
       if (!file) throw new Error('Choose a raw image.');
       const path = row.project_id
         ? `/api/v1/projects/${encodeURIComponent(row.project_id)}/templates/${encodeURIComponent(row.id)}/import`
         : `/api/v1/templates/${encodeURIComponent(row.id)}/import`;
       const result = await upload(path, file, onProgress) as { raw_sha256: string; raw_size_bytes: number };
       return { title: 'Template ready', description: 'The controller verified and stored the image.', fields: { 'SHA-256': result.raw_sha256, Size: bytes(result.raw_size_bytes) } };
+    }
+    case 'create-template': {
+      const res = await unwrap(client.POST('/api/v1/projects/{projectID}/vms/{vmID}/create-template', {
+        params: { path: { projectID: row.project_id ?? projectID, vmID: row.id } },
+        body: body('createTemplateFromVM', values)
+      }));
+      return {
+        title: 'Template export queued',
+        description: 'The compute host is exporting the stopped instance root disk into Secondary Storage.',
+        fields: { Template: res.template.name, 'Template ID': res.template.id, State: res.template.state },
+        link: { label: 'View template', href: scopedHref(`/templates/${encodeURIComponent(res.template.id)}`, scope) }
+      };
+    }
+    case 'eject-iso': {
+      await unwrap(client.POST('/api/v1/projects/{projectID}/vms/{vmID}/iso/detach', {
+        params: { path: { projectID: row.project_id ?? projectID, vmID: row.id } }
+      }));
+      return 'Boot ISO ejected';
     }
     case 'accept-invite': {
       const res = await unwrap(client.POST('/api/v1/invites/accept', { body: { token: values.token.trim() } }));
@@ -546,9 +571,21 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
     case 'autoscale-groups':
       await unwrap(client.POST('/api/v1/projects/{projectID}/autoscale-groups', { params: project, body: body('createAutoScaleGroup', values) }));
       return 'AutoScale group created';
-    case 'isos':
-      await unwrap(client.POST('/api/v1/projects/{projectID}/isos', { params: project, body: body('createISO', values) }));
-      return 'ISO registered';
+    case 'isos': {
+      const isoBody = body('createISO', values);
+      if (values.import_source === 'file') {
+        isoBody.upload_pending = true;
+        delete isoBody.source_url;
+        delete isoBody.source_sha256;
+      }
+      const { iso } = await unwrap(client.POST('/api/v1/projects/{projectID}/isos', { params: project, body: isoBody }));
+      if (values.import_source === 'file' && file) {
+        const path = `/api/v1/projects/${encodeURIComponent(projectID)}/isos/${encodeURIComponent(iso.id)}/import`;
+        const result = await upload(path, file, onProgress) as { raw_sha256: string; size_bytes: number };
+        return { title: 'ISO ready', description: 'The controller verified and stored the ISO in Secondary Storage.', fields: { ISO: iso.name, 'SHA-256': result.raw_sha256, Size: bytes(result.size_bytes) } };
+      }
+      return values.source_url?.trim() ? 'ISO registered — importing into Secondary Storage' : 'ISO registered';
+    }
     case 'port-forwarding':
       await unwrap(client.POST('/api/v1/projects/{projectID}/port-forwarding', { params: project, body: body('createPortForwardingRule', values) }));
       return 'Port forwarding rule created';

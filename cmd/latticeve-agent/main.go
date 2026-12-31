@@ -257,12 +257,14 @@ func run() error {
 			Logf:        log.Printf,
 		}
 		executor := &hostagent.VMExecutor{
-			HostID:      client.HostID(),
-			Pools:       poolRoots,
-			PoolPaths:   poolPaths,
-			Libvirt:     libvirtMgr,
-			Firecracker: fcMgr,
-			Templates:   taskClient,
+			HostID:              client.HostID(),
+			Pools:               poolRoots,
+			PoolPaths:           poolPaths,
+			Libvirt:             libvirtMgr,
+			Firecracker:         fcMgr,
+			SecondaryStorageDir: strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_SECONDARY_STORAGE_DIR")),
+			ISOCacheDir:         strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_ISO_CACHE_DIR")),
+			Templates:           taskClient,
 		}
 		wg.Add(1)
 		go func() {

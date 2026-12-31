@@ -52,6 +52,39 @@ func (c *Catalog) HostCanDownloadTemplate(ctx context.Context, hostID string, fi
 	return nil
 }
 
+func (c *Catalog) HostCanDownloadISO(ctx context.Context, hostID string, fingerprint []byte, isoID string) error {
+	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || !catalog.ValidUUID(isoID) {
+		return catalog.ErrInvalidSpecification
+	}
+	if err := c.VerifyHostCertificate(ctx, hostID, fingerprint); err != nil {
+		return err
+	}
+	var allowed bool
+	err := c.pool.QueryRow(ctx, `SELECT
+		EXISTS (
+			SELECT 1 FROM latticeve.virtual_machines vm
+			WHERE vm.host_id = $1::uuid
+				AND vm.iso_id = $2::uuid
+				AND vm.state <> 'deleted'
+		)
+		OR EXISTS (
+			SELECT 1 FROM latticeve.jobs j
+			JOIN latticeve.virtual_machines vm ON vm.id = j.resource_id
+			WHERE j.resource_type = 'vm'
+				AND j.status = 'running'
+				AND j.lease_owner = $3
+				AND vm.iso_id = $2::uuid
+				AND vm.state <> 'deleted'
+		)`, hostID, isoID, hostLeaseOwner(hostID)).Scan(&allowed)
+	if err != nil {
+		return err
+	}
+	if !allowed {
+		return catalog.ErrForbidden
+	}
+	return nil
+}
+
 func (c *Catalog) HostTemplateKernelSHA256(ctx context.Context, templateID string) (string, error) {
 	if !catalog.ValidUUID(templateID) {
 		return "", catalog.ErrInvalidSpecification
@@ -221,10 +254,17 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 			AND (
 						(j.action = 'create' AND vm.state = 'queued' AND (
 							(i.id IS NOT NULL AND i.host_id = $1::uuid AND i.released_at IS NULL
-								AND EXISTS (
-									SELECT 1 FROM latticeve.templates t
-									WHERE t.id = vm.template_id AND t.state = 'ready'
-										AND ($5 = '' OR t.architecture = $5)
+								AND (
+									(vm.template_id IS NOT NULL AND EXISTS (
+										SELECT 1 FROM latticeve.templates t
+										WHERE t.id = vm.template_id AND t.state = 'ready'
+											AND ($5 = '' OR t.architecture = $5)
+									))
+									OR (vm.template_id IS NULL AND vm.iso_id IS NOT NULL AND EXISTS (
+										SELECT 1 FROM latticeve.isos iso
+										WHERE iso.id = vm.iso_id AND iso.state = 'ready' AND iso.bootable = true
+											AND iso.raw_sha256 IS NOT NULL AND ($5 = '' OR iso.architecture = $5)
+									))
 								))
 							OR (
 						(i.id IS NULL OR NOT EXISTS (
@@ -242,12 +282,19 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 								AND sp.capacity_bytes - sp.reserved_bytes
 									+ CASE WHEN i.id IS NOT NULL AND i.storage_pool_id = sp.id AND i.released_at IS NULL THEN i.size_bytes ELSE 0 END
 									>= vm.root_disk_bytes
-						) AND EXISTS (
-							SELECT 1 FROM latticeve.templates t
-							WHERE t.id = vm.template_id AND t.state = 'ready'
-								AND ($5 = '' OR t.architecture = $5)
-								AND t.raw_size_bytes IS NOT NULL AND t.raw_size_bytes <= vm.root_disk_bytes
-								AND vm.root_disk_bytes % 512 = 0
+						) AND (
+							(vm.template_id IS NOT NULL AND EXISTS (
+								SELECT 1 FROM latticeve.templates t
+								WHERE t.id = vm.template_id AND t.state = 'ready'
+									AND ($5 = '' OR t.architecture = $5)
+									AND t.raw_size_bytes IS NOT NULL AND t.raw_size_bytes <= vm.root_disk_bytes
+									AND vm.root_disk_bytes % 512 = 0
+							))
+							OR (vm.template_id IS NULL AND vm.iso_id IS NOT NULL AND vm.root_disk_bytes % 512 = 0 AND EXISTS (
+								SELECT 1 FROM latticeve.isos iso
+								WHERE iso.id = vm.iso_id AND iso.state = 'ready' AND iso.bootable = true
+									AND iso.raw_sha256 IS NOT NULL AND ($5 = '' OR iso.architecture = $5)
+							))
 						) AND NOT EXISTS (
 							SELECT 1 FROM latticeve.affinity_group_members agm
 							JOIN latticeve.affinity_groups ag ON ag.id = agm.affinity_group_id
@@ -264,11 +311,13 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 					)
 				))
 					OR (j.action IN ('start', 'stop', 'delete', 'migrate') AND COALESCE(vm.host_id, i.host_id) = $1::uuid
-						AND (j.action IN ('stop', 'delete') OR EXISTS (
-							SELECT 1 FROM latticeve.templates t
-							WHERE t.id = vm.template_id
-								AND ($5 = '' OR t.architecture = $5)
-						)))
+						AND (j.action IN ('stop', 'delete')
+							OR vm.template_id IS NULL
+							OR EXISTS (
+								SELECT 1 FROM latticeve.templates t
+								WHERE t.id = vm.template_id
+									AND ($5 = '' OR t.architecture = $5)
+							)))
 			)
 		ORDER BY j.available_at, j.created_at, j.id
 		FOR UPDATE OF j SKIP LOCKED LIMIT 1
@@ -332,13 +381,20 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 
 		var vmPoolID, preferredPoolID, vmDiskID pgtype.Text
 		var vmRuntime, tplFormat, tplKernelVersion, tplKernelSHA256, cloudInitUserData, cloudInitNetCfg, mmdsJSON, bootArgs string
+		var bootISOID, bootISOSHA256 string
+		var bootISOSizeBytes int64
+		var bootISOBootable bool
 		var cloudInitEncrypted bool
-		if err := tx.QueryRow(ctx, `SELECT vm.name, vm.template_id::text, t.format, t.kernel_version, t.kernel_sha256, vm.runtime, vm.cpus, vm.memory_bytes, vm.root_disk_bytes,
-			vm.storage_pool_id::text, vm.preferred_storage_pool_id::text, vm.root_disk_id::text, vm.cloud_init_user_data, vm.cloud_init_network_config, vm.mmds_json, vm.boot_args, vm.cloud_init_encrypted
+		if err := tx.QueryRow(ctx, `SELECT vm.name, coalesce(vm.template_id::text, ''), coalesce(t.format, 'raw'), coalesce(t.kernel_version, ''), coalesce(t.kernel_sha256, ''),
+			vm.runtime, vm.cpus, vm.memory_bytes, vm.root_disk_bytes,
+			vm.storage_pool_id::text, vm.preferred_storage_pool_id::text, vm.root_disk_id::text, vm.cloud_init_user_data, vm.cloud_init_network_config, vm.mmds_json, vm.boot_args, vm.cloud_init_encrypted,
+			coalesce(iso.id::text, ''), coalesce(encode(iso.raw_sha256, 'hex'), ''), coalesce(iso.size_bytes, 0), coalesce(iso.bootable, false)
 		FROM latticeve.virtual_machines vm
-		JOIN latticeve.templates t ON t.id = vm.template_id
+		LEFT JOIN latticeve.templates t ON t.id = vm.template_id
+		LEFT JOIN latticeve.isos iso ON iso.id = vm.iso_id AND iso.state = 'ready' AND iso.raw_sha256 IS NOT NULL
 		WHERE vm.id = $1 AND vm.project_id = $2 FOR UPDATE OF vm`,
-			vmID, projectID).Scan(&vmName, &templateID, &tplFormat, &tplKernelVersion, &tplKernelSHA256, &vmRuntime, &cpus, &memoryBytes, &rootDiskBytes, &vmPoolID, &preferredPoolID, &vmDiskID, &cloudInitUserData, &cloudInitNetCfg, &mmdsJSON, &bootArgs, &cloudInitEncrypted); err != nil {
+			vmID, projectID).Scan(&vmName, &templateID, &tplFormat, &tplKernelVersion, &tplKernelSHA256, &vmRuntime, &cpus, &memoryBytes, &rootDiskBytes, &vmPoolID, &preferredPoolID, &vmDiskID, &cloudInitUserData, &cloudInitNetCfg, &mmdsJSON, &bootArgs, &cloudInitEncrypted,
+			&bootISOID, &bootISOSHA256, &bootISOSizeBytes, &bootISOBootable); err != nil {
 			return catalog.HostVMTask{}, false, err
 		}
 		if cloudInitEncrypted {
@@ -357,25 +413,29 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		}
 
 		task := catalog.HostVMTask{
-			JobID:          jobID,
-			Action:         action,
-			ProjectID:      projectID,
-			VMID:           vmID,
-			VMName:         vmName,
-			Runtime:        vmRuntime,
-			Architecture:   arch,
-			CPUs:           cpus,
-			MemoryBytes:    memoryBytes,
-			RootDiskBytes:  rootDiskBytes,
-			TemplateID:     templateID,
-			TemplateFormat: tplFormat,
-			KernelVersion:  tplKernelVersion,
-			KernelSHA256:   tplKernelSHA256,
-			MMDSJSON:       mmdsJSON,
-			BootArgs:       bootArgs,
-			FencingToken:   fence,
-			VMGeneration:   vmGen,
-			LeaseSeconds:   int(lease.Seconds()),
+			JobID:            jobID,
+			Action:           action,
+			ProjectID:        projectID,
+			VMID:             vmID,
+			VMName:           vmName,
+			Runtime:          vmRuntime,
+			Architecture:     arch,
+			CPUs:             cpus,
+			MemoryBytes:      memoryBytes,
+			RootDiskBytes:    rootDiskBytes,
+			TemplateID:       templateID,
+			TemplateFormat:   tplFormat,
+			KernelVersion:    tplKernelVersion,
+			KernelSHA256:     tplKernelSHA256,
+			BootISOID:        bootISOID,
+			BootISOSHA256:    bootISOSHA256,
+			BootISOSizeBytes: bootISOSizeBytes,
+			BootFromISO:      bootISOID != "" && bootISOBootable,
+			MMDSJSON:         mmdsJSON,
+			BootArgs:         bootArgs,
+			FencingToken:     fence,
+			VMGeneration:     vmGen,
+			LeaseSeconds:     int(lease.Seconds()),
 		}
 		if action == "migrate" && len(vmJobRequest) > 0 {
 			var migReq struct {
@@ -572,15 +632,18 @@ func (c *Catalog) prepareCreateTask(ctx context.Context, tx pgx.Tx, hostID, zone
 		Scan(&existingID, &existingHost, &existingPool, &existingJob, &existingGen, &existingSize, &existingTemplate, &rawSize, &digest, &existingActive)
 	switch {
 	case err == nil:
+		digestOK := (templateID != "" && len(digest) == sha256.Size) || (templateID == "" && len(digest) == 0)
 		if !existingActive || !strings.EqualFold(existingJob, task.JobID) ||
 			existingGen != task.VMGeneration || existingSize != task.RootDiskBytes ||
-			!strings.EqualFold(existingTemplate, templateID) || len(digest) != sha256.Size {
+			!strings.EqualFold(existingTemplate, templateID) || !digestOK {
 			return catalog.ErrConflict
 		}
 		task.DiskID = existingID
 		task.TemplateID = existingTemplate
 		task.RawSizeBytes = rawSize
-		task.RawSHA256 = hex.EncodeToString(digest)
+		if len(digest) == sha256.Size {
+			task.RawSHA256 = hex.EncodeToString(digest)
+		}
 		if strings.EqualFold(existingHost, hostID) {
 			var localPath string
 			if err := tx.QueryRow(ctx, `SELECT local_path FROM latticeve.host_storage_pools
@@ -725,14 +788,20 @@ func (c *Catalog) prepareCreateTask(ctx context.Context, tx pgx.Tx, hostID, zone
 		if err != nil {
 			return err
 		}
-		err = tx.QueryRow(ctx, `SELECT raw_size_bytes, raw_sha256 FROM latticeve.templates
-			WHERE id = $1 AND state = 'ready' AND raw_size_bytes IS NOT NULL AND raw_size_bytes <= $2 AND $2::bigint % 512 = 0
-			FOR SHARE`, templateID, task.RootDiskBytes).Scan(&rawSize, &digest)
-		if errors.Is(err, pgx.ErrNoRows) {
+		var tplIDArg, rawSizeArg, digestArg any
+		if templateID != "" {
+			err = tx.QueryRow(ctx, `SELECT raw_size_bytes, raw_sha256 FROM latticeve.templates
+				WHERE id = $1 AND state = 'ready' AND raw_size_bytes IS NOT NULL AND raw_size_bytes <= $2 AND $2::bigint % 512 = 0
+				FOR SHARE`, templateID, task.RootDiskBytes).Scan(&rawSize, &digest)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return catalog.ErrOfferingUnavailable
+			}
+			if err != nil {
+				return err
+			}
+			tplIDArg, rawSizeArg, digestArg = templateID, rawSize, digest
+		} else if task.RootDiskBytes <= 0 || task.RootDiskBytes%512 != 0 {
 			return catalog.ErrOfferingUnavailable
-		}
-		if err != nil {
-			return err
 		}
 		diskID, err := newUUID()
 		if err != nil {
@@ -741,7 +810,7 @@ func (c *Catalog) prepareCreateTask(ctx context.Context, tx pgx.Tx, hostID, zone
 		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.vm_root_disk_intents
 			(id, vm_id, create_job_id, vm_generation, host_id, storage_pool_id, size_bytes, template_id, raw_size_bytes, raw_sha256)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-			diskID, task.VMID, task.JobID, task.VMGeneration, hostID, poolID, task.RootDiskBytes, templateID, rawSize, digest); err != nil {
+			diskID, task.VMID, task.JobID, task.VMGeneration, hostID, poolID, task.RootDiskBytes, tplIDArg, rawSizeArg, digestArg); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.storage_pools SET reserved_bytes = reserved_bytes + $2, updated_at = clock_timestamp() WHERE id = $1`,
@@ -757,7 +826,9 @@ func (c *Catalog) prepareCreateTask(ctx context.Context, tx pgx.Tx, hostID, zone
 		task.PoolPath = localPath
 		task.TemplateID = templateID
 		task.RawSizeBytes = rawSize
-		task.RawSHA256 = hex.EncodeToString(digest)
+		if len(digest) == sha256.Size {
+			task.RawSHA256 = hex.EncodeToString(digest)
+		}
 		task.DiskHostID = hostID
 		return nil
 	default:

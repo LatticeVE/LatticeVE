@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { columns, referencedName, references } from './columns';
 import { kinds, sectionOf, sections, systemOnlyKinds, teamAccessKinds, templateState, tone, type Data, type Row, type Scope } from './model';
-import { workflow } from './operationFields';
+import { initialValues, workflow } from './operationFields';
 import { choices, preview, validationError, vpcCIDROverlapWarning, type InputContext } from './operationInput';
 import { countUsedProviderIPs, ipv4PoolSize, otherPoolIPUsages } from './providerIPs';
 import type { components } from './schema';
@@ -220,4 +220,30 @@ test('vpcCIDROverlapWarning warns for overlapping active VPCs in the same zone o
   assert.match(vpcCIDROverlapWarning({ zone_id: 'z1', cidr: '10.20.1.0/24' }, vpcs) ?? '', /main-vpc/);
   assert.equal(vpcCIDROverlapWarning({ zone_id: 'z1', cidr: '10.40.0.0/16' }, vpcs), undefined);
   assert.equal(vpcCIDROverlapWarning({ zone_id: 'z1', cidr: '10.50.0.0/16' }, vpcs), undefined);
+});
+
+test('ISO registration supports URL and file upload modes and VM create-template pre-fills memory in MiB', () => {
+  const isoPlan = workflow('isos', 'create', [], defaultScope);
+  const isoFields = isoPlan.steps.flatMap(s => s.fields);
+  const sourceURLField = isoFields.find(f => f.key === 'source_url')!;
+  const fileField = isoFields.find(f => f.key === 'file')!;
+  assert.ok(sourceURLField && fileField);
+
+  const isoCtx = (values: Record<string, string>, file?: File): InputContext => ({
+    kind: 'isos', action: 'create', values, data: emptyData(), issuer: '', file
+  });
+  assert.match(validationError(sourceURLField, isoCtx({ import_source: 'url', source_url: '' })) ?? '', /HTTPS/i);
+  assert.equal(validationError(sourceURLField, isoCtx({ import_source: 'url', source_url: 'https://example.com/debian.iso' })), undefined);
+  assert.match(validationError(fileField, isoCtx({ import_source: 'file' })) ?? '', /Choose an ISO file/);
+  assert.equal(validationError(fileField, isoCtx({ import_source: 'file' }, { name: 'debian.iso', size: 700_000_123 } as File)), undefined);
+
+  const exportPlan = workflow('vms', 'create-template', [{ id: 'vm-1', name: 'win-gold', cpus: 4, memory_bytes: 4 * 1024 ** 3 }], defaultScope);
+  const init = initialValues(exportPlan, 'create-template', defaultScope, { id: 'vm-1', name: 'win-gold', cpus: 4, memory_bytes: 4 * 1024 ** 3 }, '');
+  assert.equal(init.name, 'win-gold-template');
+  assert.equal(init.minimum_cpus, '4');
+  assert.equal(init.minimum_memory_bytes, '4096');
+  assert.equal(init['minimum_memory_bytes:unit'], 'MiB');
+
+  const ejectPlan = workflow('vms', 'eject-iso', [{ id: 'vm-1', name: 'win-gold' }], defaultScope);
+  assert.equal(ejectPlan.title, 'Eject boot ISO');
 });

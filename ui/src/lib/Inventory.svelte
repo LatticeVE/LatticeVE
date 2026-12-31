@@ -74,7 +74,7 @@
   const zoneOptions = $derived(data.zones.filter(zone => rows.some(row => row.zone_id === zone.id)));
   const hasZoneFilter = $derived(zoneOptions.length > 1);
   const activeZoneFilter = $derived(hasZoneFilter && zoneOptions.some(zone => zone.id === zoneFilter) ? zoneFilter : '');
-  const stateValue = (row: Row) => kind === 'templates' ? templateState(row) : (filterKey ? row[filterKey] : undefined);
+  const stateValue = (row: Row) => (kind === 'templates' || kind === 'isos') ? templateState(row) : (filterKey ? row[filterKey] : undefined);
   const options = $derived.by(() => {
     if (!filterKey) return [];
     const values = new Set<string>();
@@ -431,7 +431,7 @@
                       </div>
                     {:else if field.format === 'state'}
                       <div class="inline-value">
-                        <Badge value={kind === 'templates' && field.key === 'state' ? templateState(row) : value} />
+                        <Badge value={(kind === 'templates' || kind === 'isos') && field.key === 'state' ? templateState(row) : value} />
                         {#if kind === 'vms' && row.desired_generation !== row.observed_generation}
                           <span class="pending" title={`Observed generation ${row.observed_generation}, desired ${row.desired_generation}`}>
                             <Clock3 size={13} /><span class="sr-only">Pending generation</span>
@@ -542,8 +542,13 @@
                       {/if}
                       <button class="icon danger-icon" type="button" title="Delete template" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
                     {:else if kind === 'isos' && row.state !== 'deleting'}
+                      {#if row.state === 'preparing' && !row.importing}
+                        <button class="icon" type="button" title="Upload ISO image" aria-label={`Upload image for ${row.name}`} onclick={() => request('import', [row])}><Upload size={14}/></button>
+                      {/if}
                       {#if !row.attached_vm_id}
-                        <button class="icon" type="button" title="Attach ISO" aria-label={`Attach ${row.name}`} onclick={() => request('attach', [row])}><Link2 size={14}/></button>
+                        {#if row.state === 'ready'}
+                          <button class="icon" type="button" title="Attach ISO" aria-label={`Attach ${row.name}`} onclick={() => request('attach', [row])}><Link2 size={14}/></button>
+                        {/if}
                         <button class="icon danger-icon" type="button" title="Delete ISO" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
                       {:else}
                         <button class="icon" type="button" title="Detach ISO" aria-label={`Detach ${row.name}`} onclick={() => request('detach', [row])}><Unlink size={14}/></button>

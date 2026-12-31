@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -172,6 +173,62 @@ func (c *TaskClient) OpenTemplateKernel(ctx context.Context, templateID string) 
 		return nil, fmt.Errorf("download template kernel returned HTTP %d", resp.StatusCode)
 	}
 	return resp.Body, nil
+}
+
+func (c *TaskClient) OpenRawISO(ctx context.Context, isoID string) (io.ReadCloser, error) {
+	if c == nil || c.heartbeat == nil || !catalog.ValidUUID(isoID) {
+		return nil, errors.New("invalid ISO download request")
+	}
+	httpClient := c.heartbeat.httpClient()
+	if httpClient == nil {
+		return nil, errors.New("invalid ISO download request")
+	}
+	streamClient := *httpClient
+	streamClient.Timeout = 0
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.heartbeat.baseURL()+"/api/agent/v1/isos/"+strings.ToLower(isoID)+"/raw", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("download raw ISO returned HTTP %d", resp.StatusCode)
+	}
+	return resp.Body, nil
+}
+
+func (c *TaskClient) UploadExportTemplate(ctx context.Context, jobID string, fence int64, templateID string, src io.Reader, sizeBytes int64) error {
+	if c == nil || c.heartbeat == nil || !catalog.ValidUUID(jobID) || fence <= 0 || !catalog.ValidUUID(templateID) || src == nil || sizeBytes <= 0 {
+		return errors.New("invalid template export upload request")
+	}
+	httpClient := c.heartbeat.httpClient()
+	if httpClient == nil {
+		return errors.New("invalid template export upload request")
+	}
+	streamClient := *httpClient
+	streamClient.Timeout = 0
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.heartbeat.baseURL()+"/api/agent/v1/templates/"+strings.ToLower(templateID)+"/upload", src)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = sizeBytes
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.Header.Set("X-LatticeVE-Job-ID", strings.ToLower(jobID))
+	req.Header.Set("X-LatticeVE-Fencing-Token", strconv.FormatInt(fence, 10))
+	resp, err := streamClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("upload exported template returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+	}
+	return nil
 }
 
 func (c *TaskClient) postTaskAction(ctx context.Context, path string, payload any) error {

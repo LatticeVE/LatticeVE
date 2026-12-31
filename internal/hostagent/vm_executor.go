@@ -26,18 +26,28 @@ type KernelDownloader interface {
 	OpenTemplateKernel(ctx context.Context, templateID string) (io.ReadCloser, error)
 }
 
+type ISODownloader interface {
+	OpenRawISO(ctx context.Context, isoID string) (io.ReadCloser, error)
+}
+
+type TemplateUploader interface {
+	UploadExportTemplate(ctx context.Context, jobID string, fence int64, templateID string, src io.Reader, sizeBytes int64) error
+}
+
 type VMExecutor struct {
-	HostID           string
-	Pools            map[string]*os.Root
-	PoolPaths        map[string]string
-	Libvirt          *LibvirtManager
-	Firecracker      *FirecrackerManager
-	KernelCacheDir   string
-	Templates        TemplateDownloader
-	CloudInit        CloudInitBuilder
-	Runner           CmdRunner
-	ObserveDiskUsers func(context.Context, string) ([]string, error)
-	GracefulStopWait time.Duration
+	HostID              string
+	Pools               map[string]*os.Root
+	PoolPaths           map[string]string
+	Libvirt             *LibvirtManager
+	Firecracker         *FirecrackerManager
+	KernelCacheDir      string
+	SecondaryStorageDir string
+	ISOCacheDir         string
+	Templates           TemplateDownloader
+	CloudInit           CloudInitBuilder
+	Runner              CmdRunner
+	ObserveDiskUsers    func(context.Context, string) ([]string, error)
+	GracefulStopWait    time.Duration
 }
 
 func (e *VMExecutor) Execute(ctx context.Context, task catalog.HostVMTask) error {
@@ -50,7 +60,7 @@ func (e *VMExecutor) ExecuteWithResult(ctx context.Context, task catalog.HostVMT
 		if e == nil {
 			return "", errors.New("invalid VM task or executor configuration")
 		}
-		return e.executeStorageWithResult(ctx, *task.Storage)
+		return e.executeStorageWithJobResult(ctx, task.JobID, task.FencingToken, *task.Storage)
 	}
 	return "", e.executeVM(ctx, task)
 }
@@ -206,6 +216,14 @@ func (e *VMExecutor) buildDomainSpec(ctx context.Context, diskPath, poolPath str
 			Format:     fmtName,
 		})
 	}
+	var bootISOPath string
+	if task.BootISOID != "" {
+		var err error
+		bootISOPath, err = e.ensureBootISO(ctx, poolPath, task)
+		if err != nil {
+			return DomainSpec{}, err
+		}
+	}
 	return DomainSpec{
 		VMID:         task.VMID,
 		Name:         task.VMName,
@@ -213,10 +231,90 @@ func (e *VMExecutor) buildDomainSpec(ctx context.Context, diskPath, poolPath str
 		CPUs:         task.CPUs,
 		MemoryBytes:  task.MemoryBytes,
 		DiskPath:     diskPath,
+		BootISOPath:  bootISOPath,
+		BootFromISO:  task.BootFromISO,
 		CloudInitISO: isoPath,
 		DataDisks:    dataDisks,
 		Interfaces:   ifaces,
 	}, nil
+}
+
+// ensureBootISO resolves the local path for a bootable/attached ISO:
+//  1. Fast path: if LATTICEVE_AGENT_SECONDARY_STORAGE_DIR is configured and
+//     contains isos/<isoID>.iso, libvirt mounts it directly read-only (zero copy).
+//  2. Fallback: streams the ISO over mTLS from controller Secondary Storage and
+//     caches it locally by SHA-256.
+func (e *VMExecutor) ensureBootISO(ctx context.Context, poolPath string, task catalog.HostVMTask) (string, error) {
+	if !catalog.ValidUUID(task.BootISOID) {
+		return "", errors.New("invalid boot ISO UUID")
+	}
+	if secDir := strings.TrimSpace(e.SecondaryStorageDir); secDir != "" {
+		directPath := filepath.Join(secDir, "isos", strings.ToLower(task.BootISOID)+".iso")
+		if info, err := os.Stat(directPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			if task.BootISOSizeBytes <= 0 || info.Size() == task.BootISOSizeBytes {
+				return directPath, nil
+			}
+		}
+	}
+	sha := strings.ToLower(strings.TrimSpace(task.BootISOSHA256))
+	if len(sha) != 64 {
+		return "", errors.New("boot ISO requires verified SHA-256 digest in secondary storage")
+	}
+	cacheDir := strings.TrimSpace(e.ISOCacheDir)
+	if cacheDir == "" {
+		cacheDir = filepath.Join(poolPath, ".iso-cache")
+	}
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		return "", fmt.Errorf("create ISO cache dir: %w", err)
+	}
+	cachedPath := filepath.Join(cacheDir, sha+".iso")
+	if info, err := os.Stat(cachedPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		if task.BootISOSizeBytes <= 0 || info.Size() == task.BootISOSizeBytes {
+			return cachedPath, nil
+		}
+	}
+	dl, ok := e.Templates.(ISODownloader)
+	if !ok || dl == nil {
+		return "", errors.New("ISO downloader is not configured")
+	}
+	dlCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+	rc, err := dl.OpenRawISO(dlCtx, task.BootISOID)
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+
+	tmpFile, err := os.CreateTemp(cacheDir, ".iso-download-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmpFile, hasher), rc); err != nil {
+		_ = tmpFile.Close()
+		return "", err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return "", err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return "", err
+	}
+	gotSHA := hex.EncodeToString(hasher.Sum(nil))
+	if gotSHA != sha {
+		return "", fmt.Errorf("downloaded ISO SHA-256 mismatch: got %s want %s", gotSHA, sha)
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpPath, cachedPath); err != nil {
+		return "", err
+	}
+	return cachedPath, nil
 }
 
 func (e *VMExecutor) ensureDataVolume(ctx context.Context, projectID string, vol catalog.HostVMVolume) (string, error) {

@@ -1,0 +1,142 @@
+package controller
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/templates"
+)
+
+type fakeCustomVMAndExportProjects struct {
+	vmStore
+	lastSpec       catalog.VMCreateSpec
+	lastExportSpec catalog.CreateTemplateFromVMSpec
+	exportErr      error
+}
+
+func (f *fakeCustomVMAndExportProjects) CreateVM(_ context.Context, _ catalog.Principal, projectID string, spec catalog.VMCreateSpec) (catalog.VM, string, error) {
+	f.lastSpec = spec
+	disk := spec.RootDiskBytes
+	if disk == 0 {
+		disk = 20 << 30
+	}
+	return catalog.VM{
+		ID:            "11111111-1111-4111-8111-111111111111",
+		ProjectID:     projectID,
+		Name:          spec.Name,
+		TemplateID:    spec.TemplateID,
+		ISOID:         spec.ISOID,
+		OfferingID:    spec.OfferingID,
+		Runtime:       "libvirt",
+		State:         "queued",
+		CPUs:          2,
+		MemoryBytes:   2 << 30,
+		RootDiskBytes: disk,
+	}, "22222222-2222-4222-8222-222222222222", nil
+}
+
+func (f *fakeCustomVMAndExportProjects) CreateTemplateFromVM(_ context.Context, _ catalog.Principal, spec catalog.CreateTemplateFromVMSpec) (catalog.Template, error) {
+	f.lastExportSpec = spec
+	if f.exportErr != nil {
+		return catalog.Template{}, f.exportErr
+	}
+	return catalog.Template{
+		ID:         "33333333-3333-4333-8333-333333333333",
+		ProjectID:  spec.ProjectID,
+		Name:       spec.Name,
+		OSType:     spec.OSType,
+		Format:     "raw",
+		State:      "preparing",
+		SourceVMID: spec.VMID,
+	}, nil
+}
+
+func TestCreateVMWithCustomRootDiskAndISOAndCreateTemplateFromVM(t *testing.T) {
+	projID := "00000000-0000-4000-8000-000000000010"
+	offID := "00000000-0000-4000-8000-000000000020"
+	isoID := "00000000-0000-4000-8000-000000000030"
+	tplID := "00000000-0000-4000-8000-000000000040"
+	vmID := "11111111-1111-4111-8111-111111111111"
+
+	store, err := templates.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	projects := &fakeCustomVMAndExportProjects{}
+	handler := HandlerWithOptions(HandlerOptions{
+		Authenticator:     allowAllProjectsAuth{},
+		Authorizer:        allowAllProjectsAuth{},
+		AccountAuthorizer: allowAllProjectsAuth{},
+		Projects:          projects,
+		TemplateStore:     store,
+	})
+
+	do := func(method, path string, body any, idemKey string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Authorization", "Bearer tok")
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if idemKey != "" {
+			req.Header.Set("Idempotency-Key", idemKey)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Reject providing both template_id and iso_id.
+	if w := do(http.MethodPost, "/api/v1/projects/"+projID+"/vms", map[string]any{
+		"name": "bad-both", "template_id": tplID, "iso_id": isoID, "offering_id": offID,
+	}, "k1"); w.Code != http.StatusBadRequest {
+		t.Fatalf("both template_id and iso_id: got %d want 400: %s", w.Code, w.Body.String())
+	}
+
+	// 2. Reject non-512-aligned root_disk_bytes.
+	if w := do(http.MethodPost, "/api/v1/projects/"+projID+"/vms", map[string]any{
+		"name": "bad-disk", "template_id": tplID, "offering_id": offID, "root_disk_bytes": 12345,
+	}, "k2"); w.Code != http.StatusBadRequest {
+		t.Fatalf("unaligned root_disk_bytes: got %d want 400: %s", w.Code, w.Body.String())
+	}
+
+	// 3. Create VM from ISO with custom 50 GiB root disk.
+	customDisk := int64(50) << 30
+	w := do(http.MethodPost, "/api/v1/projects/"+projID+"/vms", map[string]any{
+		"name": "win11-installer", "iso_id": isoID, "offering_id": offID, "root_disk_bytes": customDisk,
+	}, "k3")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create ISO VM: got %d want 202: %s", w.Code, w.Body.String())
+	}
+	if projects.lastSpec.ISOID != isoID || projects.lastSpec.TemplateID != "" || projects.lastSpec.RootDiskBytes != customDisk {
+		t.Fatalf("unexpected VMCreateSpec: %+v", projects.lastSpec)
+	}
+	if !strings.Contains(w.Body.String(), `"iso_id":"`+isoID+`"`) || !strings.Contains(w.Body.String(), `"root_disk_bytes":53687091200`) {
+		t.Fatalf("unexpected VM response: %s", w.Body.String())
+	}
+
+	// 4. Create template from stopped VM.
+	w = do(http.MethodPost, "/api/v1/projects/"+projID+"/vms/"+vmID+"/create-template", map[string]any{
+		"name": "win11-golden", "os_type": "windows", "minimum_cpus": 2, "minimum_memory_bytes": int64(4) << 30,
+	}, "")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("create-template: got %d want 202: %s", w.Code, w.Body.String())
+	}
+	if projects.lastExportSpec.Name != "win11-golden" || projects.lastExportSpec.OSType != "windows" || projects.lastExportSpec.VMID != vmID {
+		t.Fatalf("unexpected export spec: %+v", projects.lastExportSpec)
+	}
+	if !strings.Contains(w.Body.String(), `"importing":true`) || !strings.Contains(w.Body.String(), `"source_vm_id":"`+vmID+`"`) {
+		t.Fatalf("expected importing=true and source_vm_id in response: %s", w.Body.String())
+	}
+}

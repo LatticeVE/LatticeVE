@@ -190,6 +190,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects", requireAuthenticationWithSessions(authenticator, sessions, listProjects(projects)))
 		mux.Handle("PATCH /api/v1/projects/{projectID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, updateProject(projects)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProject(projects)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/create-template", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createTemplateFromVM(projects, opts.TemplateStore, authorizer)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVM(projects)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/actions", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, queueVMAction(projects)))
@@ -421,6 +422,8 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	mux.HandleFunc("GET /api/agent/v1/ca-bundle", getAgentCABundle(opts.HostTasks, opts.AgentCARotation))
 	mux.HandleFunc("GET /api/agent/v1/templates/{templateID}/raw", downloadRawTemplate(opts.HostTasks, opts.TemplateStore))
 	mux.HandleFunc("GET /api/agent/v1/templates/{templateID}/kernel", downloadTemplateKernel(opts.HostTasks, opts.TemplateStore))
+	mux.HandleFunc("POST /api/agent/v1/templates/{templateID}/upload", uploadAgentTemplate(opts.HostTasks, opts.TemplateStore, opts.TemplateRecorder, opts.MaxTemplateBytes))
+	mux.HandleFunc("GET /api/agent/v1/isos/{isoID}/raw", downloadRawISO(opts.HostTasks, opts.TemplateStore))
 	mux.HandleFunc("POST /api/agent/v1/tasks/claim", claimHostVMTask(opts.HostTasks))
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/renew", renewHostVMTask(opts.HostTasks))
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/complete", completeHostVMTask(opts.HostTasks))
@@ -531,10 +534,13 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/isos", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listISOs(opts.ComputeGroups)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/isos", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createISO(opts.ComputeGroups)))
+		mux.Handle("POST /api/v1/projects/{projectID}/isos", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createISO(opts.ComputeGroups, opts.TemplateStore != nil)))
+		mux.Handle("POST /api/v1/projects/{projectID}/isos/{isoID}/import", requireProjectStreamingWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, importProjectISO(opts.ComputeGroups, opts.TemplateStore, opts.MaxTemplateBytes)))
+		mux.Handle("POST /api/v1/projects/{projectID}/isos/{isoID}/import-url", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, setProjectISOImportSource(opts.ComputeGroups, opts.TemplateStore)))
 		mux.Handle("POST /api/v1/projects/{projectID}/isos/{isoID}/attach", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, attachISO(opts.ComputeGroups)))
 		mux.Handle("POST /api/v1/projects/{projectID}/isos/{isoID}/detach", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, detachISO(opts.ComputeGroups)))
-		mux.Handle("DELETE /api/v1/projects/{projectID}/isos/{isoID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteISO(opts.ComputeGroups)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/isos/{isoID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteISO(opts.ComputeGroups, opts.TemplateStore)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/iso/detach", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, detachVMISO(opts.ComputeGroups)))
 	}
 	if opts.AdvancedNet != nil && accountAuthorizer != nil {
 		mux.Handle("GET /api/v1/projects/{projectID}/port-forwarding", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
@@ -1781,7 +1787,9 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 		var input struct {
 			Name              string   `json:"name"`
 			TemplateID        string   `json:"template_id"`
+			ISOID             string   `json:"iso_id"`
 			OfferingID        string   `json:"offering_id"`
+			RootDiskBytes     int64    `json:"root_disk_bytes"`
 			NetworkID         string   `json:"network_id"`
 			StoragePoolID     string   `json:"storage_pool_id"`
 			CloudInitUserData string   `json:"cloud_init_user_data"`
@@ -1791,12 +1799,18 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			return
 		}
 		name, ok := validName(input.Name)
-		if !ok || !catalog.ValidUUID(input.TemplateID) || !catalog.ValidUUID(input.OfferingID) ||
+		hasTemplate := input.TemplateID != ""
+		hasISO := input.ISOID != ""
+		if !ok || hasTemplate == hasISO ||
+			(hasTemplate && !catalog.ValidUUID(input.TemplateID)) ||
+			(hasISO && !catalog.ValidUUID(input.ISOID)) ||
+			!catalog.ValidUUID(input.OfferingID) ||
+			input.RootDiskBytes < 0 || (input.RootDiskBytes > 0 && input.RootDiskBytes%512 != 0) ||
 			(input.NetworkID != "" && !catalog.ValidUUID(input.NetworkID)) ||
 			(input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID)) ||
 			len(input.SSHKeyIDs) > 16 ||
 			!utf8.ValidString(input.CloudInitUserData) || strings.ContainsRune(input.CloudInitUserData, '\x00') || len(input.CloudInitUserData) > 32768 {
-			writeProblem(w, "name, template_id, offering_id, network_id, storage_pool_id, or cloud_init_user_data is invalid", http.StatusBadRequest)
+			writeProblem(w, "name, template_id or iso_id, offering_id, root_disk_bytes, network_id, storage_pool_id, or cloud_init_user_data is invalid", http.StatusBadRequest)
 			return
 		}
 		for _, id := range input.SSHKeyIDs {
@@ -1814,7 +1828,9 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			r.PathValue("projectID"), catalog.VMCreateSpec{
 				Name:              name,
 				TemplateID:        input.TemplateID,
+				ISOID:             input.ISOID,
 				OfferingID:        input.OfferingID,
+				RootDiskBytes:     input.RootDiskBytes,
 				NetworkID:         input.NetworkID,
 				StoragePoolID:     input.StoragePoolID,
 				CloudInitUserData: input.CloudInitUserData,
@@ -1826,11 +1842,11 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			return
 		}
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "project, template, or offering not found or disabled", http.StatusNotFound)
+			writeProblem(w, "project, template, ISO, or instance type not found or disabled", http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrOfferingUnavailable) {
-			writeProblem(w, "VM offering does not meet template requirements", http.StatusUnprocessableEntity)
+			writeProblem(w, "instance type or root_disk_bytes does not meet template requirements", http.StatusUnprocessableEntity)
 			return
 		}
 		if errors.Is(err, catalog.ErrQuotaExceeded) {
@@ -1838,7 +1854,7 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) || errors.Is(err, jobs.ErrIdempotencyConflict) {
-			writeProblem(w, "VM name or idempotency key conflicts with existing state", http.StatusConflict)
+			writeProblem(w, "VM name, ISO readiness, or idempotency key conflicts with existing state", http.StatusConflict)
 			return
 		}
 		if err != nil {

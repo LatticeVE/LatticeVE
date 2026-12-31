@@ -105,7 +105,7 @@ export function sectionOf(kind?: Kind): keyof typeof sections | undefined {
 export type Row = Record<string, any>;
 export type Data = Record<Kind, Row[]>;
 export type Scope = { projectID: string; zoneID: string; accountID: string; networkID: string; memberScope: 'project' | 'account' };
-export type Action = 'create' | 'create-global' | 'account' | 'start' | 'stop' | 'delete' | 'join' | 'enrollment' | 'import' | 'scale' | 'kubeconfig' | 'allocate' | 'add-rule' | 'attach-sg' | 'associate' | 'disassociate' | 'add-route' | 'update-backends' | 'accept-invite' | 'acknowledge' | 'resolve' | 'attach' | 'detach' | 'resize' | 'revert' | 'enable' | 'disable' | 'promote' | 'retire' | 'revoke' | 'edit' | 'track';
+export type Action = 'create' | 'create-global' | 'account' | 'start' | 'stop' | 'delete' | 'join' | 'enrollment' | 'import' | 'create-template' | 'eject-iso' | 'scale' | 'kubeconfig' | 'allocate' | 'add-rule' | 'attach-sg' | 'associate' | 'disassociate' | 'add-route' | 'update-backends' | 'accept-invite' | 'acknowledge' | 'resolve' | 'attach' | 'detach' | 'resize' | 'revert' | 'enable' | 'disable' | 'promote' | 'retire' | 'revoke' | 'edit' | 'track';
 export type RequestAction = (action: Action, rows?: Row[], prefill?: Record<string, string>) => void;
 export const projectKinds: Kind[] = ['vpcs', 'vms', 'clusters', 'instance-groups', 'affinity-groups', 'autoscale-groups', 'ssh-keys', 'volumes', 'volume-snapshots', 'vm-snapshots', 'isos', 'networks', 'ports', 'security-groups', 'floating-ips', 'load-balancers', 'port-forwarding', 'vpn-tunnels', 'bgp-peers', 'vpc-peerings', 'members', 'invites', 'jobs', 'events', 'usage'];
 export const zoneKinds: Kind[] = ['hosts', 'provider-networks', 'storage-pools'];

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -42,6 +43,12 @@ type RawVerifiedReplacer interface {
 type KernelStore interface {
 	HasKernel(sha256Hex string) bool
 	ImportKernelVerified(ctx context.Context, expectedSHA256 string, src io.Reader, maxBytes int64) (int64, bool, error)
+}
+
+type ISOStore interface {
+	ImportISOVerified(ctx context.Context, isoID string, src io.Reader, maxBytes int64, expectedSHA256 string) (int64, [sha256.Size]byte, bool, error)
+	OpenISO(isoID string) (*os.File, int64, error)
+	DeleteISO(isoID string) error
 }
 
 type Downloader struct {
@@ -240,4 +247,56 @@ func (d *Downloader) ImportKernelURL(ctx context.Context, rawURL, expectedSHA256
 		return 0, false, fmt.Errorf("%w: kernel exceeds size limit", ErrDownloadFailed)
 	}
 	return store.ImportKernelVerified(ctx, normalizedSHA, response.Body, limit)
+}
+
+// ImportISOURL downloads a public HTTPS ISO image, streams it into Secondary
+// Storage, and verifies the optional SHA-256 digest.
+func (d *Downloader) ImportISOURL(ctx context.Context, rawURL, expectedSHA256, isoID string, limit int64, store ISOStore) (int64, [sha256.Size]byte, bool, error) {
+	var zero [sha256.Size]byte
+	if _, err := ValidateSourceURL(rawURL); err != nil {
+		return 0, zero, false, err
+	}
+	if store == nil || isoID == "" || limit <= 0 {
+		return 0, zero, false, errors.New("invalid ISO import request")
+	}
+	normalizedSHA, ok := ValidSourceSHA256(expectedSHA256)
+	if !ok {
+		return 0, zero, false, errors.New("invalid ISO checksum")
+	}
+	var client *http.Client
+	if d != nil && d.Client != nil {
+		cloned := *d.Client
+		cloned.CheckRedirect = safeRedirectPolicy
+		client = &cloned
+	} else {
+		client = safeHTTPClient()
+		client.CheckRedirect = safeRedirectPolicy
+	}
+	defer client.CloseIdleConnections()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, zero, false, ErrUnsafeURL
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("User-Agent", "latticeve-template-importer/1")
+	response, err := client.Do(req)
+	if err != nil {
+		if errors.Is(err, ErrUnsafeURL) || errors.Is(err, ErrDownloadFailed) {
+			return 0, zero, false, err
+		}
+		if ctx.Err() != nil {
+			return 0, zero, false, ctx.Err()
+		}
+		return 0, zero, false, fmt.Errorf("%w: request failed", ErrDownloadFailed)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
+		return 0, zero, false, fmt.Errorf("%w: HTTP %d", ErrDownloadFailed, response.StatusCode)
+	}
+	if response.ContentLength > limit {
+		return 0, zero, false, fmt.Errorf("%w: ISO exceeds size limit", ErrDownloadFailed)
+	}
+	return store.ImportISOVerified(ctx, isoID, response.Body, limit, normalizedSHA)
 }

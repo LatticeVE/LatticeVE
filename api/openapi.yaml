@@ -1877,6 +1877,73 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/agent/v1/templates/{templateID}/upload:
+    parameters:
+      - name: templateID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Infrastructure]
+      operationId: uploadAgentTemplate
+      summary: Upload an exported VM root disk image as a template
+      description: Requires a verified host-agent mTLS certificate holding an active vm_export_template storage job lease.
+      security: [{ hostAgentMTLS: [] }]
+      parameters:
+        - name: X-LatticeVE-Job-ID
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+        - name: X-LatticeVE-Fencing-Token
+          in: header
+          required: true
+          schema: { type: integer, format: int64, minimum: 1 }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: Exported template stored and verified.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [template_id, raw_size_bytes, raw_sha256, state]
+                properties:
+                  template_id: { type: string, format: uuid }
+                  raw_size_bytes: { type: integer, format: int64 }
+                  raw_sha256: { type: string }
+                  state: { type: string, enum: [ready] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/agent/v1/isos/{isoID}/raw:
+    parameters:
+      - name: isoID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Infrastructure]
+      operationId: downloadRawISO
+      summary: Download a verified ISO image from Secondary Storage
+      description: Requires a verified host-agent mTLS certificate assigned to a VM referencing the ISO.
+      security: [{ hostAgentMTLS: [] }]
+      responses:
+        '200':
+          description: ISO image bytes.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/agent/v1/tasks/claim:
     post:
       tags: [Infrastructure]
@@ -2341,6 +2408,79 @@ paths:
               schema: { $ref: '#/components/schemas/Problem' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/vms/{vmID}/create-template:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: createTemplateFromVM
+      summary: Create a reusable template from a stopped VM
+      description: Requires project_operator or higher (plus system_admin if global=true). The VM must be stopped; the host agent exports its root disk into Secondary Storage asynchronously.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { $ref: '#/components/schemas/ResourceName' }
+                os_type: { type: string, default: linux, maxLength: 64 }
+                architecture: { type: string, enum: [amd64, arm64] }
+                minimum_cpus: { type: integer, minimum: 1, default: 1 }
+                minimum_memory_bytes: { type: integer, format: int64, minimum: 1, default: 536870912 }
+                global: { type: boolean, default: false, description: Make the exported template global (requires system_admin). }
+      responses:
+        '202':
+          description: Template export scheduled.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [template]
+                properties:
+                  template: { $ref: '#/components/schemas/Template' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/vms/{vmID}/iso/detach:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: detachVMISO
+      summary: Eject the mounted ISO from a VM
+      description: Clears the VM's attached CD-ROM ISO so subsequent boots start from the hard disk.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: ISO ejected from VM.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vm]
+                properties:
+                  vm: { $ref: '#/components/schemas/VM' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /api/v1/projects/{projectID}/vms/{vmID}/actions:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -6105,6 +6245,7 @@ paths:
       tags: [Images]
       operationId: createISO
       summary: Register a bootable or data ISO
+      description: Register an ISO by uploading a file (omit url/source_url, then POST /import), importing asynchronously from a public HTTPS source_url into Secondary Storage, or supplying a legacy reference url.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -6113,13 +6254,17 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [name, url]
+              required: [name]
               properties:
                 name: { type: string, minLength: 1, maxLength: 128 }
                 url: { type: string, format: uri }
+                source_url: { type: string, format: uri, maxLength: 2048, description: Public HTTPS URL to import into Secondary Storage. }
+                source_sha256: { type: string, pattern: '^[0-9a-fA-F]{64}$', description: Optional SHA-256 checksum verified before marking the ISO ready. }
                 os_type: { type: string, default: linux }
+                architecture: { type: string, enum: [amd64, arm64], default: amd64 }
                 bootable: { type: boolean, default: true }
                 size_bytes: { type: integer, format: int64, minimum: 0 }
+                upload_pending: { type: boolean, description: Set true (or omit url and source_url) to upload an ISO file via /import. }
       responses:
         '201':
           description: ISO registered.
@@ -6130,6 +6275,82 @@ paths:
                 required: [iso]
                 properties:
                   iso: { $ref: '#/components/schemas/ISO' }
+  /api/v1/projects/{projectID}/isos/{isoID}/import:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: isoID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Images]
+      operationId: importProjectISO
+      summary: Upload an ISO image into Secondary Storage
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: ISO uploaded and verified.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [iso_id, size_bytes, raw_sha256, state]
+                properties:
+                  iso_id: { type: string, format: uuid }
+                  size_bytes: { type: integer, format: int64 }
+                  raw_sha256: { type: string }
+                  state: { type: string, enum: [ready] }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/isos/{isoID}/import-url:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: isoID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Images]
+      operationId: setProjectISOImportSource
+      summary: Schedule or retry an HTTPS URL import for an ISO
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [url]
+              properties:
+                url: { type: string, format: uri, maxLength: 2048 }
+                sha256: { type: string, pattern: '^[0-9a-fA-F]{64}$' }
+      responses:
+        '202':
+          description: ISO URL import scheduled.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [iso]
+                properties:
+                  iso: { $ref: '#/components/schemas/ISO' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/isos/{isoID}/attach:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -6661,11 +6882,13 @@ components:
     CreateVMInput:
       type: object
       additionalProperties: false
-      required: [name, template_id, offering_id]
+      required: [name, offering_id]
       properties:
         name: { $ref: '#/components/schemas/ResourceName' }
-        template_id: { type: string, format: uuid }
+        template_id: { type: string, format: uuid, description: Boot template UUID (mutually exclusive with iso_id). }
+        iso_id: { type: string, format: uuid, description: Bootable ISO UUID stored in Secondary Storage for KVM OS installation (mutually exclusive with template_id). }
         offering_id: { type: string, format: uuid }
+        root_disk_bytes: { type: integer, format: int64, minimum: 1, description: Optional custom root disk size in bytes (512-byte aligned). Defaults to the instance type root_disk_bytes. }
         network_id: { type: string, format: uuid }
         storage_pool_id: { type: string, format: uuid }
         cloud_init_user_data: { type: string, maxLength: 32768 }
@@ -6879,12 +7102,13 @@ components:
         updated_at: { type: string, format: date-time }
     VM:
       type: object
-      required: [id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes, desired_generation, observed_generation, created_at]
+      required: [id, project_id, name, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes, desired_generation, observed_generation, created_at]
       properties:
         id: { type: string, format: uuid }
         project_id: { type: string, format: uuid }
         name: { type: string }
         template_id: { type: string, format: uuid }
+        iso_id: { type: string, format: uuid, description: Currently mounted CD-ROM ISO UUID, if any. }
         offering_id: { type: string, format: uuid }
         runtime: { type: string, enum: [libvirt, firecracker] }
         state: { type: string, enum: [queued, provisioning, running, stopped, error, deleting, deleted] }
@@ -6990,6 +7214,10 @@ components:
         raw_sha256: { type: string }
         kernel_version: { type: string }
         kernel_sha256: { type: string }
+        boot_iso_id: { type: string, format: uuid }
+        boot_iso_sha256: { type: string }
+        boot_iso_size_bytes: { type: integer, format: int64 }
+        boot_from_iso: { type: boolean }
         interfaces:
           type: array
           items: { $ref: '#/components/schemas/HostVMInterface' }
@@ -7161,7 +7389,8 @@ components:
         raw_sha256: { type: string }
         import_error: { type: string, description: Bounded safe error for a failed URL import; source URLs are never returned. }
         state: { type: string, enum: [preparing, ready, disabled, error] }
-        importing: { type: boolean, description: True while a background URL import is in progress for a preparing template; source URLs are never returned. }
+        importing: { type: boolean, description: True while a background URL import or stopped-VM export is in progress for a preparing template; source URLs are never returned. }
+        source_vm_id: { type: string, format: uuid, description: Source VM UUID when created from a stopped VM. }
         official_k3s: { type: boolean, description: True for templates managed from the official LatticeVE K3s image catalog. }
         k3s_version: { type: string, description: K3s version embedded in an official image template. }
         kernel_version: { type: string, description: Firecracker guest kernel version paired with an official image. }
@@ -8231,16 +8460,21 @@ components:
         updated_at: { type: string, format: date-time }
     ISO:
       type: object
-      required: [id, name, url, os_type, bootable, size_bytes, state, created_at, updated_at]
+      required: [id, name, os_type, bootable, size_bytes, state, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         project_id: { type: string, format: uuid }
         name: { type: string }
         url: { type: string }
         os_type: { type: string }
+        architecture: { type: string, enum: [amd64, arm64] }
         bootable: { type: boolean }
         size_bytes: { type: integer, format: int64 }
-        state: { type: string, enum: [ready, error, deleting, deleted] }
+        raw_sha256: { type: string }
+        stored: { type: boolean, description: True when the ISO bytes are verified and stored in Secondary Storage. }
+        importing: { type: boolean, description: True while an HTTPS URL import into Secondary Storage is in progress. }
+        import_error: { type: string }
+        state: { type: string, enum: [preparing, ready, error, deleting, deleted] }
         attached_vm_id: { type: string, format: uuid }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
