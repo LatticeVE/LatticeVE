@@ -116,7 +116,7 @@ export const zoneKinds: Kind[] = ['hosts', 'provider-networks', 'storage-pools']
 export const keyOf = (row: Row): string => row.id ?? row.fingerprint;
 export const nameOf = (row: Row): string => row.name ?? row.title ?? row.address ?? row.email ?? row.subject ?? row.mac_address ?? row.action ?? keyOf(row);
 export const title = (s: string) => s.charAt(0).toUpperCase() + s.slice(1).replaceAll('_', ' ');
-export const templateState = (row: Row): string => row.state === 'preparing' ? (row.source_url ? 'importing' : 'awaiting_upload') : String(row.state ?? '');
+export const templateState = (row: Row): string => row.state === 'preparing' ? (row.importing ? 'importing' : 'awaiting_upload') : String(row.state ?? '');
 export function bytes(n: number): string {
   if (!Number.isFinite(n)) return '—';
   const i = n > 0 ? Math.min(5, Math.floor(Math.log2(n) / 10)) : 0;

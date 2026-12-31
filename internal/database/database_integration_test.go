@@ -3662,7 +3662,7 @@ func testRemainingFeaturesPostgres(
 		t.Fatal(err)
 	}
 	impTpl, err := catalogStore.SetTemplateImportSource(ctx, projID, impTplID, "https://images.example.com/os.raw", "")
-	if err != nil || impTpl.State != "preparing" {
+	if err != nil || impTpl.State != "preparing" || !impTpl.Importing {
 		t.Fatalf("SetTemplateImportSource = %#v err=%v", impTpl, err)
 	}
 	if pending, err := catalogStore.ListPendingTemplateImports(ctx); err != nil || len(pending) == 0 {
@@ -3676,6 +3676,18 @@ func testRemainingFeaturesPostgres(
 	}
 	if err := catalogStore.RecordVerifiedRawTemplate(ctx, impTplID, 512, rawDigest); err != nil {
 		t.Fatalf("RecordVerifiedRawTemplate import: %v", err)
+	}
+	projectTemplates, err := catalogStore.ListProjectTemplates(ctx, projID)
+	if err != nil {
+		t.Fatalf("ListProjectTemplates after import: %v", err)
+	}
+	for _, tpl := range projectTemplates {
+		if tpl.ID == impTplID {
+			if tpl.State != "ready" || tpl.Importing {
+				t.Fatalf("verified template = %#v, want ready and not importing", tpl)
+			}
+			break
+		}
 	}
 
 	// 5. ISOs, SSH keys, and Invites.

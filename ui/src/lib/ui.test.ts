@@ -5,7 +5,10 @@ import { kinds, sectionOf, sections, systemOnlyKinds, teamAccessKinds, templateS
 import { workflow } from './operationFields';
 import { choices, preview, validationError, vpcCIDROverlapWarning, type InputContext } from './operationInput';
 import { countUsedProviderIPs, ipv4PoolSize, otherPoolIPUsages } from './providerIPs';
+import type { components } from './schema';
 import { scopedHref } from './scopeLinks';
+
+type TemplateSchema = Partial<components['schemas']['Template']>;
 
 function emptyData(overrides: Partial<Data> = {}): Data {
   const base = Object.fromEntries(kinds.map(k => [k, [] as Row[]])) as Data;
@@ -20,12 +23,18 @@ const defaultScope: Scope = {
   memberScope: 'project'
 };
 
-test('templateState distinguishes awaiting_upload from active URL importing', () => {
-  assert.equal(templateState({ state: 'preparing', source_url: '' }), 'awaiting_upload');
-  assert.equal(templateState({ state: 'preparing' }), 'awaiting_upload');
-  assert.equal(templateState({ state: 'preparing', source_url: 'https://example.com/ubuntu.img' }), 'importing');
-  assert.equal(templateState({ state: 'ready' }), 'ready');
-  assert.equal(templateState({ state: 'error' }), 'error');
+test('templateState distinguishes awaiting_upload from active URL importing using API Template shape', () => {
+  const manual: TemplateSchema = { state: 'preparing' };
+  const manualFalse: TemplateSchema = { state: 'preparing', importing: false };
+  const importing: TemplateSchema = { state: 'preparing', importing: true };
+  const ready: TemplateSchema = { state: 'ready', importing: false };
+  const failed: TemplateSchema = { state: 'error' };
+
+  assert.equal(templateState(manual), 'awaiting_upload');
+  assert.equal(templateState(manualFalse), 'awaiting_upload');
+  assert.equal(templateState(importing), 'importing');
+  assert.equal(templateState(ready), 'ready');
+  assert.equal(templateState(failed), 'error');
 
   assert.equal(tone('awaiting_upload'), 'warning');
   assert.equal(tone('importing'), 'pending');

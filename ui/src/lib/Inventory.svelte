@@ -537,7 +537,7 @@
                       <button class="icon" type="button" title="Scale AutoScale group" aria-label={`Scale ${row.name}`} onclick={() => request('scale', [row])}><Pencil size={14}/></button>
                       <button class="icon danger-icon" type="button" title="Delete AutoScale group" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
                     {:else if kind === 'templates'}
-                      {#if row.state === 'preparing' && !row.source_url}
+                      {#if row.state === 'preparing' && !row.importing}
                         <button class="icon" type="button" title="Upload raw image" aria-label={`Upload image for ${row.name}`} onclick={() => request('import', [row])}><Upload size={14}/></button>
                       {/if}
                       <button class="icon danger-icon" type="button" title="Delete template" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>

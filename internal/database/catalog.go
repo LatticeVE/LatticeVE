@@ -1019,6 +1019,9 @@ func scanTemplate(row interface{ Scan(...any) error }) (catalog.Template, error)
 		&item.MinimumCPUs, &item.MinimumMemoryBytes, &item.RawSizeBytes, &item.RawSHA256, &item.ImportError,
 		&item.State, &item.OfficialK3s, &item.K3sVersion, &item.KernelVersion, &item.CiliumVersion,
 		&item.CreatedAt, &item.UpdatedAt, &item.SourceURL, &item.SourceSHA256, &item.KernelURL, &item.KernelSHA256)
+	if err == nil {
+		item.Importing = item.State == "preparing" && strings.TrimSpace(item.SourceURL) != ""
+	}
 	return item, err
 }
 

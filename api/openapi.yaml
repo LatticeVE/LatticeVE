@@ -6730,6 +6730,7 @@ components:
         raw_sha256: { type: string }
         import_error: { type: string, description: Bounded safe error for a failed URL import; source URLs are never returned. }
         state: { type: string, enum: [preparing, ready, disabled, error] }
+        importing: { type: boolean, description: True while a background URL import is in progress for a preparing template; source URLs are never returned. }
         official_k3s: { type: boolean, description: True for templates managed from the official LatticeVE K3s image catalog. }
         k3s_version: { type: string, description: K3s version embedded in an official image template. }
         kernel_version: { type: string, description: Firecracker guest kernel version paired with an official image. }

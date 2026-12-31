@@ -101,7 +101,7 @@ func (f *fakeImportCatalog) TemplateUploadLimit(context.Context, string) (int64,
 }
 
 func (f *fakeImportCatalog) CreateTemplate(_ context.Context, spec catalog.TemplateSpec) (catalog.Template, error) {
-	return catalog.Template{ID: "template-id", Name: spec.Name, ImageRef: spec.ImageRef, OSType: spec.OSType, State: "preparing"}, nil
+	return catalog.Template{ID: "template-id", Name: spec.Name, ImageRef: spec.ImageRef, OSType: spec.OSType, State: "preparing", SourceURL: spec.SourceURL}, nil
 }
 
 func (f *fakeImportCatalog) ListTemplates(context.Context) ([]catalog.Template, error) {
@@ -356,8 +356,19 @@ func TestCreateTemplateSourceURLValidation(t *testing.T) {
 	}
 	if rec := do(base + `,"source_url":"https://objects.example.com/image.raw?sig=secret","source_sha256":"` + strings.Repeat("AB", 32) + `"}`); rec.Code != http.StatusCreated {
 		t.Fatalf("valid source URL status=%d body=%s", rec.Code, rec.Body.String())
-	} else if strings.Contains(rec.Body.String(), "sig=secret") {
-		t.Fatalf("response leaked source URL: %s", rec.Body.String())
+	} else {
+		if strings.Contains(rec.Body.String(), "sig=secret") || strings.Contains(rec.Body.String(), "source_url") {
+			t.Fatalf("response leaked source URL: %s", rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"importing":true`) {
+			t.Fatalf("expected importing:true indicator for URL-importing template, body=%s", rec.Body.String())
+		}
+	}
+
+	if rec := do(base + `}`); rec.Code != http.StatusCreated {
+		t.Fatalf("manual-upload template status=%d body=%s", rec.Code, rec.Body.String())
+	} else if strings.Contains(rec.Body.String(), `"importing"`) {
+		t.Fatalf("expected importing omitted for manual-upload template, body=%s", rec.Body.String())
 	}
 
 	unavailable := createTemplate(store, false)

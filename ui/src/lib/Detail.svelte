@@ -1091,7 +1091,7 @@
       {:else if kind === 'hosts' && row.state === 'discovered'}
         <button class="btn primary" type="button" onclick={() => request('enrollment', [row])}><KeyRound size={14}/>Issue enrollment token</button>
       {:else if kind === 'templates'}
-        {#if row.state === 'preparing' && !row.source_url}
+        {#if row.state === 'preparing' && !row.importing}
           <button class="btn primary" type="button" onclick={() => request('import', [row])}>Upload raw image</button>
         {/if}
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
@@ -1271,7 +1271,7 @@
                 </div>
               {/if}
               {#if kind === 'templates'}
-                {#if row.state === 'preparing' && !row.source_url}
+                {#if row.state === 'preparing' && !row.importing}
                   <div class="panel p-4 mb-5 row flex-wrap gap-3 border-amber-500/40 bg-amber-500/5">
                     <Info size={16} class="text-amber-600 dark:text-amber-400 shrink-0"/>
                     <div class="flex-1 min-w-0 text-xs">
@@ -1279,11 +1279,11 @@
                     </div>
                     <button class="btn primary small" type="button" onclick={() => request('import', [row])}>Upload raw image</button>
                   </div>
-                {:else if row.state === 'preparing' && row.source_url}
+                {:else if row.state === 'preparing' && row.importing}
                   <div class="panel p-4 mb-5 row gap-3 border-primary/30 bg-primary/5 text-xs">
                     <Info size={16} class="text-primary shrink-0"/>
                     <div class="min-w-0">
-                      <strong>Importing image in the background</strong> from <code class="mono break-all">{row.source_url}</code>. This template will become ready automatically once downloaded and verified.
+                      <strong>Importing image in the background.</strong> The controller is downloading and verifying the configured HTTPS source image. This template will become ready automatically once complete.
                     </div>
                   </div>
                 {:else if row.state === 'error' && row.import_error}
