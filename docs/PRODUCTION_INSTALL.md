@@ -42,7 +42,7 @@ LatticeVE ships as a controller binary/package (`latticeve`), a pull-based host 
    sudo -u latticeve latticeve doctor --env-file /etc/latticeve/controller.env
    ```
 
-   Ensure `/var/lib/latticeve/templates`, `/var/lib/latticeve/pools`, and CA files are owned appropriately by the `latticeve` service user (private keys must be mode `0600` and never world-readable). If you do not set TLS files, the controller refuses non-loopback listeners; loopback-only development can omit TLS, but hosts cannot enroll over plain HTTP.
+   Ensure `/var/lib/latticeve/templates`, `/var/lib/latticeve/pools`, and CA files are owned appropriately by the `latticeve` service user (private keys must be mode `0600` and never world-readable). For production, mount dedicated RAID, LVM, or NAS/NFS storage at `/var/lib/latticeve/templates` so raw VM images (up to 32 GiB each), K3s `firecracker_ext4` rootfs images, and paired Firecracker kernels (`kernels/<sha256>.vmlinux`) do not exhaust the controller's root disk. Because `latticeve.service` enables `ProtectSystem=strict` with `ReadWritePaths=/var/lib/latticeve /run/latticeve -/run/ovn`, mounting at `/var/lib/latticeve/templates` works out of the box; if you point `LATTICEVE_TEMPLATE_STORE_DIR` at another mount path (for example `/mnt/raid/templates`), add a systemd drop-in (`systemctl edit latticeve`) with `ReadWritePaths=/mnt/raid/templates`. If you do not set TLS files, the controller refuses non-loopback listeners; loopback-only development can omit TLS, but hosts cannot enroll over plain HTTP.
 
 4. Enable the service and create the first local system administrator (sourcing `/etc/latticeve/controller.env` so `LATTICEVE_DATABASE_URL` is set):
 
