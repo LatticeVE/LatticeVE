@@ -103,6 +103,14 @@ func EvaluateUpgradePlan(in UpgradePlanInput) UpgradePlan {
 	targetVersion := strings.TrimSpace(in.TargetVersion)
 	targetTemplateID := strings.TrimSpace(in.TemplateID)
 	wantFormat := expectedTemplateFormatForRuntime(in.Cluster.Runtime)
+	wantArch := strings.ToLower(strings.TrimSpace(in.Cluster.Architecture))
+	if wantArch == "" {
+		wantArch = "amd64"
+	}
+	archMatches := func(tpl catalog.Template) bool {
+		a := strings.ToLower(strings.TrimSpace(tpl.Architecture))
+		return a == "" || a == wantArch
+	}
 
 	plan := UpgradePlan{
 		ClusterID:         in.Cluster.ID,
@@ -166,7 +174,7 @@ func EvaluateUpgradePlan(in UpgradePlanInput) UpgradePlan {
 	// 2. Build available target versions from ready compatible templates.
 	bestByVersion := make(map[string]catalog.Template)
 	for _, tpl := range in.Templates {
-		if tpl.State != "ready" || tpl.Format != wantFormat || strings.TrimSpace(tpl.K3sVersion) == "" {
+		if tpl.State != "ready" || tpl.Format != wantFormat || !archMatches(tpl) || strings.TrimSpace(tpl.K3sVersion) == "" {
 			continue
 		}
 		if existing, ok := bestByVersion[tpl.K3sVersion]; ok {
@@ -337,6 +345,11 @@ func EvaluateUpgradePlan(in UpgradePlanInput) UpgradePlan {
 					Key: "target_template", Label: "Target template", Status: "fail",
 					Message: fmt.Sprintf("Template format %q does not match cluster runtime (%s).", matchedTpl.Format, wantFormat),
 				})
+			case !archMatches(*matchedTpl):
+				plan.Checks = append(plan.Checks, UpgradePreflightCheck{
+					Key: "target_template", Label: "Target template", Status: "fail",
+					Message: fmt.Sprintf("Template architecture %q does not match cluster architecture (%s).", matchedTpl.Architecture, wantArch),
+				})
 			case matchedTpl.K3sVersion != "" && matchedTpl.K3sVersion != targetVersion:
 				plan.Checks = append(plan.Checks, UpgradePreflightCheck{
 					Key: "target_template", Label: "Target template", Status: "fail",
@@ -351,7 +364,7 @@ func EvaluateUpgradePlan(in UpgradePlanInput) UpgradePlan {
 		} else {
 			for i := range in.Templates {
 				tpl := &in.Templates[i]
-				if tpl.OfficialK3s && tpl.State == "ready" && tpl.Format == wantFormat && tpl.K3sVersion == targetVersion {
+				if tpl.OfficialK3s && tpl.State == "ready" && tpl.Format == wantFormat && archMatches(*tpl) && tpl.K3sVersion == targetVersion {
 					matchedTpl = tpl
 					break
 				}
@@ -360,12 +373,12 @@ func EvaluateUpgradePlan(in UpgradePlanInput) UpgradePlan {
 				plan.TargetTemplateID = matchedTpl.ID
 				plan.Checks = append(plan.Checks, UpgradePreflightCheck{
 					Key: "target_template", Label: "Target image", Status: "pass",
-					Message: fmt.Sprintf("Ready official image %q is cached for %s.", matchedTpl.Name, targetVersion),
+					Message: fmt.Sprintf("Ready official image %q is cached for %s (%s).", matchedTpl.Name, targetVersion, wantArch),
 				})
 			} else {
 				plan.Checks = append(plan.Checks, UpgradePreflightCheck{
 					Key: "target_template", Label: "Target image", Status: "fail",
-					Message: fmt.Sprintf("No ready %s image or template found for %s.", wantFormat, targetVersion),
+					Message: fmt.Sprintf("No ready %s (%s) image or template found for %s.", wantFormat, wantArch, targetVersion),
 				})
 			}
 		}

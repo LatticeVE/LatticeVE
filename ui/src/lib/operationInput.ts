@@ -33,7 +33,7 @@ export function isSecretField(key: string, rule: Rule) {
     key.endsWith('_secret') || key.endsWith('_password');
 }
 
-export function choices(field: Field, kind: Kind, data: Data, values: Values): Choice[] | undefined {
+export function choices(field: Field, kind: Kind, data: Data, values: Values, currentRow?: Row): Choice[] | undefined {
   if (field.rule.enum) return field.rule.enum.map(value => ({
     value: String(value),
     label: field.key === 'role' ? roleLabel(String(value))
@@ -67,7 +67,29 @@ export function choices(field: Field, kind: Kind, data: Data, values: Values): C
       rows = values.zone_id ? data.vpcs.filter(row => row.zone_id === values.zone_id) : data.vpcs;
       break;
     case 'network_id': rows = data.networks; break;
-    case 'template_id': rows = data.templates; break;
+    case 'template_id':
+      rows = data.templates;
+      if (kind === 'clusters') {
+        const runtime = currentRow?.runtime || values.runtime || '';
+        const arch = (currentRow?.architecture || values.architecture || '').toLowerCase();
+        const wantFormat = runtime === 'firecracker' ? 'firecracker_ext4' : runtime === 'libvirt' ? 'raw' : '';
+        rows = rows.filter(t => {
+          if (t.state !== 'ready') return false;
+          if (wantFormat && t.format !== wantFormat) return false;
+          if (arch && t.architecture && String(t.architecture).toLowerCase() !== arch) return false;
+          return true;
+        });
+        rows = [...rows].sort((a, b) => {
+          const rankA = a.official_k3s ? 0 : a.k3s_version ? 1 : 2;
+          const rankB = b.official_k3s ? 0 : b.k3s_version ? 1 : 2;
+          if (rankA !== rankB) return rankA - rankB;
+          if (a.k3s_version && b.k3s_version && a.k3s_version !== b.k3s_version) {
+            return String(b.k3s_version).localeCompare(String(a.k3s_version));
+          }
+          return String(a.name).localeCompare(String(b.name));
+        });
+      }
+      break;
     case 'iso_id': rows = data.isos; break;
     case 'offering_id': case 'control_plane_offering_id': case 'worker_offering_id':
       rows = data[kind === 'networks' ? 'network-profiles' : 'instance-types'];
@@ -89,7 +111,12 @@ export function choices(field: Field, kind: Kind, data: Data, values: Values): C
   }
   return rows.map(row => {
     let detail = row.state;
-    if (row.minimum_cpus) detail = `${row.format} · ${row.state}`;
+    if (field.key === 'template_id' && kind === 'clusters') {
+      const arch = row.architecture || 'amd64';
+      if (row.official_k3s && row.k3s_version) detail = `Official K3s ${row.k3s_version} · ${arch}`;
+      else if (row.k3s_version) detail = `Custom K3s ${row.k3s_version} · ${arch}`;
+      else detail = `Custom ${row.format} · ${arch}`;
+    } else if (row.minimum_cpus) detail = `${row.format} · ${row.state}`;
     else if (row.topology) detail = `${row.topology} · ${row.state}`;
     else if (field.key.endsWith('offering_id')) detail = `${row.cpus} vCPU · ${bytes(row.memory_bytes)} · ${bytes(row.root_disk_bytes)} disk${row.state === 'enabled' ? '' : ' · ' + row.state}`;
     else if (row.ipv4_allocation_start && row.ipv4_allocation_end) detail = `pool ${row.ipv4_allocation_start}–${row.ipv4_allocation_end} · ${row.state}`;

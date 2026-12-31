@@ -1387,6 +1387,7 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 		OSType             string `json:"os_type"`
 		Format             string `json:"format"`
 		Architecture       string `json:"architecture"`
+		K3sVersion         string `json:"k3s_version"`
 		MinimumCPUs        int    `json:"minimum_cpus"`
 		MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
 		SourceURL          string `json:"source_url"`
@@ -1422,6 +1423,9 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 		case input.Architecture != "amd64" && input.Architecture != "arm64":
 			writeProblem(w, "architecture must be amd64 or arm64", http.StatusBadRequest)
 			return
+		case strings.TrimSpace(input.K3sVersion) != "" && !k3s.ValidK3sVersion(strings.TrimSpace(input.K3sVersion)):
+			writeProblem(w, "k3s_version is invalid (expected e.g. v1.32.1+k3s1)", http.StatusBadRequest)
+			return
 		case input.MinimumCPUs <= 0:
 			writeProblem(w, "minimum_cpus must be greater than 0", http.StatusBadRequest)
 			return
@@ -1445,7 +1449,7 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 				return
 			}
 		}
-		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, Format: input.Format, Architecture: input.Architecture, MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes, SourceURL: input.SourceURL, SourceSHA256: sourceSHA})
+		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, Format: input.Format, Architecture: input.Architecture, K3sVersion: strings.TrimSpace(input.K3sVersion), MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes, SourceURL: input.SourceURL, SourceSHA256: sourceSHA})
 		if errors.Is(err, catalog.ErrConflict) {
 			writeProblem(w, "template name already exists", http.StatusConflict)
 			return

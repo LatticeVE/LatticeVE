@@ -3189,7 +3189,11 @@
     clusterID={row.id}
     clusterName={row.name}
     currentVersion={row.k3s_version}
+    clusterRuntime={row.runtime}
+    clusterArchitecture={row.architecture}
+    templates={catalog.data.templates}
     {client}
+    {notify}
     onClose={() => upgradeModalOpen = false}
     onUpgraded={() => { notify(`Rolling upgrade started for ${row.name}.`); localTick++; refreshAll(); }}
   />

@@ -168,6 +168,63 @@ func TestEnsureSecurityGroupEmptyRulesDefaultDeny(t *testing.T) {
 	}
 }
 
+type customErrRunner struct {
+	calls  [][]string
+	errOn  string
+	errOut string
+}
+
+func (r *customErrRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string(nil), args...))
+	joined := strings.Join(args, " ")
+	if r.errOn != "" && strings.Contains(joined, r.errOn) {
+		return []byte(r.errOut), errors.New("exit 1")
+	}
+	return nil, nil
+}
+
+func TestEnsureSecurityGroupExistingPortGroupAndConstraintViolation(t *testing.T) {
+	sgID := "00000000-0000-4000-8000-000000000004"
+	portID := "00000000-0000-4000-8000-000000000003"
+	pg := PortGroupName(sgID)
+	sg := SecurityGroupDesiredState{ID: sgID, PortIDs: []string{portID}, Generation: 3}
+
+	// Case 1: Port_Group already exists -> get returns UUID, pg-add is skipped, pg-set-ports runs.
+	runner := &fakeRunner{outOn: map[string]string{"get Port_Group " + pg: "96e35f8d-cb88-465f-a74e-bde1aabfd3af\n"}}
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.EnsureSecurityGroup(context.Background(), sg); err != nil {
+		t.Fatalf("EnsureSecurityGroup existing PG failed: %v", err)
+	}
+	for _, call := range runner.calls {
+		if len(call) > 0 && call[0] == "pg-add" {
+			t.Fatalf("pg-add should be skipped when Port_Group already exists, calls=%v", runner.calls)
+		}
+	}
+	tx := aclTransactionCalls(runner.calls)
+	if len(tx) != 1 || !strings.Contains(strings.Join(tx[0], " "), "pg-set-ports "+pg+" "+portID) {
+		t.Fatalf("expected pg-set-ports transaction, got calls=%v", runner.calls)
+	}
+
+	// Case 2: Race where get returns empty and pg-add hits OVN's constraint violation -> tolerated and pg-set-ports runs.
+	raceRunner := &customErrRunner{
+		errOn:  "pg-add",
+		errOut: `ovn-nbctl: transaction error: {"details":"Transaction causes multiple rows in \"Port_Group\" table to have identical values (` + pg + `)","error":"constraint violation"}`,
+	}
+	raceClient, err := NewClient(raceRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raceClient.EnsureSecurityGroup(context.Background(), sg); err != nil {
+		t.Fatalf("EnsureSecurityGroup should ignore OVN constraint violation on pg-add: %v", err)
+	}
+	if len(aclTransactionCalls(raceRunner.calls)) != 1 {
+		t.Fatalf("expected pg-set-ports transaction after constraint violation, got calls=%v", raceRunner.calls)
+	}
+}
+
 func TestEnsureSecurityGroupFailureAndInvalidRulePreserveOldRules(t *testing.T) {
 	sgID := "00000000-0000-4000-8000-000000000004"
 	sg := SecurityGroupDesiredState{

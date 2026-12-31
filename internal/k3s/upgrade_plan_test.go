@@ -134,3 +134,43 @@ func TestEvaluateUpgradePlanProgressPhases(t *testing.T) {
 		t.Fatalf("unexpected workerPhase progress: %#v", workerPhase.Progress)
 	}
 }
+
+func TestEvaluateUpgradePlanFiltersByArchitecture(t *testing.T) {
+	plan := EvaluateUpgradePlan(UpgradePlanInput{
+		Cluster: catalog.K3sCluster{
+			ID: "c1", State: "ready", Runtime: "firecracker", Architecture: "amd64",
+			K3sVersion: "v1.31.4+k3s1", ControlPlaneCount: 1, KubeconfigReady: true,
+		},
+		Templates: []catalog.Template{
+			{ID: "arm-tpl", Name: "k3s-arm64", State: "ready", Format: "firecracker_ext4", Architecture: "arm64", OfficialK3s: true, K3sVersion: "v1.32.1+k3s1"},
+			{ID: "amd-tpl", Name: "k3s-amd64", State: "ready", Format: "firecracker_ext4", Architecture: "amd64", OfficialK3s: true, K3sVersion: "v1.32.1+k3s1"},
+		},
+		LiveHealth:    &ClusterLiveHealth{APIReachable: true},
+		LiveNodes:     []LiveNode{{Name: "cp-0", Roles: []string{"control-plane"}, Ready: true}},
+		TargetVersion: "v1.32.1+k3s1",
+	})
+	if !plan.CanUpgrade || plan.TargetTemplateID != "amd-tpl" {
+		t.Fatalf("expected amd-tpl selected, got CanUpgrade=%v TargetTemplateID=%q", plan.CanUpgrade, plan.TargetTemplateID)
+	}
+	if len(plan.AvailableVersions) != 1 || plan.AvailableVersions[0].TemplateID != "amd-tpl" {
+		t.Fatalf("AvailableVersions = %#v, want only amd-tpl", plan.AvailableVersions)
+	}
+
+	// Explicit wrong-arch template override must fail preflight.
+	mismatch := EvaluateUpgradePlan(UpgradePlanInput{
+		Cluster: catalog.K3sCluster{
+			ID: "c1", State: "ready", Runtime: "firecracker", Architecture: "amd64",
+			K3sVersion: "v1.31.4+k3s1", ControlPlaneCount: 1, KubeconfigReady: true,
+		},
+		Templates: []catalog.Template{
+			{ID: "arm-tpl", Name: "k3s-arm64", State: "ready", Format: "firecracker_ext4", Architecture: "arm64", OfficialK3s: true, K3sVersion: "v1.32.1+k3s1"},
+		},
+		LiveHealth:    &ClusterLiveHealth{APIReachable: true},
+		LiveNodes:     []LiveNode{{Name: "cp-0", Roles: []string{"control-plane"}, Ready: true}},
+		TargetVersion: "v1.32.1+k3s1",
+		TemplateID:    "arm-tpl",
+	})
+	if mismatch.CanUpgrade {
+		t.Fatal("expected CanUpgrade=false for architecture mismatch")
+	}
+}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/k3s"
 	"github.com/latticeve/latticeve/internal/templates"
 )
 
@@ -459,6 +460,7 @@ func createProjectTemplate(pc catalog.ProjectCatalog, importAvailable bool) func
 			OSType             string `json:"os_type"`
 			Format             string `json:"format"`
 			Architecture       string `json:"architecture"`
+			K3sVersion         string `json:"k3s_version"`
 			MinimumCPUs        int    `json:"minimum_cpus"`
 			MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
 			SourceURL          string `json:"source_url"`
@@ -478,6 +480,11 @@ func createProjectTemplate(pc catalog.ProjectCatalog, importAvailable bool) func
 		}
 		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || (input.Format != "raw" && input.Format != "firecracker_ext4") || (input.Architecture != "amd64" && input.Architecture != "arm64") || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
 			writeProblem(w, "valid name, image_ref, os_type, format, architecture, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
+			return
+		}
+		input.K3sVersion = strings.TrimSpace(input.K3sVersion)
+		if input.K3sVersion != "" && !k3s.ValidK3sVersion(input.K3sVersion) {
+			writeProblem(w, "k3s_version is invalid (expected e.g. v1.32.1+k3s1)", http.StatusBadRequest)
 			return
 		}
 		input.SourceURL = strings.TrimSpace(input.SourceURL)
@@ -503,6 +510,7 @@ func createProjectTemplate(pc catalog.ProjectCatalog, importAvailable bool) func
 			OSType:             input.OSType,
 			Format:             input.Format,
 			Architecture:       input.Architecture,
+			K3sVersion:         input.K3sVersion,
 			MinimumCPUs:        input.MinimumCPUs,
 			MinimumMemoryBytes: input.MinimumMemoryBytes,
 			SourceURL:          input.SourceURL,

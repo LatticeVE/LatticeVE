@@ -21,7 +21,7 @@
   const rule = $derived(field.rule);
   const value = $derived(ctx.values[key]);
   const required = $derived(rule.required);
-  const options = $derived(choices(field, ctx.kind, ctx.data, ctx.values));
+  const options = $derived(choices(field, ctx.kind, ctx.data, ctx.values, ctx.row));
   const reference = $derived(rule.format === 'uuid' && !!options?.length);
   const listed = $derived(!value || options?.some(o => o.value === value));
   const select = $derived(!!rule.enum || (reference && listed && !manual));
@@ -32,6 +32,11 @@
   const full = $derived(multiline || rule.format === 'uuid' || ['name', 'confirm', 'image_ref', 'issuer', 'subject', 'file', 'source_url', 'source_sha256', 'management_address', 'mac_address', 'runtime'].includes(key));
   const error = $derived((attempted || touched || (value && (select || !!ctx.confirm))) ? validationError(field, ctx) : undefined);
   const hint = $derived.by(() => {
+    if (key === 'template_id' && ctx.kind === 'clusters' && ctx.action === 'scale') {
+      return template
+        ? `${templateInfo(template)} · Only applied when changing k3s_version.`
+        : 'Leave on Auto to use the official K3s image for the target version; select a template only for a custom image override.';
+    }
     if (key === 'template_id' && template) return templateInfo(template);
     if (key === 'runtime') return template ? `Defaults to ${runtimeFor(template)} for ${template.format}.` : 'Defaults to the runtime for this template.';
     if (key === 'file') return ctx.file
@@ -120,8 +125,8 @@
       <select class="input" id={uid} name={key} disabled={field.locked} {required}
         aria-invalid={!!error} aria-describedby={uid + '-feedback'}
         {value} onchange={event => change(key, event.currentTarget.value)} onblur={() => touched = true}>
-        {#if !field.locked && ctx.action !== 'scale'}
-          <option value="" disabled={required}>{required ? `Select ${field.label.toLowerCase()}` : key === 'runtime' ? 'Automatic' : 'None'}</option>
+        {#if !field.locked && (ctx.action !== 'scale' || (ctx.kind === 'clusters' && key === 'template_id'))}
+          <option value="" disabled={required}>{required ? `Select ${field.label.toLowerCase()}` : (ctx.kind === 'clusters' && ctx.action === 'scale' && key === 'template_id') ? 'Auto (official K3s image for target version)' : key === 'runtime' ? 'Automatic' : 'None'}</option>
         {/if}
         {#each options ?? [] as option (option.value)}
           <option value={option.value}>{option.label}</option>

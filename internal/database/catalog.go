@@ -22,6 +22,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/jobs"
+	"github.com/latticeve/latticeve/internal/k3s"
 	"github.com/latticeve/latticeve/internal/networking"
 )
 
@@ -1084,15 +1085,19 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 	}
 	spec.SourceURL = strings.TrimSpace(spec.SourceURL)
 	spec.SourceSHA256 = strings.ToLower(strings.TrimSpace(spec.SourceSHA256))
+	spec.K3sVersion = strings.TrimSpace(spec.K3sVersion)
 	if len(spec.SourceURL) > 2048 || strings.ContainsRune(spec.SourceURL, '\x00') || len(spec.SourceSHA256) > 64 || strings.ContainsRune(spec.SourceSHA256, '\x00') {
 		return catalog.Template{}, catalog.ErrInvalidSpecification
+	}
+	if spec.K3sVersion != "" && !k3s.ValidK3sVersion(spec.K3sVersion) {
+		return catalog.Template{}, fmt.Errorf("%w: k3s_version %q is invalid (expected e.g. v1.32.1+k3s1)", catalog.ErrInvalidSpecification, spec.K3sVersion)
 	}
 	id, err := newUUID()
 	if err != nil {
 		return catalog.Template{}, err
 	}
-	const insertTemplate = `INSERT INTO latticeve.templates (id, project_id, name, image_ref, os_type, format, architecture, minimum_cpus, minimum_memory_bytes, state, source_url, source_sha256)
-		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, 'preparing', $10, $11)
+	const insertTemplate = `INSERT INTO latticeve.templates (id, project_id, name, image_ref, os_type, format, architecture, minimum_cpus, minimum_memory_bytes, state, source_url, source_sha256, k3s_version)
+		VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, 'preparing', $10, $11, $12)
 		RETURNING ` + templateColumns
 	if spec.ProjectID != "" {
 		tx, err := c.pool.Begin(ctx)
@@ -1116,7 +1121,7 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 			return catalog.Template{}, catalog.ErrQuotaExceeded
 		}
 		item, err := scanInsertedTemplate(tx.QueryRow(ctx, insertTemplate,
-			id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.Architecture, spec.MinimumCPUs, spec.MinimumMemoryBytes, spec.SourceURL, spec.SourceSHA256))
+			id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.Architecture, spec.MinimumCPUs, spec.MinimumMemoryBytes, spec.SourceURL, spec.SourceSHA256, spec.K3sVersion))
 		if err != nil {
 			return catalog.Template{}, mapConflict(err)
 		}
@@ -1126,7 +1131,7 @@ func (c *Catalog) createTemplateInternal(ctx context.Context, spec catalog.Templ
 		return item, nil
 	}
 	item, err := scanInsertedTemplate(c.pool.QueryRow(ctx, insertTemplate,
-		id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.Architecture, spec.MinimumCPUs, spec.MinimumMemoryBytes, spec.SourceURL, spec.SourceSHA256))
+		id, nullableText(spec.ProjectID), spec.Name, spec.ImageRef, spec.OSType, spec.Format, spec.Architecture, spec.MinimumCPUs, spec.MinimumMemoryBytes, spec.SourceURL, spec.SourceSHA256, spec.K3sVersion))
 	if err != nil {
 		return catalog.Template{}, mapConflict(err)
 	}

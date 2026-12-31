@@ -1,12 +1,39 @@
 package k3s
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+type HealthNodeState struct {
+	ID        string
+	Role      string
+	Ordinal   int
+	NodeName  string
+	NodeIP    string
+	State     string
+	VMState   string
+	CreatedAt time.Time
+}
 
 type HealthClusterState struct {
 	ID             string
 	Name           string
 	State          string
 	KubeconfigYAML string
+	Nodes          []HealthNodeState
+}
+
+type NodeHealthStatus struct {
+	Name       string
+	InternalIP string
+	Ready      bool
+}
+
+// NodeHealthLister is optionally implemented by UpgradeClient to inspect live
+// Kubernetes node readiness in a single API call during cluster health checks.
+type NodeHealthLister interface {
+	ListNodeHealth(ctx context.Context, kubeconfigYAML string) ([]NodeHealthStatus, error)
 }
 
 type HealthStore interface {

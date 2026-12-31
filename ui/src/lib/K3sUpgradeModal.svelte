@@ -1,12 +1,14 @@
 <script lang="ts">
   import { Dialog } from 'bits-ui';
-  import { RefreshCw, X, ArrowUpCircle } from '@lucide/svelte';
+  import { RefreshCw, X, ArrowUpCircle, Download, LoaderCircle } from '@lucide/svelte';
   import { unwrap, type Client } from './api';
   import { message } from './catalog.svelte';
+  import type { Row } from './model';
   import type { components } from './schema';
   import Badge from './Badge.svelte';
 
   type UpgradePlan = components['schemas']['K3sUpgradePlan'];
+  type CatalogImage = components['schemas']['K3sCatalogImage'];
 
   let {
     open,
@@ -14,7 +16,11 @@
     clusterID,
     clusterName,
     currentVersion,
+    clusterRuntime = 'firecracker',
+    clusterArchitecture = 'amd64',
+    templates = [],
     client,
+    notify,
     onClose,
     onUpgraded
   }: {
@@ -23,7 +29,11 @@
     clusterID: string;
     clusterName: string;
     currentVersion: string;
+    clusterRuntime?: string;
+    clusterArchitecture?: string;
+    templates?: Row[];
     client: Client;
+    notify?: (msg: string) => void;
     onClose: () => void;
     onUpgraded: () => void;
   } = $props();
@@ -35,9 +45,72 @@
   let submitting = $state(false);
   let error = $state('');
   let plan = $state<UpgradePlan | null>(null);
+  let catalogImages = $state<CatalogImage[]>([]);
+  let importingKey = $state('');
   let lastOpenKey = '';
 
   const effectiveVersion = $derived((manualVersion.trim() || targetVersion).trim());
+  const effectiveArch = $derived((clusterArchitecture || 'amd64').toLowerCase());
+  const wantFormat = $derived(clusterRuntime === 'firecracker' ? 'firecracker_ext4' : 'raw');
+
+  const compatibleTemplates = $derived(
+    templates
+      .filter(t => {
+        if (t.state !== 'ready') return false;
+        if (t.format !== wantFormat) return false;
+        if (t.architecture && String(t.architecture).toLowerCase() !== effectiveArch) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const ra = a.official_k3s ? 0 : a.k3s_version ? 1 : 2;
+        const rb = b.official_k3s ? 0 : b.k3s_version ? 1 : 2;
+        if (ra !== rb) return ra - rb;
+        return String(a.name).localeCompare(String(b.name));
+      })
+  );
+
+  const importableCatalogImages = $derived(
+    clusterRuntime === 'firecracker'
+      ? catalogImages.filter(img =>
+          img.architecture.toLowerCase() === effectiveArch &&
+          img.k3s_version !== currentVersion &&
+          img.status !== 'ready'
+        )
+      : []
+  );
+
+  async function loadCatalog() {
+    if (clusterRuntime !== 'firecracker') return;
+    try {
+      const res = await unwrap(client.GET('/api/v1/cluster/k3s-images/catalog', {}));
+      catalogImages = res.images ?? [];
+    } catch {
+      // Non-admin users or offline controllers may not have catalog access; ignore silently.
+    }
+  }
+
+  function catalogImageKey(img: CatalogImage) {
+    return `${img.k3s_version}/${img.architecture}/${img.name}`;
+  }
+
+  async function importCatalogImage(img: CatalogImage) {
+    const key = catalogImageKey(img);
+    if (importingKey) return;
+    importingKey = key;
+    error = '';
+    try {
+      await unwrap(client.POST('/api/v1/cluster/k3s-images/import', {
+        body: { name: img.name, k3s_version: img.k3s_version, architecture: img.architecture }
+      }));
+      notify?.(`Import started for ${img.name} (${img.k3s_version}, ${img.architecture}).`);
+      await loadCatalog();
+      await loadPlan(true);
+    } catch (err) {
+      error = message(err);
+    } finally {
+      importingKey = '';
+    }
+  }
 
   async function loadPlan(refresh = false) {
     if (!projectID || !clusterID) return;
@@ -56,7 +129,7 @@
       }));
       plan = res;
       if (!targetVersion && !manualVersion) {
-        const firstValid = res.available_versions.find(v => v.upgrade_valid);
+        const firstValid = res.available_versions.find(v => v.upgrade_valid && v.k3s_version !== currentVersion);
         if (firstValid) {
           targetVersion = firstValid.k3s_version;
         }
@@ -82,6 +155,7 @@
         manualVersion = '';
         templateID = '';
         plan = null;
+        void loadCatalog();
       }
       void loadPlan(isInitial);
     }
@@ -112,12 +186,12 @@
 <Dialog.Root {open} onOpenChange={(next) => { if (!next) onClose(); }}>
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-black/50 backdrop-blur-[1px]" />
-    <Dialog.Content class="fixed left-1/2 top-1/2 z-50 w-[min(94vw,42rem)] max-h-[88vh] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-[var(--border-strong)] bg-[var(--panel)] shadow-2xl flex flex-col overflow-hidden">
+    <Dialog.Content class="fixed left-1/2 top-1/2 z-50 w-[min(94vw,44rem)] max-h-[88vh] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-[var(--border-strong)] bg-[var(--panel)] shadow-2xl flex flex-col overflow-hidden">
       <div class="flex items-center justify-between gap-3 px-5 py-4 border-b border-[var(--line)]">
         <div class="min-w-0">
           <Dialog.Title class="text-base font-semibold">Guided K3s Rolling Upgrade</Dialog.Title>
           <p class="text-xs muted mt-0.5 truncate">
-            Cluster <span class="mono">{clusterName}</span> · Current <span class="mono">{currentVersion}</span>
+            Cluster <span class="mono">{clusterName}</span> · Current <span class="mono">{currentVersion}</span> · <span class="mono">{clusterRuntime}/{effectiveArch}</span>
           </p>
         </div>
         <button class="btn small" type="button" aria-label="Close upgrade modal" onclick={onClose}>
@@ -132,13 +206,13 @@
 
         <div class="grid sm:grid-cols-2 gap-3">
           <label class="grid gap-1.5 text-xs">
-            <span class="font-medium">Target version (cached images)</span>
+            <span class="font-medium">Target version (ready {effectiveArch} images)</span>
             <select class="input" bind:value={targetVersion} disabled={loading || submitting}>
               <option value="">Select available version…</option>
               {#if plan}
                 {#each plan.available_versions as opt (opt.template_id + ':' + opt.k3s_version)}
-                  <option value={opt.k3s_version} disabled={!opt.upgrade_valid}>
-                    {opt.k3s_version} {opt.official_k3s ? '(Official)' : '(Custom)'} {!opt.upgrade_valid && opt.reason ? `— ${opt.reason}` : ''}
+                  <option value={opt.k3s_version} disabled={!opt.upgrade_valid || opt.k3s_version === currentVersion}>
+                    {opt.k3s_version} {opt.official_k3s ? '(Official)' : '(Custom)'} {opt.k3s_version === currentVersion ? '— current' : !opt.upgrade_valid && opt.reason ? `— ${opt.reason}` : ''}
                   </option>
                 {/each}
               {/if}
@@ -152,9 +226,40 @@
         </div>
 
         <label class="grid gap-1.5 text-xs">
-          <span class="font-medium">Optional template UUID override</span>
-          <input class="input mono" type="text" placeholder="Leave empty to use ready official image for target version" bind:value={templateID} disabled={submitting}/>
+          <span class="font-medium">Template override (optional · {wantFormat} / {effectiveArch})</span>
+          <select class="input" bind:value={templateID} disabled={submitting}>
+            <option value="">Auto — use official K3s image for target version</option>
+            {#each compatibleTemplates as tpl (tpl.id)}
+              <option value={tpl.id}>
+                {tpl.name} · {tpl.official_k3s && tpl.k3s_version ? `Official K3s ${tpl.k3s_version}` : tpl.k3s_version ? `Custom K3s ${tpl.k3s_version}` : `Custom ${tpl.format}`}
+              </option>
+            {/each}
+          </select>
+          <span class="muted">Only select a template here if upgrading with a custom K3s image.</span>
         </label>
+
+        {#if importableCatalogImages.length > 0}
+          <div class="grid gap-2">
+            <span class="text-xs font-semibold">Official K3s catalog ({effectiveArch}) — not yet cached</span>
+            <div class="grid gap-1.5">
+              {#each importableCatalogImages as img (catalogImageKey(img))}
+                <div class="panel p-2.5 flex items-center justify-between gap-3 text-xs">
+                  <div class="min-w-0">
+                    <div class="font-medium mono">{img.k3s_version}</div>
+                    <div class="muted truncate">{img.name} · kernel {img.kernel_version}</div>
+                  </div>
+                  {#if img.status === 'preparing' || importingKey === catalogImageKey(img)}
+                    <span class="inline-flex items-center gap-1 muted"><LoaderCircle size={12} class="animate-spin"/>Importing…</span>
+                  {:else}
+                    <button class="btn small" type="button" disabled={!!importingKey} onclick={() => void importCatalogImage(img)}>
+                      <Download size={12}/>{img.status === 'error' ? 'Retry import' : 'Import'}
+                    </button>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
 
         <div class="grid gap-2">
           <div class="row">
