@@ -2,7 +2,7 @@
   import { tick, untrack } from 'svelte';
   import { Dialog } from 'bits-ui';
   import { ArrowLeft, ArrowRight, Check, CircleCheck, Download, LoaderCircle, TriangleAlert, X } from '@lucide/svelte';
-  import { bytes, keyOf, nameOf, projectKinds, views, zoneKinds, type Action, type Data, type Kind, type Row, type Scope } from './model';
+  import { bytes, keyOf, nameOf, projectKinds, templateState, views, zoneKinds, type Action, type Data, type Kind, type Row, type Scope } from './model';
   import type { Client } from './api';
   import { allNetworkRuleWarning, initialValues, storagePoolFieldVisible, workflow } from './operationFields';
   import { preview, validationError, vpcCIDROverlapWarning, type InputContext } from './operationInput';
@@ -81,6 +81,11 @@
   });
 
   function fieldVisible(field: { key: string }) {
+    if (kind === 'templates' && (action === 'create' || action === 'create-global')) {
+      const mode = values.import_source || 'url';
+      if (field.key === 'file') return mode === 'file';
+      if (field.key === 'source_url' || field.key === 'source_sha256') return mode === 'url';
+    }
     if (kind === 'networks' && action === 'create') {
       const off = data['network-offerings'].find(o => o.id === values.offering_id);
       if (field.key === 'vpc_id' && off?.topology === 'l2') return false;
@@ -113,6 +118,14 @@
       if (vm?.runtime === 'firecracker') {
         values.quiesce = 'false';
         values.include_memory = 'false';
+      }
+    }
+    if (kind === 'templates' && (action === 'create' || action === 'create-global') && key === 'import_source') {
+      if (value === 'file') {
+        values.source_url = '';
+        values.source_sha256 = '';
+      } else {
+        file = undefined;
       }
     }
     if (kind === 'networks' && action === 'create' && key === 'offering_id') {
@@ -309,7 +322,7 @@
                     <div class="row">
                       <strong>{nameOf(row)}</strong><div class="spacer"></div>
                       {#if queued[id]}<Badge value="queued" />
-                      {:else if row.state}<Badge value={row.state} />{/if}
+                      {:else if row.state}<Badge value={kind === 'templates' ? templateState(row) : row.state} />{/if}
                     </div>
                     {#if nameOf(row) !== id}<div class="muted mono text-xs">{id}</div>{/if}
                     {#if row.issuer}<div class="muted text-xs">{row.issuer} · {row.principal_type}</div>{/if}
@@ -350,7 +363,7 @@
                     {#each section.fields.filter(fieldVisible) as field}
                       <div>
                         <dt class="muted">{field.label}</dt>
-                        <dd>{preview(field, kind, data, values)}</dd>
+                        <dd>{preview(field, kind, data, values, file)}</dd>
                       </div>
                     {/each}
                   </dl>

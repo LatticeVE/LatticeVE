@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { columns, referencedName, references } from './columns';
+import { kinds, sectionOf, sections, systemOnlyKinds, teamAccessKinds, templateState, tone, type Data, type Row, type Scope } from './model';
+import { workflow } from './operationFields';
+import { choices, preview, validationError, vpcCIDROverlapWarning, type InputContext } from './operationInput';
+import { countUsedProviderIPs, ipv4PoolSize, otherPoolIPUsages } from './providerIPs';
+import type { components } from './schema';
+import { scopedHref } from './scopeLinks';
+
+type TemplateSchema = Partial<components['schemas']['Template']>;
+
+function emptyData(overrides: Partial<Data> = {}): Data {
+  const base = Object.fromEntries(kinds.map(k => [k, [] as Row[]])) as Data;
+  return { ...base, ...overrides };
+}
+
+const defaultScope: Scope = {
+  projectID: '00000000-0000-4000-8000-000000000010',
+  zoneID: '00000000-0000-4000-8000-000000000020',
+  accountID: '00000000-0000-4000-8000-000000000030',
+  networkID: '',
+  memberScope: 'project'
+};
+
+test('templateState distinguishes awaiting_upload from active URL importing using API Template shape', () => {
+  const manual: TemplateSchema = { state: 'preparing' };
+  const manualFalse: TemplateSchema = { state: 'preparing', importing: false };
+  const importing: TemplateSchema = { state: 'preparing', importing: true };
+  const ready: TemplateSchema = { state: 'ready', importing: false };
+  const failed: TemplateSchema = { state: 'error' };
+
+  assert.equal(templateState(manual), 'awaiting_upload');
+  assert.equal(templateState(manualFalse), 'awaiting_upload');
+  assert.equal(templateState(importing), 'importing');
+  assert.equal(templateState(ready), 'ready');
+  assert.equal(templateState(failed), 'error');
+
+  assert.equal(tone('awaiting_upload'), 'warning');
+  assert.equal(tone('importing'), 'pending');
+  assert.equal(tone('resolved'), 'success');
+});
+
+test('template registration validates URL mode vs file upload mode', () => {
+  const plan = workflow('templates', 'create', [], defaultScope);
+  const allFields = plan.steps.flatMap(s => s.fields);
+  const sourceURLField = allFields.find(f => f.key === 'source_url')!;
+  const fileField = allFields.find(f => f.key === 'file')!;
+  const importSourceField = allFields.find(f => f.key === 'import_source')!;
+
+  assert.ok(sourceURLField, 'source_url field should be present in template create workflow');
+  assert.ok(fileField, 'file field should be present in template create workflow');
+  assert.ok(importSourceField, 'import_source selector should be present in template create workflow');
+
+  const opts = choices(importSourceField, 'templates', emptyData(), {});
+  assert.deepEqual(opts?.map(o => o.value), ['url', 'file']);
+
+  const baseCtx = (values: Record<string, string>, file?: File): InputContext => ({
+    kind: 'templates', action: 'create', values, data: emptyData(), issuer: '', file
+  });
+
+  // URL mode requires an https:// source_url and does not require file.
+  assert.match(validationError(sourceURLField, baseCtx({ import_source: 'url', source_url: '' })) ?? '', /HTTPS/i);
+  assert.match(validationError(sourceURLField, baseCtx({ import_source: 'url', source_url: 'http://example.com/a.img' })) ?? '', /https:\/\//i);
+  assert.equal(validationError(sourceURLField, baseCtx({ import_source: 'url', source_url: 'https://example.com/a.img' })), undefined);
+  assert.equal(validationError(fileField, baseCtx({ import_source: 'url' })), undefined);
+
+  // File mode requires a non-empty 512-byte-aligned raw image.
+  assert.match(validationError(fileField, baseCtx({ import_source: 'file' })) ?? '', /Choose a raw image/);
+  const unaligned = { name: 'bad.raw', size: 1000 } as File;
+  assert.match(validationError(fileField, baseCtx({ import_source: 'file' }, unaligned)) ?? '', /512 bytes/);
+  const aligned = { name: 'ubuntu.raw', size: 1024 * 1024 } as File;
+  assert.equal(validationError(fileField, baseCtx({ import_source: 'file' }, aligned)), undefined);
+  assert.equal(preview(fileField, 'templates', emptyData(), { import_source: 'file' }, aligned), 'ubuntu.raw (1 MiB)');
+
+  // Template delete workflow is wired with irreversible confirmation.
+  const delPlan = workflow('templates', 'delete', [{ id: 't1', name: 'proj-priv-tpl', state: 'preparing' }], defaultScope);
+  assert.equal(delPlan.title, 'Delete template');
+  assert.equal(delPlan.confirm, 'proj-priv-tpl');
+});
+
+test('routed networks require vpc_id while L2 networks reject vpc_id', () => {
+  const zoneA = '00000000-0000-4000-8000-000000000020';
+  const zoneB = '00000000-0000-4000-8000-000000000021';
+  const routedOff = '00000000-0000-4000-8000-000000000101';
+  const l2Off = '00000000-0000-4000-8000-000000000102';
+  const vpcA = '00000000-0000-4000-8000-000000000201';
+  const vpcB = '00000000-0000-4000-8000-000000000202';
+
+  const data = emptyData({
+    'network-offerings': [
+      { id: routedOff, name: 'default-routed', topology: 'routed', ipv4_enabled: true, state: 'enabled' },
+      { id: l2Off, name: 'default-l2', topology: 'l2', ipv4_enabled: true, state: 'enabled' }
+    ],
+    vpcs: [
+      { id: vpcA, name: 'vpc-a', zone_id: zoneA, cidr: '10.20.0.0/16', state: 'ready' },
+      { id: vpcB, name: 'vpc-b', zone_id: zoneB, cidr: '10.30.0.0/16', state: 'ready' }
+    ]
+  });
+
+  const plan = workflow('networks', 'create', [], defaultScope);
+  const allFields = plan.steps.flatMap(s => s.fields);
+  const vpcField = allFields.find(f => f.key === 'vpc_id')!;
+  assert.equal(allFields.find(f => f.key === 'external_provider_network_id'), undefined, 'per-network SNAT should not be offered in create form');
+
+  const ctx = (values: Record<string, string>): InputContext => ({
+    kind: 'networks', action: 'create', values, data, issuer: ''
+  });
+
+  // Routed without VPC -> error
+  assert.match(validationError(vpcField, ctx({ zone_id: zoneA, offering_id: routedOff, vpc_id: '' })) ?? '', /must belong to a VPC/);
+  // Routed with VPC in same zone -> valid
+  assert.equal(validationError(vpcField, ctx({ zone_id: zoneA, offering_id: routedOff, vpc_id: vpcA })), undefined);
+  // Routed with VPC in different zone -> error
+  assert.match(validationError(vpcField, ctx({ zone_id: zoneA, offering_id: routedOff, vpc_id: vpcB })) ?? '', /chosen zone/);
+  // L2 without VPC -> valid
+  assert.equal(validationError(vpcField, ctx({ zone_id: zoneA, offering_id: l2Off, vpc_id: '' })), undefined);
+  // L2 with VPC -> error
+  assert.match(validationError(vpcField, ctx({ zone_id: zoneA, offering_id: l2Off, vpc_id: vpcA })) ?? '', /L2 networks cannot belong to a VPC/);
+});
+
+test('provider IP pool accounting deduplicates multi-port LBs, avoids FIP double-counting, and filters by zone', () => {
+  const zoneA = 'z-a';
+  const zoneB = 'z-b';
+  const pnA = {
+    id: 'pn-a', name: 'lan-a', zone_id: zoneA, state: 'enabled',
+    ipv4_cidr: '192.168.1.0/24', ipv4_allocation_start: '192.168.1.200', ipv4_allocation_end: '192.168.1.250'
+  };
+  assert.equal(ipv4PoolSize(pnA), 51);
+
+  const data = emptyData({
+    'provider-networks': [pnA],
+    vpcs: [
+      { id: 'vpc-1', name: 'prod-vpc', zone_id: zoneA, cidr: '10.20.0.0/16', external_provider_network_id: 'pn-a', snat_ip: '192.168.1.200', state: 'ready' },
+      { id: 'vpc-del', name: 'old-vpc', zone_id: zoneA, cidr: '10.21.0.0/16', external_provider_network_id: 'pn-a', snat_ip: '192.168.1.209', state: 'deleting' }
+    ],
+    networks: [
+      { id: 'net-l2', name: 'lan-l2', zone_id: zoneA, provider_network_id: 'pn-a', ipv4_cidr: '192.168.1.0/24', state: 'ready' }
+    ],
+    'floating-ips': [
+      { id: 'fip-1', address: '192.168.1.201', zone_id: zoneA, provider_network_id: 'pn-a', port_id: 'p-1', fixed_ip: '10.20.1.5', state: 'ready' },
+      { id: 'fip-b', address: '198.51.100.10', zone_id: zoneB, provider_network_id: 'pn-b', state: 'ready' }
+    ],
+    'load-balancers': [
+      { id: 'lb-1', name: 'svc-80', zone_id: zoneA, network_id: 'net-l2', k3s_cluster_id: 'k3s-1', k3s_service_namespace: 'default', k3s_service_name: 'ingress', vip: '192.168.1.202', protocol: 'tcp', vip_port: 80, state: 'ready' },
+      { id: 'lb-2', name: 'svc-443', zone_id: zoneA, network_id: 'net-l2', k3s_cluster_id: 'k3s-1', k3s_service_namespace: 'default', k3s_service_name: 'ingress', vip: '192.168.1.202', protocol: 'tcp', vip_port: 443, state: 'ready' }
+    ],
+    vms: [
+      // VM on private VPC with floating IP 192.168.1.201 (must NOT show up again under provider L2)
+      { id: 'vm-1', name: 'web-01', state: 'running', ip_addresses: ['10.20.1.5'], floating_ips: ['192.168.1.201'] },
+      // VM directly on provider L2 network
+      { id: 'vm-2', name: 'lan-vm', state: 'running', ip_addresses: ['192.168.1.205/24'] },
+      // Deleted VM on provider L2 (must be excluded)
+      { id: 'vm-del', name: 'old-vm', state: 'deleted', ip_addresses: ['192.168.1.206'] }
+    ]
+  });
+
+  const others = otherPoolIPUsages(data, zoneA);
+  assert.deepEqual(others.map(o => [o.address, o.usage, o.detail]), [
+    ['192.168.1.200', 'VPC SNAT', '10.20.0.0/16'],
+    ['192.168.1.202', 'K3s LoadBalancer', 'tcp/80, tcp/443'],
+    ['192.168.1.205', 'VM (provider L2)', undefined]
+  ]);
+  // 1 FIP (201) + 3 other pool usages (200, 202, 205) = 4 unique IPs in zoneA
+  assert.equal(countUsedProviderIPs(data, zoneA), 4);
+  // Across all zones includes fip-b = 5 unique IPs
+  assert.equal(countUsedProviderIPs(data, ''), 5);
+});
+
+test('floating-ips Associated to column resolves VM names and port-forwarding summaries', () => {
+  const data = emptyData({
+    vms: [
+      { id: 'vm-1', name: 'app-server', ip_addresses: ['10.20.1.10/24'], floating_ips: ['192.168.1.201'] }
+    ],
+    'port-forwarding': [
+      { id: 'pf-1', floating_ip_id: 'fip-pf', public_port: 80, private_port: 8080 },
+      { id: 'pf-2', floating_ip_id: 'fip-pf', public_port: 443, private_port: 8443 }
+    ]
+  });
+  const fields = columns['floating-ips'];
+  const assocField = fields.find(f => f.key === 'port_id')!;
+  assert.equal(assocField.label, 'Associated to');
+  assert.equal(assocField.defaultHidden, undefined, 'Associated to should be visible by default');
+
+  const names = references(fields, data);
+  assert.equal(
+    referencedName(assocField, { id: 'fip-1', address: '192.168.1.201', port_id: 'port-1', fixed_ip: '10.20.1.10' }, names, data),
+    'app-server'
+  );
+  assert.equal(
+    referencedName(assocField, { id: 'fip-pf', address: '192.168.1.202', port_id: '' }, names, data),
+    'Port forwarding (2 rules)'
+  );
+  assert.equal(
+    referencedName(assocField, { id: 'fip-free', address: '192.168.1.203', port_id: '' }, names, data),
+    undefined
+  );
+});
+
+test('Local users is consolidated into Accounts / Team & access and preserves access scope', () => {
+  assert.equal(sectionOf('local-users'), 'Accounts');
+  assert.equal('local-users' in sections.Configuration, false);
+  assert.equal(teamAccessKinds.includes('local-users'), true);
+  assert.equal(systemOnlyKinds.has('local-users'), true);
+
+  const href = scopedHref('/local-users', { ...defaultScope, memberScope: 'account' });
+  assert.match(href, /memberScope=account/);
+  assert.match(href, /accountID=00000000-0000-4000-8000-000000000030/);
+});
+
+test('vpcCIDROverlapWarning warns for overlapping active VPCs in the same zone only', () => {
+  const vpcs: Row[] = [
+    { id: 'v1', name: 'main-vpc', zone_id: 'z1', cidr: '10.20.0.0/16', state: 'ready' },
+    { id: 'v2', name: 'deleting-vpc', zone_id: 'z1', cidr: '10.40.0.0/16', state: 'deleting' },
+    { id: 'v3', name: 'other-zone-vpc', zone_id: 'z2', cidr: '10.50.0.0/16', state: 'ready' }
+  ];
+  assert.match(vpcCIDROverlapWarning({ zone_id: 'z1', cidr: '10.20.1.0/24' }, vpcs) ?? '', /main-vpc/);
+  assert.equal(vpcCIDROverlapWarning({ zone_id: 'z1', cidr: '10.40.0.0/16' }, vpcs), undefined);
+  assert.equal(vpcCIDROverlapWarning({ zone_id: 'z1', cidr: '10.50.0.0/16' }, vpcs), undefined);
+});

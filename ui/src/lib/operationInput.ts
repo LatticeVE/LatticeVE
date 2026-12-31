@@ -36,7 +36,10 @@ export function isSecretField(key: string, rule: Rule) {
 export function choices(field: Field, kind: Kind, data: Data, values: Values): Choice[] | undefined {
   if (field.rule.enum) return field.rule.enum.map(value => ({
     value: String(value),
-    label: field.key === 'role' ? roleLabel(String(value)) : field.key === 'principal_type' ? title(String(value)) : String(value)
+    label: field.key === 'role' ? roleLabel(String(value))
+      : field.key === 'import_source' ? (value === 'url' ? 'Download from HTTPS URL' : 'Upload local raw image')
+      : field.key === 'principal_type' ? title(String(value))
+      : String(value)
   }));
   let rows: Row[];
   switch (field.key) {
@@ -134,12 +137,16 @@ export type InputContext = {
 export function validationError({ key, rule }: Field, ctx: InputContext): string | undefined {
   const { values, data, file, kind } = ctx;
   if (key === 'file') {
-    if (!file) return 'Choose a raw image.';
+    const fileRequired = rule.required || (kind === 'templates' && values.import_source === 'file');
+    if (!file) return fileRequired ? 'Choose a raw image.' : undefined;
     if (!file.size || file.size % 512 !== 0) return 'Use a non-empty, sector-aligned image (a multiple of 512 bytes).';
     return;
   }
   const value = parseValue(key, rule, values);
   if (value === undefined) {
+    if (kind === 'templates' && key === 'source_url' && (values.import_source || 'url') === 'url') {
+      return 'Enter a public HTTPS image URL (or switch Image source to Upload local raw image).';
+    }
     if (kind === 'networks' && key === 'vpc_id') {
       const off = data['network-offerings'].find(row => row.id === values.offering_id);
       if (off?.topology === 'routed') return 'Routed networks must belong to a VPC. Create a VPC first or choose an L2 offering.';
@@ -170,6 +177,7 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
   switch (key) {
     case 'confirm': if (value !== ctx.confirm) return 'The value does not match.'; break;
     case 'issuer': if (ctx.issuer && value !== ctx.issuer) return 'Use the issuer of your signed-in identity.'; break;
+    case 'source_url': if (!/^https:\/\//i.test(value)) return 'Use a public https:// URL.'; break;
     case 'subject': if (!value.trim()) return 'Enter a subject.'; break;
     case 'management_address': case 'address': {
       if (!ipaddr.IPv4.isValidFourPartDecimal(value) && !ipaddr.IPv6.isValid(value)) return 'Enter an IPv4 or IPv6 address.';
@@ -282,8 +290,9 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
   }
 }
 
-export function preview(field: Field, kind: Kind, data: Data, values: Values) {
+export function preview(field: Field, kind: Kind, data: Data, values: Values, file?: File) {
   const { key, rule } = field;
+  if (key === 'file') return file ? `${file.name} (${bytes(file.size)})` : 'Not set';
   const value = parseValue(key, rule, values);
   if (value === undefined) {
     const template = data.templates.find(row => row.id === values.template_id);

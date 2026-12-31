@@ -89,6 +89,9 @@ jobs:
       - name: Typecheck and generate schema
         run: npm --prefix ui run check
 
+      - name: Run UI unit tests
+        run: npm --prefix ui test
+
       - name: Verify generated OpenAPI TypeScript schema is committed
         run: git diff --exit-code ui/src/lib/schema.d.ts
 

@@ -16,7 +16,7 @@
   import { message } from './catalog.svelte';
   import { columns, display, shortKey } from './columns';
   import type { Kind, Row, RequestAction } from './model';
-  import { bytes, time, title, nameOf, keyOf, views, sectionOf, systemOnlyKinds } from './model';
+  import { bytes, time, title, nameOf, keyOf, templateState, views, sectionOf, systemOnlyKinds } from './model';
   import type { Client } from './api';
   import { unwrap } from './api';
   import type { components } from './schema';
@@ -193,7 +193,7 @@
       })
   );
   const busy = $derived(row.desired_generation !== row.observed_generation || related.some(j => ['queued', 'running'].includes(j.status)));
-  const statusValue = $derived(row.state ?? row.status);
+  const statusValue = $derived(kind === 'templates' ? templateState(row) : (row.state ?? row.status));
   const primaryKey = $derived(keyOf(row));
   const keyLabel = $derived(kind === 'agent-ca' ? 'Fingerprint' : 'ID');
 
@@ -1090,8 +1090,11 @@
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'hosts' && row.state === 'discovered'}
         <button class="btn primary" type="button" onclick={() => request('enrollment', [row])}><KeyRound size={14}/>Issue enrollment token</button>
-      {:else if kind === 'templates' && row.state === 'preparing'}
-        <button class="btn primary" type="button" onclick={() => request('import', [row])}>Import raw image</button>
+      {:else if kind === 'templates'}
+        {#if row.state === 'preparing' && !row.importing}
+          <button class="btn primary" type="button" onclick={() => request('import', [row])}>Upload raw image</button>
+        {/if}
+        <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'agent-ca'}
         {#if row.state === 'staged'}<button class="btn primary" type="button" onclick={() => request('promote', [row])}>Promote CA</button>{/if}
         {#if ['staged', 'retiring'].includes(row.state)}<button class="btn danger-outline" type="button" onclick={() => request('retire', [row])}>Retire CA</button>{/if}
@@ -1266,6 +1269,28 @@
                     <span class="mono font-semibold text-sm">{Number.isFinite(hostLoad) ? hostLoad.toFixed(2) : '—'}</span>
                   </div>
                 </div>
+              {/if}
+              {#if kind === 'templates'}
+                {#if row.state === 'preparing' && !row.importing}
+                  <div class="panel p-4 mb-5 row flex-wrap gap-3 border-amber-500/40 bg-amber-500/5">
+                    <Info size={16} class="text-amber-600 dark:text-amber-400 shrink-0"/>
+                    <div class="flex-1 min-w-0 text-xs">
+                      <strong>Awaiting image upload.</strong> No download URL is set for this template, so nothing is running in the background. Upload a sector-aligned raw image to make it ready, or delete this template.
+                    </div>
+                    <button class="btn primary small" type="button" onclick={() => request('import', [row])}>Upload raw image</button>
+                  </div>
+                {:else if row.state === 'preparing' && row.importing}
+                  <div class="panel p-4 mb-5 row gap-3 border-primary/30 bg-primary/5 text-xs">
+                    <Info size={16} class="text-primary shrink-0"/>
+                    <div class="min-w-0">
+                      <strong>Importing image in the background.</strong> The controller is downloading and verifying the configured HTTPS source image. This template will become ready automatically once complete.
+                    </div>
+                  </div>
+                {:else if row.state === 'error' && row.import_error}
+                  <div class="error mb-5" role="alert">
+                    <strong>Import failed:</strong> {row.import_error}
+                  </div>
+                {/if}
               {/if}
               {#if kind === 'invites'}
                 <p class="muted mb-4">The email is for tracking only. No email is sent or verified. Share the token only through a trusted channel: any authenticated holder can redeem it.</p>

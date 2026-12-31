@@ -2,7 +2,9 @@ package catalog
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -244,6 +246,7 @@ type Template struct {
 	RawSHA256          string    `json:"raw_sha256,omitempty"`
 	ImportError        string    `json:"import_error,omitempty"`
 	State              string    `json:"state"`
+	Importing          bool      `json:"importing,omitempty"`
 	OfficialK3s        bool      `json:"official_k3s,omitempty"`
 	K3sVersion         string    `json:"k3s_version,omitempty"`
 	KernelVersion      string    `json:"kernel_version,omitempty"`
@@ -254,6 +257,15 @@ type Template struct {
 	SourceSHA256       string    `json:"-"`
 	KernelURL          string    `json:"-"`
 	KernelSHA256       string    `json:"-"`
+}
+
+// MarshalJSON derives Importing from State and SourceURL without ever exposing
+// SourceURL (which may contain presigned query credentials).
+func (t Template) MarshalJSON() ([]byte, error) {
+	type templateAlias Template
+	out := templateAlias(t)
+	out.Importing = t.State == "preparing" && (t.Importing || strings.TrimSpace(t.SourceURL) != "")
+	return json.Marshal(out)
 }
 
 type TemplateSpec struct {

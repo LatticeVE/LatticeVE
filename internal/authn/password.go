@@ -124,11 +124,11 @@ func VerifyPassword(password, encoded string) bool {
 	if mem < 1024 || mem > 256*1024 || timeCost < 1 || timeCost > 10 || threads < 1 || threads > 4 {
 		return false
 	}
-	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+	salt, err := base64.RawStdEncoding.Strict().DecodeString(parts[4])
 	if err != nil || len(salt) < 16 || len(salt) > 64 {
 		return false
 	}
-	expected, err := base64.RawStdEncoding.DecodeString(parts[5])
+	expected, err := base64.RawStdEncoding.Strict().DecodeString(parts[5])
 	if err != nil || len(expected) < 16 || len(expected) > 64 {
 		return false
 	}

@@ -1056,14 +1056,14 @@ func TestControllerRejectsExtraHyphenUUIDsAndNULBytesAndInvalidGateways(t *testi
 		}
 	}
 
-	store.err = catalog.ErrInvalidSpecification
+	store.err = fmt.Errorf("%w: routed networks must belong to a VPC (vpc_id is required)", catalog.ErrInvalidSpecification)
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/networks", strings.NewReader(`{"zone_id":"00000000-0000-4000-8000-000000000001","offering_id":"00000000-0000-4000-8000-000000000002","name":"n1","ipv4_cidr":"10.8.0.0/16"}`))
 	req.Header.Set("Authorization", "Bearer good")
 	req.Header.Set("Content-Type", "application/json")
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("ErrInvalidSpecification mapping: status=%d want 400 body=%s", w.Code, w.Body.String())
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "routed networks must belong to a VPC") {
+		t.Fatalf("ErrInvalidSpecification mapping: status=%d want 400 with detail, body=%s", w.Code, w.Body.String())
 	}
 }
 
