@@ -111,10 +111,12 @@ func TestCreateVMWithCustomRootDiskAndISOAndCreateTemplateFromVM(t *testing.T) {
 		t.Fatalf("unaligned root_disk_bytes: got %d want 400: %s", w.Code, w.Body.String())
 	}
 
-	// 3. Create VM from ISO with custom 50 GiB root disk.
+	// 3. Create VM from ISO with custom 50 GiB root disk + 20 GiB data disk.
 	customDisk := int64(50) << 30
+	dataDisk := int64(20) << 30
 	w := do(http.MethodPost, "/api/v1/projects/"+projID+"/vms", map[string]any{
 		"name": "win11-installer", "iso_id": isoID, "offering_id": offID, "root_disk_bytes": customDisk,
+		"data_disks": []map[string]any{{"name": "app-data", "size_bytes": dataDisk, "format": "qcow2"}},
 	}, "k3")
 	if w.Code != http.StatusAccepted {
 		t.Fatalf("create ISO VM: got %d want 202: %s", w.Code, w.Body.String())
@@ -122,8 +124,19 @@ func TestCreateVMWithCustomRootDiskAndISOAndCreateTemplateFromVM(t *testing.T) {
 	if projects.lastSpec.ISOID != isoID || projects.lastSpec.TemplateID != "" || projects.lastSpec.RootDiskBytes != customDisk {
 		t.Fatalf("unexpected VMCreateSpec: %+v", projects.lastSpec)
 	}
+	if len(projects.lastSpec.DataDisks) != 1 || projects.lastSpec.DataDisks[0].SizeBytes != dataDisk || projects.lastSpec.DataDisks[0].Format != "qcow2" || projects.lastSpec.DataDisks[0].Name != "app-data" {
+		t.Fatalf("unexpected DataDisks: %+v", projects.lastSpec.DataDisks)
+	}
 	if !strings.Contains(w.Body.String(), `"iso_id":"`+isoID+`"`) || !strings.Contains(w.Body.String(), `"root_disk_bytes":53687091200`) {
 		t.Fatalf("unexpected VM response: %s", w.Body.String())
+	}
+
+	// 3b. Reject invalid data_disk (< 1 GiB or invalid format).
+	if w := do(http.MethodPost, "/api/v1/projects/"+projID+"/vms", map[string]any{
+		"name": "bad-data-disk", "template_id": tplID, "offering_id": offID,
+		"data_disks": []map[string]any{{"size_bytes": 512}},
+	}, "k3b"); w.Code != http.StatusBadRequest {
+		t.Fatalf("undersized data_disk: got %d want 400: %s", w.Code, w.Body.String())
 	}
 
 	// 4. Create template from stopped VM.

@@ -20,8 +20,8 @@ const (
 
 type TemplateImportCatalog interface {
 	ListPendingTemplateImports(ctx context.Context) ([]catalog.TemplateImport, error)
-	RecordTemplateImportError(ctx context.Context, templateID, message string) error
-	RecordVerifiedRawTemplate(ctx context.Context, templateID string, sizeBytes int64, digest [32]byte) error
+	RecordTemplateImportError(ctx context.Context, templateID, sourceURL, sourceSHA256, message string) error
+	RecordVerifiedRawTemplate(ctx context.Context, templateID string, sizeBytes int64, digest [32]byte, sourceURL, sourceSHA256 string) error
 	TemplateUploadLimit(ctx context.Context, templateID string) (int64, error)
 }
 
@@ -31,8 +31,8 @@ type readyKernelImportLister interface {
 
 type isoImportCatalog interface {
 	ListPendingISOImports(ctx context.Context) ([]catalog.ISOImport, error)
-	RecordISOImportError(ctx context.Context, isoID, message string) error
-	RecordVerifiedISO(ctx context.Context, isoID string, sizeBytes int64, digest [32]byte) error
+	RecordISOImportError(ctx context.Context, isoID, sourceURL, sourceSHA256, message string) error
+	RecordVerifiedISO(ctx context.Context, isoID string, sizeBytes int64, digest [32]byte, sourceURL, sourceSHA256 string) error
 	ISOUploadLimit(ctx context.Context, isoID string) (int64, error)
 }
 
@@ -94,7 +94,7 @@ func (i *TemplateImporter) ProcessPending(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if err := i.importOne(ctx, record); err != nil {
-			if recordErr := i.Catalog.RecordTemplateImportError(ctx, record.TemplateID, importErrorText(err)); recordErr != nil && ctx.Err() == nil {
+			if recordErr := i.Catalog.RecordTemplateImportError(ctx, record.TemplateID, record.SourceURL, record.SourceSHA256, importErrorText(err)); recordErr != nil && ctx.Err() == nil {
 				if i.Logf != nil {
 					i.Logf("record template import error: %v", recordErr)
 				}
@@ -131,7 +131,7 @@ func (i *TemplateImporter) ProcessPending(ctx context.Context) error {
 					return ctx.Err()
 				}
 				if err := i.importOneISO(ctx, rec, isoStore, isoCat); err != nil {
-					if recErr := isoCat.RecordISOImportError(ctx, rec.ISOID, importErrorText(err)); recErr != nil && ctx.Err() == nil && i.Logf != nil {
+					if recErr := isoCat.RecordISOImportError(ctx, rec.ISOID, rec.SourceURL, rec.SourceSHA256, importErrorText(err)); recErr != nil && ctx.Err() == nil && i.Logf != nil {
 						i.Logf("record ISO import error: %v", recErr)
 					}
 				}
@@ -184,7 +184,7 @@ func (i *TemplateImporter) importOneISO(ctx context.Context, record catalog.ISOI
 		return err
 	}
 	dbCtx, dbCancel := context.WithTimeout(ctx, 10*time.Second)
-	err = isoCat.RecordVerifiedISO(dbCtx, record.ISOID, sizeBytes, digest)
+	err = isoCat.RecordVerifiedISO(dbCtx, record.ISOID, sizeBytes, digest, record.SourceURL, record.SourceSHA256)
 	dbCancel()
 	if err != nil {
 		if created {
@@ -297,7 +297,7 @@ func (i *TemplateImporter) importOne(ctx context.Context, record catalog.Templat
 		}
 	}
 	dbCtx, dbCancel := context.WithTimeout(ctx, 10*time.Second)
-	err = i.Catalog.RecordVerifiedRawTemplate(dbCtx, record.TemplateID, sizeBytes, digest)
+	err = i.Catalog.RecordVerifiedRawTemplate(dbCtx, record.TemplateID, sizeBytes, digest, record.SourceURL, record.SourceSHA256)
 	dbCancel()
 	if err != nil {
 		if created {

@@ -77,7 +77,7 @@ export class Catalog {
       const transitional = ['creating', 'reconciling', 'upgrading', 'deleting', 'provisioning', 'queued', 'pending', 'preparing'];
       const clusterReconciling = this.data.clusters.some(c => ['creating', 'reconciling', 'upgrading', 'deleting'].includes(c.state));
       const asgReconciling = this.data['autoscale-groups'].some(g => g.state === 'enabled' && g.current_members !== g.desired_members);
-      for (const k of ['clusters', 'vpcs', 'networks', 'ports', 'security-groups', 'floating-ips', 'vpc-peerings', 'load-balancers', 'templates', 'vms'] as const) {
+      for (const k of ['clusters', 'vpcs', 'networks', 'ports', 'security-groups', 'floating-ips', 'vpc-peerings', 'load-balancers', 'templates', 'isos', 'vms'] as const) {
         const vmNeedsPoll = k === 'vms' && (clusterReconciling || asgReconciling);
         if (vmNeedsPoll || this.data[k].some(row => transitional.includes(row.state))) void this.load(k);
       }

@@ -121,6 +121,25 @@ func TestEnsureBootISOSecondaryFastPathAndCacheFallback(t *testing.T) {
 	if err != nil || gotPath2 != gotPath || client.isoDownloads != 1 {
 		t.Fatalf("expected cache hit (downloads=%d), got %q err=%v", client.isoDownloads, gotPath2, err)
 	}
+	corrupt := append([]byte(nil), isoBytes...)
+	corrupt[0] ^= 0xff
+	if err := os.WriteFile(gotPath, corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotPath3, err := exec.ensureBootISO(context.Background(), poolDir, task)
+	if err != nil || gotPath3 != gotPath || client.isoDownloads != 2 {
+		t.Fatalf("expected cache integrity redownload (downloads=%d), got %q err=%v", client.isoDownloads, gotPath3, err)
+	}
+	directCorrupt := append([]byte(nil), isoBytes...)
+	directCorrupt[0] ^= 0xff
+	if err := os.WriteFile(directISO, directCorrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exec.SecondaryStorageDir = secDir
+	gotPath4, err := exec.ensureBootISO(context.Background(), poolDir, task)
+	if err != nil || gotPath4 != gotPath || client.isoDownloads != 2 {
+		t.Fatalf("expected secondary mismatch fallback to verified cache (downloads=%d), got %q err=%v", client.isoDownloads, gotPath4, err)
+	}
 }
 
 type fakeExportCmdRunner struct {
@@ -196,6 +215,10 @@ func TestStorageVMExportTemplate(t *testing.T) {
 	if _, err := exec.ExecuteWithResult(context.Background(), task); err == nil || !strings.Contains(err.Error(), "must be stopped") {
 		t.Fatalf("expected stopped-VM guard error, got %v", err)
 	}
+	exec.Libvirt = NewLibvirtManager(fakeExportLibvirtRunner{state: "blocked"})
+	if _, err := exec.ExecuteWithResult(context.Background(), task); err == nil || !strings.Contains(err.Error(), "must be stopped") {
+		t.Fatalf("expected blocked-VM guard error, got %v", err)
+	}
 
 	// Shut off VM exports and uploads raw image cleanly.
 	exec.Libvirt = NewLibvirtManager(fakeExportLibvirtRunner{state: "shut off"})
@@ -204,5 +227,65 @@ func TestStorageVMExportTemplate(t *testing.T) {
 	}
 	if client.uploadedJobID != jobID || client.uploadedFence != 7 || client.uploadedTplID != tplID || !bytes.Equal(client.uploadedBytes, rawImg) {
 		t.Fatalf("unexpected upload metadata: job=%s fence=%d tpl=%s bytes=%d", client.uploadedJobID, client.uploadedFence, client.uploadedTplID, len(client.uploadedBytes))
+	}
+}
+
+func TestStorageVMExportTemplateFirecrackerRootfs(t *testing.T) {
+	poolDir := t.TempDir()
+	poolRoot, err := os.OpenRoot(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer poolRoot.Close()
+
+	poolID := "11111111-1111-4111-8111-111111111111"
+	projectID := "22222222-2222-4222-8222-222222222222"
+	vmID := "33333333-3333-4333-8333-333333333333"
+	diskID := "44444444-4444-4444-8444-444444444444"
+	tplID := "55555555-5555-4555-8555-555555555555"
+	jobID := "66666666-6666-4666-8666-666666666666"
+	runDir := t.TempDir()
+
+	diskDir := filepath.Join(poolDir, "projects", projectID, diskID)
+	if err := os.MkdirAll(diskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootfs := bytes.Repeat([]byte("F"), 4096)
+	if err := os.WriteFile(filepath.Join(diskDir, "rootfs.ext4"), rootfs, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	client := &fakeISOAndUploadClient{}
+	exec := &VMExecutor{
+		Pools:       map[string]*os.Root{poolID: poolRoot},
+		PoolPaths:   map[string]string{poolID: poolDir},
+		Firecracker: &FirecrackerManager{RunDir: runDir},
+		Templates:   client,
+	}
+	task := catalog.HostVMTask{
+		JobID:        jobID,
+		FencingToken: 8,
+		Storage: &catalog.HostStorageTask{
+			Kind:          "vm_export_template",
+			ProjectID:     projectID,
+			VMID:          vmID,
+			Runtime:       "firecracker",
+			StoragePoolID: poolID,
+			PoolPath:      poolDir,
+			RootDiskID:    diskID,
+			TemplateID:    tplID,
+		},
+	}
+	if _, err := exec.ExecuteWithResult(context.Background(), task); err != nil {
+		t.Fatalf("ExecuteWithResult(firecracker vm_export_template): %v", err)
+	}
+	if client.uploadedTplID != tplID || !bytes.Equal(client.uploadedBytes, rootfs) {
+		t.Fatalf("unexpected firecracker export: tpl=%s bytes=%d", client.uploadedTplID, len(client.uploadedBytes))
+	}
+	socketPath := filepath.Join(runDir, strings.ToLower(vmID)+".sock")
+	if err := os.WriteFile(socketPath, []byte("running"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.ExecuteWithResult(context.Background(), task); err == nil || !strings.Contains(err.Error(), "must be stopped") {
+		t.Fatalf("expected running firecracker guard error, got %v", err)
 	}
 }

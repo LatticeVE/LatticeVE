@@ -1144,7 +1144,7 @@ type fakeTemplateRecorder struct {
 	digest [32]byte
 }
 
-func (r *fakeTemplateRecorder) RecordVerifiedRawTemplate(_ context.Context, id string, size int64, digest [32]byte) error {
+func (r *fakeTemplateRecorder) RecordVerifiedRawTemplate(_ context.Context, id string, size int64, digest [32]byte, sourceURL, sourceSHA256 string) error {
 	r.calls++
 	r.lastID, r.size, r.digest = id, size, digest
 	return r.err

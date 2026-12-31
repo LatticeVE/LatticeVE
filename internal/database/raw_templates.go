@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/latticeve/latticeve/internal/catalog"
@@ -30,7 +31,9 @@ func templateQuotaRemaining(ctx context.Context, q queryRower, projectID, exclud
 		COALESCE((SELECT sum(root_disk_bytes) FROM latticeve.virtual_machines WHERE project_id=$1 AND state <> 'deleted'), 0)
 		+ COALESCE((SELECT sum(GREATEST(size_bytes, pending_size_bytes)) FROM latticeve.volumes WHERE project_id=$1 AND state <> 'deleted'), 0)
 		+ COALESCE((SELECT sum(raw_size_bytes) FROM latticeve.templates
-			WHERE project_id=$1 AND id <> $2::uuid AND raw_size_bytes IS NOT NULL), 0)`, projectID, excludeTemplateID).Scan(&used)
+			WHERE project_id=$1 AND id <> $2::uuid AND raw_size_bytes IS NOT NULL), 0)
+		+ COALESCE((SELECT sum(size_bytes) FROM latticeve.isos
+			WHERE project_id=$1 AND state <> 'deleted' AND raw_sha256 IS NOT NULL), 0)`, projectID, excludeTemplateID).Scan(&used)
 	if err != nil {
 		return false, 0, err
 	}
@@ -73,8 +76,10 @@ func (c *Catalog) TemplateUploadLimit(ctx context.Context, templateID string) (i
 
 // RecordVerifiedRawTemplate is an internal transition for a trusted importer
 // that has already verified the stored artifact. It does not inspect image bytes.
-func (c *Catalog) RecordVerifiedRawTemplate(ctx context.Context, templateID string, sizeBytes int64, digest [sha256.Size]byte) error {
-	if !catalog.ValidUUID(templateID) || sizeBytes <= 0 || sizeBytes%512 != 0 {
+func (c *Catalog) RecordVerifiedRawTemplate(ctx context.Context, templateID string, sizeBytes int64, digest [sha256.Size]byte, sourceURL, sourceSHA256 string) error {
+	sourceURL = strings.TrimSpace(sourceURL)
+	sourceSHA256 = strings.ToLower(strings.TrimSpace(sourceSHA256))
+	if !catalog.ValidUUID(templateID) || sizeBytes <= 0 || sizeBytes%512 != 0 || (sourceSHA256 != "" && len(sourceSHA256) != 64) {
 		return catalog.ErrInvalidSpecification
 	}
 	tx, err := c.pool.Begin(ctx)
@@ -96,16 +101,19 @@ func (c *Catalog) RecordVerifiedRawTemplate(ctx context.Context, templateID stri
 			return err
 		}
 	}
-	var projectID, state string
+	var projectID, state, existingSourceURL, existingSourceSHA256 string
 	var existingSize int64
 	var existingDigest []byte
-	err = tx.QueryRow(ctx, `SELECT coalesce(project_id::text, ''), state, coalesce(raw_size_bytes, 0), coalesce(raw_sha256, decode('', 'hex'))
-		FROM latticeve.templates WHERE id=$1 FOR UPDATE`, templateID).Scan(&projectID, &state, &existingSize, &existingDigest)
+	err = tx.QueryRow(ctx, `SELECT coalesce(project_id::text, ''), state, coalesce(raw_size_bytes, 0), coalesce(raw_sha256, decode('', 'hex')), source_url, source_sha256
+		FROM latticeve.templates WHERE id=$1 FOR UPDATE`, templateID).Scan(&projectID, &state, &existingSize, &existingDigest, &existingSourceURL, &existingSourceSHA256)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrInvalidState
 	}
 	if err != nil {
 		return err
+	}
+	if existingSourceURL != sourceURL || existingSourceSHA256 != sourceSHA256 {
+		return catalog.ErrInvalidState
 	}
 	switch state {
 	case "preparing":

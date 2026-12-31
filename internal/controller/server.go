@@ -998,6 +998,10 @@ func queueVMAction(projects catalog.Projects) func(http.ResponseWriter, *http.Re
 			return
 		}
 		vm, jobID, err := projects.QueueVMAction(r.Context(), catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type}, r.PathValue("projectID"), vmID, input.Action, key)
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid VM or data disk specification (Firecracker data disks require raw format and multi-zone data disks require a network or storage pool)", http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, catalog.ErrForbidden) {
 			writeProblem(w, "forbidden", http.StatusForbidden)
 			return
@@ -1785,15 +1789,16 @@ func getJob(projects catalog.Projects) http.HandlerFunc {
 func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
 		var input struct {
-			Name              string   `json:"name"`
-			TemplateID        string   `json:"template_id"`
-			ISOID             string   `json:"iso_id"`
-			OfferingID        string   `json:"offering_id"`
-			RootDiskBytes     int64    `json:"root_disk_bytes"`
-			NetworkID         string   `json:"network_id"`
-			StoragePoolID     string   `json:"storage_pool_id"`
-			CloudInitUserData string   `json:"cloud_init_user_data"`
-			SSHKeyIDs         []string `json:"ssh_key_ids"`
+			Name              string                   `json:"name"`
+			TemplateID        string                   `json:"template_id"`
+			ISOID             string                   `json:"iso_id"`
+			OfferingID        string                   `json:"offering_id"`
+			RootDiskBytes     int64                    `json:"root_disk_bytes"`
+			DataDisks         []catalog.VMDataDiskSpec `json:"data_disks"`
+			NetworkID         string                   `json:"network_id"`
+			StoragePoolID     string                   `json:"storage_pool_id"`
+			CloudInitUserData string                   `json:"cloud_init_user_data"`
+			SSHKeyIDs         []string                 `json:"ssh_key_ids"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -1806,12 +1811,22 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			(hasISO && !catalog.ValidUUID(input.ISOID)) ||
 			!catalog.ValidUUID(input.OfferingID) ||
 			input.RootDiskBytes < 0 || (input.RootDiskBytes > 0 && input.RootDiskBytes%512 != 0) ||
+			len(input.DataDisks) > 8 ||
 			(input.NetworkID != "" && !catalog.ValidUUID(input.NetworkID)) ||
 			(input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID)) ||
 			len(input.SSHKeyIDs) > 16 ||
 			!utf8.ValidString(input.CloudInitUserData) || strings.ContainsRune(input.CloudInitUserData, '\x00') || len(input.CloudInitUserData) > 32768 {
-			writeProblem(w, "name, template_id or iso_id, offering_id, root_disk_bytes, network_id, storage_pool_id, or cloud_init_user_data is invalid", http.StatusBadRequest)
+			writeProblem(w, "name, template_id or iso_id, offering_id, root_disk_bytes, data_disks, network_id, storage_pool_id, or cloud_init_user_data is invalid", http.StatusBadRequest)
 			return
+		}
+		for _, disk := range input.DataDisks {
+			if disk.SizeBytes < (1<<30) || disk.SizeBytes%512 != 0 ||
+				(disk.Format != "" && disk.Format != "raw" && disk.Format != "qcow2") ||
+				(disk.StoragePoolID != "" && !catalog.ValidUUID(disk.StoragePoolID)) ||
+				(disk.Name != "" && !validText(strings.TrimSpace(disk.Name), 128, false)) {
+				writeProblem(w, "each data_disk requires size_bytes >= 1 GiB (512-byte aligned), optional format (raw or qcow2), and valid name/storage_pool_id", http.StatusBadRequest)
+				return
+			}
 		}
 		for _, id := range input.SSHKeyIDs {
 			if !catalog.ValidUUID(id) {
@@ -1831,12 +1846,17 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 				ISOID:             input.ISOID,
 				OfferingID:        input.OfferingID,
 				RootDiskBytes:     input.RootDiskBytes,
+				DataDisks:         input.DataDisks,
 				NetworkID:         input.NetworkID,
 				StoragePoolID:     input.StoragePoolID,
 				CloudInitUserData: input.CloudInitUserData,
 				SSHKeyIDs:         input.SSHKeyIDs,
 				IdempotencyKey:    key,
 			})
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid VM or data disk specification (Firecracker data disks require raw format and multi-zone data disks require a network or storage pool)", http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, catalog.ErrForbidden) {
 			writeProblem(w, "forbidden", http.StatusForbidden)
 			return
@@ -1957,6 +1977,10 @@ func setMembership(memberships catalog.Memberships, scope string) func(http.Resp
 			writeProblem(w, "principal identity conflicts with an existing principal", http.StatusConflict)
 			return
 		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid VM or data disk specification (Firecracker data disks require raw format and multi-zone data disks require a network or storage pool)", http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, catalog.ErrForbidden) {
 			writeProblem(w, "membership administration is no longer authorized", http.StatusForbidden)
 			return
@@ -2010,6 +2034,10 @@ func revokeMembership(memberships catalog.Memberships, scope string) func(http.R
 			catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type}, memberID)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "scope or administrator principal not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, catalog.ErrInvalidSpecification) {
+			writeProblem(w, "invalid VM or data disk specification (Firecracker data disks require raw format and multi-zone data disks require a network or storage pool)", http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrForbidden) {

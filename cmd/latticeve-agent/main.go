@@ -256,6 +256,10 @@ func run() error {
 			Firecracker: fcMgr,
 			Logf:        log.Printf,
 		}
+		isoCacheDir := strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_ISO_CACHE_DIR"))
+		if isoCacheDir == "" {
+			isoCacheDir = "/var/lib/latticeve/iso-cache"
+		}
 		executor := &hostagent.VMExecutor{
 			HostID:              client.HostID(),
 			Pools:               poolRoots,
@@ -263,7 +267,7 @@ func run() error {
 			Libvirt:             libvirtMgr,
 			Firecracker:         fcMgr,
 			SecondaryStorageDir: strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_SECONDARY_STORAGE_DIR")),
-			ISOCacheDir:         strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_ISO_CACHE_DIR")),
+			ISOCacheDir:         isoCacheDir,
 			Templates:           taskClient,
 		}
 		wg.Add(1)

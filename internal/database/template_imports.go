@@ -69,13 +69,16 @@ func (c *Catalog) ListReadyTemplatesWithKernels(ctx context.Context) ([]catalog.
 	return items, rows.Err()
 }
 
-func (c *Catalog) RecordTemplateImportError(ctx context.Context, templateID, message string) error {
+func (c *Catalog) RecordTemplateImportError(ctx context.Context, templateID, sourceURL, sourceSHA256, message string) error {
 	if !catalog.ValidUUID(templateID) {
 		return catalog.ErrInvalidSpecification
 	}
+	sourceURL = strings.TrimSpace(sourceURL)
+	sourceSHA256 = strings.ToLower(strings.TrimSpace(sourceSHA256))
 	_, err := c.pool.Exec(ctx, `UPDATE latticeve.templates
-		SET state = 'error', import_error = $2, updated_at = clock_timestamp()
-		WHERE id = $1 AND state = 'preparing'`, templateID, sanitizeImportError(message))
+		SET state = 'error', import_error = $3, updated_at = clock_timestamp()
+		WHERE id = $1 AND state = 'preparing' AND source_url = $2 AND source_sha256 = $4`,
+		templateID, sourceURL, sanitizeImportError(message), sourceSHA256)
 	return err
 }
 

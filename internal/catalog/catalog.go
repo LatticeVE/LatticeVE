@@ -502,12 +502,20 @@ type Job struct {
 	FailureReason   string     `json:"failure_reason,omitempty"`
 }
 
+type VMDataDiskSpec struct {
+	Name          string `json:"name,omitempty"`
+	SizeBytes     int64  `json:"size_bytes"`
+	Format        string `json:"format,omitempty"`
+	StoragePoolID string `json:"storage_pool_id,omitempty"`
+}
+
 type VMCreateSpec struct {
 	Name              string
 	TemplateID        string
 	ISOID             string
 	OfferingID        string
 	RootDiskBytes     int64
+	DataDisks         []VMDataDiskSpec
 	NetworkID         string
 	StoragePoolID     string
 	CloudInitUserData string
@@ -652,7 +660,7 @@ type HostTasks interface {
 }
 
 type RawTemplateRecorder interface {
-	RecordVerifiedRawTemplate(context.Context, string, int64, [32]byte) error
+	RecordVerifiedRawTemplate(context.Context, string, int64, [32]byte, string, string) error
 }
 
 type AgentCARecord struct {

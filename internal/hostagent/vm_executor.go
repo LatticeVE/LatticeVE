@@ -248,17 +248,19 @@ func (e *VMExecutor) ensureBootISO(ctx context.Context, poolPath string, task ca
 	if !catalog.ValidUUID(task.BootISOID) {
 		return "", errors.New("invalid boot ISO UUID")
 	}
+	sha := strings.ToLower(strings.TrimSpace(task.BootISOSHA256))
+	if len(sha) != 64 {
+		return "", errors.New("boot ISO requires verified SHA-256 digest in secondary storage")
+	}
 	if secDir := strings.TrimSpace(e.SecondaryStorageDir); secDir != "" {
 		directPath := filepath.Join(secDir, "isos", strings.ToLower(task.BootISOID)+".iso")
 		if info, err := os.Stat(directPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
 			if task.BootISOSizeBytes <= 0 || info.Size() == task.BootISOSizeBytes {
-				return directPath, nil
+				if matches, hashErr := fileSHA256Matches(directPath, sha); hashErr == nil && matches {
+					return directPath, nil
+				}
 			}
 		}
-	}
-	sha := strings.ToLower(strings.TrimSpace(task.BootISOSHA256))
-	if len(sha) != 64 {
-		return "", errors.New("boot ISO requires verified SHA-256 digest in secondary storage")
 	}
 	cacheDir := strings.TrimSpace(e.ISOCacheDir)
 	if cacheDir == "" {
@@ -270,8 +272,11 @@ func (e *VMExecutor) ensureBootISO(ctx context.Context, poolPath string, task ca
 	cachedPath := filepath.Join(cacheDir, sha+".iso")
 	if info, err := os.Stat(cachedPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
 		if task.BootISOSizeBytes <= 0 || info.Size() == task.BootISOSizeBytes {
-			return cachedPath, nil
+			if matches, hashErr := fileSHA256Matches(cachedPath, sha); hashErr == nil && matches {
+				return cachedPath, nil
+			}
 		}
+		_ = os.Remove(cachedPath)
 	}
 	dl, ok := e.Templates.(ISODownloader)
 	if !ok || dl == nil {
@@ -315,6 +320,19 @@ func (e *VMExecutor) ensureBootISO(ctx context.Context, poolPath string, task ca
 		return "", err
 	}
 	return cachedPath, nil
+}
+
+func fileSHA256Matches(path, expected string) (bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer file.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		return false, err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)) == expected, nil
 }
 
 func (e *VMExecutor) ensureDataVolume(ctx context.Context, projectID string, vol catalog.HostVMVolume) (string, error) {

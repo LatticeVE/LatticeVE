@@ -52,6 +52,13 @@ func (c *Catalog) CreateTemplateFromVM(ctx context.Context, actor catalog.Princi
 	if vmState != "stopped" || !catalog.ValidUUID(hostID) || !catalog.ValidUUID(poolID) || !catalog.ValidUUID(rootDiskID) {
 		return catalog.Template{}, catalog.ErrConflict
 	}
+	var hostReady bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.hosts WHERE id = $1 AND state = 'enabled' AND last_heartbeat_at IS NOT NULL)`, hostID).Scan(&hostReady); err != nil {
+		return catalog.Template{}, err
+	}
+	if !hostReady {
+		return catalog.Template{}, catalog.ErrConflict
+	}
 	busy, err := activeStorageJobTx(ctx, tx, spec.ProjectID, spec.VMID)
 	if err != nil {
 		return catalog.Template{}, err
@@ -64,12 +71,16 @@ func (c *Catalog) CreateTemplateFromVM(ctx context.Context, actor catalog.Princi
 		return catalog.Template{}, err
 	}
 
+	hostArch = strings.ToLower(strings.TrimSpace(hostArch))
+	if hostArch == "" {
+		hostArch = "amd64"
+	}
 	arch := strings.ToLower(strings.TrimSpace(spec.Architecture))
 	if arch == "" {
-		arch = strings.ToLower(strings.TrimSpace(hostArch))
+		arch = hostArch
 	}
-	if arch == "" {
-		arch = "amd64"
+	if arch != hostArch {
+		return catalog.Template{}, catalog.ErrInvalidSpecification
 	}
 	if arch != "amd64" && arch != "arm64" {
 		return catalog.Template{}, catalog.ErrInvalidSpecification

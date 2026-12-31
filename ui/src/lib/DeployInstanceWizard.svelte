@@ -1,7 +1,7 @@
 <script lang="ts">
   import {
     ArrowLeft, ArrowRight, Check, ChevronDown, ChevronLeft, ChevronRight, CircleCheck,
-    Cpu, Disc, Disc3, HardDrive, KeyRound, LoaderCircle, Monitor, Network, Plus, RotateCcw, Search, TriangleAlert
+    Cpu, Disc, Disc3, HardDrive, KeyRound, LoaderCircle, Monitor, Network, Plus, RotateCcw, Search, Trash2, TriangleAlert
   } from '@lucide/svelte';
   import type { Snippet } from 'svelte';
   import { unwrap, type Client } from './api';
@@ -9,6 +9,7 @@
   import { message } from './catalog.svelte';
   import { bytes, type Scope } from './model';
   import { scopedHref } from './scopeLinks';
+  import { GiB, effectiveRootDisk, isCustomRootDisk, rootDiskDefaults } from './rootDisk';
   import type { components } from './schema';
   import Badge from './Badge.svelte';
   import CloudInitEditor from './CloudInitEditor.svelte';
@@ -41,7 +42,8 @@
   const storagePools = $derived((catalog.data['storage-pools'] as StoragePool[]).filter(p => p.state === 'enabled' && (!scope.zoneID || p.zone_id === scope.zoneID)));
 
   const cardsPerPage = 5;
-  const GiB = 1024 ** 3;
+  type DataDiskDraft = { id: number; name: string; sizeGiB: number; format: 'raw' | 'qcow2' };
+  let nextDiskDraftID = 1;
   let name = $state('');
   let bootSource = $state<'template' | 'iso'>('template');
   let templateID = $state('');
@@ -49,6 +51,7 @@
   let offeringID = $state('');
   let customRootDiskGiB = $state(0);
   let diskCustomized = $state(false);
+  let dataDisks = $state<DataDiskDraft[]>([]);
   // undefined allows an initial default; an empty string is an explicit isolated launch.
   let networkID = $state<string>();
   let storagePoolID = $state('');
@@ -107,29 +110,64 @@
   const bootISOs = cardPicker(() => readyISOs, (i, query) =>
     i.name.toLowerCase().includes(query) || i.os_type.toLowerCase().includes(query) ||
     (i.architecture ?? 'amd64').includes(query));
+  const instanceTypes = cardPicker(() => offerings, (o, query) =>
+    o.name.toLowerCase().includes(query) || `${o.cpus} vcpu`.includes(query) || bytes(o.memory_bytes).toLowerCase().includes(query));
+  const networkPicker = cardPicker(() => networks, (n, query) =>
+    n.name.toLowerCase().includes(query) || (n.ipv4_cidr ?? '').toLowerCase().includes(query) ||
+    (n.vpc_id ? (vpcMap.get(n.vpc_id) ?? '').toLowerCase().includes(query) : false));
   const keypairs = cardPicker(() => sshKeys, (k, query) =>
     k.name.toLowerCase().includes(query) || k.fingerprint.toLowerCase().includes(query));
 
   const selectedTemplate = $derived(bootSource === 'template' ? templates.find(t => t.id === templateID) : undefined);
   const selectedISO = $derived(bootSource === 'iso' ? readyISOs.find(i => i.id === isoID) : undefined);
+  const isFirecracker = $derived(bootSource === 'template' && selectedTemplate?.format === 'firecracker_ext4');
   const selectedOffering = $derived(offerings.find(o => o.id === offeringID));
   const selectedNetwork = $derived(networkID ? networks.find(n => n.id === networkID) : undefined);
   const networkUnavailable = $derived(!!networkID && !selectedNetwork);
   const minRootDiskGiB = $derived(
     selectedTemplate?.raw_size_bytes ? Math.max(1, Math.ceil(selectedTemplate.raw_size_bytes / GiB)) : 1
   );
-  const defaultRootDiskGiB = $derived(
-    selectedOffering ? Math.max(minRootDiskGiB, Math.ceil(selectedOffering.root_disk_bytes / GiB)) : minRootDiskGiB
-  );
+  const diskDefaults = $derived(rootDiskDefaults(selectedOffering?.root_disk_bytes, minRootDiskGiB));
+  const defaultRootDiskBytes = $derived(diskDefaults.defaultBytes);
+  const defaultRootDiskGiB = $derived(diskDefaults.inputGiB);
   const rootDiskValid = $derived(
     Number.isInteger(customRootDiskGiB) && customRootDiskGiB >= minRootDiskGiB && customRootDiskGiB <= 16384
   );
   const effectiveRootDiskBytes = $derived(
-    rootDiskValid ? customRootDiskGiB * GiB : (selectedOffering?.root_disk_bytes ?? minRootDiskGiB * GiB)
+    effectiveRootDisk(defaultRootDiskBytes, diskCustomized, customRootDiskGiB, rootDiskValid)
   );
   const rootDiskIsCustom = $derived(
-    !!selectedOffering && effectiveRootDiskBytes !== selectedOffering.root_disk_bytes
+    isCustomRootDisk(effectiveRootDiskBytes, selectedOffering?.root_disk_bytes)
   );
+  const dataDisksValid = $derived(
+    dataDisks.every(d => Number.isInteger(d.sizeGiB) && d.sizeGiB >= 1 && d.sizeGiB <= 16384 && d.name.trim().length <= 128)
+  );
+  const additionalDiskBytes = $derived(
+    dataDisks.reduce((sum, d) => sum + (Number.isInteger(d.sizeGiB) && d.sizeGiB >= 1 ? d.sizeGiB * GiB : 0), 0)
+  );
+
+  // Firecracker data volumes require raw format.
+  $effect(() => {
+    if (isFirecracker && dataDisks.some(d => d.format !== 'raw')) {
+      dataDisks = dataDisks.map(d => d.format === 'raw' ? d : { ...d, format: 'raw' });
+    }
+  });
+
+  function addDataDisk() {
+    if (dataDisks.length >= 8) return;
+    dataDisks = [...dataDisks, { id: nextDiskDraftID++, name: '', sizeGiB: 20, format: isFirecracker ? 'raw' : 'qcow2' }];
+    idempotencyKey = newKey();
+  }
+
+  function removeDataDisk(id: number) {
+    dataDisks = dataDisks.filter(d => d.id !== id);
+    idempotencyKey = newKey();
+  }
+
+  function updateDataDisk(id: number, patch: Partial<DataDiskDraft>) {
+    dataDisks = dataDisks.map(d => d.id === id ? { ...d, ...patch } : d);
+    idempotencyKey = newKey();
+  }
 
   // Auto-select first ready template/ISO & compatible offering when catalog loads
   $effect(() => {
@@ -173,7 +211,7 @@
       instances: 1,
       vcpus: selectedOffering.cpus,
       memory_bytes: selectedOffering.memory_bytes,
-      storage_bytes: effectiveRootDiskBytes,
+      storage_bytes: effectiveRootDiskBytes + additionalDiskBytes,
       public_ipv4: 0
     };
     const labels: Record<string, string> = {
@@ -197,7 +235,7 @@
   const canSubmit = $derived(
     !!scope.projectID && !!name.trim() && name.trim().length <= 128 &&
     hasBootSource && !!selectedOffering && !incompatibleReason(selectedOffering, selectedTemplate) &&
-    rootDiskValid && !networkUnavailable && cloudInitBytes <= 32768 && !busy
+    rootDiskValid && dataDisksValid && !networkUnavailable && cloudInitBytes <= 32768 && !busy
   );
 
   function toggleKey(id: string) {
@@ -219,6 +257,13 @@
         ...(bootSource === 'iso' && selectedISO ? { iso_id: selectedISO.id } : {}),
         offering_id: selectedOffering.id,
         ...(rootDiskIsCustom ? { root_disk_bytes: effectiveRootDiskBytes } : {}),
+        ...(dataDisks.length ? {
+          data_disks: dataDisks.map(d => ({
+            ...(d.name.trim() ? { name: d.name.trim() } : {}),
+            size_bytes: d.sizeGiB * GiB,
+            format: (isFirecracker ? 'raw' : d.format) as 'raw' | 'qcow2'
+          }))
+        } : {}),
         ...(selectedNetwork ? { network_id: selectedNetwork.id } : {}),
         ...(storagePoolID ? { storage_pool_id: storagePoolID } : {}),
         ...(selectedKeys.length ? { ssh_key_ids: selectedKeys } : {}),
@@ -242,6 +287,7 @@
   function resetAnother() {
     name = '';
     cloudInit = '';
+    dataDisks = [];
     receipt = undefined;
     error = '';
     idempotencyKey = newKey();
@@ -329,32 +375,30 @@
       <div class="wizard-steps">
         <!-- 1. Boot Source -->
         <section class="panel p-5 grid gap-4">
-          <div class="row flex-wrap justify-between gap-2">
-            <div class="row gap-2.5">
-              <span class="step-num">1</span>
-              <div>
-                <h2>Boot source</h2>
-                <p class="text-xs muted">
-                  {bootSource === 'template'
-                    ? 'Clone a ready OS template onto the root disk'
-                    : 'Boot an installer ISO on KVM / libvirt with a blank root disk'}
-                </p>
-              </div>
+          <div class="row gap-2.5">
+            <span class="step-num">1</span>
+            <div>
+              <h2>Boot source</h2>
+              <p class="text-xs muted">
+                {bootSource === 'template'
+                  ? 'Clone a ready OS template onto the root disk'
+                  : 'Boot an installer ISO on KVM / libvirt with a blank root disk'}
+              </p>
             </div>
-            <div class="row flex-wrap gap-2">
-              <div class="mode-switch" role="group" aria-label="Boot source mode">
-                <button type="button" class={['mode-btn', { active: bootSource === 'template' }]} aria-pressed={bootSource === 'template'}
-                  onclick={() => { bootSource = 'template'; idempotencyKey = newKey(); }}>
-                  <Disc3 size={14}/>Template
-                </button>
-                <button type="button" class={['mode-btn', { active: bootSource === 'iso' }]} aria-pressed={bootSource === 'iso'}
-                  onclick={() => { bootSource = 'iso'; idempotencyKey = newKey(); }}>
-                  <Disc size={14}/>Install from ISO (KVM)
-                </button>
-              </div>
-              {#if bootSource === 'template' && templates.length}{@render pickerSearch(bootImages, 'boot image')}{/if}
-              {#if bootSource === 'iso' && readyISOs.length}{@render pickerSearch(bootISOs, 'ISO')}{/if}
+          </div>
+          <div class="source-bar">
+            <div class="mode-switch" role="group" aria-label="Boot source mode">
+              <button type="button" class={['mode-btn', { active: bootSource === 'template' }]} aria-pressed={bootSource === 'template'}
+                onclick={() => { bootSource = 'template'; idempotencyKey = newKey(); }}>
+                <Disc3 size={14}/>Template
+              </button>
+              <button type="button" class={['mode-btn', { active: bootSource === 'iso' }]} aria-pressed={bootSource === 'iso'}
+                onclick={() => { bootSource = 'iso'; idempotencyKey = newKey(); }}>
+                <Disc size={14}/>Install from ISO (KVM)
+              </button>
             </div>
+            {#if bootSource === 'template' && templates.length >= cardsPerPage}{@render pickerSearch(bootImages, 'boot image')}{/if}
+            {#if bootSource === 'iso' && readyISOs.length >= cardsPerPage}{@render pickerSearch(bootISOs, 'ISO')}{/if}
           </div>
           {#if bootSource === 'template'}
             {#if !templates.length}
@@ -401,11 +445,14 @@
           {/if}
         </section>
 
-        <!-- 2. Instance Type & Root Disk -->
+        <!-- 2. Instance Type & Storage -->
         <section class="panel p-5 grid gap-4">
-          <div class="row gap-2.5">
-            <span class="step-num">2</span>
-            <div><h2>Instance type &amp; root disk</h2><p class="text-xs muted">Choose vCPU and memory, and optionally customize the root disk size</p></div>
+          <div class="row flex-wrap justify-between gap-2">
+            <div class="row gap-2.5">
+              <span class="step-num">2</span>
+              <div><h2>Instance type &amp; storage</h2><p class="text-xs muted">Choose vCPU and memory, customize the root disk, and optionally attach additional data disks</p></div>
+            </div>
+            {#if offerings.length >= cardsPerPage}{@render pickerSearch(instanceTypes, 'instance type')}{/if}
           </div>
           {#if !offerings.length}
             <div class="panel p-4 bg-(--raised) row flex-wrap justify-between gap-3">
@@ -413,8 +460,8 @@
               <a class="btn small" href={scopedHref('/instance-types', scope)}>View instance types <ArrowRight size={13}/></a>
             </div>
           {:else}
-            <div class="card-grid">
-              {#each offerings as o (o.id)}
+            {#snippet offeringCards()}
+              {#each instanceTypes.page.rows as o (o.id)}
                 {const selected = $derived(offeringID === o.id)}
                 {const bad = $derived(incompatibleReason(o, selectedTemplate))}
                 <button type="button" class={['pick-card', { selected, disabled: !!bad }]} aria-pressed={selected} disabled={!!bad} onclick={() => { offeringID = o.id; idempotencyKey = newKey(); }}>
@@ -424,7 +471,8 @@
                   {#if bad}<span class="text-xs text-error mt-1">{bad}</span>{/if}
                 </button>
               {/each}
-            </div>
+            {/snippet}
+            {@render pickerCards(instanceTypes, 'instance type', offeringCards)}
             {#if selectedOffering}
               <div class="panel p-4 bg-(--raised) grid gap-2.5">
                 <div class="row flex-wrap justify-between gap-2">
@@ -459,32 +507,105 @@
                   <p class="text-xs muted">Minimum {minRootDiskGiB} GiB required for the selected template image.</p>
                 {/if}
               </div>
+
+              <!-- Additional data disks -->
+              <div class="panel p-4 bg-(--raised) grid gap-3">
+                <div class="row flex-wrap justify-between gap-2">
+                  <div class="row gap-2">
+                    <HardDrive size={14} class="muted"/>
+                    <div>
+                      <span class="text-xs font-medium">Additional disks (optional)</span>
+                      <p class="text-xs muted">Provisioned as attached project volumes (<span class="mono">vdb</span>–<span class="mono">vdi</span>) on initial launch</p>
+                    </div>
+                  </div>
+                  <button type="button" class="btn small" disabled={dataDisks.length >= 8} onclick={addDataDisk}>
+                    <Plus size={13}/>Add disk
+                  </button>
+                </div>
+                {#if dataDisks.length}
+                  <div class="grid gap-2">
+                    {#each dataDisks as disk, idx (disk.id)}
+                      {const dev = $derived(`vd${String.fromCharCode(98 + idx)}`)}
+                      {const sizeOk = $derived(Number.isInteger(disk.sizeGiB) && disk.sizeGiB >= 1 && disk.sizeGiB <= 16384)}
+                      <div class="disk-row">
+                        <span class="pill mono text-xs">{dev}</span>
+                        <input class="input disk-name" type="text" maxlength="128"
+                          aria-label={`Disk ${idx + 1} name`}
+                          placeholder={`${name.trim() || 'instance'}-disk-${idx + 1}`}
+                          value={disk.name}
+                          oninput={e => updateDataDisk(disk.id, { name: e.currentTarget.value })}/>
+                        <label class="row gap-1.5 text-xs muted shrink-0">
+                          <input class={['input mono w-24', { 'border-error': !sizeOk }]} type="number" min="1" max="16384" step="1"
+                            aria-label={`Disk ${idx + 1} size in GiB`}
+                            value={disk.sizeGiB}
+                            oninput={e => {
+                              const val = Number(e.currentTarget.value);
+                              updateDataDisk(disk.id, { sizeGiB: Number.isFinite(val) ? val : 0 });
+                            }}/>
+                          <span>GiB</span>
+                        </label>
+                        <select class="input mono w-24" aria-label={`Disk ${idx + 1} format`}
+                          value={isFirecracker ? 'raw' : disk.format}
+                          disabled={isFirecracker}
+                          onchange={e => updateDataDisk(disk.id, { format: e.currentTarget.value as 'raw' | 'qcow2' })}>
+                          <option value="qcow2">qcow2</option>
+                          <option value="raw">raw</option>
+                        </select>
+                        <button type="button" class="icon danger-icon" aria-label={`Remove disk ${dev}`} title={`Remove disk ${dev}`} onclick={() => removeDataDisk(disk.id)}>
+                          <Trash2 size={14}/>
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                  {#if !dataDisksValid}
+                    <p class="text-xs text-error">Each additional disk size must be a whole number between 1 and 16384 GiB.</p>
+                  {/if}
+                  {#if isFirecracker}
+                    <p class="text-xs muted">Firecracker microVMs require <code class="mono">raw</code> format for additional disks.</p>
+                  {/if}
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>
 
         <!-- 3. Network -->
         <section class="panel p-5 grid gap-4">
-          <div class="row gap-2.5">
-            <span class="step-num">3</span>
-            <div><h2>Network</h2><p class="text-xs muted">Attach an OVN subnet or launch isolated</p></div>
+          <div class="row flex-wrap justify-between gap-2">
+            <div class="row gap-2.5">
+              <span class="step-num">3</span>
+              <div><h2>Network</h2><p class="text-xs muted">Attach an OVN subnet or launch isolated</p></div>
+            </div>
+            {#if networks.length >= cardsPerPage}{@render pickerSearch(networkPicker, 'network')}{/if}
           </div>
-          <div class="card-grid">
-            <button type="button" class={['pick-card', { selected: !networkID }]} aria-pressed={!networkID} onclick={() => { networkID = ''; idempotencyKey = newKey(); }}>
-              {@render cardHeading(Network, 'No network (isolated)', !networkID)}
-              <span class="text-xs muted mt-1">Launch without a network interface</span>
-            </button>
-            {#each networks as n (n.id)}
-              {const selected = $derived(networkID === n.id)}
-              {const vpcName = $derived(n.vpc_id ? vpcMap.get(n.vpc_id) : undefined)}
-              <button type="button" class={['pick-card', { selected }]} aria-pressed={selected} onclick={() => { networkID = n.id; idempotencyKey = newKey(); }}>
-                {@render cardHeading(Network, n.name, selected)}
-                <span class="mono text-xs muted mt-1">{n.ipv4_cidr || 'L2 / Dual-stack'}</span>
-                <span class="text-xs muted">{vpcName ? `VPC: ${vpcName}` : 'Standalone network'}</span>
-                {#if n.snat_ip}<span class="text-xs muted">SNAT <span class="mono">{n.snat_ip}</span></span>{/if}
+          {#if !networks.length}
+            <div class="card-grid">
+              <button type="button" class={['pick-card', { selected: !networkID }]} aria-pressed={!networkID} onclick={() => { networkID = ''; idempotencyKey = newKey(); }}>
+                {@render cardHeading(Network, 'No network (isolated)', !networkID)}
+                <span class="text-xs muted mt-1">Launch without a network interface</span>
               </button>
-            {/each}
-          </div>
+            </div>
+          {:else}
+            {#snippet netCards()}
+              {#if !networkPicker.search.trim() && networkPicker.page.index === 0}
+                <button type="button" class={['pick-card', { selected: !networkID }]} aria-pressed={!networkID} onclick={() => { networkID = ''; idempotencyKey = newKey(); }}>
+                  {@render cardHeading(Network, 'No network (isolated)', !networkID)}
+                  <span class="text-xs muted mt-1">Launch without a network interface</span>
+                </button>
+              {/if}
+              {#each networkPicker.page.rows as n (n.id)}
+                {const selected = $derived(networkID === n.id)}
+                {const vpcName = $derived(n.vpc_id ? vpcMap.get(n.vpc_id) : undefined)}
+                <button type="button" class={['pick-card', { selected }]} aria-pressed={selected} onclick={() => { networkID = n.id; idempotencyKey = newKey(); }}>
+                  {@render cardHeading(Network, n.name, selected)}
+                  <span class="mono text-xs muted mt-1">{n.ipv4_cidr || 'L2 / Dual-stack'}</span>
+                  <span class="text-xs muted">{vpcName ? `VPC: ${vpcName}` : 'Standalone network'}</span>
+                  {#if n.snat_ip}<span class="text-xs muted">SNAT <span class="mono">{n.snat_ip}</span></span>{/if}
+                </button>
+              {/each}
+            {/snippet}
+            {@render pickerCards(networkPicker, 'network', netCards)}
+          {/if}
           {#if networkUnavailable}
             <p class="error text-xs" role="alert">The selected network is no longer ready in this project. Select another network or launch without one.</p>
           {/if}
@@ -500,7 +621,7 @@
                 <p class="text-xs muted">Optional keys injected via cloud-init{#if selectedKeys.length} · {selectedKeys.length} selected{/if}</p>
               </div>
             </div>
-            {#if sshKeys.length}{@render pickerSearch(keypairs, 'SSH keypair')}{/if}
+            {#if sshKeys.length >= cardsPerPage}{@render pickerSearch(keypairs, 'SSH keypair')}{/if}
           </div>
           {#if !sshKeys.length}
             <p class="text-xs muted">No SSH keypairs in this project yet.</p>
@@ -578,6 +699,9 @@
           {/if}
           <div><dt>Instance type</dt><dd>{selectedOffering ? `${selectedOffering.name} (${selectedOffering.cpus}c / ${bytes(selectedOffering.memory_bytes)})` : '—'}</dd></div>
           <div><dt>Root disk</dt><dd class="mono">{selectedOffering ? `${bytes(effectiveRootDiskBytes)}${rootDiskIsCustom ? ' (custom)' : ''}` : '—'}</dd></div>
+          {#if dataDisks.length}
+            <div><dt>Additional disks</dt><dd class="mono">{dataDisks.length} ({bytes(additionalDiskBytes)})</dd></div>
+          {/if}
           <div><dt>Network</dt><dd>{selectedNetwork?.name ?? (networkUnavailable ? 'Selection unavailable' : 'Isolated (no NIC)')}</dd></div>
           <div><dt>SSH keys</dt><dd>{selectedKeys.length ? `${selectedKeys.length} selected` : 'None'}</dd></div>
           <div><dt>Cloud-init</dt><dd>{cloudInit.trim() ? `Provided (${bytes(cloudInitBytes)})` : 'None'}</dd></div>
@@ -629,13 +753,16 @@
   .wizard-layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(290px, 340px); gap: 18px; align-items: start; }
   .wizard-steps { display: grid; gap: 16px; min-width: 0; }
   .step-num { width: 26px; height: 26px; border-radius: 50%; background: var(--active); color: var(--accent); display: grid; place-items: center; font-size: 12px; font-weight: 650; flex: none; }
-  .mode-switch { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); gap: 2px; }
-  .mode-btn { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 520; color: var(--muted); transition: background .12s, color .12s; }
+  .source-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+  .mode-switch { display: inline-flex; align-items: center; height: 34px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); gap: 2px; }
+  .mode-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 11px; border-radius: 6px; font-size: 12px; font-weight: 520; white-space: nowrap; color: var(--muted); transition: background .12s, color .12s; }
   .mode-btn:hover { color: var(--fg); }
   .mode-btn.active { background: var(--panel); color: var(--accent); box-shadow: 0 1px 2px rgb(0 0 0 / .08); }
-  .search-box { position: relative; color: var(--muted); width: min(240px, 100%); }
+  .search-box { position: relative; color: var(--muted); width: min(240px, 100%); flex-shrink: 0; }
   .search-box :global(svg) { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); pointer-events: none; }
-  .search-input { width: 100%; padding-left: 30px; height: 32px; font-size: 12.5px; }
+  .search-input { width: 100%; padding-left: 30px; height: 34px; font-size: 12.5px; }
+  .disk-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .disk-name { flex: 1 1 160px; min-width: 140px; }
   .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: 10px; }
   .pick-card {
     display: grid;

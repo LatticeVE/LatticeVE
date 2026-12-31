@@ -44,13 +44,16 @@ func (c *Catalog) ListPendingISOImports(ctx context.Context) ([]catalog.ISOImpor
 	return items, rows.Err()
 }
 
-func (c *Catalog) RecordISOImportError(ctx context.Context, isoID, message string) error {
+func (c *Catalog) RecordISOImportError(ctx context.Context, isoID, sourceURL, sourceSHA256, message string) error {
 	if !catalog.ValidUUID(isoID) {
 		return catalog.ErrInvalidSpecification
 	}
+	sourceURL = strings.TrimSpace(sourceURL)
+	sourceSHA256 = strings.ToLower(strings.TrimSpace(sourceSHA256))
 	_, err := c.pool.Exec(ctx, `UPDATE latticeve.isos
-		SET state = 'error', import_error = $2, updated_at = clock_timestamp()
-		WHERE id = $1 AND state = 'preparing'`, isoID, sanitizeImportError(message))
+		SET state = 'error', import_error = $3, updated_at = clock_timestamp()
+		WHERE id = $1 AND state = 'preparing' AND source_url = $2 AND source_sha256 = $4`,
+		isoID, sourceURL, sanitizeImportError(message), sourceSHA256)
 	return err
 }
 
@@ -143,8 +146,10 @@ func (c *Catalog) ISOUploadLimit(ctx context.Context, isoID string) (int64, erro
 	return remaining, nil
 }
 
-func (c *Catalog) RecordVerifiedISO(ctx context.Context, isoID string, sizeBytes int64, digest [sha256.Size]byte) error {
-	if !catalog.ValidUUID(isoID) || sizeBytes <= 0 {
+func (c *Catalog) RecordVerifiedISO(ctx context.Context, isoID string, sizeBytes int64, digest [sha256.Size]byte, sourceURL, sourceSHA256 string) error {
+	sourceURL = strings.TrimSpace(sourceURL)
+	sourceSHA256 = strings.ToLower(strings.TrimSpace(sourceSHA256))
+	if !catalog.ValidUUID(isoID) || sizeBytes <= 0 || (sourceSHA256 != "" && len(sourceSHA256) != 64) {
 		return catalog.ErrInvalidSpecification
 	}
 	tx, err := c.pool.Begin(ctx)
@@ -167,16 +172,19 @@ func (c *Catalog) RecordVerifiedISO(ctx context.Context, isoID string, sizeBytes
 			return err
 		}
 	}
-	var projectID, state string
+	var projectID, state, existingSourceURL, existingSourceSHA256 string
 	var existingSize int64
 	var existingDigest []byte
-	err = tx.QueryRow(ctx, `SELECT coalesce(project_id::text, ''), state, size_bytes, coalesce(raw_sha256, decode('', 'hex'))
-		FROM latticeve.isos WHERE id = $1 FOR UPDATE`, isoID).Scan(&projectID, &state, &existingSize, &existingDigest)
+	err = tx.QueryRow(ctx, `SELECT coalesce(project_id::text, ''), state, size_bytes, coalesce(raw_sha256, decode('', 'hex')), source_url, source_sha256
+		FROM latticeve.isos WHERE id = $1 FOR UPDATE`, isoID).Scan(&projectID, &state, &existingSize, &existingDigest, &existingSourceURL, &existingSourceSHA256)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ErrInvalidState
 	}
 	if err != nil {
 		return err
+	}
+	if existingSourceURL != sourceURL || existingSourceSHA256 != sourceSHA256 {
+		return catalog.ErrInvalidState
 	}
 	switch state {
 	case "preparing":

@@ -5,6 +5,7 @@ import { kinds, sectionOf, sections, systemOnlyKinds, teamAccessKinds, templateS
 import { initialValues, workflow } from './operationFields';
 import { choices, preview, validationError, vpcCIDROverlapWarning, type InputContext } from './operationInput';
 import { countUsedProviderIPs, ipv4PoolSize, otherPoolIPUsages } from './providerIPs';
+import { GiB, effectiveRootDisk, isCustomRootDisk, rootDiskDefaults } from './rootDisk';
 import type { components } from './schema';
 import { scopedHref } from './scopeLinks';
 
@@ -243,7 +244,33 @@ test('ISO registration supports URL and file upload modes and VM create-template
   assert.equal(init.minimum_cpus, '4');
   assert.equal(init.minimum_memory_bytes, '4096');
   assert.equal(init['minimum_memory_bytes:unit'], 'MiB');
+  assert.equal(init.architecture ?? '', '');
+
+  const vmPlan = workflow('vms', 'create', [], defaultScope);
+  const vmFields = vmPlan.steps.flatMap(s => s.fields);
+  assert.ok(vmFields.some(f => f.key === 'iso_id'));
+  assert.ok(vmFields.some(f => f.key === 'root_disk_bytes'));
+  const templateField = vmFields.find(f => f.key === 'template_id')!;
+  const vmCtx = (values: Record<string, string>): InputContext => ({
+    kind: 'vms', action: 'create', values, data: emptyData(), issuer: ''
+  });
+  assert.match(validationError(templateField, vmCtx({})) ?? '', /template or a boot ISO/i);
+  assert.equal(validationError(templateField, vmCtx({ iso_id: 'iso-1' })), undefined);
+  assert.match(validationError(templateField, vmCtx({ template_id: 'tpl-1', iso_id: 'iso-1' })) ?? '', /only one boot source/i);
 
   const ejectPlan = workflow('vms', 'eject-iso', [{ id: 'vm-1', name: 'win-gold' }], defaultScope);
   assert.equal(ejectPlan.title, 'Eject boot ISO');
+});
+
+test('non-GiB instance-type root disks are not sent as implicit overrides', () => {
+  const offeringBytes = 1.5 * GiB;
+  const defaults = rootDiskDefaults(offeringBytes, 1);
+  assert.equal(defaults.defaultBytes, offeringBytes);
+  assert.equal(defaults.inputGiB, 2);
+  const untouched = effectiveRootDisk(defaults.defaultBytes, false, defaults.inputGiB, true);
+  assert.equal(untouched, offeringBytes);
+  assert.equal(isCustomRootDisk(untouched, offeringBytes), false);
+  const customized = effectiveRootDisk(defaults.defaultBytes, true, defaults.inputGiB, true);
+  assert.equal(customized, 2 * GiB);
+  assert.equal(isCustomRootDisk(customized, offeringBytes), true);
 });

@@ -79,14 +79,21 @@ func (e *VMExecutor) storageVMExportTemplate(ctx context.Context, jobID string, 
 		if err != nil {
 			return err
 		}
-		if domState == "running" || domState == "paused" {
+		if domState != "shut off" && domState != "missing" {
 			return fmt.Errorf("VM %s must be stopped before creating a template (state=%s)", task.VMID, domState)
+		}
+	} else {
+		if e.Firecracker == nil {
+			return errors.New("firecracker manager is not configured")
+		}
+		if e.Firecracker.HasRunningUnit(ctx, task.VMID) {
+			return fmt.Errorf("VM %s must be stopped before creating a template", task.VMID)
 		}
 	}
 
 	fileName := "root.qcow2"
 	if task.Runtime == "firecracker" {
-		fileName = "root.ext4"
+		fileName = "rootfs.ext4"
 	}
 	diskID := strings.ToLower(task.RootDiskID)
 	projPath := filepath.Join(poolPath, "projects", strings.ToLower(task.ProjectID), diskID, fileName)
