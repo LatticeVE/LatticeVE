@@ -27,7 +27,11 @@ BEGIN
 		FROM pg_constraint
 		WHERE conrelid = 'latticeve.isos'::regclass
 			AND contype = 'c'
-			AND (pg_get_constraintdef(oid) LIKE '%btrim(url)%' OR pg_get_constraintdef(oid) LIKE '%state IN%')
+			AND (
+				pg_get_constraintdef(oid) LIKE '%url%'
+				OR pg_get_constraintdef(oid) LIKE '%state%'
+				OR conname IN ('isos_state_v58_check', 'isos_raw_sha256_len_check')
+			)
 	LOOP
 		EXECUTE format('ALTER TABLE latticeve.isos DROP CONSTRAINT IF EXISTS %I', c.conname);
 	END LOOP;
@@ -41,9 +45,11 @@ ALTER TABLE latticeve.isos
 	ADD COLUMN IF NOT EXISTS import_error text NOT NULL DEFAULT '';
 
 ALTER TABLE latticeve.isos
+	DROP CONSTRAINT IF EXISTS isos_state_v58_check,
 	ADD CONSTRAINT isos_state_v58_check CHECK (state IN ('preparing', 'ready', 'error', 'deleting', 'deleted'));
 
 ALTER TABLE latticeve.isos
+	DROP CONSTRAINT IF EXISTS isos_raw_sha256_len_check,
 	ADD CONSTRAINT isos_raw_sha256_len_check CHECK (raw_sha256 IS NULL OR octet_length(raw_sha256) = 32);
 
 CREATE INDEX IF NOT EXISTS isos_pending_imports_idx

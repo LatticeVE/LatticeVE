@@ -3727,13 +3727,76 @@ func testRemainingFeaturesPostgres(
 		}
 	}
 
-	// 5. ISOs, SSH keys, and Invites.
+	// 5. ISOs (legacy + Secondary Storage + ISO boot + custom root_disk_bytes + CreateTemplateFromVM), SSH keys, and Invites.
 	iso, err := catalogStore.CreateISO(ctx, catalog.ISOSpec{ProjectID: projID, Name: "ubuntu-live", URL: "https://images.example.com/ubuntu.iso", OSType: "linux", SizeBytes: 1024})
 	if err != nil || !iso.Bootable {
 		t.Fatalf("CreateISO = %#v err=%v", iso, err)
 	}
-	if _, err := catalogStore.AttachISO(ctx, projID, iso.ID, fcVM.ID); err != nil {
-		t.Fatalf("AttachISO: %v", err)
+	// Firecracker VMs reject CD-ROM ISO attachment.
+	if _, err := catalogStore.AttachISO(ctx, projID, iso.ID, fcVM.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("AttachISO on firecracker VM = %v, want ErrConflict", err)
+	}
+
+	// Secondary Storage ISO upload, ISO-boot KVM VM with custom root_disk_bytes, eject ISO, and CreateTemplateFromVM.
+	secISO, err := catalogStore.CreateISO(ctx, catalog.ISOSpec{
+		ProjectID: projID, Name: "win-installer", OSType: "windows", Architecture: "amd64", UploadPending: true,
+	})
+	if err != nil || secISO.State != "preparing" || secISO.Stored {
+		t.Fatalf("CreateISO upload_pending = %#v err=%v", secISO, err)
+	}
+	if err := catalogStore.RecordVerifiedISO(ctx, secISO.ID, 4096, rawDigest); err != nil {
+		t.Fatalf("RecordVerifiedISO: %v", err)
+	}
+	const customRootDisk = int64(2) << 30
+	isoVM, _, err := catalogStore.CreateVM(ctx, adminIdentity, projID, catalog.VMCreateSpec{
+		Name: "iso-install-vm", ISOID: secISO.ID, OfferingID: vmOfferingID, RootDiskBytes: customRootDisk,
+		StoragePoolID: poolID, IdempotencyKey: "iso-install-vm-create",
+	})
+	if err != nil {
+		t.Fatalf("CreateVM from ISO with custom root disk: %v", err)
+	}
+	if isoVM.Runtime != "libvirt" || isoVM.ISOID != secISO.ID || isoVM.TemplateID != "" || isoVM.RootDiskBytes != customRootDisk {
+		t.Fatalf("isoVM = %#v, want libvirt iso_id=%s empty template_id root_disk=%d", isoVM, secISO.ID, customRootDisk)
+	}
+	// Claim isoVM's create job (draining any earlier queued jobs on hostID) to verify
+	// BootISOID, empty TemplateID, custom RootDiskBytes, and real root_disk_id creation.
+	var claimedISOCreate bool
+	for i := 0; i < 16; i++ {
+		claim, ok, err := catalogStore.ClaimHostVMTask(ctx, hostID, hostFP, time.Minute)
+		if err != nil {
+			t.Fatalf("ClaimHostVMTask(isoVM create): %v", err)
+		}
+		if !ok {
+			break
+		}
+		if claim.VMID == isoVM.ID && claim.Action == "create" {
+			if claim.BootISOID != secISO.ID || claim.TemplateID != "" || claim.RootDiskBytes != customRootDisk {
+				t.Fatalf("isoVM create task = %#v, want boot_iso_id=%s empty template_id root_disk=%d", claim, secISO.ID, customRootDisk)
+			}
+			if err := catalogStore.HostCanDownloadISO(ctx, hostID, hostFP, secISO.ID); err != nil {
+				t.Fatalf("HostCanDownloadISO: %v", err)
+			}
+			claimedISOCreate = true
+		}
+		if err := catalogStore.CompleteHostVMTask(ctx, hostID, hostFP, claim.JobID, claim.FencingToken); err != nil {
+			t.Fatalf("CompleteHostVMTask(drain %s/%s): %v", claim.Action, claim.JobID, err)
+		}
+		if claimedISOCreate {
+			break
+		}
+	}
+	if !claimedISOCreate {
+		t.Fatalf("did not claim create task for isoVM %s", isoVM.ID)
+	}
+	if err := catalogStore.DeleteISO(ctx, projID, secISO.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DeleteISO while referenced by VM iso_id = %v, want ErrConflict", err)
+	}
+	if _, err := catalogStore.DetachVMISO(ctx, projID, isoVM.ID); err != nil {
+		t.Fatalf("DetachVMISO: %v", err)
+	}
+	// Legacy ISO attach/detach/delete on the libvirt VM.
+	if _, err := catalogStore.AttachISO(ctx, projID, iso.ID, isoVM.ID); err != nil {
+		t.Fatalf("AttachISO on libvirt VM: %v", err)
 	}
 	if err := catalogStore.DeleteISO(ctx, projID, iso.ID); !errors.Is(err, catalog.ErrConflict) {
 		t.Fatalf("DeleteISO while attached = %v, want ErrConflict", err)
@@ -3743,6 +3806,30 @@ func testRemainingFeaturesPostgres(
 	}
 	if err := catalogStore.DeleteISO(ctx, projID, iso.ID); err != nil {
 		t.Fatalf("DeleteISO: %v", err)
+	}
+	// Export the stopped isoVM into a reusable template.
+	exportedTpl, err := catalogStore.CreateTemplateFromVM(ctx, adminIdentity, catalog.CreateTemplateFromVMSpec{
+		ProjectID: projID, VMID: isoVM.ID, Name: "win-golden", OSType: "windows", Architecture: "amd64",
+		MinimumCPUs: 2, MinimumMemoryBytes: 1 << 30,
+	})
+	if err != nil || exportedTpl.State != "preparing" || exportedTpl.SourceVMID != isoVM.ID || !exportedTpl.Importing {
+		t.Fatalf("CreateTemplateFromVM = %#v err=%v", exportedTpl, err)
+	}
+	stTask, ok, err := catalogStore.ClaimHostVMTask(ctx, hostID, hostFP, time.Minute)
+	if err != nil || !ok || stTask.Action != "vm_export_template" || stTask.Storage == nil || stTask.Storage.TemplateID != exportedTpl.ID {
+		t.Fatalf("ClaimHostVMTask vm_export_template = (%#v, %t, %v)", stTask, ok, err)
+	}
+	if err := catalogStore.HostCanUploadExportTemplate(ctx, hostID, hostFP, stTask.JobID, stTask.FencingToken, exportedTpl.ID); err != nil {
+		t.Fatalf("HostCanUploadExportTemplate: %v", err)
+	}
+	if err := catalogStore.RecordVerifiedRawTemplate(ctx, exportedTpl.ID, 4096, rawDigest); err != nil {
+		t.Fatalf("RecordVerifiedRawTemplate exported: %v", err)
+	}
+	if err := catalogStore.CompleteHostVMTask(ctx, hostID, hostFP, stTask.JobID, stTask.FencingToken); err != nil {
+		t.Fatalf("CompleteHostVMTask vm_export_template: %v", err)
+	}
+	if err := catalogStore.DeleteISO(ctx, projID, secISO.ID); err != nil {
+		t.Fatalf("DeleteISO after DetachVMISO: %v", err)
 	}
 
 	sshKey, _, err := catalogStore.CreateSSHKey(ctx, catalog.SSHKeySpec{
