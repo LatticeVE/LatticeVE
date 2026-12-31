@@ -27,13 +27,21 @@ func TestHashAndVerifyPasswordUniqueSalt(t *testing.T) {
 	if VerifyPassword("wrong-password-1234", h1) {
 		t.Fatalf("VerifyPassword accepted wrong password")
 	}
-	// Tampered hash must be rejected.
-	tampered := h1[:len(h1)-1] + "A"
-	if tampered == h1 {
-		tampered = h1[:len(h1)-1] + "B"
+	// Tampered hash (both payload byte and trailing base64 padding bits) must be rejected.
+	mid := len(h1) - 5
+	tamperedMid := h1[:mid] + "A" + h1[mid+1:]
+	if tamperedMid == h1 {
+		tamperedMid = h1[:mid] + "B" + h1[mid+1:]
 	}
-	if VerifyPassword(pw, tampered) {
-		t.Fatalf("VerifyPassword accepted tampered hash")
+	if VerifyPassword(pw, tamperedMid) {
+		t.Fatalf("VerifyPassword accepted tampered hash payload")
+	}
+	tamperedLast := h1[:len(h1)-1] + "A"
+	if tamperedLast == h1 {
+		tamperedLast = h1[:len(h1)-1] + "B"
+	}
+	if VerifyPassword(pw, tamperedLast) {
+		t.Fatalf("VerifyPassword accepted tampered trailing base64 character")
 	}
 }
 
