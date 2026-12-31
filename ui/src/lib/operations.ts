@@ -226,8 +226,12 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       return 'Load balancer backends updated';
     case 'create-global':
       if (kind === 'templates') {
-        await unwrap(client.POST('/api/v1/templates', { body: body('createTemplate', values) }));
-        return 'Global template registered';
+        const { template } = await unwrap(client.POST('/api/v1/templates', { body: body('createTemplate', values) }));
+        if (values.import_source === 'file' && file) {
+          const result = await upload(`/api/v1/templates/${encodeURIComponent(template.id)}/import`, file, onProgress) as { raw_sha256: string; raw_size_bytes: number };
+          return { title: 'Global template ready', description: 'The controller verified and stored the uploaded image.', fields: { Template: template.name, 'SHA-256': result.raw_sha256, Size: bytes(result.raw_size_bytes) } };
+        }
+        return values.source_url?.trim() ? 'Global template registered — importing from URL' : 'Global template registered';
       }
       if (kind === 'vm-offerings') {
         await unwrap(client.POST('/api/v1/vm-offerings', { body: body('createVMOffering', values) }));
@@ -286,6 +290,14 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       if (kind === 'projects' && action === 'delete') {
         await unwrap(client.DELETE('/api/v1/projects/{projectID}', { params: { path: { projectID: row.id } } }));
         return 'Project deleted';
+      }
+      if (kind === 'templates' && action === 'delete') {
+        if (row.project_id) {
+          await unwrap(client.DELETE('/api/v1/projects/{projectID}/templates/{templateID}', { params: { path: { projectID: row.project_id, templateID: row.id } } }));
+        } else {
+          await unwrap(client.DELETE('/api/v1/templates/{templateID}', { params: { path: { templateID: row.id } } }));
+        }
+        return 'Template deleted';
       }
       if (kind === 'vpc-peerings' && action === 'delete') {
         await unwrap(client.DELETE('/api/v1/projects/{projectID}/vpc-peerings/{peeringID}', { params: { path: { projectID, peeringID: row.id } } }));
@@ -414,10 +426,19 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
     case 'agent-ca':
       await unwrap(client.POST('/api/v1/cluster/agent-ca/stage', { body: body('stageAgentCA', values) }));
       return 'Agent CA staged';
-    case 'templates':
-      if (projectID) await unwrap(client.POST('/api/v1/projects/{projectID}/templates', { params: project, body: body('createProjectTemplate', values) }));
-      else await unwrap(client.POST('/api/v1/templates', { body: body('createTemplate', values) }));
-      return 'Template registered';
+    case 'templates': {
+      const { template } = projectID
+        ? await unwrap(client.POST('/api/v1/projects/{projectID}/templates', { params: project, body: body('createProjectTemplate', values) }))
+        : await unwrap(client.POST('/api/v1/templates', { body: body('createTemplate', values) }));
+      if (values.import_source === 'file' && file) {
+        const path = template.project_id
+          ? `/api/v1/projects/${encodeURIComponent(template.project_id)}/templates/${encodeURIComponent(template.id)}/import`
+          : `/api/v1/templates/${encodeURIComponent(template.id)}/import`;
+        const result = await upload(path, file, onProgress) as { raw_sha256: string; raw_size_bytes: number };
+        return { title: 'Template ready', description: 'The controller verified and stored the uploaded image.', fields: { Template: template.name, 'SHA-256': result.raw_sha256, Size: bytes(result.raw_size_bytes) } };
+      }
+      return values.source_url?.trim() ? 'Template registered — importing from URL' : 'Template registered';
+    }
     case 'vm-offerings':
       if (projectID) await unwrap(client.POST('/api/v1/projects/{projectID}/vm-offerings', { params: project, body: body('createProjectVMOffering', values) }));
       else await unwrap(client.POST('/api/v1/vm-offerings', { body: body('createVMOffering', values) }));

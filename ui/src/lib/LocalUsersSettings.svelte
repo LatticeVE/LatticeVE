@@ -254,7 +254,7 @@
                       </button>
                     {/if}
                     <button class="btn small" type="button" title="Reset password" disabled={busy} onclick={() => { resetTarget = u; resetPassword = ''; resetConfirm = ''; resetMustChange = true; resetError = ''; }}>
-                      <KeyRound size={14}/>Reset PW
+                      <KeyRound size={14}/>Reset password
                     </button>
                     <button class="btn small" type="button" title={u.state === 'active' ? 'Disable user' : 'Enable user'} disabled={busy} onclick={() => void toggleState(u)}>
                       {#if u.state === 'active'}<UserX size={14}/>Disable{:else}<UserCheck size={14}/>Enable{/if}

@@ -29,7 +29,7 @@
   const multiline = $derived(['cloud_init_user_data', 'description', 'ssh_authorized_keys', 'certificate_pem', 'backends', 'public_key'].includes(key));
   const template = $derived(ctx.data.templates.find(row => row.id === ctx.values.template_id?.trim()));
   const numeric = $derived(rule.type === 'integer');
-  const full = $derived(multiline || rule.format === 'uuid' || ['name', 'confirm', 'image_ref', 'issuer', 'subject', 'file', 'management_address', 'mac_address', 'runtime'].includes(key));
+  const full = $derived(multiline || rule.format === 'uuid' || ['name', 'confirm', 'image_ref', 'issuer', 'subject', 'file', 'source_url', 'source_sha256', 'management_address', 'mac_address', 'runtime'].includes(key));
   const error = $derived((attempted || touched || (value && (select || !!ctx.confirm))) ? validationError(field, ctx) : undefined);
   const hint = $derived.by(() => {
     if (key === 'template_id' && template) return templateInfo(template);
@@ -66,6 +66,8 @@
       case 'cloud_init_user_data': return '#cloud-config';
       case 'ssh_authorized_keys': return 'ssh-ed25519 …';
       case 'public_key': return 'ssh-ed25519 AAAA… (leave blank to auto-generate Ed25519 keypair)';
+      case 'source_url': return 'https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img';
+      case 'source_sha256': return '64-character hex SHA-256 checksum';
       default: return '';
     }
   });

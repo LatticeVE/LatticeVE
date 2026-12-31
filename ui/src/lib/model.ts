@@ -116,6 +116,7 @@ export const zoneKinds: Kind[] = ['hosts', 'provider-networks', 'storage-pools']
 export const keyOf = (row: Row): string => row.id ?? row.fingerprint;
 export const nameOf = (row: Row): string => row.name ?? row.title ?? row.address ?? row.email ?? row.subject ?? row.mac_address ?? row.action ?? keyOf(row);
 export const title = (s: string) => s.charAt(0).toUpperCase() + s.slice(1).replaceAll('_', ' ');
+export const templateState = (row: Row): string => row.state === 'preparing' ? (row.source_url ? 'importing' : 'awaiting_upload') : String(row.state ?? '');
 export function bytes(n: number): string {
   if (!Number.isFinite(n)) return '—';
   const i = n > 0 ? Math.min(5, Math.floor(Math.log2(n) / 10)) : 0;
@@ -127,7 +128,8 @@ export function tone(s: string) {
   switch (s) {
     case 'ready': case 'running': case 'active': case 'enabled': case 'succeeded': case 'resolved': case 'available': case 'attached': return 'success';
     case 'error': case 'failed': case 'unreachable': case 'critical': case 'degraded': return 'danger';
-    case 'maintenance': case 'retiring': case 'deleting': case 'open': case 'warning': case 'down': return 'warning';
+    case 'maintenance': case 'retiring': case 'deleting': case 'open': case 'warning': case 'down': case 'awaiting_upload': return 'warning';
+    case 'importing': return 'pending';
     case 'disabled': case 'stopped': case 'deleted': case 'retired': case 'revoked': return 'neutral';
     case 'system_admin': case 'account_admin': case 'project_admin': return 'pending';
     case 'project_operator': return 'success';

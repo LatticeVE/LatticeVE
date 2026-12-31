@@ -17,7 +17,7 @@
   import {
     ArrowDown, ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, ChevronsUpDown,
     CircleCheckBig, CircleHelp, Clock3, Columns3, Download, Expand, Link2, ListFilter,
-    MapPin, Pencil, Play, Plus, RotateCcw, Search, Shield, Square, SquareTerminal, Trash2, Unlink, X
+    MapPin, Pencil, Play, Plus, RotateCcw, Search, Shield, Square, SquareTerminal, Trash2, Unlink, Upload, X
   } from '@lucide/svelte';
   import { Popover } from 'bits-ui';
   import {
@@ -28,7 +28,7 @@
   import Copy from './Copy.svelte';
   import { columns, display, referencedName, references, type Field } from './columns';
   import { consoleUnavailable } from './consoleAvailability';
-  import { keyOf, nameOf, title, views, type Data, type Kind, type RequestAction, type Row } from './model';
+  import { keyOf, nameOf, templateState, title, views, type Data, type Kind, type RequestAction, type Row } from './model';
   import { roleLabel } from './roles';
 
   let { kind, rows, data, memory, toolbar, inspect, request }: {
@@ -74,11 +74,12 @@
   const zoneOptions = $derived(data.zones.filter(zone => rows.some(row => row.zone_id === zone.id)));
   const hasZoneFilter = $derived(zoneOptions.length > 1);
   const activeZoneFilter = $derived(hasZoneFilter && zoneOptions.some(zone => zone.id === zoneFilter) ? zoneFilter : '');
+  const stateValue = (row: Row) => kind === 'templates' ? templateState(row) : (filterKey ? row[filterKey] : undefined);
   const options = $derived.by(() => {
     if (!filterKey) return [];
     const values = new Set<string>();
     for (const row of rows) {
-      const value = row[filterKey];
+      const value = stateValue(row);
       if (typeof value === 'string' && value) values.add(value);
     }
     if (filter) values.add(filter);
@@ -88,7 +89,7 @@
   // Search all inventory fields, even hidden columns, and the full underlying keys.
   const query = $derived(search.trim().toLowerCase());
   function matches(row: Row) {
-    if (filterKey && filter && row[filterKey] !== filter) return false;
+    if (filterKey && filter && stateValue(row) !== filter) return false;
     if (activeZoneFilter && row.zone_id !== activeZoneFilter) return false;
     if (!query || keyOf(row).toLowerCase().includes(query)) return true;
     return fields.some((field) => {
@@ -430,7 +431,7 @@
                       </div>
                     {:else if field.format === 'state'}
                       <div class="inline-value">
-                        <Badge {value} />
+                        <Badge value={kind === 'templates' && field.key === 'state' ? templateState(row) : value} />
                         {#if kind === 'vms' && row.desired_generation !== row.observed_generation}
                           <span class="pending" title={`Observed generation ${row.observed_generation}, desired ${row.desired_generation}`}>
                             <Clock3 size={13} /><span class="sr-only">Pending generation</span>
@@ -535,6 +536,11 @@
                     {:else if kind === 'autoscale-groups'}
                       <button class="icon" type="button" title="Scale AutoScale group" aria-label={`Scale ${row.name}`} onclick={() => request('scale', [row])}><Pencil size={14}/></button>
                       <button class="icon danger-icon" type="button" title="Delete AutoScale group" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
+                    {:else if kind === 'templates'}
+                      {#if row.state === 'preparing' && !row.source_url}
+                        <button class="icon" type="button" title="Upload raw image" aria-label={`Upload image for ${row.name}`} onclick={() => request('import', [row])}><Upload size={14}/></button>
+                      {/if}
+                      <button class="icon danger-icon" type="button" title="Delete template" aria-label={`Delete ${row.name}`} onclick={() => request('delete', [row])}><Trash2 size={14}/></button>
                     {:else if kind === 'isos' && row.state !== 'deleting'}
                       {#if !row.attached_vm_id}
                         <button class="icon" type="button" title="Attach ISO" aria-label={`Attach ${row.name}`} onclick={() => request('attach', [row])}><Link2 size={14}/></button>

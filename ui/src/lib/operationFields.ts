@@ -46,6 +46,7 @@ const labels: Values = {
   k3s_version: 'K3s version', cni: 'CNI', ssh_authorized_keys: 'SSH public keys',
   auto_upgrade_enabled: 'Auto-upgrade', upgrade_channel: 'Upgrade channel',
   cloud_init_user_data: 'Cloud-init user data', image_ref: 'Image reference', os_type: 'OS type',
+  import_source: 'Image source', source_url: 'Image URL (HTTPS)', source_sha256: 'Expected SHA-256 (optional)',
   cpus: 'vCPUs', minimum_cpus: 'Minimum vCPUs', minimum_memory_bytes: 'Minimum memory',
   memory_bytes: 'Memory', root_disk_bytes: 'Root disk', capacity_bytes: 'Total capacity',
   vcpus: 'vCPUs', public_ipv4: 'Public IPv4 addresses', storage_bytes: 'Storage',
@@ -194,6 +195,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
       if (kind === 'bgp-peers') return irreversible('Delete BGP peer', 'Remove this BGP peer session.', 'Dynamic routes exchanged with this peer will be withdrawn.', nameOf(target));
       if (kind === 'zones') return irreversible('Delete zone', 'Remove this empty zone. Zones with active hosts, storage pools, provider networks, VPCs, networks, or volumes cannot be deleted.', 'This cannot be undone.', nameOf(target));
       if (kind === 'projects') return irreversible('Delete project', 'Remove this empty project. Projects with active workloads, networks, VPCs, volumes, or in-flight jobs cannot be deleted.', 'This cannot be undone.', nameOf(target));
+      if (kind === 'templates') return irreversible('Delete template', 'Remove this template from the catalog.', 'Templates referenced by active VMs or K3s clusters cannot be deleted. This cannot be undone.', nameOf(target));
       return irreversible('Delete cluster', 'Mark this K3s cluster for deletion.', 'Cluster workloads and nodes are at risk of permanent loss. Back up your data and move workloads first.', nameOf(target));
     case 'attach':
       if (kind === 'instance-groups') return form('Add instance to group', 'Add a project instance to this group.', schemas.addInstanceGroupVM);
@@ -219,8 +221,14 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
     case 'associate': return form('Associate floating IP', 'Map this floating IP (1:1 NAT) to a project port.', schemas.associateFloatingIP);
     case 'disassociate': return { ...form('Disassociate floating IP', 'Remove the 1:1 NAT mapping from the current port.'), warning: 'Traffic to this floating IP will stop reaching the instance.' };
     case 'create-global':
-      if (kind === 'templates') return form('Register global template', 'Register a global template visible to all projects.', schemas.createTemplate, {
-        Image: ['name', 'image_ref', 'os_type', 'format'], Requirements: ['minimum_cpus', 'minimum_memory_bytes']
+      if (kind === 'templates') return form('Register global template', 'Register a global template visible to all projects and import its image from an HTTPS URL or local raw file.', {
+        ...schemas.createTemplate,
+        import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },
+        file: { type: 'file', required: false }
+      }, {
+        Image: ['name', 'image_ref', 'os_type', 'format'],
+        Source: ['import_source', 'source_url', 'source_sha256', 'file'],
+        Requirements: ['minimum_cpus', 'minimum_memory_bytes']
       });
       if (kind === 'vm-offerings') return form('Create global VM offering', 'Define a global VM offering visible to all projects.', schemas.createVMOffering);
       return form('Create global network offering', 'Define a global network offering visible to all projects.', schemas.createNetworkOffering);
@@ -291,8 +299,14 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
     case 'hosts': return form('Register host', 'Register inventory only. The host starts as discovered without enrollment or capacity.', schemas.registerZoneHost);
     case 'storage-pools': return form('Register storage pool', 'Available capacity remains zero until an agent verifies the pool.', schemas.registerZoneStoragePool);
     case 'vm-offerings': return form('Create VM offering', 'Define requested resources. This does not reserve host capacity.', schemas.createVMOffering);
-    case 'templates': return form('Register template', 'Registration creates a preparing template. Import the image separately to verify it.', schemas.createTemplate, {
-      Image: ['name', 'image_ref', 'os_type', 'format'], Requirements: ['minimum_cpus', 'minimum_memory_bytes']
+    case 'templates': return form('Register template', 'Register a template and import its image from an HTTPS URL or upload a local raw disk image.', {
+      ...schemas.createTemplate,
+      import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },
+      file: { type: 'file', required: false }
+    }, {
+      Image: ['name', 'image_ref', 'os_type', 'format'],
+      Source: ['import_source', 'source_url', 'source_sha256', 'file'],
+      Requirements: ['minimum_cpus', 'minimum_memory_bytes']
     });
     case 'agent-ca': return form('Stage agent CA', 'Add the public CA certificate for rotation. Do not paste a private key.', schemas.stageAgentCA);
     case 'zones': return form('Create zone', 'Create a zone in inventory. This does not provision hosts.', schemas.createZone);
