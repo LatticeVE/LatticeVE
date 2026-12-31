@@ -97,11 +97,49 @@ func lockK3sProjectQuotaTx(ctx context.Context, tx pgx.Tx, projectID string) (k3
 	return state, nil
 }
 
+func (q k3sProjectQuotaState) check(addInst, addCPUs, addMemory, addDisk int64) error {
+	if err := quotaExceededErr(q.limits, "instances", q.usedInst, addInst); err != nil {
+		return err
+	}
+	if err := quotaExceededErr(q.limits, "vcpus", q.usedCPUs, addCPUs); err != nil {
+		return err
+	}
+	if err := quotaExceededErr(q.limits, "memory_bytes", q.usedMemory, addMemory); err != nil {
+		return err
+	}
+	if err := quotaExceededErr(q.limits, "storage_bytes", q.usedDisk, addDisk); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (q k3sProjectQuotaState) exceeds(addInst, addCPUs, addMemory, addDisk int64) bool {
-	return quotaExceeded(q.limits, "instances", q.usedInst, addInst) ||
-		quotaExceeded(q.limits, "vcpus", q.usedCPUs, addCPUs) ||
-		quotaExceeded(q.limits, "memory_bytes", q.usedMemory, addMemory) ||
-		quotaExceeded(q.limits, "storage_bytes", q.usedDisk, addDisk)
+	return q.check(addInst, addCPUs, addMemory, addDisk) != nil
+}
+
+func validateK3sAutoscaleSettings(autoEnabled bool, wCount, minW, maxW, upCPU, downCPU, cooldown int) error {
+	if minW < 0 {
+		return fmt.Errorf("%w: min_workers (%d) must be >= 0", catalog.ErrInvalidSpecification, minW)
+	}
+	if maxW < minW {
+		return fmt.Errorf("%w: max_workers (%d) must be >= min_workers (%d)", catalog.ErrInvalidSpecification, maxW, minW)
+	}
+	if maxW > 100 {
+		return fmt.Errorf("%w: max_workers (%d) must be <= 100", catalog.ErrInvalidSpecification, maxW)
+	}
+	if upCPU < 1 || upCPU > 100 {
+		return fmt.Errorf("%w: scale_up_cpu_percent (%d) must be between 1 and 100", catalog.ErrInvalidSpecification, upCPU)
+	}
+	if downCPU < 0 || downCPU >= upCPU {
+		return fmt.Errorf("%w: scale_down_cpu_percent (%d) must be >= 0 and less than scale_up_cpu_percent (%d)", catalog.ErrInvalidSpecification, downCPU, upCPU)
+	}
+	if cooldown < 0 {
+		return fmt.Errorf("%w: cooldown_seconds (%d) must be >= 0", catalog.ErrInvalidSpecification, cooldown)
+	}
+	if autoEnabled && (wCount < minW || wCount > maxW) {
+		return fmt.Errorf("%w: worker_count (%d) must be between min_workers (%d) and max_workers (%d) when autoscaling is enabled", catalog.ErrInvalidSpecification, wCount, minW, maxW)
+	}
+	return nil
 }
 
 func (c *Catalog) ListK3sClusters(ctx context.Context, projectID string) ([]catalog.K3sCluster, error) {
@@ -218,36 +256,36 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 	var netState string
 	err = tx.QueryRow(ctx, `SELECT state FROM latticeve.networks WHERE id = $1 AND project_id = $2 FOR SHARE`, spec.NetworkID, spec.ProjectID).Scan(&netState)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.K3sCluster{}, "", catalog.ErrNotFound
+		return catalog.K3sCluster{}, "", fmt.Errorf("%w: network not found in project", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return catalog.K3sCluster{}, "", err
 	}
 	if netState == "deleting" || netState == "error" {
-		return catalog.K3sCluster{}, "", catalog.ErrConflict
+		return catalog.K3sCluster{}, "", fmt.Errorf("%w: network is in state %q and cannot be used for a new cluster", catalog.ErrConflict, netState)
 	}
 
 	runtime := strings.TrimSpace(spec.Runtime)
 	if runtime != "" && runtime != "firecracker" && runtime != "libvirt" {
-		return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+		return catalog.K3sCluster{}, "", fmt.Errorf("%w: runtime must be firecracker or libvirt", catalog.ErrInvalidSpecification)
 	}
 	arch := strings.TrimSpace(spec.Architecture)
 	if arch != "" && arch != "amd64" && arch != "arm64" {
-		return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+		return catalog.K3sCluster{}, "", fmt.Errorf("%w: architecture must be amd64 or arm64", catalog.ErrInvalidSpecification)
 	}
 	if spec.TemplateID == "" {
 		if runtime == "" {
 			runtime = "firecracker"
 		}
 		if runtime != "firecracker" {
-			return catalog.K3sCluster{}, "", catalog.ErrK3sImageUnavailable
+			return catalog.K3sCluster{}, "", fmt.Errorf("%w: template_id is required when runtime is %q (automatic image resolution only applies to official firecracker images)", catalog.ErrK3sImageUnavailable, runtime)
 		}
 		if arch == "" {
 			arch = "amd64"
 		}
 		tpl, resolveErr := resolveOfficialK3sTemplateRow(ctx, tx, spec.K3sVersion, "firecracker_ext4", arch)
 		if errors.Is(resolveErr, pgx.ErrNoRows) {
-			return catalog.K3sCluster{}, "", catalog.ErrK3sImageUnavailable
+			return catalog.K3sCluster{}, "", fmt.Errorf("%w: no ready official K3s image found for version %s (%s, firecracker_ext4); import it from the K3s catalog first", catalog.ErrK3sImageUnavailable, spec.K3sVersion, arch)
 		}
 		if resolveErr != nil {
 			return catalog.K3sCluster{}, "", resolveErr
@@ -263,7 +301,7 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 	err = tx.QueryRow(ctx, `SELECT minimum_cpus, minimum_memory_bytes, format, architecture, official_k3s, k3s_version FROM latticeve.templates
 		WHERE id = $1 AND state = 'ready' AND (project_id IS NULL OR project_id = $2) FOR SHARE`, spec.TemplateID, spec.ProjectID).Scan(&minCPUs, &minMem, &tplFormat, &tplArch, &tplOfficial, &tplK3sVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.K3sCluster{}, "", catalog.ErrNotFound
+		return catalog.K3sCluster{}, "", fmt.Errorf("%w: template not found or not in ready state", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return catalog.K3sCluster{}, "", err
@@ -275,10 +313,10 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 		arch = "amd64"
 	}
 	if tplArch != "" && arch != tplArch {
-		return catalog.K3sCluster{}, "", catalog.ErrOfferingUnavailable
+		return catalog.K3sCluster{}, "", fmt.Errorf("%w: template architecture %q does not match requested cluster architecture %q", catalog.ErrOfferingUnavailable, tplArch, arch)
 	}
 	if tplOfficial && tplK3sVersion != "" && tplK3sVersion != spec.K3sVersion {
-		return catalog.K3sCluster{}, "", catalog.ErrTemplateVersionMismatch
+		return catalog.K3sCluster{}, "", fmt.Errorf("%w: selected official template is built for K3s %s, not %s", catalog.ErrTemplateVersionMismatch, tplK3sVersion, spec.K3sVersion)
 	}
 	if runtime == "" {
 		if tplFormat == "firecracker_ext4" {
@@ -288,7 +326,7 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 		}
 	}
 	if (runtime == "firecracker" && tplFormat != "firecracker_ext4") || (runtime == "libvirt" && tplFormat != "raw") {
-		return catalog.K3sCluster{}, "", catalog.ErrOfferingUnavailable
+		return catalog.K3sCluster{}, "", fmt.Errorf("%w: template format %q is incompatible with runtime %q", catalog.ErrOfferingUnavailable, tplFormat, runtime)
 	}
 
 	cni := strings.TrimSpace(spec.CNI)
@@ -296,7 +334,7 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 		cni = "cilium"
 	}
 	if cni != "cilium" && cni != "flannel" {
-		return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+		return catalog.K3sCluster{}, "", fmt.Errorf("%w: cni must be cilium or flannel", catalog.ErrInvalidSpecification)
 	}
 
 	var cbSecret [32]byte
@@ -322,19 +360,28 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 		sshKeys = append(sshKeys, pubKeys...)
 	}
 
-	for _, offID := range []string{spec.ControlPlaneOfferingID, spec.WorkerOfferingID} {
+	for _, item := range []struct {
+		label string
+		id    string
+	}{
+		{"control-plane instance type", spec.ControlPlaneOfferingID},
+		{"worker instance type", spec.WorkerOfferingID},
+	} {
 		var cpus int
 		var mem int64
 		err = tx.QueryRow(ctx, `SELECT cpus, memory_bytes FROM latticeve.vm_offerings
-			WHERE id = $1 AND state = 'enabled' AND (project_id IS NULL OR project_id = $2) FOR SHARE`, offID, spec.ProjectID).Scan(&cpus, &mem)
+			WHERE id = $1 AND state = 'enabled' AND (project_id IS NULL OR project_id = $2) FOR SHARE`, item.id, spec.ProjectID).Scan(&cpus, &mem)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return catalog.K3sCluster{}, "", catalog.ErrNotFound
+			return catalog.K3sCluster{}, "", fmt.Errorf("%w: %s not found or disabled", catalog.ErrNotFound, item.label)
 		}
 		if err != nil {
 			return catalog.K3sCluster{}, "", err
 		}
-		if cpus < minCPUs || mem < minMem {
-			return catalog.K3sCluster{}, "", catalog.ErrOfferingUnavailable
+		if cpus < minCPUs {
+			return catalog.K3sCluster{}, "", fmt.Errorf("%w: %s provides %d vCPU(s), but template requires at least %d", catalog.ErrOfferingUnavailable, item.label, cpus, minCPUs)
+		}
+		if mem < minMem {
+			return catalog.K3sCluster{}, "", fmt.Errorf("%w: %s provides %s memory, but template requires at least %s", catalog.ErrOfferingUnavailable, item.label, formatHumanBytes(mem), formatHumanBytes(minMem))
 		}
 	}
 
@@ -345,17 +392,17 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 	var poolPtr *string
 	if strings.TrimSpace(spec.StoragePoolID) != "" {
 		if !catalog.ValidUUID(spec.StoragePoolID) {
-			return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+			return catalog.K3sCluster{}, "", fmt.Errorf("%w: storage_pool_id must be a valid UUID", catalog.ErrInvalidSpecification)
 		}
 		var poolState string
 		if err := tx.QueryRow(ctx, `SELECT state FROM latticeve.storage_pools WHERE id = $1 FOR SHARE`, spec.StoragePoolID).Scan(&poolState); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				return catalog.K3sCluster{}, "", catalog.ErrNotFound
+				return catalog.K3sCluster{}, "", fmt.Errorf("%w: storage pool not found", catalog.ErrNotFound)
 			}
 			return catalog.K3sCluster{}, "", err
 		}
 		if poolState != "enabled" {
-			return catalog.K3sCluster{}, "", catalog.ErrConflict
+			return catalog.K3sCluster{}, "", fmt.Errorf("%w: storage pool is in state %q and must be enabled", catalog.ErrConflict, poolState)
 		}
 		p := spec.StoragePoolID
 		poolPtr = &p
@@ -382,9 +429,8 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 	if spec.CooldownSeconds != nil {
 		cooldown = *spec.CooldownSeconds
 	}
-	if minW < 0 || maxW < minW || maxW > 100 || upCPU < 1 || upCPU > 100 || downCPU < 0 || downCPU >= upCPU || cooldown < 0 ||
-		(spec.AutoscaleEnabled && (spec.WorkerCount < minW || spec.WorkerCount > maxW)) {
-		return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+	if err := validateK3sAutoscaleSettings(spec.AutoscaleEnabled, spec.WorkerCount, minW, maxW, upCPU, downCPU, cooldown); err != nil {
+		return catalog.K3sCluster{}, "", err
 	}
 
 	upgradeChannel := strings.TrimSpace(spec.UpgradeChannel)
@@ -392,7 +438,7 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 		upgradeChannel = "stable"
 	}
 	if !k3s.ValidUpgradeChannel(upgradeChannel) {
-		return catalog.K3sCluster{}, "", catalog.ErrInvalidSpecification
+		return catalog.K3sCluster{}, "", fmt.Errorf("%w: upgrade_channel must be stable, latest, or patch", catalog.ErrInvalidSpecification)
 	}
 
 	cluster, err := scanK3sCluster(tx.QueryRow(ctx, `INSERT INTO latticeve.k3s_clusters
@@ -415,29 +461,32 @@ func (c *Catalog) CreateK3sCluster(ctx context.Context, actor catalog.Principal,
 
 func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Principal, projectID, clusterID string, spec catalog.K3sClusterScaleSpec) (catalog.K3sCluster, error) {
 	if !validIdentity(actor) || !catalog.ValidUUID(projectID) || !catalog.ValidUUID(clusterID) {
-		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+		return catalog.K3sCluster{}, fmt.Errorf("%w: project_id and cluster_id must be valid UUIDs", catalog.ErrInvalidSpecification)
 	}
-	if spec.ControlPlaneCount == nil && spec.WorkerCount == nil && strings.TrimSpace(spec.K3sVersion) == "" &&
-		strings.TrimSpace(spec.TemplateID) == "" &&
+	spec.K3sVersion = strings.TrimSpace(spec.K3sVersion)
+	spec.TemplateID = strings.TrimSpace(spec.TemplateID)
+	spec.UpgradeChannel = strings.TrimSpace(spec.UpgradeChannel)
+	if spec.ControlPlaneCount == nil && spec.WorkerCount == nil && spec.K3sVersion == "" &&
+		spec.TemplateID == "" &&
 		spec.AutoscaleEnabled == nil && spec.MinWorkers == nil && spec.MaxWorkers == nil &&
 		spec.ScaleUpCPUPercent == nil && spec.ScaleDownCPUPercent == nil && spec.CooldownSeconds == nil &&
-		spec.AutoUpgradeEnabled == nil && strings.TrimSpace(spec.UpgradeChannel) == "" {
-		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+		spec.AutoUpgradeEnabled == nil && spec.UpgradeChannel == "" {
+		return catalog.K3sCluster{}, fmt.Errorf("%w: at least one cluster field must be provided", catalog.ErrInvalidSpecification)
 	}
 	if spec.ControlPlaneCount != nil && *spec.ControlPlaneCount != 1 && *spec.ControlPlaneCount != 3 && *spec.ControlPlaneCount != 5 {
-		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+		return catalog.K3sCluster{}, fmt.Errorf("%w: control_plane_count must be 1, 3, or 5", catalog.ErrInvalidSpecification)
 	}
 	if spec.WorkerCount != nil && (*spec.WorkerCount < 0 || *spec.WorkerCount > 100) {
-		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+		return catalog.K3sCluster{}, fmt.Errorf("%w: worker_count must be between 0 and 100", catalog.ErrInvalidSpecification)
 	}
 	if spec.K3sVersion != "" && !k3s.ValidK3sVersion(spec.K3sVersion) {
-		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+		return catalog.K3sCluster{}, fmt.Errorf("%w: k3s_version %q is invalid (expected e.g. v1.32.1+k3s1)", catalog.ErrInvalidSpecification, spec.K3sVersion)
 	}
 	if spec.TemplateID != "" && !catalog.ValidUUID(spec.TemplateID) {
-		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+		return catalog.K3sCluster{}, fmt.Errorf("%w: template_id must be a valid UUID", catalog.ErrInvalidSpecification)
 	}
-	if ch := strings.TrimSpace(spec.UpgradeChannel); ch != "" && !k3s.ValidUpgradeChannel(ch) {
-		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+	if spec.UpgradeChannel != "" && !k3s.ValidUpgradeChannel(spec.UpgradeChannel) {
+		return catalog.K3sCluster{}, fmt.Errorf("%w: upgrade_channel must be stable, latest, or patch", catalog.ErrInvalidSpecification)
 	}
 
 	tx, err := c.pool.Begin(ctx)
@@ -452,13 +501,13 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 	cur, err := scanK3sCluster(tx.QueryRow(ctx, `SELECT `+k3sClusterColumns+` FROM latticeve.k3s_clusters
 		WHERE id = $1 AND project_id = $2 FOR UPDATE`, clusterID, projectID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.K3sCluster{}, catalog.ErrNotFound
+		return catalog.K3sCluster{}, fmt.Errorf("%w: k3s cluster not found", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return catalog.K3sCluster{}, err
 	}
 	if cur.State == "deleting" || cur.State == "deleted" {
-		return catalog.K3sCluster{}, catalog.ErrInvalidState
+		return catalog.K3sCluster{}, fmt.Errorf("%w: cannot modify k3s cluster while in state %q", catalog.ErrInvalidState, cur.State)
 	}
 
 	cpCount := cur.ControlPlaneCount
@@ -474,23 +523,23 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 	nextState := cur.State
 	nextGen := cur.DesiredGeneration
 	if spec.TemplateID != "" && (spec.K3sVersion == "" || spec.K3sVersion == cur.K3sVersion) {
-		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+		return catalog.K3sCluster{}, fmt.Errorf("%w: template_id can only be changed when upgrading to a new k3s_version (current version is %s)", catalog.ErrInvalidSpecification, cur.K3sVersion)
 	}
 	if spec.ControlPlaneCount != nil || spec.WorkerCount != nil || (spec.K3sVersion != "" && spec.K3sVersion != cur.K3sVersion) {
 		nextState = "reconciling"
 		nextGen++
 	}
 	if cur.State == "upgrading" && (cpCount != cur.ControlPlaneCount || wCount != cur.WorkerCount) {
-		return catalog.K3sCluster{}, catalog.ErrInvalidState
+		return catalog.K3sCluster{}, fmt.Errorf("%w: cannot scale cluster nodes while an upgrade is in progress", catalog.ErrInvalidState)
 	}
 	if spec.K3sVersion != "" && spec.K3sVersion != cur.K3sVersion {
 		if cur.State == "upgrading" {
-			return catalog.K3sCluster{}, catalog.ErrInvalidState
+			return catalog.K3sCluster{}, fmt.Errorf("%w: cluster is already upgrading", catalog.ErrInvalidState)
 		}
 		if err := k3s.ValidateK3sUpgrade(cur.K3sVersion, spec.K3sVersion); err != nil {
 			return catalog.K3sCluster{}, fmt.Errorf("%w: %w", catalog.ErrInvalidSpecification, err)
 		}
-		targetTemplate, err := resolveK3sUpgradeTemplateTx(ctx, tx, projectID, clusterID, spec.K3sVersion, strings.TrimSpace(spec.TemplateID))
+		targetTemplate, err := resolveK3sUpgradeTemplateTx(ctx, tx, projectID, clusterID, spec.K3sVersion, spec.TemplateID)
 		if err != nil {
 			return catalog.K3sCluster{}, err
 		}
@@ -503,8 +552,8 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 		autoUpgrade = *spec.AutoUpgradeEnabled
 	}
 	upgradeChannel := cur.UpgradeChannel
-	if ch := strings.TrimSpace(spec.UpgradeChannel); ch != "" {
-		upgradeChannel = ch
+	if spec.UpgradeChannel != "" {
+		upgradeChannel = spec.UpgradeChannel
 	}
 	autoEnabled := cur.AutoscaleEnabled
 	if spec.AutoscaleEnabled != nil {
@@ -530,9 +579,8 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 	if spec.CooldownSeconds != nil {
 		cooldown = *spec.CooldownSeconds
 	}
-	if minW < 0 || maxW < minW || maxW > 100 || upCPU < 1 || upCPU > 100 || downCPU < 0 || downCPU >= upCPU || cooldown < 0 ||
-		(autoEnabled && (wCount < minW || wCount > maxW)) {
-		return catalog.K3sCluster{}, catalog.ErrInvalidSpecification
+	if err := validateK3sAutoscaleSettings(autoEnabled, wCount, minW, maxW, upCPU, downCPU, cooldown); err != nil {
+		return catalog.K3sCluster{}, err
 	}
 
 	additionalCP := cpCount - cur.ControlPlaneCount
@@ -579,8 +627,8 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 		if err != nil {
 			return catalog.K3sCluster{}, err
 		}
-		if quotaState.exceeds(addInstances, addCPUs, addMemory, addDisk) {
-			return catalog.K3sCluster{}, catalog.ErrQuotaExceeded
+		if err := quotaState.check(addInstances, addCPUs, addMemory, addDisk); err != nil {
+			return catalog.K3sCluster{}, err
 		}
 	}
 

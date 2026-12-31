@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -44,13 +45,16 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 			coalesce(host_id::text, ''), disks, error, state, created_at
 		FROM latticeve.vm_snapshots WHERE id = $1 AND project_id = $2 AND state <> 'deleted' FOR SHARE`, spec.SnapshotID, spec.ProjectID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.VM{}, catalog.ErrNotFound
+		return catalog.VM{}, fmt.Errorf("%w: VM snapshot not found", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return catalog.VM{}, err
 	}
-	if snap.State != "ready" || len(snap.Disks) == 0 {
-		return catalog.VM{}, catalog.ErrConflict
+	if snap.State != "ready" {
+		return catalog.VM{}, fmt.Errorf("%w: snapshot must be in ready state to clone (current state: %q)", catalog.ErrConflict, snap.State)
+	}
+	if len(snap.Disks) == 0 {
+		return catalog.VM{}, fmt.Errorf("%w: snapshot has no disk artifacts recorded", catalog.ErrConflict)
 	}
 
 	var srcTemplateID, srcOfferingID, srcRuntime, srcPoolID string
@@ -92,8 +96,11 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 	if err != nil {
 		return catalog.VM{}, err
 	}
-	if cpus < minCPUs || memoryBytes < minMemoryBytes {
-		return catalog.VM{}, catalog.ErrOfferingUnavailable
+	if cpus < minCPUs {
+		return catalog.VM{}, fmt.Errorf("%w: instance type provides %d vCPU(s), but source template requires at least %d", catalog.ErrOfferingUnavailable, cpus, minCPUs)
+	}
+	if memoryBytes < minMemoryBytes {
+		return catalog.VM{}, fmt.Errorf("%w: instance type provides %s memory, but source template requires at least %s", catalog.ErrOfferingUnavailable, formatHumanBytes(memoryBytes), formatHumanBytes(minMemoryBytes))
 	}
 
 	var rootDisk *catalog.VMSnapshotDisk
@@ -148,9 +155,17 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 		return catalog.VM{}, err
 	}
 	qRows.Close()
-	if quotaExceeded(limits, "instances", usedInstances, 1) || quotaExceeded(limits, "vcpus", usedCPUs, int64(cpus)) ||
-		quotaExceeded(limits, "memory_bytes", usedMemory, memoryBytes) || quotaExceeded(limits, "storage_bytes", usedDisk, diskBytes+totalDataBytes) {
-		return catalog.VM{}, catalog.ErrQuotaExceeded
+	if err := quotaExceededErr(limits, "instances", usedInstances, 1); err != nil {
+		return catalog.VM{}, err
+	}
+	if err := quotaExceededErr(limits, "vcpus", usedCPUs, int64(cpus)); err != nil {
+		return catalog.VM{}, err
+	}
+	if err := quotaExceededErr(limits, "memory_bytes", usedMemory, memoryBytes); err != nil {
+		return catalog.VM{}, err
+	}
+	if err := quotaExceededErr(limits, "storage_bytes", usedDisk, diskBytes+totalDataBytes); err != nil {
+		return catalog.VM{}, err
 	}
 
 	var zoneID string
@@ -161,7 +176,7 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 		return catalog.VM{}, err
 	}
 	if capacityBytes-reservedBytes < diskBytes {
-		return catalog.VM{}, catalog.ErrConflict
+		return catalog.VM{}, fmt.Errorf("%w: storage pool has %s available, but clone requires %s", catalog.ErrConflict, formatHumanBytes(capacityBytes-reservedBytes), formatHumanBytes(diskBytes))
 	}
 
 	targetHostID, err := selectHostForStoragePool(ctx, tx, snap.HostID, zoneID, rootPoolID)

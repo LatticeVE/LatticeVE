@@ -48,27 +48,27 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	}
 	normalizedDisks := make([]catalog.VMDataDiskSpec, 0, len(spec.DataDisks))
 	var dataDisksBytes int64
-	for _, d := range spec.DataDisks {
+	for idx, d := range spec.DataDisks {
 		if d.SizeBytes < (1<<30) || d.SizeBytes%512 != 0 {
-			return catalog.VM{}, "", catalog.ErrInvalidSpecification
+			return catalog.VM{}, "", fmt.Errorf("%w: data_disks[%d].size_bytes must be at least 1 GiB and 512-byte aligned", catalog.ErrInvalidSpecification, idx)
 		}
 		if d.SizeBytes > (1<<62)-dataDisksBytes {
-			return catalog.VM{}, "", catalog.ErrInvalidSpecification
+			return catalog.VM{}, "", fmt.Errorf("%w: total data_disks size overflows limit", catalog.ErrInvalidSpecification)
 		}
 		fmtName := strings.TrimSpace(d.Format)
 		if fmtName == "" {
 			fmtName = "raw"
 		}
 		if fmtName != "raw" && fmtName != "qcow2" {
-			return catalog.VM{}, "", catalog.ErrInvalidSpecification
+			return catalog.VM{}, "", fmt.Errorf("%w: data_disks[%d].format must be raw or qcow2", catalog.ErrInvalidSpecification, idx)
 		}
 		diskName := strings.TrimSpace(d.Name)
 		if diskName != "" && (!utf8.ValidString(diskName) || strings.ContainsRune(diskName, '\x00') || len([]rune(diskName)) > 128) {
-			return catalog.VM{}, "", catalog.ErrInvalidSpecification
+			return catalog.VM{}, "", fmt.Errorf("%w: data_disks[%d].name must be at most 128 characters", catalog.ErrInvalidSpecification, idx)
 		}
 		poolID := strings.TrimSpace(d.StoragePoolID)
 		if poolID != "" && !catalog.ValidUUID(poolID) {
-			return catalog.VM{}, "", catalog.ErrInvalidSpecification
+			return catalog.VM{}, "", fmt.Errorf("%w: data_disks[%d].storage_pool_id must be a valid UUID", catalog.ErrInvalidSpecification, idx)
 		}
 		dataDisksBytes += d.SizeBytes
 		normalizedDisks = append(normalizedDisks, catalog.VMDataDiskSpec{
@@ -140,7 +140,7 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 				AND t.id=$2 AND t.state='ready' AND (t.project_id IS NULL OR t.project_id=$3) FOR SHARE OF o,t`,
 			spec.OfferingID, spec.TemplateID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes, &tplFormat, &tplRawSize)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return catalog.VM{}, "", catalog.ErrNotFound
+			return catalog.VM{}, "", fmt.Errorf("%w: instance type or ready template not found in project", catalog.ErrNotFound)
 		}
 		if err != nil {
 			return catalog.VM{}, "", err
@@ -148,8 +148,17 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		if spec.RootDiskBytes > 0 {
 			diskBytes = spec.RootDiskBytes
 		}
-		if cpus < minCPUs || memoryBytes < minMemoryBytes || (tplRawSize > 0 && diskBytes < tplRawSize) || diskBytes%512 != 0 {
-			return catalog.VM{}, "", catalog.ErrOfferingUnavailable
+		if cpus < minCPUs {
+			return catalog.VM{}, "", fmt.Errorf("%w: instance type provides %d vCPU(s), but template requires at least %d", catalog.ErrOfferingUnavailable, cpus, minCPUs)
+		}
+		if memoryBytes < minMemoryBytes {
+			return catalog.VM{}, "", fmt.Errorf("%w: instance type provides %s memory, but template requires at least %s", catalog.ErrOfferingUnavailable, formatHumanBytes(memoryBytes), formatHumanBytes(minMemoryBytes))
+		}
+		if tplRawSize > 0 && diskBytes < tplRawSize {
+			return catalog.VM{}, "", fmt.Errorf("%w: root disk size (%s) is smaller than template image size (%s)", catalog.ErrOfferingUnavailable, formatHumanBytes(diskBytes), formatHumanBytes(tplRawSize))
+		}
+		if diskBytes%512 != 0 {
+			return catalog.VM{}, "", fmt.Errorf("%w: root disk size must be 512-byte aligned", catalog.ErrOfferingUnavailable)
 		}
 	} else {
 		var isoBootable, isoStored bool
@@ -160,19 +169,25 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 					AND i.id=$2 AND i.state='ready' AND (i.project_id IS NULL OR i.project_id=$3) FOR UPDATE OF o,i`,
 			spec.OfferingID, spec.ISOID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &isoBootable, &isoStored, &isoAttachedVM)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return catalog.VM{}, "", catalog.ErrNotFound
+			return catalog.VM{}, "", fmt.Errorf("%w: instance type or ready ISO not found in project", catalog.ErrNotFound)
 		}
 		if err != nil {
 			return catalog.VM{}, "", err
 		}
-		if !isoBootable || !isoStored || isoAttachedVM != "" {
-			return catalog.VM{}, "", catalog.ErrConflict
+		if !isoBootable {
+			return catalog.VM{}, "", fmt.Errorf("%w: selected ISO is not marked as bootable", catalog.ErrConflict)
+		}
+		if !isoStored {
+			return catalog.VM{}, "", fmt.Errorf("%w: selected ISO image has not finished uploading to secondary storage", catalog.ErrConflict)
+		}
+		if isoAttachedVM != "" {
+			return catalog.VM{}, "", fmt.Errorf("%w: selected ISO is already attached to another VM", catalog.ErrConflict)
 		}
 		if spec.RootDiskBytes > 0 {
 			diskBytes = spec.RootDiskBytes
 		}
 		if diskBytes <= 0 || diskBytes%512 != 0 {
-			return catalog.VM{}, "", catalog.ErrOfferingUnavailable
+			return catalog.VM{}, "", fmt.Errorf("%w: root disk size must be positive and 512-byte aligned", catalog.ErrOfferingUnavailable)
 		}
 		tplFormat = "raw"
 	}
@@ -207,9 +222,17 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		return catalog.VM{}, "", err
 	}
 	rows.Close()
-	if quotaExceeded(limits, "instances", usedInstances, 1) || quotaExceeded(limits, "vcpus", usedCPUs, int64(cpus)) ||
-		quotaExceeded(limits, "memory_bytes", usedMemory, memoryBytes) || quotaExceeded(limits, "storage_bytes", usedDisk, diskBytes+dataDisksBytes) {
-		return catalog.VM{}, "", catalog.ErrQuotaExceeded
+	if err := quotaExceededErr(limits, "instances", usedInstances, 1); err != nil {
+		return catalog.VM{}, "", err
+	}
+	if err := quotaExceededErr(limits, "vcpus", usedCPUs, int64(cpus)); err != nil {
+		return catalog.VM{}, "", err
+	}
+	if err := quotaExceededErr(limits, "memory_bytes", usedMemory, memoryBytes); err != nil {
+		return catalog.VM{}, "", err
+	}
+	if err := quotaExceededErr(limits, "storage_bytes", usedDisk, diskBytes+dataDisksBytes); err != nil {
+		return catalog.VM{}, "", err
 	}
 	vmID, err := newUUID()
 	if err != nil {
@@ -222,13 +245,13 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		var netState, netZoneID string
 		err = tx.QueryRow(ctx, `SELECT state, zone_id::text FROM latticeve.networks WHERE id = $1 AND project_id = $2 FOR SHARE`, spec.NetworkID, projectID).Scan(&netState, &netZoneID)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return catalog.VM{}, "", catalog.ErrNotFound
+			return catalog.VM{}, "", fmt.Errorf("%w: network not found in project", catalog.ErrNotFound)
 		}
 		if err != nil {
 			return catalog.VM{}, "", err
 		}
 		if netState == "deleting" || netState == "error" {
-			return catalog.VM{}, "", catalog.ErrConflict
+			return catalog.VM{}, "", fmt.Errorf("%w: network is in state %q and cannot attach new VMs", catalog.ErrConflict, netState)
 		}
 		vmZoneID = netZoneID
 		portID, err = newUUID()
@@ -242,16 +265,16 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		var poolState, poolZoneID string
 		err = tx.QueryRow(ctx, `SELECT state, zone_id::text FROM latticeve.storage_pools WHERE id = $1 FOR SHARE`, spec.StoragePoolID).Scan(&poolState, &poolZoneID)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return catalog.VM{}, "", catalog.ErrNotFound
+			return catalog.VM{}, "", fmt.Errorf("%w: storage pool not found", catalog.ErrNotFound)
 		}
 		if err != nil {
 			return catalog.VM{}, "", err
 		}
 		if poolState != "enabled" {
-			return catalog.VM{}, "", catalog.ErrConflict
+			return catalog.VM{}, "", fmt.Errorf("%w: storage pool is in state %q and must be enabled", catalog.ErrConflict, poolState)
 		}
 		if vmZoneID != "" && !strings.EqualFold(vmZoneID, poolZoneID) {
-			return catalog.VM{}, "", catalog.ErrConflict
+			return catalog.VM{}, "", fmt.Errorf("%w: storage pool belongs to a different zone than the selected network", catalog.ErrConflict)
 		}
 		vmZoneID = poolZoneID
 		preferredPool = &spec.StoragePoolID
@@ -261,24 +284,24 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		runtime = "firecracker"
 	}
 	if len(normalizedDisks) > 0 {
-		for _, d := range normalizedDisks {
+		for idx, d := range normalizedDisks {
 			if runtime == "firecracker" && d.Format != "raw" {
-				return catalog.VM{}, "", catalog.ErrInvalidSpecification
+				return catalog.VM{}, "", fmt.Errorf("%w: data_disks[%d] format %q is unsupported on Firecracker VMs (raw required)", catalog.ErrInvalidSpecification, idx, d.Format)
 			}
 			if d.StoragePoolID != "" {
 				var pState, pZone string
 				err = tx.QueryRow(ctx, `SELECT state, zone_id::text FROM latticeve.storage_pools WHERE id = $1 FOR SHARE`, d.StoragePoolID).Scan(&pState, &pZone)
 				if errors.Is(err, pgx.ErrNoRows) {
-					return catalog.VM{}, "", catalog.ErrNotFound
+					return catalog.VM{}, "", fmt.Errorf("%w: storage pool for data_disks[%d] not found", catalog.ErrNotFound, idx)
 				}
 				if err != nil {
 					return catalog.VM{}, "", err
 				}
 				if pState != "enabled" {
-					return catalog.VM{}, "", catalog.ErrConflict
+					return catalog.VM{}, "", fmt.Errorf("%w: storage pool for data_disks[%d] is in state %q and must be enabled", catalog.ErrConflict, idx, pState)
 				}
 				if vmZoneID != "" && !strings.EqualFold(vmZoneID, pZone) {
-					return catalog.VM{}, "", catalog.ErrConflict
+					return catalog.VM{}, "", fmt.Errorf("%w: storage pool for data_disks[%d] belongs to a different zone than the VM", catalog.ErrConflict, idx)
 				}
 				vmZoneID = pZone
 			}
@@ -302,7 +325,7 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 				return catalog.VM{}, "", err
 			}
 			if len(enabledZones) != 1 {
-				return catalog.VM{}, "", catalog.ErrInvalidSpecification
+				return catalog.VM{}, "", fmt.Errorf("%w: creating a VM with data_disks across multiple zones requires specifying network_id or storage_pool_id", catalog.ErrInvalidSpecification)
 			}
 			vmZoneID = enabledZones[0]
 		}
@@ -458,12 +481,12 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 		return catalog.VM{}, "", err
 	}
 	if active {
-		return catalog.VM{}, "", catalog.ErrConflict
+		return catalog.VM{}, "", fmt.Errorf("%w: VM already has an active operation in progress", catalog.ErrConflict)
 	}
 	valid := action == "start" && vm.State == "stopped" || action == "stop" && vm.State == "running" ||
 		action == "delete" && (vm.State == "stopped" || vm.State == "running" || vm.State == "error")
 	if !valid {
-		return catalog.VM{}, "", catalog.ErrInvalidState
+		return catalog.VM{}, "", fmt.Errorf("%w: cannot %s VM while in state %q", catalog.ErrInvalidState, action, vm.State)
 	}
 	if action == "delete" && vm.State == "error" && vm.HostID == "" {
 		updated, err := scanVMRow(tx.QueryRow(ctx, `UPDATE latticeve.virtual_machines
@@ -774,6 +797,42 @@ func authorizeVMCreate(ctx context.Context, tx pgx.Tx, actor catalog.Principal, 
 func quotaExceeded(limits map[string]int64, resource string, used, requested int64) bool {
 	limit, constrained := limits[resource]
 	return constrained && (used > limit || requested > limit-used)
+}
+
+func quotaExceededErr(limits map[string]int64, resource string, used, requested int64) error {
+	limit, constrained := limits[resource]
+	if !constrained || (used <= limit && requested <= limit-used) {
+		return nil
+	}
+	switch resource {
+	case "memory_bytes", "storage_bytes":
+		return fmt.Errorf("%w: project %s quota exceeded (used %s + requested %s exceeds limit %s)",
+			catalog.ErrQuotaExceeded, resource, formatHumanBytes(used), formatHumanBytes(requested), formatHumanBytes(limit))
+	default:
+		return fmt.Errorf("%w: project %s quota exceeded (used %d + requested %d exceeds limit %d)",
+			catalog.ErrQuotaExceeded, resource, used, requested, limit)
+	}
+}
+
+func formatHumanBytes(b int64) string {
+	const (
+		kib = 1 << 10
+		mib = 1 << 20
+		gib = 1 << 30
+		tib = 1 << 40
+	)
+	switch {
+	case b >= tib:
+		return fmt.Sprintf("%.1f TiB", float64(b)/float64(tib))
+	case b >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%.1f MiB", float64(b)/float64(mib))
+	case b >= kib:
+		return fmt.Sprintf("%.1f KiB", float64(b)/float64(kib))
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
 }
 
 // MigratePlaintextCloudInit encrypts any legacy unencrypted VM cloud-init /

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -66,19 +67,19 @@ func (c *Catalog) MigrateVM(ctx context.Context, actor catalog.Principal, spec c
 	vm, err := scanVMRow(tx.QueryRow(ctx, `SELECT `+vmColumns+` FROM latticeve.virtual_machines
 		WHERE project_id = $1 AND id = $2 FOR UPDATE`, spec.ProjectID, spec.VMID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.VM{}, catalog.VMMigration{}, catalog.ErrNotFound
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: VM not found", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return catalog.VM{}, catalog.VMMigration{}, err
 	}
 	if vm.State == "deleting" || vm.State == "deleted" || vm.State == "queued" || vm.State == "provisioning" || vm.State == "migrating" {
-		return catalog.VM{}, catalog.VMMigration{}, catalog.ErrInvalidState
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: cannot migrate VM while in state %q", catalog.ErrInvalidState, vm.State)
 	}
 	if !catalog.ValidUUID(vm.HostID) || !catalog.ValidUUID(vm.StoragePoolID) {
-		return catalog.VM{}, catalog.VMMigration{}, catalog.ErrConflict
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: VM must be placed on a host and storage pool before migrating", catalog.ErrConflict)
 	}
 	if vm.HostID == spec.TargetHostID {
-		return catalog.VM{}, catalog.VMMigration{}, catalog.ErrConflict
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: target host is already the VM's current host", catalog.ErrConflict)
 	}
 
 	active, err := vmHasActiveJob(ctx, tx, spec.ProjectID, spec.VMID)
@@ -86,7 +87,7 @@ func (c *Catalog) MigrateVM(ctx context.Context, actor catalog.Principal, spec c
 		return catalog.VM{}, catalog.VMMigration{}, err
 	}
 	if active {
-		return catalog.VM{}, catalog.VMMigration{}, catalog.ErrConflict
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: VM already has an active operation in progress", catalog.ErrConflict)
 	}
 
 	effectiveMode := mode
@@ -97,20 +98,20 @@ func (c *Catalog) MigrateVM(ctx context.Context, actor catalog.Principal, spec c
 		case vm.State == "running" && vm.Runtime == "libvirt":
 			effectiveMode = "live"
 		case vm.State == "running" && vm.Runtime == "firecracker":
-			return catalog.VM{}, catalog.VMMigration{}, catalog.ErrUnsupportedFeature
+			return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: live migration is not supported for Firecracker VMs; stop the VM for cold migration", catalog.ErrUnsupportedFeature)
 		default:
-			return catalog.VM{}, catalog.VMMigration{}, catalog.ErrInvalidState
+			return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: cannot migrate VM while in state %q", catalog.ErrInvalidState, vm.State)
 		}
 	} else if effectiveMode == "cold" {
 		if vm.State != "stopped" {
-			return catalog.VM{}, catalog.VMMigration{}, catalog.ErrInvalidState
+			return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: cold migration requires VM to be stopped (current state: %q)", catalog.ErrInvalidState, vm.State)
 		}
 	} else if effectiveMode == "live" {
 		if vm.Runtime != "libvirt" {
-			return catalog.VM{}, catalog.VMMigration{}, catalog.ErrUnsupportedFeature
+			return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: live migration is only supported for KVM (libvirt) VMs, not %q", catalog.ErrUnsupportedFeature, vm.Runtime)
 		}
 		if vm.State != "running" {
-			return catalog.VM{}, catalog.VMMigration{}, catalog.ErrInvalidState
+			return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: live migration requires VM to be running (current state: %q)", catalog.ErrInvalidState, vm.State)
 		}
 	}
 
@@ -126,13 +127,22 @@ func (c *Catalog) MigrateVM(ctx context.Context, actor catalog.Principal, spec c
 		FROM latticeve.hosts WHERE id = $1 FOR SHARE`, spec.TargetHostID).
 		Scan(&dstZoneID, &dstState, &dstArch, &dstAddr, &dstHeartbeat)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.VM{}, catalog.VMMigration{}, catalog.ErrNotFound
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: target host not found", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return catalog.VM{}, catalog.VMMigration{}, err
 	}
-	if dstZoneID != srcZoneID || dstState != "enabled" || !dstHeartbeat || dstArch != srcArch {
-		return catalog.VM{}, catalog.VMMigration{}, catalog.ErrConflict
+	if dstZoneID != srcZoneID {
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: target host must be in the same zone as the source host", catalog.ErrConflict)
+	}
+	if dstState != "enabled" {
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: target host is in state %q and must be enabled", catalog.ErrConflict, dstState)
+	}
+	if !dstHeartbeat {
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: target host has not reported a heartbeat yet", catalog.ErrConflict)
+	}
+	if dstArch != srcArch {
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: target host architecture %q does not match source host architecture %q", catalog.ErrConflict, dstArch, srcArch)
 	}
 
 	// Verify shared storage: target host must mount the VM's root pool and every attached data volume pool.
@@ -144,7 +154,7 @@ func (c *Catalog) MigrateVM(ctx context.Context, actor catalog.Principal, spec c
 		return catalog.VM{}, catalog.VMMigration{}, err
 	}
 	if !rootMounted {
-		return catalog.VM{}, catalog.VMMigration{}, catalog.ErrConflict
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: target host does not mount the VM's root storage pool", catalog.ErrConflict)
 	}
 	var unmountedVolumes int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM latticeve.volumes v
@@ -156,7 +166,7 @@ func (c *Catalog) MigrateVM(ctx context.Context, actor catalog.Principal, spec c
 		return catalog.VM{}, catalog.VMMigration{}, err
 	}
 	if unmountedVolumes > 0 {
-		return catalog.VM{}, catalog.VMMigration{}, catalog.ErrConflict
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: target host does not mount the storage pool for %d attached data volume(s)", catalog.ErrConflict, unmountedVolumes)
 	}
 
 	// Enforce affinity / anti-affinity constraints on target host.
@@ -174,7 +184,7 @@ func (c *Catalog) MigrateVM(ctx context.Context, actor catalog.Principal, spec c
 		return catalog.VM{}, catalog.VMMigration{}, err
 	}
 	if affinityViolation {
-		return catalog.VM{}, catalog.VMMigration{}, catalog.ErrConflict
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: target host violates VM affinity or anti-affinity group rules", catalog.ErrConflict)
 	}
 
 	migID, err := newUUID()

@@ -118,7 +118,7 @@ func deleteSecurityGroup(sgs catalog.SecurityGroups) func(http.ResponseWriter, *
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, err.Error(), http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "security group cannot be deleted"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -166,15 +166,15 @@ func addSecurityGroupRule(sgs catalog.SecurityGroups) func(http.ResponseWriter, 
 			PortEnd:         input.PortEnd,
 		})
 		if errors.Is(err, catalog.ErrNotFound) {
-			writeProblem(w, "security group not found", http.StatusNotFound)
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "security group not found"), http.StatusNotFound)
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, "rule priority conflicts or security group is deleting", http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "rule priority conflicts or security group is deleting"), http.StatusConflict)
 			return
 		}
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
-			writeProblem(w, "invalid security group rule", http.StatusBadRequest)
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid security group rule"), http.StatusBadRequest)
 			return
 		}
 		if err != nil {
@@ -205,7 +205,7 @@ func deleteSecurityGroupRule(sgs catalog.SecurityGroups) func(http.ResponseWrite
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, err.Error(), http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "security group rule cannot be deleted"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -272,7 +272,7 @@ func detachPortSecurityGroup(sgs catalog.SecurityGroups) func(http.ResponseWrite
 			return
 		}
 		if errors.Is(err, catalog.ErrConflict) {
-			writeProblem(w, err.Error(), http.StatusConflict)
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "security group cannot be detached from port"), http.StatusConflict)
 			return
 		}
 		if err != nil {
@@ -415,15 +415,15 @@ func mapFloatingIPError(w http.ResponseWriter, err error) bool {
 	}
 	switch {
 	case errors.Is(err, catalog.ErrNotFound):
-		writeProblem(w, "floating IP, provider network, or port not found", http.StatusNotFound)
+		writeProblem(w, problemDetail(err, catalog.ErrNotFound, "floating IP, provider network, or port not found"), http.StatusNotFound)
 	case errors.Is(err, catalog.ErrInvalidSpecification):
-		writeProblem(w, "invalid floating IP specification", http.StatusBadRequest)
+		writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid floating IP specification"), http.StatusBadRequest)
 	case errors.Is(err, catalog.ErrOfferingUnavailable):
-		writeProblem(w, "provider network or routed VPC configuration is incompatible", http.StatusUnprocessableEntity)
+		writeProblem(w, problemDetail(err, catalog.ErrOfferingUnavailable, "provider network or routed VPC configuration is incompatible"), http.StatusUnprocessableEntity)
 	case errors.Is(err, catalog.ErrQuotaExceeded):
-		writeProblem(w, "project public_ipv4 quota would be exceeded", http.StatusConflict)
+		writeProblem(w, problemDetail(err, catalog.ErrQuotaExceeded, "project public_ipv4 quota would be exceeded"), http.StatusConflict)
 	case errors.Is(err, catalog.ErrConflict):
-		writeProblem(w, "floating IP address or port conflicts with existing state", http.StatusConflict)
+		writeProblem(w, problemDetail(err, catalog.ErrConflict, "floating IP address or port conflicts with existing state"), http.StatusConflict)
 	default:
 		writeProblem(w, "floating IP operation failed", http.StatusInternalServerError)
 	}

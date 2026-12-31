@@ -11,11 +11,11 @@ import (
 func writeAdvancedNetErr(w http.ResponseWriter, err error, fallback string) {
 	switch {
 	case errors.Is(err, catalog.ErrInvalidSpecification):
-		writeProblem(w, "invalid advanced network specification", http.StatusBadRequest)
+		writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid advanced network specification"), http.StatusBadRequest)
 	case errors.Is(err, catalog.ErrNotFound):
-		writeProblem(w, "referenced network resource not found", http.StatusNotFound)
+		writeProblem(w, problemDetail(err, catalog.ErrNotFound, "referenced network resource not found"), http.StatusNotFound)
 	case errors.Is(err, catalog.ErrConflict):
-		writeProblem(w, "resource conflicts with existing configuration", http.StatusConflict)
+		writeProblem(w, problemDetail(err, catalog.ErrConflict, "resource conflicts with existing configuration"), http.StatusConflict)
 	default:
 		writeProblem(w, fallback, http.StatusInternalServerError)
 	}

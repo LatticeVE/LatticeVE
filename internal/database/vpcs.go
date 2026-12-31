@@ -128,7 +128,7 @@ func (c *Catalog) CreateVPC(ctx context.Context, spec catalog.VPCSpec) (catalog.
 	for _, reserved := range []string{"0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4"} {
 		rp := netip.MustParsePrefix(reserved)
 		if prefix.Overlaps(rp) {
-			return catalog.VPC{}, catalog.ErrInvalidSpecification
+			return catalog.VPC{}, fmt.Errorf("%w: VPC CIDR %s overlaps reserved IPv4 range %s", catalog.ErrInvalidSpecification, prefix.String(), reserved)
 		}
 	}
 
@@ -197,21 +197,24 @@ func allocateVPCSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, provid
 		FROM latticeve.provider_networks WHERE id = $1 AND zone_id = $2 FOR UPDATE`, providerID, zoneID).
 		Scan(&state, &gwText, &startText, &endText)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return netip.Addr{}, catalog.ErrNotFound
+		return netip.Addr{}, fmt.Errorf("%w: external provider network not found in zone", catalog.ErrNotFound)
 	}
 	if err != nil {
 		return netip.Addr{}, err
 	}
-	if state != "enabled" || !gwText.Valid || !startText.Valid || !endText.Valid {
-		return netip.Addr{}, catalog.ErrOfferingUnavailable
+	if state != "enabled" {
+		return netip.Addr{}, fmt.Errorf("%w: external provider network is in state %q and must be enabled", catalog.ErrOfferingUnavailable, state)
+	}
+	if !gwText.Valid || !startText.Valid || !endText.Valid {
+		return netip.Addr{}, fmt.Errorf("%w: external provider network must configure ipv4_gateway, ipv4_allocation_start, and ipv4_allocation_end", catalog.ErrOfferingUnavailable)
 	}
 	startAddr, err := netip.ParseAddr(startText.String)
 	if err != nil || !startAddr.Is4() {
-		return netip.Addr{}, catalog.ErrOfferingUnavailable
+		return netip.Addr{}, fmt.Errorf("%w: external provider network has an invalid IPv4 allocation start", catalog.ErrOfferingUnavailable)
 	}
 	endAddr, err := netip.ParseAddr(endText.String)
 	if err != nil || !endAddr.Is4() || startAddr.Compare(endAddr) > 0 {
-		return netip.Addr{}, catalog.ErrOfferingUnavailable
+		return netip.Addr{}, fmt.Errorf("%w: external provider network has an invalid IPv4 allocation range", catalog.ErrOfferingUnavailable)
 	}
 	if err := checkProjectPublicIPv4QuotaInTx(ctx, tx, projectID); err != nil {
 		return netip.Addr{}, err
@@ -225,7 +228,7 @@ func allocateVPCSNATIP(ctx context.Context, tx pgx.Tx, projectID, zoneID, provid
 			return cur, nil
 		}
 	}
-	return netip.Addr{}, catalog.ErrConflict
+	return netip.Addr{}, fmt.Errorf("%w: external provider network has no free IPv4 addresses left in %s-%s", catalog.ErrConflict, startAddr.String(), endAddr.String())
 }
 
 func (c *Catalog) UpdateVPC(ctx context.Context, projectID, vpcID, name string) (catalog.VPC, error) {
@@ -328,12 +331,12 @@ func (c *Catalog) AddVPCRoute(ctx context.Context, spec catalog.VPCRouteSpec) (c
 		return catalog.VPCRoute{}, err
 	}
 	if vpcState == "deleting" {
-		return catalog.VPCRoute{}, catalog.ErrConflict
+		return catalog.VPCRoute{}, fmt.Errorf("%w: cannot add routes to a VPC that is deleting", catalog.ErrConflict)
 	}
 	vpcPrefix, err := netip.ParsePrefix(vpcCIDR)
 	isExtGW := extGW != "" && nh.String() == extGW
 	if err != nil || (!usableLoadBalancerVIP(nh, vpcPrefix) && !isExtGW) {
-		return catalog.VPCRoute{}, catalog.ErrInvalidSpecification
+		return catalog.VPCRoute{}, fmt.Errorf("%w: next_hop %s must be a usable address inside VPC CIDR %s or its external gateway", catalog.ErrInvalidSpecification, nh.String(), vpcCIDR)
 	}
 	if !isExtGW {
 		var inProvider bool
@@ -344,7 +347,7 @@ func (c *Catalog) AddVPCRoute(ctx context.Context, spec catalog.VPCRouteSpec) (c
 			return catalog.VPCRoute{}, err
 		}
 		if inProvider {
-			return catalog.VPCRoute{}, catalog.ErrInvalidSpecification
+			return catalog.VPCRoute{}, fmt.Errorf("%w: next_hop %s falls inside a provider network CIDR", catalog.ErrInvalidSpecification, nh.String())
 		}
 	}
 
@@ -432,9 +435,11 @@ func (c *Catalog) ListVPCPeerings(ctx context.Context, projectID string) ([]cata
 
 func (c *Catalog) CreateVPCPeering(ctx context.Context, spec catalog.VPCPeeringSpec) (catalog.VPCPeering, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
+	if strings.EqualFold(spec.VPCAID, spec.VPCBID) {
+		return catalog.VPCPeering{}, fmt.Errorf("%w: a VPC cannot be peered with itself", catalog.ErrInvalidSpecification)
+	}
 	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.ZoneID) ||
-		!catalog.ValidUUID(spec.VPCAID) || !catalog.ValidUUID(spec.VPCBID) ||
-		strings.EqualFold(spec.VPCAID, spec.VPCBID) || spec.Name == "" {
+		!catalog.ValidUUID(spec.VPCAID) || !catalog.ValidUUID(spec.VPCBID) || spec.Name == "" {
 		return catalog.VPCPeering{}, catalog.ErrInvalidSpecification
 	}
 	tx, err := c.pool.Begin(ctx)
@@ -455,12 +460,12 @@ func (c *Catalog) CreateVPCPeering(ctx context.Context, spec catalog.VPCPeeringS
 		return catalog.VPCPeering{}, err
 	}
 	if stateA == "deleting" || stateB == "deleting" {
-		return catalog.VPCPeering{}, catalog.ErrConflict
+		return catalog.VPCPeering{}, fmt.Errorf("%w: cannot peer a VPC that is currently deleting", catalog.ErrConflict)
 	}
 	pA, _ := netip.ParsePrefix(cidrA)
 	pB, _ := netip.ParsePrefix(cidrB)
 	if pA.Overlaps(pB) {
-		return catalog.VPCPeering{}, catalog.ErrConflict
+		return catalog.VPCPeering{}, fmt.Errorf("%w: VPC CIDRs %s and %s overlap and cannot be peered", catalog.ErrConflict, cidrA, cidrB)
 	}
 
 	used := make(map[string]struct{})
@@ -553,10 +558,13 @@ func scanLoadBalancer(row interface{ Scan(...any) error }) (catalog.LoadBalancer
 
 func validateLBBackends(backends []catalog.LoadBalancerBackend) ([]byte, error) {
 	clean := make([]catalog.LoadBalancerBackend, 0, len(backends))
-	for _, b := range backends {
+	for idx, b := range backends {
 		ip, err := netip.ParseAddr(strings.TrimSpace(b.IP))
-		if err != nil || !ip.Is4() || b.Port < 1 || b.Port > 65535 {
-			return nil, catalog.ErrInvalidSpecification
+		if err != nil || !ip.Is4() {
+			return nil, fmt.Errorf("%w: backends[%d].ip %q must be a valid IPv4 address", catalog.ErrInvalidSpecification, idx, b.IP)
+		}
+		if b.Port < 1 || b.Port > 65535 {
+			return nil, fmt.Errorf("%w: backends[%d].port must be between 1 and 65535", catalog.ErrInvalidSpecification, idx)
 		}
 		clean = append(clean, catalog.LoadBalancerBackend{IP: ip.String(), Port: b.Port})
 	}
@@ -609,10 +617,17 @@ func usableLoadBalancerVIP(vip netip.Addr, prefix netip.Prefix) bool {
 func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalancerSpec) (catalog.LoadBalancer, error) {
 	spec.Name = strings.TrimSpace(spec.Name)
 	vip, err := netip.ParseAddr(strings.TrimSpace(spec.VIP))
-	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.VPCID) || spec.Name == "" ||
-		err != nil || !vip.Is4() || (spec.Protocol != "tcp" && spec.Protocol != "udp") ||
-		spec.VIPPort < 1 || spec.VIPPort > 65535 {
-		return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+	if !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.VPCID) || spec.Name == "" {
+		return catalog.LoadBalancer{}, fmt.Errorf("%w: project_id, vpc_id, and name are required", catalog.ErrInvalidSpecification)
+	}
+	if err != nil || !vip.Is4() {
+		return catalog.LoadBalancer{}, fmt.Errorf("%w: vip %q must be a valid IPv4 address", catalog.ErrInvalidSpecification, spec.VIP)
+	}
+	if spec.Protocol != "tcp" && spec.Protocol != "udp" {
+		return catalog.LoadBalancer{}, fmt.Errorf("%w: protocol must be tcp or udp", catalog.ErrInvalidSpecification)
+	}
+	if spec.VIPPort < 1 || spec.VIPPort > 65535 {
+		return catalog.LoadBalancer{}, fmt.Errorf("%w: vip_port must be between 1 and 65535", catalog.ErrInvalidSpecification)
 	}
 	backendsJSON, err := validateLBBackends(spec.Backends)
 	if err != nil {
@@ -627,16 +642,16 @@ func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalan
 	var zoneID, vpcState, vpcCIDR string
 	if err := tx.QueryRow(ctx, `SELECT zone_id::text, state, cidr::text FROM latticeve.vpcs WHERE id = $1 AND project_id = $2 FOR UPDATE`, spec.VPCID, spec.ProjectID).
 		Scan(&zoneID, &vpcState, &vpcCIDR); errors.Is(err, pgx.ErrNoRows) {
-		return catalog.LoadBalancer{}, catalog.ErrNotFound
+		return catalog.LoadBalancer{}, fmt.Errorf("%w: VPC not found in project", catalog.ErrNotFound)
 	} else if err != nil {
 		return catalog.LoadBalancer{}, err
 	}
 	if vpcState == "deleting" {
-		return catalog.LoadBalancer{}, catalog.ErrConflict
+		return catalog.LoadBalancer{}, fmt.Errorf("%w: cannot create a load balancer in a deleting VPC", catalog.ErrConflict)
 	}
 	prefix, err := netip.ParsePrefix(vpcCIDR)
 	if err != nil || !usableLoadBalancerVIP(vip, prefix) {
-		return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+		return catalog.LoadBalancer{}, fmt.Errorf("%w: vip %s must be a usable host address inside VPC CIDR %s", catalog.ErrInvalidSpecification, vip.String(), vpcCIDR)
 	}
 	subRows, err := tx.Query(ctx, `SELECT n.ipv4_cidr::text, coalesce(host(n.ipv4_gateway), ''), n.dhcp4_enabled
 		FROM latticeve.networks n
@@ -655,16 +670,16 @@ func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalan
 		}
 		if subGW != "" && vip.String() == subGW {
 			subRows.Close()
-			return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+			return catalog.LoadBalancer{}, fmt.Errorf("%w: vip %s conflicts with subnet gateway %s", catalog.ErrInvalidSpecification, vip.String(), subGW)
 		}
 		if subPrefix, pErr := netip.ParsePrefix(subCIDR); pErr == nil && subPrefix.Contains(vip) {
 			if !usableLoadBalancerVIP(vip, subPrefix) {
 				subRows.Close()
-				return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+				return catalog.LoadBalancer{}, fmt.Errorf("%w: vip %s is a reserved network or broadcast address in subnet %s", catalog.ErrInvalidSpecification, vip.String(), subCIDR)
 			}
 			if dhcpIP, ok := ovn.DHCPv4ReservedServerIP(subPrefix, subGW, subDHCP4); ok && vip == dhcpIP {
 				subRows.Close()
-				return catalog.LoadBalancer{}, catalog.ErrInvalidSpecification
+				return catalog.LoadBalancer{}, fmt.Errorf("%w: vip %s is reserved for the DHCP server in subnet %s", catalog.ErrInvalidSpecification, vip.String(), subCIDR)
 			}
 		}
 	}
@@ -682,7 +697,7 @@ func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalan
 		return catalog.LoadBalancer{}, err
 	}
 	if addrAllocated {
-		return catalog.LoadBalancer{}, catalog.ErrConflict
+		return catalog.LoadBalancer{}, fmt.Errorf("%w: vip %s is already allocated to a port in this VPC", catalog.ErrConflict, vip.String())
 	}
 	var conflict bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.load_balancers
@@ -691,7 +706,7 @@ func (c *Catalog) CreateLoadBalancer(ctx context.Context, spec catalog.LoadBalan
 		return catalog.LoadBalancer{}, err
 	}
 	if conflict {
-		return catalog.LoadBalancer{}, catalog.ErrConflict
+		return catalog.LoadBalancer{}, fmt.Errorf("%w: a load balancer already exists for %s:%d (%s) in this VPC", catalog.ErrConflict, vip.String(), spec.VIPPort, spec.Protocol)
 	}
 
 	id, err := newUUID()

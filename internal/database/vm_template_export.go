@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -49,22 +50,25 @@ func (c *Catalog) CreateTemplateFromVM(ctx context.Context, actor catalog.Princi
 	if err != nil {
 		return catalog.Template{}, err
 	}
-	if vmState != "stopped" || !catalog.ValidUUID(hostID) || !catalog.ValidUUID(poolID) || !catalog.ValidUUID(rootDiskID) {
-		return catalog.Template{}, catalog.ErrConflict
+	if vmState != "stopped" {
+		return catalog.Template{}, fmt.Errorf("%w: VM must be stopped before exporting as a template (current state: %q)", catalog.ErrConflict, vmState)
+	}
+	if !catalog.ValidUUID(hostID) || !catalog.ValidUUID(poolID) || !catalog.ValidUUID(rootDiskID) {
+		return catalog.Template{}, fmt.Errorf("%w: VM does not have a provisioned root disk on a host and storage pool", catalog.ErrConflict)
 	}
 	var hostReady bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.hosts WHERE id = $1 AND state = 'enabled' AND last_heartbeat_at IS NOT NULL)`, hostID).Scan(&hostReady); err != nil {
 		return catalog.Template{}, err
 	}
 	if !hostReady {
-		return catalog.Template{}, catalog.ErrConflict
+		return catalog.Template{}, fmt.Errorf("%w: VM's compute host is offline or disabled", catalog.ErrConflict)
 	}
 	busy, err := activeStorageJobTx(ctx, tx, spec.ProjectID, spec.VMID)
 	if err != nil {
 		return catalog.Template{}, err
 	}
 	if busy {
-		return catalog.Template{}, catalog.ErrConflict
+		return catalog.Template{}, fmt.Errorf("%w: VM already has an active storage operation in progress", catalog.ErrConflict)
 	}
 	poolPath, err := hostPoolPathTx(ctx, tx, hostID, poolID)
 	if err != nil {
@@ -80,10 +84,10 @@ func (c *Catalog) CreateTemplateFromVM(ctx context.Context, actor catalog.Princi
 		arch = hostArch
 	}
 	if arch != hostArch {
-		return catalog.Template{}, catalog.ErrInvalidSpecification
+		return catalog.Template{}, fmt.Errorf("%w: requested architecture %q does not match VM host architecture %q", catalog.ErrInvalidSpecification, arch, hostArch)
 	}
 	if arch != "amd64" && arch != "arm64" {
-		return catalog.Template{}, catalog.ErrInvalidSpecification
+		return catalog.Template{}, fmt.Errorf("%w: architecture must be amd64 or arm64", catalog.ErrInvalidSpecification)
 	}
 
 	format := "raw"

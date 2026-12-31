@@ -165,7 +165,7 @@ func (c *Catalog) CreateAffinityGroup(ctx context.Context, spec catalog.Affinity
 		return catalog.AffinityGroup{}, catalog.ErrInvalidSpecification
 	}
 	if spec.Type != "host_anti_affinity" && spec.Type != "host_affinity" {
-		return catalog.AffinityGroup{}, catalog.ErrInvalidSpecification
+		return catalog.AffinityGroup{}, fmt.Errorf("%w: type must be host_anti_affinity or host_affinity", catalog.ErrInvalidSpecification)
 	}
 	var projExists bool
 	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.projects WHERE id = $1)`, spec.ProjectID).Scan(&projExists); err != nil {
@@ -302,8 +302,14 @@ func (c *Catalog) CreateAutoScaleGroup(ctx context.Context, spec catalog.AutoSca
 			desired = 1
 		}
 	}
-	if minM < 0 || maxM < minM || desired < minM || desired > maxM {
-		return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+	if minM < 0 {
+		return catalog.AutoScaleGroup{}, fmt.Errorf("%w: min_members (%d) must be >= 0", catalog.ErrInvalidSpecification, minM)
+	}
+	if maxM < minM {
+		return catalog.AutoScaleGroup{}, fmt.Errorf("%w: max_members (%d) must be >= min_members (%d)", catalog.ErrInvalidSpecification, maxM, minM)
+	}
+	if desired < minM || desired > maxM {
+		return catalog.AutoScaleGroup{}, fmt.Errorf("%w: desired_members (%d) must be between min_members (%d) and max_members (%d)", catalog.ErrInvalidSpecification, desired, minM, maxM)
 	}
 	cooldown := spec.CooldownSeconds
 	if cooldown <= 0 {
@@ -317,8 +323,11 @@ func (c *Catalog) CreateAutoScaleGroup(ctx context.Context, spec catalog.AutoSca
 	if downCPU <= 0 {
 		downCPU = 25
 	}
-	if upCPU > 100 || downCPU >= upCPU {
-		return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+	if upCPU > 100 {
+		return catalog.AutoScaleGroup{}, fmt.Errorf("%w: scale_up_cpu_percent (%d) must be <= 100", catalog.ErrInvalidSpecification, upCPU)
+	}
+	if downCPU >= upCPU {
+		return catalog.AutoScaleGroup{}, fmt.Errorf("%w: scale_down_cpu_percent (%d) must be less than scale_up_cpu_percent (%d)", catalog.ErrInvalidSpecification, downCPU, upCPU)
 	}
 	var netPtr *string
 	if strings.TrimSpace(spec.NetworkID) != "" {
@@ -356,8 +365,11 @@ func (c *Catalog) CreateAutoScaleGroup(ctx context.Context, spec catalog.AutoSca
 	if err != nil {
 		return catalog.AutoScaleGroup{}, err
 	}
-	if cpus < minCPUs || memoryBytes < minMemoryBytes {
-		return catalog.AutoScaleGroup{}, catalog.ErrOfferingUnavailable
+	if cpus < minCPUs {
+		return catalog.AutoScaleGroup{}, fmt.Errorf("%w: instance type provides %d vCPU(s), but template requires at least %d", catalog.ErrOfferingUnavailable, cpus, minCPUs)
+	}
+	if memoryBytes < minMemoryBytes {
+		return catalog.AutoScaleGroup{}, fmt.Errorf("%w: instance type provides %s memory, but template requires at least %s", catalog.ErrOfferingUnavailable, formatHumanBytes(memoryBytes), formatHumanBytes(minMemoryBytes))
 	}
 	if netPtr != nil {
 		var netState string
@@ -453,12 +465,18 @@ func (c *Catalog) ScaleAutoScaleGroup(ctx context.Context, projectID, groupID st
 	}
 	if strings.TrimSpace(spec.State) != "" {
 		if spec.State != "enabled" && spec.State != "disabled" {
-			return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+			return catalog.AutoScaleGroup{}, fmt.Errorf("%w: state must be enabled or disabled", catalog.ErrInvalidSpecification)
 		}
 		cur.State = spec.State
 	}
-	if cur.MinMembers < 0 || cur.MaxMembers < cur.MinMembers || cur.DesiredMembers < cur.MinMembers || cur.DesiredMembers > cur.MaxMembers {
-		return catalog.AutoScaleGroup{}, catalog.ErrInvalidSpecification
+	if cur.MinMembers < 0 {
+		return catalog.AutoScaleGroup{}, fmt.Errorf("%w: min_members (%d) must be >= 0", catalog.ErrInvalidSpecification, cur.MinMembers)
+	}
+	if cur.MaxMembers < cur.MinMembers {
+		return catalog.AutoScaleGroup{}, fmt.Errorf("%w: max_members (%d) must be >= min_members (%d)", catalog.ErrInvalidSpecification, cur.MaxMembers, cur.MinMembers)
+	}
+	if cur.DesiredMembers < cur.MinMembers || cur.DesiredMembers > cur.MaxMembers {
+		return catalog.AutoScaleGroup{}, fmt.Errorf("%w: desired_members (%d) must be between min_members (%d) and max_members (%d)", catalog.ErrInvalidSpecification, cur.DesiredMembers, cur.MinMembers, cur.MaxMembers)
 	}
 	err = tx.QueryRow(ctx, `UPDATE latticeve.autoscale_groups
 		SET min_members = $3, max_members = $4, desired_members = $5, state = $6,
@@ -960,7 +978,7 @@ func (c *Catalog) AttachISO(ctx context.Context, projectID, isoID, vmID string) 
 		return catalog.ISO{}, err
 	}
 	if vmRuntime == "firecracker" {
-		return catalog.ISO{}, catalog.ErrConflict
+		return catalog.ISO{}, fmt.Errorf("%w: ISOs cannot be attached to Firecracker VMs (KVM/libvirt required)", catalog.ErrConflict)
 	}
 	item, err := scanISO(tx.QueryRow(ctx, `UPDATE latticeve.isos
 		SET attached_vm_id = $3, updated_at = now()
@@ -970,7 +988,7 @@ func (c *Catalog) AttachISO(ctx context.Context, projectID, isoID, vmID string) 
 			COALESCE(encode(raw_sha256, 'hex'), ''), import_error, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at, source_url, source_sha256`,
 		isoID, projectID, vmID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.ISO{}, catalog.ErrConflict
+		return catalog.ISO{}, fmt.Errorf("%w: ISO must be ready in secondary storage and not already attached to another VM", catalog.ErrConflict)
 	}
 	if err != nil {
 		return catalog.ISO{}, err
@@ -1088,7 +1106,7 @@ func ensureVMISOStableTx(ctx context.Context, tx pgx.Tx, projectID, vmID, vmStat
 	switch vmState {
 	case "running", "stopped", "error":
 	default:
-		return catalog.ErrConflict
+		return fmt.Errorf("%w: cannot detach ISO while VM is in state %q", catalog.ErrConflict, vmState)
 	}
 	var migrating bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (
@@ -1099,7 +1117,7 @@ func ensureVMISOStableTx(ctx context.Context, tx pgx.Tx, projectID, vmID, vmStat
 		return err
 	}
 	if migrating {
-		return catalog.ErrConflict
+		return fmt.Errorf("%w: cannot detach ISO while VM migration is in progress", catalog.ErrConflict)
 	}
 	return nil
 }
@@ -1125,5 +1143,5 @@ func (c *Catalog) DeleteISO(ctx context.Context, projectID, isoID string) error 
 	if !exists {
 		return catalog.ErrNotFound
 	}
-	return catalog.ErrConflict
+	return fmt.Errorf("%w: ISO is currently attached to a VM; detach it before deleting", catalog.ErrConflict)
 }
