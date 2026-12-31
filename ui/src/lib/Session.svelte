@@ -25,7 +25,6 @@
   let setupError = $state('');
   let providersError = $state('');
   let code = $state('');
-  let token = $state('');
   let username = $state('');
   let password = $state('');
   let setupUsername = $state('');
@@ -36,7 +35,6 @@
   let confirmNewPassword = $state('');
   let changingPassword = $state(false);
   let changePasswordError = $state('');
-  let triedBearer = $state(false);
   let triedLocalCode = $state(false);
   let retrySession = $state(false);
   let stop: (() => void) | undefined;
@@ -48,7 +46,6 @@
     stop = undefined;
     session = undefined;
     code = '';
-    token = '';
     username = '';
     password = '';
     setupUsername = '';
@@ -58,7 +55,6 @@
     newPassword = '';
     confirmNewPassword = '';
     changePasswordError = '';
-    triedBearer = false;
     triedLocalCode = false;
     retrySession = false;
     cookieAuth = undefined;
@@ -128,57 +124,20 @@
     finally { busy = ''; }
   }
 
-  async function login(bearer = '') {
+  async function login() {
     error = '';
     notice = '';
-    token = '';
     code = '';
     cookieAuth = undefined;
     retrySession = false;
-    if (bearer) triedBearer = true;
-    busy = bearer ? 'Signing in…' : 'Connecting to LatticeVE…';
+    busy = 'Connecting to LatticeVE…';
     const browser = makeAuth();
     try {
-      if (bearer) {
-        const resp = await fetch(location.origin + '/auth/session', {
-          method: 'POST',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          headers: { Authorization: `Bearer ${bearer}` }
-        });
-        if (resp.ok) {
-          try {
-            const data = await resp.json() as { csrf_token?: string } | null;
-            if (data?.csrf_token) browser.setCSRF(data.csrf_token);
-          } catch { /* The identify call below sets the token when the session works. */ }
-          cookieAuth = browser;
-          // Verify cookie persistence before dropping the in-memory bearer.
-          try {
-            await openSession(browser, false);
-            return;
-          } catch {
-            // A cookie session was created even though it could not be verified;
-            // revoke it before falling back to the in-memory bearer.
-            try {
-              await unwrap(browser.client.POST('/auth/logout'));
-              cookieAuth = undefined;
-            } catch (e) {
-              // 401 means no browser session cookie reached the controller.
-              if (e instanceof APIError && e.status === 401) cookieAuth = undefined;
-            }
-          }
-        } else if (resp.status !== 404 && resp.status !== 503) {
-          let parsed: { title?: string; detail?: string } = {};
-          try { parsed = await resp.json(); } catch {}
-          const heading = parsed.title || (resp.status === 401 ? 'Sign in required' : resp.statusText);
-          throw new Error(`${resp.status} · ${heading}${parsed.detail ? ': ' + parsed.detail : ''}`);
-        }
-      }
-      await openSession(bearer ? makeAuth(bearer) : browser, !!bearer);
+      await openSession(browser, false);
     } catch (e) {
       cookieAuth = undefined;
       retrySession = e instanceof TypeError || (e instanceof APIError && e.status >= 500);
-      if (bearer || !(e instanceof APIError && e.status === 401)) {
+      if (!(e instanceof APIError && e.status === 401)) {
         error = e instanceof TypeError ? 'Could not reach the controller. Check your connection and try again.' : message(e);
       }
       await loadSignIn(browser.client);
@@ -408,13 +367,6 @@
   {@render codeForm(false, primary)}
 {/snippet}
 
-{#snippet bearerSignIn(primary: boolean)}
-  <form class="stack" onsubmit={e=>{e.preventDefault();void login(token.trim())}}>
-    <label class="label">OAuth2 access token<input class="input mt-1" type="password" bind:value={token} required autocomplete="off" spellcheck="false"/></label>
-    <button class={['btn', {primary}]} disabled={!token.trim()}>Connect with token</button>
-  </form>
-{/snippet}
-
 {#if session}
   {#if session.me.must_change_password}
     <div class="auth-shell">
@@ -473,10 +425,6 @@
               {@render codeForm(true, false)}
             </div>
           </details>
-          <details class="alternate" open={triedBearer}>
-            <summary>Sign in with OAuth2 access token</summary>
-            <div class="stack">{@render bearerSignIn(false)}</div>
-          </details>
         {:else}
           {#if providersError}<p class="error" role="alert">{providersError}</p>{/if}
           {#if setup?.local_password_enabled}
@@ -499,13 +447,10 @@
               {@render controllerSignIn(true)}
             {/if}
           {/if}
-          {#if providers.length || setup?.local_sign_in || setup?.local_password_enabled}
-            <details class="alternate" open={triedBearer}>
-              <summary>Advanced: OAuth2 access token</summary>
-              <div class="stack">{@render bearerSignIn(false)}</div>
-            </details>
-          {:else}
-            {@render bearerSignIn(true)}
+          {#if !providers.length && !setup?.local_sign_in && !setup?.local_password_enabled}
+            <p class="muted">No browser sign-in method is configured yet. On the controller shell, create a local administrator:</p>
+            <p>{@render controllerCommand('latticeve create-admin --username admin --allow-existing')}</p>
+            <button class="btn primary" type="button" onclick={() => void showSignIn()}>Check again</button>
           {/if}
         {/if}
         {#if retrySession || setupError || providersError}
