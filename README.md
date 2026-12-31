@@ -114,7 +114,7 @@ go run ./cmd/latticeve create-admin --username admin
 
 Open `http://127.0.0.1:8080/`, sign in with your new local administrator account (or use an OAuth2 access token if an external provider is already configured), and then open `http://127.0.0.1:8080/#/setup` (or click **Open Setup Wizard** on the Overview) to walk through workspace creation, host enrollment, storage pools, networking, and your first boot image.
 
-For one-time browser setup codes or break-glass CLI sign-ins on loopback (or when `LATTICEVE_LOCAL_ADMIN=true`), `latticeve setup-token` and `latticeve login-token` remain available:
+To use a one-time browser setup code instead of `create-admin`, run `latticeve setup-token` and complete setup from **Set up LatticeVE → Use a one-time setup code**. Installations bootstrapped through that setup flow can use `latticeve login-token` for break-glass CLI sign-ins on loopback (or when `LATTICEVE_LOCAL_ADMIN=true`):
 
 ```sh
 go run ./cmd/latticeve login-token

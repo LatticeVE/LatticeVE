@@ -601,17 +601,20 @@ func (c *Catalog) BootstrapLocalAdmin(ctx context.Context, spec catalog.LocalUse
 	if hasAdmin && !allowExisting {
 		return catalog.LocalUser{}, fmt.Errorf("%w: installation already has an active system administrator (pass --allow-existing to create another)", catalog.ErrConflict)
 	}
-	// Invalidate any unused initial setup code once a system administrator exists.
-	if localPrincipalID == nil {
-		if _, err := tx.Exec(ctx, `UPDATE latticeve.local_access
-			SET code_hash = NULL, code_expires_at = NULL
-			WHERE singleton`); err != nil {
-			return catalog.LocalUser{}, err
-		}
-	}
 	user, err := insertLocalUserTx(ctx, tx, username, passwordHash, displayName, email, "system_admin", spec.MustChangePassword)
 	if err != nil {
 		return catalog.LocalUser{}, err
+	}
+	// Close initial setup permanently the first time an administrator is
+	// created, and invalidate any unused initial setup code. Preserve an
+	// existing marker (for example, the break-glass principal from the setup
+	// flow) so login-token behavior is unchanged.
+	if localPrincipalID == nil {
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.local_access
+			SET local_principal_id = $1, code_hash = NULL, code_expires_at = NULL
+			WHERE singleton`, user.PrincipalID); err != nil {
+			return catalog.LocalUser{}, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.LocalUser{}, err

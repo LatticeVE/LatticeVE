@@ -222,6 +222,10 @@ func TestLocalAccessPostgres(t *testing.T) {
 	if err != nil || bootAdmin.Username != "admin" || bootAdmin.SystemRole != "system_admin" || !bootAdmin.MustChangePassword {
 		t.Fatalf("BootstrapLocalAdmin initial = %#v err=%v", bootAdmin, err)
 	}
+	var marker string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(local_principal_id::text, '') FROM latticeve.local_access WHERE singleton`).Scan(&marker); err != nil || marker != bootAdmin.PrincipalID {
+		t.Fatalf("local_access completion marker = %q, want %q: %v", marker, bootAdmin.PrincipalID, err)
+	}
 	wantStatus(authn.LocalAccessStatus{LocalPasswordEnabled: true, LocalAdminPasswordEnabled: true})
 	wantRedemptionError("old setup code rejected after create-admin", setup, setupCode, catalog.ErrConflict)
 
@@ -237,4 +241,11 @@ func TestLocalAccessPostgres(t *testing.T) {
 	if err != nil || bootAdmin2.Username != "admin2" || bootAdmin2.SystemRole != "system_admin" {
 		t.Fatalf("BootstrapLocalAdmin with allowExisting=true = %#v err=%v", bootAdmin2, err)
 	}
+
+	// Removing the local administrator roles must not reopen initial setup
+	// because create-admin recorded a permanent completion marker.
+	exec(`DELETE FROM latticeve.system_role_bindings srb USING latticeve.principals p
+		WHERE srb.principal_id = p.id AND srb.role = 'system_admin' AND p.issuer = $1`, authn.LocalAdminIssuer)
+	wantStatus(authn.LocalAccessStatus{LocalPasswordEnabled: true})
+	wantError("issue setup after deleting local admin roles", store.IssueLocalAccessCode(ctx, setup, setupCode), catalog.ErrConflict)
 }
