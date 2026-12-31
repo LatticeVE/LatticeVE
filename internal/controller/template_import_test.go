@@ -289,7 +289,7 @@ func (f *fakeTemplateImportSourceStore) SetTemplateImportSource(_ context.Contex
 	if f.err != nil {
 		return catalog.Template{}, f.err
 	}
-	return catalog.Template{ID: templateID, ProjectID: projectID, State: "preparing"}, nil
+	return catalog.Template{ID: templateID, ProjectID: projectID, State: "preparing", SourceURL: sourceURL}, nil
 }
 
 func TestSetTemplateImportSourceRoute(t *testing.T) {
@@ -322,6 +322,9 @@ func TestSetTemplateImportSourceRoute(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), "sig=secret") || strings.Contains(rec.Body.String(), "source_url") {
 		t.Fatalf("response leaked source URL: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"importing":true`) {
+		t.Fatalf("expected importing:true in import-url response: %s", rec.Body.String())
 	}
 	record.err = catalog.ErrConflict
 	rec = do(http.MethodPost, "/api/v1/templates/"+templateID+"/import-url", `{"url":"https://objects.example.com/base.raw"}`)

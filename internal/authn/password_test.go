@@ -43,6 +43,20 @@ func TestHashAndVerifyPasswordUniqueSalt(t *testing.T) {
 	if VerifyPassword(pw, tamperedLast) {
 		t.Fatalf("VerifyPassword accepted tampered trailing base64 character")
 	}
+
+	// Deterministic regression check for non-canonical trailing base64 padding bits:
+	// a 32-byte RawStdEncoding key is 43 chars (258 bits -> 2 trailing zero padding bits).
+	// Flipping bit 0 of the final character preserves the decoded bytes under non-strict
+	// decoding and must always be rejected by VerifyPassword.
+	const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	lastIdx := strings.IndexByte(b64, h1[len(h1)-1])
+	if lastIdx < 0 || lastIdx%4 != 0 {
+		t.Fatalf("unexpected canonical last base64 char %q (idx=%d) in %s", h1[len(h1)-1], lastIdx, h1)
+	}
+	nonCanonical := h1[:len(h1)-1] + string(b64[lastIdx|1])
+	if VerifyPassword(pw, nonCanonical) {
+		t.Fatalf("VerifyPassword accepted non-canonical base64 padding bits: %s", nonCanonical)
+	}
 }
 
 func TestPasswordValidationBounds(t *testing.T) {

@@ -39,6 +39,9 @@ test('templateState distinguishes awaiting_upload from active URL importing usin
   assert.equal(tone('awaiting_upload'), 'warning');
   assert.equal(tone('importing'), 'pending');
   assert.equal(tone('resolved'), 'success');
+  assert.equal(tone('acknowledged'), 'pending');
+  assert.equal(tone('open'), 'warning');
+  assert.equal(tone('critical'), 'danger');
 });
 
 test('template registration validates URL mode vs file upload mode', () => {
