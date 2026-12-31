@@ -2114,12 +2114,66 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/network-profiles:
+    get:
+      tags: [Infrastructure]
+      operationId: listNetworkProfiles
+      summary: List network profiles
+      description: Requires system_reader or system_admin.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Network profiles returned.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [network_profiles]
+                properties:
+                  network_profiles:
+                    type: array
+                    items: { $ref: '#/components/schemas/NetworkProfile' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Infrastructure]
+      operationId: createNetworkProfile
+      summary: Create a network profile
+      description: Requires system_admin.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateNetworkProfileInput' }
+      responses:
+        '201':
+          description: Network profile created.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [network_profile]
+                properties:
+                  network_profile: { $ref: '#/components/schemas/NetworkProfile' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+        '500': { $ref: '#/components/responses/InternalError' }
   /api/v1/network-offerings:
     get:
       tags: [Infrastructure]
       operationId: listNetworkOfferings
-      summary: List network offerings
-      description: Requires system_reader or system_admin.
+      deprecated: true
+      summary: List network offerings (deprecated)
+      description: Deprecated in favor of GET /api/v1/network-profiles. Requires system_reader or system_admin.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -2140,8 +2194,9 @@ paths:
     post:
       tags: [Infrastructure]
       operationId: createNetworkOffering
-      summary: Create a network offering
-      description: Requires system_admin.
+      deprecated: true
+      summary: Create a network offering (deprecated)
+      description: Deprecated in favor of POST /api/v1/network-profiles. Requires system_admin.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -3651,13 +3706,85 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/network-profiles:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+    get:
+      tags: [Tenancy]
+      operationId: listProjectNetworkProfiles
+      summary: List global and project-private network profiles
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Network profiles visible to the project.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [network_profiles]
+                properties:
+                  network_profiles:
+                    type: array
+                    items: { $ref: '#/components/schemas/NetworkProfile' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Tenancy]
+      operationId: createProjectNetworkProfile
+      summary: Create a project-private network profile
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateNetworkProfileInput' }
+      responses:
+        '201':
+          description: Project network profile created.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [network_profile]
+                properties:
+                  network_profile: { $ref: '#/components/schemas/NetworkProfile' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/network-profiles/{networkProfileID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: networkProfileID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteProjectNetworkProfile
+      summary: Delete a project-private network profile
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Project network profile deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/network-offerings:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
     get:
       tags: [Tenancy]
       operationId: listProjectNetworkOfferings
-      summary: List global and project-private network offerings
+      deprecated: true
+      summary: List global and project-private network offerings (deprecated)
+      description: Deprecated in favor of GET /api/v1/projects/{projectID}/network-profiles.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -3677,7 +3804,9 @@ paths:
     post:
       tags: [Tenancy]
       operationId: createProjectNetworkOffering
-      summary: Create a project-private network offering
+      deprecated: true
+      summary: Create a project-private network offering (deprecated)
+      description: Deprecated in favor of POST /api/v1/projects/{projectID}/network-profiles.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -3687,6 +3816,8 @@ paths:
       responses:
         '201':
           description: Project network offering created.
+          headers:
+            Location: { schema: { type: string } }
           content:
             application/json:
               schema:
@@ -3697,6 +3828,28 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/network-offerings/{offeringID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: offeringID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteProjectNetworkOffering
+      deprecated: true
+      summary: Delete a project-private network offering (deprecated)
+      description: Deprecated in favor of DELETE /api/v1/projects/{projectID}/network-profiles/{networkProfileID}.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Project network offering deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/k3s-clusters:
@@ -7633,7 +7786,37 @@ components:
         webhooks:
           type: array
           items: { $ref: '#/components/schemas/AlertWebhook' }
+    CreateNetworkProfileInput:
+      type: object
+      additionalProperties: false
+      required: [name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        topology: { type: string, enum: [l2, routed] }
+        ipv4_enabled: { type: boolean }
+        ipv6_enabled: { type: boolean }
+        dhcp4_enabled: { type: boolean }
+        dhcp6_enabled: { type: boolean }
+        ra_enabled: { type: boolean }
+    NetworkProfile:
+      type: object
+      required: [id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        topology: { type: string, enum: [l2, routed] }
+        ipv4_enabled: { type: boolean }
+        ipv6_enabled: { type: boolean }
+        dhcp4_enabled: { type: boolean }
+        dhcp6_enabled: { type: boolean }
+        ra_enabled: { type: boolean }
+        state: { type: string, enum: [enabled, disabled] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     CreateNetworkOfferingInput:
+      deprecated: true
+      description: Deprecated alias for CreateNetworkProfileInput.
       type: object
       additionalProperties: false
       required: [name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled]
@@ -7646,6 +7829,8 @@ components:
         dhcp6_enabled: { type: boolean }
         ra_enabled: { type: boolean }
     NetworkOffering:
+      deprecated: true
+      description: Deprecated alias for NetworkProfile.
       type: object
       required: [id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, created_at, updated_at]
       properties:

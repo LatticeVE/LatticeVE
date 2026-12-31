@@ -91,7 +91,7 @@ test('routed networks require vpc_id while L2 networks reject vpc_id', () => {
   const vpcB = '00000000-0000-4000-8000-000000000202';
 
   const data = emptyData({
-    'network-offerings': [
+    'network-profiles': [
       { id: routedOff, name: 'default-routed', topology: 'routed', ipv4_enabled: true, state: 'enabled' },
       { id: l2Off, name: 'default-l2', topology: 'l2', ipv4_enabled: true, state: 'enabled' }
     ],

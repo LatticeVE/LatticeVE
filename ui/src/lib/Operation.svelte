@@ -35,7 +35,7 @@
     const init = { ...initialValues(plan, action, scope, rows[0], issuer), ...prefill };
     if (kind === 'networks' && action === 'create' && prefill?.vpc_id) {
       const vpc = data.vpcs.find(v => v.id === init.vpc_id);
-      const offerings = data['network-offerings'].filter(o => o.topology === 'routed' && o.ipv4_enabled && o.state === 'enabled');
+      const offerings = data['network-profiles'].filter(o => o.topology === 'routed' && o.ipv4_enabled && o.state === 'enabled');
       if (!init.offering_id && offerings.length === 1) init.offering_id = offerings[0].id;
       if (vpc && !init.ipv4_cidr) {
         const subnets = data.networks.filter(s => s.vpc_id === vpc.id);
@@ -74,7 +74,7 @@
     }
     if (zoneKinds.includes(kind)) return `Zone · ${data.zones.find(row => row.id === scope.zoneID)?.name ?? scope.zoneID}`;
     if (kind === 'ports' && action === 'create') return `Network · ${data.networks.find(row => row.id === (values.network_id || scope.networkID))?.name ?? (values.network_id || scope.networkID)}`;
-    if ((projectKinds.includes(kind) || (['templates', 'instance-types', 'network-offerings'].includes(kind) && scope.projectID && action === 'create')) && scope.projectID) {
+    if ((projectKinds.includes(kind) || (['templates', 'instance-types', 'network-profiles'].includes(kind) && scope.projectID && action === 'create')) && scope.projectID) {
       return `Project · ${data.projects.find(row => row.id === scope.projectID)?.name ?? scope.projectID}`;
     }
     return views[kind][0];
@@ -87,7 +87,7 @@
       if (field.key === 'source_url' || field.key === 'source_sha256') return mode === 'url';
     }
     if (kind === 'networks' && action === 'create') {
-      const off = data['network-offerings'].find(o => o.id === values.offering_id);
+      const off = data['network-profiles'].find(o => o.id === values.offering_id);
       if (field.key === 'vpc_id' && off?.topology === 'l2') return false;
       if (field.key === 'provider_network_id' && (prefill?.vpc_id || off?.topology === 'routed')) return false;
       if (field.key.startsWith('ipv6_') && off && !off.ipv6_enabled) return false;
@@ -129,7 +129,7 @@
       }
     }
     if (kind === 'networks' && action === 'create' && key === 'offering_id') {
-      const off = data['network-offerings'].find(o => o.id === value);
+      const off = data['network-profiles'].find(o => o.id === value);
       if (off?.topology === 'l2') values.vpc_id = '';
       if (off?.topology === 'routed') values.provider_network_id = '';
     }

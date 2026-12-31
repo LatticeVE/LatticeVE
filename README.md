@@ -102,7 +102,7 @@ go run ./cmd/latticeve init --agent-ca-dir /etc/latticeve/pki --env-file ./contr
 go run ./cmd/latticeve serve
 ```
 
-Or run `go run ./cmd/latticeve migrate` and `go run ./cmd/latticeve serve` separately. `migrate` initializes the `latticeve` schema and seeds default global instance types (`small`, `medium`, `large`) and network offerings (`default-routed`, `default-l2`).
+Or run `go run ./cmd/latticeve migrate` and `go run ./cmd/latticeve serve` separately. `migrate` initializes the `latticeve` schema and seeds default global instance types (`small`, `medium`, `large`) and network profiles (`default-routed`, `default-l2`).
 
 ### 2. First-Time Local Administrator & Guided Setup
 

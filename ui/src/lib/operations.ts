@@ -237,8 +237,8 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
         await unwrap(client.POST('/api/v1/instance-types', { body: body('createInstanceType', values) }));
         return 'Global instance type created';
       }
-      await unwrap(client.POST('/api/v1/network-offerings', { body: body('createNetworkOffering', values) }));
-      return 'Global network offering created';
+      await unwrap(client.POST('/api/v1/network-profiles', { body: body('createNetworkProfile', values) }));
+      return 'Global network profile created';
     case 'scale': {
       if (kind === 'autoscale-groups') {
         const changes = body('scaleAutoScaleGroup', values, row);
@@ -446,10 +446,10 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
     case 'provider-networks':
       await unwrap(client.POST('/api/v1/zones/{zoneID}/provider-networks', { params: zone, body: body('registerProviderNetwork', values) }));
       return 'Provider network registered';
-    case 'network-offerings':
-      if (projectID) await unwrap(client.POST('/api/v1/projects/{projectID}/network-offerings', { params: project, body: body('createProjectNetworkOffering', values) }));
-      else await unwrap(client.POST('/api/v1/network-offerings', { body: body('createNetworkOffering', values) }));
-      return 'Network offering created';
+    case 'network-profiles':
+      if (projectID) await unwrap(client.POST('/api/v1/projects/{projectID}/network-profiles', { params: project, body: body('createProjectNetworkProfile', values) }));
+      else await unwrap(client.POST('/api/v1/network-profiles', { body: body('createNetworkProfile', values) }));
+      return 'Network profile created';
     case 'security-groups':
       await unwrap(client.POST('/api/v1/projects/{projectID}/security-groups', { params: project, body: body('createSecurityGroup', values) }));
       return 'Security group created';

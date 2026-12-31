@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Bookmark, BookmarkPlus, ChevronDown, Download, FileCode2, Search, Trash2, TriangleAlert, Upload, X } from '@lucide/svelte';
+  import { Bookmark, BookmarkPlus, ChevronDown, FileCode2, Search, Trash2, TriangleAlert, X } from '@lucide/svelte';
   import { Popover } from 'bits-ui';
   import Copy from './Copy.svelte';
 
@@ -52,8 +52,6 @@
   let snippetName = $state('');
   let presetsOpen = $state(false);
   let presetQuery = $state('');
-  let fileError = $state('');
-  let fileInput: HTMLInputElement | undefined = $state();
 
   const normalizedQuery = $derived(presetQuery.trim().toLowerCase());
   const filteredSnippets = $derived(
@@ -71,7 +69,6 @@
   );
 
   function applyPreset(content: string) {
-    fileError = '';
     onchange(content);
     presetsOpen = false;
     presetQuery = '';
@@ -116,35 +113,6 @@
 
   function deleteSnippet(name: string) {
     persistSnippets(snippets.filter(s => s.name !== name));
-  }
-
-  async function uploadFile(event: Event) {
-    const input = event.currentTarget as HTMLInputElement;
-    const f = input.files?.[0];
-    input.value = '';
-    if (!f) return;
-    if (f.size > maxBytes) {
-      fileError = `File is ${f.size.toLocaleString()} bytes; max allowed is ${maxBytes.toLocaleString()} bytes.`;
-      return;
-    }
-    const text = await f.text();
-    const byteLen = new TextEncoder().encode(text).length;
-    if (byteLen > maxBytes) {
-      fileError = `File is ${byteLen.toLocaleString()} bytes; max allowed is ${maxBytes.toLocaleString()} bytes.`;
-      return;
-    }
-    fileError = '';
-    onchange(text);
-  }
-
-  function downloadUserData() {
-    const first = value.trimStart();
-    const isScript = first.startsWith('#!');
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob([value], { type: 'text/plain;charset=utf-8' }));
-    link.download = isScript ? 'bootstrap.sh' : 'cloud-init.yaml';
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   }
 
   const byteLength = $derived(new TextEncoder().encode(value).length);
@@ -250,13 +218,10 @@
     </Popover.Root>
 
     <span class="spacer"></span>
-    <input bind:this={fileInput} type="file" accept=".yaml,.yml,.sh,.txt,.cfg" class="hidden" onchange={uploadFile}/>
-    <button type="button" class="btn small" onclick={() => fileInput?.click()}><Upload size={12}/>Upload</button>
     {#if value.trim()}
-      <button type="button" class="btn small" onclick={downloadUserData}><Download size={12}/>Download</button>
       <Copy {value}/>
       <button type="button" class="btn small" onclick={() => { savingSnippet = !savingSnippet; }}><BookmarkPlus size={12}/>Save snippet</button>
-      <button type="button" class="btn small" onclick={() => { fileError = ''; onchange(''); }}><X size={12}/>Clear</button>
+      <button type="button" class="btn small" onclick={() => onchange('')}><X size={12}/>Clear</button>
     {/if}
   </div>
 
@@ -274,7 +239,7 @@
     {value}
     placeholder="#cloud-config"
     spellcheck="false"
-    oninput={e => { fileError = ''; onchange(e.currentTarget.value); }}
+    oninput={e => onchange(e.currentTarget.value)}
   ></textarea>
 
   <div class="row flex-wrap justify-between gap-2 text-xs">
@@ -288,9 +253,7 @@
     </span>
   </div>
 
-  {#if fileError}
-    <div class="error text-xs" role="alert">{fileError}</div>
-  {:else if overLimit}
+  {#if overLimit}
     <div class="error text-xs" role="alert">Cloud-init user data exceeds the {maxBytes.toLocaleString()}-byte limit.</div>
   {:else if warning}
     <div class="panel p-2.5 text-xs text-warning row gap-2" role="status"><TriangleAlert size={13}/>{warning}</div>

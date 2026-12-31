@@ -5,7 +5,11 @@
   import Session from '$lib/Session.svelte';
   import Shell from '$lib/Shell.svelte';
 
-  const viewParam = $derived(page.params.view === 'vm-offerings' ? 'instance-types' : page.params.view);
+  const viewAliases: Record<string, string> = {
+    'vm-offerings': 'instance-types',
+    'network-offerings': 'network-profiles'
+  };
+  const viewParam = $derived(page.params.view ? (viewAliases[page.params.view] ?? page.params.view) : undefined);
   const current = $derived(kinds.find(k => k === viewParam));
   const setup = $derived(page.params.view === 'setup');
   const profile = $derived(page.params.view === 'profile');
