@@ -94,7 +94,7 @@ func (i *TemplateImporter) ProcessPending(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if err := i.importOne(ctx, record); err != nil {
-			if recordErr := i.Catalog.RecordTemplateImportError(ctx, record.TemplateID, importErrorText(err)); recordErr != nil && ctx.Err() == nil {
+			if recordErr := i.Catalog.RecordTemplateImportError(ctx, record.TemplateID, record.SourceURL, record.SourceSHA256, importErrorText(err)); recordErr != nil && ctx.Err() == nil {
 				if i.Logf != nil {
 					i.Logf("record template import error: %v", recordErr)
 				}
@@ -184,7 +184,7 @@ func (i *TemplateImporter) importOneISO(ctx context.Context, record catalog.ISOI
 		return err
 	}
 	dbCtx, dbCancel := context.WithTimeout(ctx, 10*time.Second)
-	err = isoCat.RecordVerifiedISO(dbCtx, record.ISOID, sizeBytes, digest)
+	err = isoCat.RecordVerifiedISO(dbCtx, record.ISOID, sizeBytes, digest, record.SourceURL, record.SourceSHA256)
 	dbCancel()
 	if err != nil {
 		if created {
@@ -297,7 +297,7 @@ func (i *TemplateImporter) importOne(ctx context.Context, record catalog.Templat
 		}
 	}
 	dbCtx, dbCancel := context.WithTimeout(ctx, 10*time.Second)
-	err = i.Catalog.RecordVerifiedRawTemplate(dbCtx, record.TemplateID, sizeBytes, digest)
+	err = i.Catalog.RecordVerifiedRawTemplate(dbCtx, record.TemplateID, sizeBytes, digest, record.SourceURL, record.SourceSHA256)
 	dbCancel()
 	if err != nil {
 		if created {
