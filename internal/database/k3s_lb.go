@@ -230,9 +230,8 @@ func (c *Catalog) SyncK3sClusterLoadBalancerPort(ctx context.Context, clusterID,
 
 	var zoneID, vpcID, netCIDR, netGateway string
 	var dhcp4Enabled bool
-	if err := tx.QueryRow(ctx, `SELECT n.zone_id::text, coalesce(n.vpc_id::text, ''), coalesce(n.ipv4_cidr::text, ''), coalesce(host(n.ipv4_gateway), ''), o.dhcp4_enabled
+	if err := tx.QueryRow(ctx, `SELECT n.zone_id::text, coalesce(n.vpc_id::text, ''), coalesce(n.ipv4_cidr::text, ''), coalesce(host(n.ipv4_gateway), ''), n.dhcp4_enabled
 		FROM latticeve.networks n
-		JOIN latticeve.network_offerings o ON o.id = n.offering_id
 		WHERE n.id = $1 FOR UPDATE OF n`, networkID).
 		Scan(&zoneID, &vpcID, &netCIDR, &netGateway, &dhcp4Enabled); err != nil {
 		return catalog.LoadBalancer{}, err

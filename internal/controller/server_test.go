@@ -150,6 +150,32 @@ func TestProjectNetworkRoutesAreScopedAndValidateInput(t *testing.T) {
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("noncanonical prefix: status=%d body=%s", w.Code, w.Body.String())
 	}
+
+	// Direct network creation without offering_id (topology + dhcp4_enabled directly on network).
+	request = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/networks", strings.NewReader(`{"zone_id":"00000000-0000-4000-8000-000000000001","vpc_id":"00000000-0000-4000-8000-000000000004","name":"direct-static","topology":"routed","dhcp4_enabled":false,"ipv4_cidr":"10.9.0.0/24","ipv4_gateway":"10.9.0.1"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer good")
+	w = httptest.NewRecorder()
+	Handler(nil, nil, store, nil, nil, auth, nil, authority).ServeHTTP(w, request)
+	if w.Code != http.StatusCreated || store.networkSpec.OfferingID != "" || store.networkSpec.Topology != "routed" || store.networkSpec.DHCP4Enabled == nil || *store.networkSpec.DHCP4Enabled {
+		t.Fatalf("direct create: status=%d body=%s spec=%#v", w.Code, w.Body.String(), store.networkSpec)
+	}
+
+	// Reject invalid topology and dhcp4_enabled without ipv4_cidr.
+	for _, body := range []string{
+		`{"zone_id":"00000000-0000-4000-8000-000000000001","name":"bad-topo","topology":"mesh","ipv4_cidr":"10.9.0.0/24"}`,
+		`{"zone_id":"00000000-0000-4000-8000-000000000001","name":"bad-dhcp4","topology":"l2","dhcp4_enabled":true,"ipv6_prefix":"fd00:1::/64"}`,
+		`{"zone_id":"00000000-0000-4000-8000-000000000001","name":"bad-ra","topology":"l2","ra_enabled":true,"ipv4_cidr":"10.9.0.0/24"}`,
+	} {
+		request = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/networks", strings.NewReader(body))
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Authorization", "Bearer good")
+		w = httptest.NewRecorder()
+		Handler(nil, nil, store, nil, nil, auth, nil, authority).ServeHTTP(w, request)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid direct network %s: status=%d body=%s", body, w.Code, w.Body.String())
+		}
+	}
 }
 
 func TestQueueVMActionRequiresValidActionAndIdempotencyKey(t *testing.T) {

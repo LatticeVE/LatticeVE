@@ -86,6 +86,7 @@ export const sectionIcons: Record<keyof typeof sections, typeof Monitor> = {
   Accounts: Users
 };
 export const systemOnlyKinds = new Set<Kind>(['hosts', 'zones', 'storage-pools', 'provider-networks', 'agent-ca', 'accounts', 'oidc-providers', 'local-users', 'smtp', 'alerts']);
+export const hiddenNavKinds = new Set<Kind>(['network-profiles']);
 export const teamAccessKinds: Kind[] = ['members', 'local-users', 'invites', 'roles'];
 export const nestedNetworkKinds = new Set<Kind>(['ports', 'port-forwarding', 'vpn-tunnels', 'bgp-peers', 'vpc-peerings']);
 export const networkParentKind: Partial<Record<Kind, Kind>> = {

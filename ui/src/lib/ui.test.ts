@@ -86,16 +86,10 @@ test('template registration validates URL mode vs file upload mode', () => {
 test('routed networks require vpc_id while L2 networks reject vpc_id', () => {
   const zoneA = '00000000-0000-4000-8000-000000000020';
   const zoneB = '00000000-0000-4000-8000-000000000021';
-  const routedOff = '00000000-0000-4000-8000-000000000101';
-  const l2Off = '00000000-0000-4000-8000-000000000102';
   const vpcA = '00000000-0000-4000-8000-000000000201';
   const vpcB = '00000000-0000-4000-8000-000000000202';
 
   const data = emptyData({
-    'network-profiles': [
-      { id: routedOff, name: 'default-routed', topology: 'routed', ipv4_enabled: true, state: 'enabled' },
-      { id: l2Off, name: 'default-l2', topology: 'l2', ipv4_enabled: true, state: 'enabled' }
-    ],
     vpcs: [
       { id: vpcA, name: 'vpc-a', zone_id: zoneA, cidr: '10.20.0.0/16', state: 'ready' },
       { id: vpcB, name: 'vpc-b', zone_id: zoneB, cidr: '10.30.0.0/16', state: 'ready' }
@@ -105,22 +99,25 @@ test('routed networks require vpc_id while L2 networks reject vpc_id', () => {
   const plan = workflow('networks', 'create', [], defaultScope);
   const allFields = plan.steps.flatMap(s => s.fields);
   const vpcField = allFields.find(f => f.key === 'vpc_id')!;
+  assert.equal(allFields.find(f => f.key === 'offering_id'), undefined, 'legacy network profile should not be offered in create form');
   assert.equal(allFields.find(f => f.key === 'external_provider_network_id'), undefined, 'per-network SNAT should not be offered in create form');
+  assert.ok(allFields.find(f => f.key === 'topology'), 'topology field should be directly configurable');
+  assert.ok(allFields.find(f => f.key === 'dhcp4_enabled'), 'dhcp4_enabled should be directly configurable');
 
   const ctx = (values: Record<string, string>): InputContext => ({
     kind: 'networks', action: 'create', values, data, issuer: ''
   });
 
   // Routed without VPC -> error
-  assert.match(validationError(vpcField, ctx({ zone_id: zoneA, offering_id: routedOff, vpc_id: '' })) ?? '', /must belong to a VPC/);
+  assert.match(validationError(vpcField, ctx({ zone_id: zoneA, topology: 'routed', vpc_id: '' })) ?? '', /must belong to a VPC/);
   // Routed with VPC in same zone -> valid
-  assert.equal(validationError(vpcField, ctx({ zone_id: zoneA, offering_id: routedOff, vpc_id: vpcA })), undefined);
+  assert.equal(validationError(vpcField, ctx({ zone_id: zoneA, topology: 'routed', vpc_id: vpcA })), undefined);
   // Routed with VPC in different zone -> error
-  assert.match(validationError(vpcField, ctx({ zone_id: zoneA, offering_id: routedOff, vpc_id: vpcB })) ?? '', /chosen zone/);
+  assert.match(validationError(vpcField, ctx({ zone_id: zoneA, topology: 'routed', vpc_id: vpcB })) ?? '', /chosen zone/);
   // L2 without VPC -> valid
-  assert.equal(validationError(vpcField, ctx({ zone_id: zoneA, offering_id: l2Off, vpc_id: '' })), undefined);
+  assert.equal(validationError(vpcField, ctx({ zone_id: zoneA, topology: 'l2', vpc_id: '' })), undefined);
   // L2 with VPC -> error
-  assert.match(validationError(vpcField, ctx({ zone_id: zoneA, offering_id: l2Off, vpc_id: vpcA })) ?? '', /L2 networks cannot belong to a VPC/);
+  assert.match(validationError(vpcField, ctx({ zone_id: zoneA, topology: 'l2', vpc_id: vpcA })) ?? '', /L2 networks cannot belong to a VPC/);
 });
 
 test('provider IP pool accounting deduplicates multi-port LBs, avoids FIP double-counting, and filters by zone', () => {

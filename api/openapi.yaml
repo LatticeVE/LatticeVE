@@ -2185,8 +2185,9 @@ paths:
     get:
       tags: [Infrastructure]
       operationId: listNetworkProfiles
-      summary: List network profiles
-      description: Requires system_reader or system_admin.
+      deprecated: true
+      summary: List network profiles (deprecated)
+      description: Deprecated — configure topology, dhcp4_enabled, dhcp6_enabled, and ra_enabled directly on networks. Requires system_reader or system_admin.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -2207,8 +2208,9 @@ paths:
     post:
       tags: [Infrastructure]
       operationId: createNetworkProfile
-      summary: Create a network profile
-      description: Requires system_admin.
+      deprecated: true
+      summary: Create a network profile (deprecated)
+      description: Deprecated — configure topology, dhcp4_enabled, dhcp6_enabled, and ra_enabled directly on networks. Requires system_admin.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -3852,7 +3854,9 @@ paths:
     get:
       tags: [Tenancy]
       operationId: listProjectNetworkProfiles
-      summary: List global and project-private network profiles
+      deprecated: true
+      summary: List global and project-private network profiles (deprecated)
+      description: Deprecated — configure topology, dhcp4_enabled, dhcp6_enabled, and ra_enabled directly on networks.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -3872,7 +3876,9 @@ paths:
     post:
       tags: [Tenancy]
       operationId: createProjectNetworkProfile
-      summary: Create a project-private network profile
+      deprecated: true
+      summary: Create a project-private network profile (deprecated)
+      description: Deprecated — configure topology, dhcp4_enabled, dhcp6_enabled, and ra_enabled directly on networks.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -3906,7 +3912,8 @@ paths:
     delete:
       tags: [Tenancy]
       operationId: deleteProjectNetworkProfile
-      summary: Delete a project-private network profile
+      deprecated: true
+      summary: Delete a project-private network profile (deprecated)
       security: [{ bearerAuth: [] }]
       responses:
         '204': { description: Project network profile deleted. }
@@ -7484,28 +7491,38 @@ components:
     CreateNetworkInput:
       type: object
       additionalProperties: false
-      required: [zone_id, offering_id, name]
+      required: [zone_id, name]
       properties:
         zone_id: { type: string, format: uuid }
-        offering_id: { type: string, format: uuid }
-        vpc_id: { type: string, format: uuid, description: Parent VPC UUID. Required for routed network offerings; forbidden for L2 network offerings. }
+        offering_id: { type: string, format: uuid, deprecated: true, description: Optional legacy network profile UUID. When omitted, configure topology and DHCP/RA fields directly on the network. }
+        topology: { type: string, enum: [routed, l2], description: Network topology. Defaults to routed when vpc_id is set, or l2 otherwise. Routed networks require vpc_id; l2 networks cannot set vpc_id. }
+        dhcp4_enabled: { type: boolean, description: Enable OVN DHCPv4 on this network. Defaults to true for VPC subnets and isolated L2 networks with ipv4_cidr, and false for provider-bound L2 bridges (so an external router/DHCP server serves IPs). }
+        dhcp6_enabled: { type: boolean, description: Enable OVN DHCPv6 on this network. Defaults to true for VPC subnets and isolated L2 networks with ipv6_prefix, and false for provider-bound L2 bridges. }
+        ra_enabled: { type: boolean, description: Enable IPv6 Router Advertisements on this network. Defaults to true for routed networks with ipv6_prefix, and false otherwise. }
+        vpc_id: { type: string, format: uuid, description: Parent VPC UUID. Required for routed networks; forbidden for l2 networks. }
         name: { type: string, minLength: 1, maxLength: 128 }
         ipv4_cidr: { type: string, format: ipv4-cidr }
         ipv4_gateway: { type: string, format: ipv4 }
         ipv6_prefix: { type: string, description: Canonical IPv6 /64 prefix }
         ipv6_gateway: { type: string, format: ipv6 }
-        provider_network_id: { type: string, format: uuid, description: Provider network UUID for direct L2 bridge networks (L2 offerings only; cannot be combined with vpc_id). }
+        provider_network_id: { type: string, format: uuid, description: Provider network UUID for direct L2 bridge networks (l2 topology only; cannot be combined with vpc_id). }
         external_provider_network_id: { type: string, format: uuid, deprecated: true, description: Deprecated — configure external_provider_network_id on the parent VPC instead. Rejected for new networks. }
     Network:
       type: object
-      required: [id, project_id, zone_id, offering_id, name, state, desired_generation, created_at]
+      required: [id, project_id, zone_id, name, topology, ipv4_enabled, ipv6_enabled, dhcp4_enabled, dhcp6_enabled, ra_enabled, state, desired_generation, created_at]
       properties:
         id: { type: string, format: uuid }
         project_id: { type: string, format: uuid }
         zone_id: { type: string, format: uuid }
-        offering_id: { type: string, format: uuid }
+        offering_id: { type: string, format: uuid, deprecated: true }
         vpc_id: { type: string, format: uuid }
         name: { type: string }
+        topology: { type: string, enum: [routed, l2] }
+        ipv4_enabled: { type: boolean }
+        ipv6_enabled: { type: boolean }
+        dhcp4_enabled: { type: boolean }
+        dhcp6_enabled: { type: boolean }
+        ra_enabled: { type: boolean }
         ipv4_cidr: { type: string, format: ipv4-cidr }
         ipv4_gateway: { type: string, format: ipv4 }
         ipv6_prefix: { type: string, description: Canonical IPv6 /64 prefix }

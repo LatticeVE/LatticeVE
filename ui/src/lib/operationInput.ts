@@ -52,6 +52,14 @@ export function choices(field: Field, kind: Kind, data: Data, values: Values): C
     case 'vm_id': rows = data.vms; break;
     case 'source_snapshot_id': rows = data['volume-snapshots']; break;
     case 'storage_pool_id': rows = values.zone_id ? data['storage-pools'].filter(row => row.zone_id === values.zone_id) : data['storage-pools']; break;
+    case 'topology':
+      if (kind === 'networks') {
+        return [
+          { value: 'routed', label: 'Routed — VPC subnet (NAT / floating IPs / routing)' },
+          { value: 'l2', label: 'L2 — Direct LAN / VLAN bridge or isolated switch' }
+        ];
+      }
+      return;
     case 'zone_id': rows = data.zones; break;
     case 'vpc_id':
     case 'vpc_a_id':
@@ -161,8 +169,8 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
         : 'Enter a public HTTPS image URL (or switch Image source to Upload local raw image).';
     }
     if (kind === 'networks' && key === 'vpc_id') {
-      const off = data['network-profiles'].find(row => row.id === values.offering_id);
-      if (off?.topology === 'routed') return 'Routed networks must belong to a VPC. Create a VPC first or choose an L2 profile.';
+      const topology = values.topology || 'routed';
+      if (topology === 'routed') return 'Routed networks must belong to a VPC. Create a VPC first or switch Topology to L2.';
     }
     return rule.required ? 'Required.' : undefined;
   }
@@ -212,8 +220,7 @@ export function validationError({ key, rule }: Field, ctx: InputContext): string
     case 'vpc_id': {
       const vpc = data.vpcs.find(row => row.id === value);
       if (vpc && values.zone_id && vpc.zone_id !== values.zone_id) return 'Select a VPC in the chosen zone.';
-      const off = kind === 'networks' ? data['network-profiles'].find(row => row.id === values.offering_id) : undefined;
-      if (off?.topology === 'l2') return 'L2 networks cannot belong to a VPC.';
+      if (kind === 'networks' && values.topology === 'l2') return 'L2 networks cannot belong to a VPC.';
       if (kind === 'networks' && (values.provider_network_id || values.external_provider_network_id)) {
         return 'A VPC subnet cannot set a direct or external provider network.';
       }
