@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 70 {
-		t.Fatalf("LatticeVE schema table count = %d, want 70: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 71 {
+		t.Fatalf("LatticeVE schema table count = %d, want 71: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -6077,6 +6077,38 @@ func testRemainingFeaturesPostgres(
 		dnsVMID, cpProj.ID, cpUEFITpl.ID, cpSmall.ID, int64(2<<30), int64(20<<30), cpHost.ID, cpPool.ID); err != nil {
 		t.Fatalf("insert dnsVM: %v", err)
 	}
+	dnsK3sClusterID, _ := newUUID()
+	dnsK3sNodeID, _ := newUUID()
+	dnsK3sVMID, _ := newUUID()
+	dnsK3sPortID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_clusters
+		(id, project_id, network_id, name, k3s_version, template_id, control_plane_offering_id, worker_offering_id, join_token_hash, state)
+		VALUES ($1, $2, $3, 'dns-cluster', 'v1.31.0+k3s1', $4, $5, $5, decode('0000000000000000000000000000000000000000000000000000000000000000', 'hex'), 'ready')`,
+		dnsK3sClusterID, cpProj.ID, dnsNet.ID, cpUEFITpl.ID, cpSmall.ID); err != nil {
+		t.Fatalf("insert dns K3s cluster: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes, host_id, storage_pool_id, state)
+		VALUES ($1, $2, 'k3s-dns-worker-0-aaaaaaaa', $3, $4, 2, $5, $6, $7, $8, 'running')`,
+		dnsK3sVMID, cpProj.ID, cpUEFITpl.ID, cpSmall.ID, int64(2<<30), int64(20<<30), cpHost.ID, cpPool.ID); err != nil {
+		t.Fatalf("insert dns K3s VM: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, nic_index)
+		VALUES ($1, $2, $3, 'k3s_node', $4, '02:62:00:00:00:02', 0)`,
+		dnsK3sPortID, cpProj.ID, dnsNet.ID, dnsK3sNodeID); err != nil {
+		t.Fatalf("insert dns K3s port: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.ip_allocations (network_id, project_id, port_id, address, allocation_type)
+		VALUES ($1, $2, $3, '10.90.1.11'::inet, 'private')`,
+		dnsNet.ID, cpProj.ID, dnsK3sPortID); err != nil {
+		t.Fatalf("insert dns K3s ip allocation: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_nodes
+		(id, cluster_id, project_id, role, ordinal, vm_id, port_id, node_ip, k3s_version, state)
+		VALUES ($1, $2, $3, 'agent', 0, $4, $5, '10.90.1.11'::inet, 'v1.31.0+k3s1', 'ready')`,
+		dnsK3sNodeID, dnsK3sClusterID, cpProj.ID, dnsK3sVMID, dnsK3sPortID); err != nil {
+		t.Fatalf("insert dns K3s node: %v", err)
+	}
 	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, nic_index)
 		VALUES ($1, $2, $3, 'vm', $4, '02:62:00:00:00:01', 0)`,
 		dnsPortID, cpProj.ID, dnsNet.ID, dnsVMID); err != nil {
@@ -6109,10 +6141,12 @@ func testRemainingFeaturesPostgres(
 		t.Fatalf("unexpected custom DNS records: %+v", customList)
 	}
 	wantAuto := map[string]bool{
-		"web-01.web-tier.internal":       false,
-		"web-01.app-vpc.internal":        true,
-		"api-gateway.app-vpc.internal":   false,
-		"api-gateway.lb.app-vpc.internal": false,
+		"web-01.web-tier.internal":                    false,
+		"web-01.app-vpc.internal":                     true,
+		"api-gateway.app-vpc.internal":                false,
+		"api-gateway.lb.app-vpc.internal":             false,
+		"k3s-dns-worker-0-aaaaaaaa.web-tier.internal": false,
+		"k3s-dns-worker-0-aaaaaaaa.app-vpc.internal":  false,
 	}
 	for _, a := range autoList {
 		wantOverridden, ok := wantAuto[a.Hostname]
@@ -6140,6 +6174,9 @@ func testRemainingFeaturesPostgres(
 			if got := z.Records["api-gateway.lb.app-vpc.internal"]; len(got) != 1 || got[0] != "10.90.1.50" {
 				t.Fatalf("expected LB DNS record in zone, got %v", got)
 			}
+			if got := z.Records["k3s-dns-worker-0-aaaaaaaa.app-vpc.internal"]; len(got) != 1 || got[0] != "10.90.1.11" {
+				t.Fatalf("expected K3s node DNS record in zone, got %v", got)
+			}
 		}
 	}
 	if !foundVPCZone {
@@ -6151,5 +6188,103 @@ func testRemainingFeaturesPostgres(
 	}
 	if err := catalogStore.DeleteVPCDNSRecord(ctx, cpProj.ID, dnsVPC.ID, customRec.ID); err != nil {
 		t.Fatalf("DeleteVPCDNSRecord: %v", err)
+	}
+
+	// GPU / PCIe VFIO passthrough integration test.
+	pciHost, _, pciToken, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{
+		ZoneID: w1Zone.ID, Name: "gpu-host-1", ManagementAddress: "10.231.0.50",
+	})
+	if err != nil {
+		t.Fatalf("CreateHostAndEnrollment pciHost: %v", err)
+	}
+	pciFP := sha256.Sum256([]byte("pci-host-cert-fp"))
+	if err := catalogStore.ConsumeHostEnrollment(ctx, pciToken, pciHost.ID, pciFP[:], "pci-serial-1", time.Now().Add(24*time.Hour)); err != nil {
+		t.Fatalf("ConsumeHostEnrollment pciHost: %v", err)
+	}
+	pciHB := catalog.HostHeartbeat{
+		AgentVersion: "0.5.0", Architecture: "amd64", CPUs: 16, MemoryBytes: 64 << 30,
+		KVMAvailable: true, IOMMUEnabled: true, LibvirtVersion: "12.5.0",
+		PCIDevicesReported: true,
+		PCIDevices: []catalog.HostPCIDeviceReport{
+			{PCIAddress: "0000:01:00.0", VendorID: "10de", DeviceID: "2684", PCIClass: "030000", DeviceType: "gpu", VendorName: "NVIDIA", DeviceName: "GeForce RTX 4090", IOMMUGroup: 12, Driver: "vfio-pci", VFIOBound: true},
+			{PCIAddress: "0000:01:00.1", VendorID: "10de", DeviceID: "22ba", PCIClass: "040300", DeviceType: "audio", VendorName: "NVIDIA", DeviceName: "NVIDIA Audio Device [10de:22ba]", IOMMUGroup: 12, Driver: "vfio-pci", VFIOBound: true},
+			{PCIAddress: "0000:03:00.0", VendorID: "15b3", DeviceID: "101d", PCIClass: "020000", DeviceType: "nic", VendorName: "Mellanox", DeviceName: "ConnectX-6 Dx", IOMMUGroup: 15, Driver: "mlx5_core", VFIOBound: false},
+		},
+	}
+	hbHost, err := catalogStore.RecordHostHeartbeat(ctx, pciHost.ID, pciFP[:], pciHB)
+	if err != nil || !hbHost.IOMMUEnabled {
+		t.Fatalf("RecordHostHeartbeat pciHost: host=%+v err=%v", hbHost, err)
+	}
+	hostPCIs, err := catalogStore.ListHostPCIDevices(ctx, w1Zone.ID, pciHost.ID)
+	if err != nil || len(hostPCIs) != 3 {
+		t.Fatalf("ListHostPCIDevices: len=%d err=%v", len(hostPCIs), err)
+	}
+	gpuDev, audioDev, nicDev := hostPCIs[0], hostPCIs[1], hostPCIs[2]
+	if !gpuDev.PassthroughEnabled || !audioDev.PassthroughEnabled || nicDev.PassthroughEnabled {
+		t.Fatalf("unexpected initial passthrough_enabled defaults: gpu=%v audio=%v nic=%v", gpuDev.PassthroughEnabled, audioDev.PassthroughEnabled, nicDev.PassthroughEnabled)
+	}
+
+	// Admin enables NIC passthrough.
+	nicDev, err = catalogStore.SetHostPCIDevicePassthrough(ctx, adminIdentity, w1Zone.ID, pciHost.ID, nicDev.ID, true)
+	if err != nil || !nicDev.PassthroughEnabled {
+		t.Fatalf("SetHostPCIDevicePassthrough enable NIC: %+v err=%v", nicDev, err)
+	}
+
+	// Create stopped KVM VM on pciHost + another stopped KVM VM for IOMMU conflict check.
+	pciVM1ID, _ := newUUID()
+	pciVM2ID, _ := newUUID()
+	for _, vmPair := range []struct{ id, name string }{{pciVM1ID, "gpu-vm-1"}, {pciVM2ID, "gpu-vm-2"}} {
+		if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+			(id, project_id, name, template_id, offering_id, runtime, cpus, memory_bytes, root_disk_bytes, host_id, storage_pool_id, state)
+			VALUES ($1, $2, $3, $4, $5, 'libvirt', 4, $6, $7, $8, $9, 'stopped')`,
+			vmPair.id, cpProj.ID, vmPair.name, cpUEFITpl.ID, cpSmall.ID, int64(4<<30), int64(20<<30), pciHost.ID, cpPool.ID); err != nil {
+			t.Fatalf("insert %s: %v", vmPair.name, err)
+		}
+	}
+	// Attach GPU and paired audio function (same IOMMU group 12) to pciVM1.
+	if _, err := catalogStore.AttachVMPCIDevice(ctx, adminIdentity, cpProj.ID, pciVM1ID, gpuDev.ID); err != nil {
+		t.Fatalf("AttachVMPCIDevice gpu: %v", err)
+	}
+	if _, err := catalogStore.AttachVMPCIDevice(ctx, adminIdentity, cpProj.ID, pciVM1ID, audioDev.ID); err != nil {
+		t.Fatalf("AttachVMPCIDevice paired audio: %v", err)
+	}
+	// Attaching audio function to a different VM would also violate IOMMU group isolation.
+	if _, err := catalogStore.SetHostPCIDevicePassthrough(ctx, adminIdentity, w1Zone.ID, pciHost.ID, gpuDev.ID, false); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("expected ErrConflict disabling attached GPU passthrough, got %v", err)
+	}
+	if err := catalogStore.DetachVMPCIDevice(ctx, adminIdentity, cpProj.ID, pciVM1ID, audioDev.ID); err != nil {
+		t.Fatalf("DetachVMPCIDevice audio: %v", err)
+	}
+	if _, err := catalogStore.AttachVMPCIDevice(ctx, adminIdentity, cpProj.ID, pciVM2ID, audioDev.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("expected ErrConflict attaching same IOMMU group to second VM, got %v", err)
+	}
+	// Migration rejected while GPU is attached.
+	if _, _, err := catalogStore.MigrateVM(ctx, adminIdentity, catalog.VMMigrateSpec{
+		ProjectID: cpProj.ID, VMID: pciVM1ID, TargetHostID: cpHost.ID, Mode: "cold",
+	}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("expected ErrConflict migrating VM with attached GPU, got %v", err)
+	}
+	// Stale device not in next heartbeat is marked present=false.
+	pciHB.PCIDevices = pciHB.PCIDevices[:2]
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, pciHost.ID, pciFP[:], pciHB); err != nil {
+		t.Fatalf("second RecordHostHeartbeat pciHost: %v", err)
+	}
+	hostPCIsAfter, err := catalogStore.ListHostPCIDevices(ctx, w1Zone.ID, pciHost.ID)
+	if err != nil || len(hostPCIsAfter) != 3 || hostPCIsAfter[2].Present {
+		t.Fatalf("expected removed NIC marked present=false: %+v err=%v", hostPCIsAfter, err)
+	}
+	// Fencible VM list excludes VMs with attached PCI devices.
+	fencible, err := catalogStore.ListHostFencibleVMIDs(ctx, pciHost.ID)
+	if err != nil {
+		t.Fatalf("ListHostFencibleVMIDs: %v", err)
+	}
+	for _, id := range fencible {
+		if id == pciVM1ID {
+			t.Fatalf("expected GPU VM %s excluded from fencible list", pciVM1ID)
+		}
+	}
+	// Detach GPU and verify clean state.
+	if err := catalogStore.DetachVMPCIDevice(ctx, adminIdentity, cpProj.ID, pciVM1ID, gpuDev.ID); err != nil {
+		t.Fatalf("DetachVMPCIDevice gpu: %v", err)
 	}
 }

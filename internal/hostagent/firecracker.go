@@ -1271,6 +1271,9 @@ func (e *VMExecutor) executeFirecracker(ctx context.Context, pool *os.Root, pool
 	if (task.Firmware != "" && task.Firmware != "bios") || task.TPMEnabled {
 		return errors.New("UEFI firmware and vTPM are only supported for KVM (libvirt) VMs, not Firecracker")
 	}
+	if len(task.PCIDevices) > 0 {
+		return errors.New("PCI/GPU passthrough is only supported for KVM (libvirt) VMs, not Firecracker")
+	}
 	rootfsPath := filepath.Join(poolPath, strings.ToLower(task.DiskID), "rootfs.ext4")
 	ifaces := make([]DomainInterface, 0, len(task.Interfaces))
 	for _, iface := range task.Interfaces {

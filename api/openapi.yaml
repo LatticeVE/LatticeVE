@@ -927,6 +927,81 @@ paths:
         '415': { $ref: '#/components/responses/UnsupportedMediaType' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/zones/{zoneID}/hosts/{hostID}/pci-devices:
+    parameters:
+      - name: zoneID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: hostID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Infrastructure]
+      operationId: listHostPCIDevices
+      summary: List discovered PCI/GPU devices on a host
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Discovered PCI devices for the host.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pci_devices]
+                properties:
+                  pci_devices:
+                    type: array
+                    items: { $ref: '#/components/schemas/HostPCIDevice' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /api/v1/zones/{zoneID}/hosts/{hostID}/pci-devices/{deviceID}:
+    parameters:
+      - name: zoneID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: hostID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: deviceID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    patch:
+      tags: [Infrastructure]
+      operationId: updateHostPCIDevice
+      summary: Enable or disable VFIO passthrough for a host PCI device
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [passthrough_enabled]
+              properties:
+                passthrough_enabled: { type: boolean }
+      responses:
+        '200':
+          description: Updated PCI device record.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pci_device]
+                properties:
+                  pci_device: { $ref: '#/components/schemas/HostPCIDevice' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/zones/{zoneID}/hosts/{hostID}/enrollment:
     parameters:
       - name: zoneID
@@ -1039,6 +1114,7 @@ paths:
                 memory_used_bytes: { type: integer, format: int64, minimum: 0 }
                 load_1m: { type: number, minimum: 0 }
                 kvm_available: { type: boolean }
+                iommu_enabled: { type: boolean }
                 libvirt_version: { type: string, maxLength: 128 }
                 storage_pools:
                   type: array
@@ -1060,6 +1136,11 @@ paths:
                   maxItems: 4096
                   description: Authoritative list of running VM UUIDs currently observed on the host (empty array means none running; omit when discovery failed).
                   items: { type: string, format: uuid }
+                pci_devices:
+                  type: array
+                  maxItems: 256
+                  description: Discovered passthrough-eligible PCI devices reported by the host agent.
+                  items: { $ref: '#/components/schemas/HostPCIDeviceReport' }
       responses:
         '200':
           description: Host identity validated and heartbeat persisted.
@@ -5945,6 +6026,122 @@ paths:
           content:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
+  /api/v1/projects/{projectID}/pci-devices:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: zone_id
+        in: query
+        schema: { type: string, format: uuid }
+      - name: host_id
+        in: query
+        schema: { type: string, format: uuid }
+      - name: device_type
+        in: query
+        schema: { type: string, enum: [gpu, audio, nic, storage, usb, accelerator, other] }
+      - name: available_only
+        in: query
+        schema: { type: boolean }
+    get:
+      tags: [Compute]
+      operationId: listProjectPCIDevices
+      summary: List passthrough-enabled PCI/GPU devices visible to a project
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Passthrough-enabled PCI devices on enabled hosts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pci_devices]
+                properties:
+                  pci_devices:
+                    type: array
+                    items: { $ref: '#/components/schemas/HostPCIDevice' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /api/v1/projects/{projectID}/vms/{vmID}/pci-devices:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Compute]
+      operationId: listVMPCIDevices
+      summary: List PCI/GPU passthrough devices attached to a VM
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: PCI devices attached to the VM.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pci_devices]
+                properties:
+                  pci_devices:
+                    type: array
+                    items: { $ref: '#/components/schemas/HostPCIDevice' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Compute]
+      operationId: attachVMPCIDevice
+      summary: Attach a passthrough PCI/GPU device to a stopped KVM VM
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [pci_device_id]
+              properties:
+                pci_device_id: { type: string, format: uuid }
+      responses:
+        '201':
+          description: PCI device attached to the VM.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pci_device]
+                properties:
+                  pci_device: { $ref: '#/components/schemas/HostPCIDevice' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/vms/{vmID}/pci-devices/{deviceID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: deviceID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Compute]
+      operationId: detachVMPCIDevice
+      summary: Detach a passthrough PCI/GPU device from a stopped KVM VM
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: PCI device detached from the VM. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/projects/{projectID}/vms/{vmID}/nics:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -7207,6 +7404,11 @@ components:
           maxItems: 7
           description: Optional additional project networks in the same zone for multi-NIC VMs (eth1..eth7; up to 8 total NICs). Requires network_id.
           items: { type: string, format: uuid }
+        pci_device_ids:
+          type: array
+          maxItems: 8
+          description: Optional passthrough-enabled PCI/GPU device UUIDs on the same host (KVM VMs only).
+          items: { type: string, format: uuid }
         storage_pool_id: { type: string, format: uuid }
         firmware: { type: string, enum: [bios, uefi, uefi_secure], description: Optional guest firmware override for KVM VMs (defaults to template/ISO firmware). }
         tpm_enabled: { type: boolean, description: Optional emulated vTPM 2.0 override for KVM VMs (defaults to template/ISO setting; requires swtpm on host). }
@@ -7563,6 +7765,9 @@ components:
         interfaces:
           type: array
           items: { $ref: '#/components/schemas/HostVMInterface' }
+        pci_devices:
+          type: array
+          items: { $ref: '#/components/schemas/HostVMPCIDevice' }
         cloud_init: { $ref: '#/components/schemas/HostVMCloudInit' }
         mmds_json: { type: string }
         boot_args: { type: string }
@@ -7629,6 +7834,57 @@ components:
         description: { type: string }
         state: { type: string, enum: [enabled, disabled] }
         created_at: { type: string, format: date-time }
+    HostPCIDeviceReport:
+      type: object
+      additionalProperties: false
+      required: [pci_address, vendor_id, device_id, pci_class, device_type, iommu_group, vfio_bound]
+      properties:
+        pci_address: { type: string }
+        vendor_id: { type: string }
+        device_id: { type: string }
+        pci_class: { type: string }
+        device_type: { type: string, enum: [gpu, audio, nic, storage, usb, accelerator, other] }
+        vendor_name: { type: string }
+        device_name: { type: string }
+        iommu_group: { type: integer, minimum: -1 }
+        driver: { type: string }
+        vfio_bound: { type: boolean }
+    HostPCIDevice:
+      type: object
+      required: [id, host_id, pci_address, vendor_id, device_id, pci_class, device_type, iommu_group, vfio_bound, passthrough_enabled, present, in_use, last_seen_at, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        host_id: { type: string, format: uuid }
+        host_name: { type: string }
+        zone_id: { type: string, format: uuid }
+        pci_address: { type: string }
+        vendor_id: { type: string }
+        device_id: { type: string }
+        pci_class: { type: string }
+        device_type: { type: string, enum: [gpu, audio, nic, storage, usb, accelerator, other] }
+        vendor_name: { type: string }
+        device_name: { type: string }
+        iommu_group: { type: integer, minimum: -1 }
+        driver: { type: string }
+        vfio_bound: { type: boolean }
+        passthrough_enabled: { type: boolean }
+        present: { type: boolean }
+        in_use: { type: boolean }
+        attached_vm_id: { type: string, format: uuid }
+        attached_project_id: { type: string, format: uuid }
+        last_seen_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    HostVMPCIDevice:
+      type: object
+      required: [id, pci_address, vendor_id, device_id, device_type, iommu_group]
+      properties:
+        id: { type: string, format: uuid }
+        pci_address: { type: string }
+        vendor_id: { type: string }
+        device_id: { type: string }
+        device_type: { type: string }
+        iommu_group: { type: integer }
     CreateHostInput:
       type: object
       additionalProperties: false
@@ -7652,6 +7908,7 @@ components:
         load_1m: { type: number, minimum: 0, description: Latest reported host 1-minute load average }
         architecture: { type: string, enum: ['', amd64, arm64] }
         kvm_available: { type: boolean }
+        iommu_enabled: { type: boolean }
         libvirt_version: { type: string }
         agent_version: { type: string }
         last_heartbeat_at: { type: string, format: date-time, nullable: true }

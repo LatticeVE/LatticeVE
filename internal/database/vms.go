@@ -90,6 +90,10 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	if len(spec.AdditionalNetworkIDs) > 0 && spec.NetworkID == "" {
 		return catalog.VM{}, "", fmt.Errorf("%w: network_id is required when specifying additional_network_ids", catalog.ErrInvalidSpecification)
 	}
+	normalizedPCIIDs, err := normalizePCIDeviceIDs(spec.PCIDeviceIDs)
+	if err != nil {
+		return catalog.VM{}, "", err
+	}
 	seenNetIDs := make(map[string]struct{}, len(spec.AdditionalNetworkIDs)+1)
 	if spec.NetworkID != "" {
 		seenNetIDs[strings.ToLower(spec.NetworkID)] = struct{}{}
@@ -121,11 +125,12 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		DataDisks            []catalog.VMDataDiskSpec `json:"data_disks,omitempty"`
 		NetworkID            string                   `json:"network_id,omitempty"`
 		AdditionalNetworkIDs []string                 `json:"additional_network_ids,omitempty"`
+		PCIDeviceIDs         []string                 `json:"pci_device_ids,omitempty"`
 		StoragePoolID        string                   `json:"storage_pool_id,omitempty"`
 		Firmware             string                   `json:"firmware,omitempty"`
 		TPMEnabled           *bool                    `json:"tpm_enabled,omitempty"`
 		CloudInitSHA256      string                   `json:"cloud_init_sha256,omitempty"`
-	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.ISOID, spec.OfferingID, spec.RootDiskBytes, normalizedDisks, spec.NetworkID, normalizedExtraNetIDs, spec.StoragePoolID, spec.Firmware, spec.TPMEnabled, cloudInitHash})
+	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.ISOID, spec.OfferingID, spec.RootDiskBytes, normalizedDisks, spec.NetworkID, normalizedExtraNetIDs, normalizedPCIIDs, spec.StoragePoolID, spec.Firmware, spec.TPMEnabled, cloudInitHash})
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
@@ -330,6 +335,9 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	if runtime == "firecracker" && (firmware != "bios" || tpmEnabled) {
 		return catalog.VM{}, "", fmt.Errorf("%w: UEFI firmware and vTPM are only supported for KVM (libvirt) VMs, not Firecracker", catalog.ErrInvalidSpecification)
 	}
+	if runtime == "firecracker" && len(normalizedPCIIDs) > 0 {
+		return catalog.VM{}, "", fmt.Errorf("%w: PCI/GPU passthrough is only supported for KVM (libvirt) VMs, not Firecracker", catalog.ErrInvalidSpecification)
+	}
 	for i, extraNetID := range normalizedExtraNetIDs {
 		var netState, netZoneID string
 		err = tx.QueryRow(ctx, `SELECT state, zone_id::text FROM latticeve.networks WHERE id = $1 AND project_id = $2 FOR SHARE`, extraNetID, projectID).Scan(&netState, &netZoneID)
@@ -499,6 +507,58 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 			return catalog.VM{}, "", catalog.ErrConflict
 		}
 	}
+	if len(normalizedPCIIDs) > 0 {
+		var pciHostID string
+		for _, devID := range normalizedPCIIDs {
+			var hostID, hostState, hostZoneID, pciAddr, attachedVM string
+			var present, passthrough bool
+			var iommuGroup int
+			err := tx.QueryRow(ctx, `SELECT d.host_id::text, h.state, h.zone_id::text, d.pci_address, d.present, d.passthrough_enabled, d.iommu_group, coalesce(d.attached_vm_id::text, '')
+				FROM latticeve.host_pci_devices d
+				JOIN latticeve.hosts h ON h.id = d.host_id
+				WHERE d.id = $1::uuid
+				FOR UPDATE OF d`, devID).
+				Scan(&hostID, &hostState, &hostZoneID, &pciAddr, &present, &passthrough, &iommuGroup, &attachedVM)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return catalog.VM{}, "", fmt.Errorf("%w: PCI device %s not found", catalog.ErrNotFound, devID)
+			}
+			if err != nil {
+				return catalog.VM{}, "", err
+			}
+			if hostState != "enabled" {
+				return catalog.VM{}, "", fmt.Errorf("%w: host for PCI device %s is in state %q and must be enabled", catalog.ErrConflict, pciAddr, hostState)
+			}
+			if !present || !passthrough || iommuGroup < 0 {
+				return catalog.VM{}, "", fmt.Errorf("%w: PCI device %s is not available for passthrough", catalog.ErrConflict, pciAddr)
+			}
+			if attachedVM != "" {
+				return catalog.VM{}, "", fmt.Errorf("%w: PCI device %s is already attached to another VM", catalog.ErrConflict, pciAddr)
+			}
+			if vmZoneID != "" && !strings.EqualFold(vmZoneID, hostZoneID) {
+				return catalog.VM{}, "", fmt.Errorf("%w: PCI device %s belongs to a different zone than the VM", catalog.ErrConflict, pciAddr)
+			}
+			vmZoneID = hostZoneID
+			if pciHostID != "" && !strings.EqualFold(pciHostID, hostID) {
+				return catalog.VM{}, "", fmt.Errorf("%w: all PCI devices attached to a VM must be on the same host", catalog.ErrConflict)
+			}
+			pciHostID = hostID
+			var groupConflict bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM latticeve.host_pci_devices
+				WHERE host_id = $1::uuid AND iommu_group = $2 AND attached_vm_id IS NOT NULL AND attached_vm_id <> $3::uuid
+			)`, hostID, iommuGroup, vmID).Scan(&groupConflict); err != nil {
+				return catalog.VM{}, "", err
+			}
+			if groupConflict {
+				return catalog.VM{}, "", fmt.Errorf("%w: IOMMU group %d on this host is already in use by another VM", catalog.ErrConflict, iommuGroup)
+			}
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.host_pci_devices
+				SET attached_vm_id = $2::uuid, attached_project_id = $3::uuid, updated_at = clock_timestamp()
+				WHERE id = $1::uuid`, devID, vmID, projectID); err != nil {
+				return catalog.VM{}, "", err
+			}
+		}
+	}
 	job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vm.ID, Action: "create", IdempotencyKey: spec.IdempotencyKey, Request: request})
 	if err == nil {
 		_, err = tx.Exec(ctx, `UPDATE latticeve.jobs SET vm_generation=$2 WHERE id=$1`, job.ID, vm.DesiredGeneration)
@@ -626,6 +686,9 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 		if _, err := tx.Exec(ctx, `UPDATE latticeve.isos
 			SET attached_vm_id = NULL, updated_at = clock_timestamp()
 			WHERE attached_vm_id = $1 AND (project_id = $2 OR project_id IS NULL)`, vmID, projectID); err != nil {
+			return catalog.VM{}, "", err
+		}
+		if err := releaseVMPCIDevicesTx(ctx, tx, vmID); err != nil {
 			return catalog.VM{}, "", err
 		}
 		job, err := jobs.SubmitInTx(ctx, tx, jobs.Operation{ProjectID: projectID, ResourceID: vmID, Action: action, IdempotencyKey: idempotencyKey, Request: request})

@@ -137,6 +137,7 @@ type Host struct {
 	Load1m            float64    `json:"load_1m"`
 	Architecture      string     `json:"architecture"`
 	KVMAvailable      bool       `json:"kvm_available"`
+	IOMMUEnabled      bool       `json:"iommu_enabled"`
 	LibvirtVersion    string     `json:"libvirt_version"`
 	AgentVersion      string     `json:"agent_version"`
 	LastHeartbeatAt   *time.Time `json:"last_heartbeat_at"`
@@ -159,20 +160,79 @@ type HostVMMetricReport struct {
 	MemoryTotalBytes int64   `json:"memory_total_bytes"`
 }
 
+type HostPCIDeviceReport struct {
+	PCIAddress string `json:"pci_address"`
+	VendorID   string `json:"vendor_id"`
+	DeviceID   string `json:"device_id"`
+	PCIClass   string `json:"pci_class"`
+	DeviceType string `json:"device_type"`
+	VendorName string `json:"vendor_name,omitempty"`
+	DeviceName string `json:"device_name,omitempty"`
+	IOMMUGroup int    `json:"iommu_group"`
+	Driver     string `json:"driver,omitempty"`
+	VFIOBound  bool   `json:"vfio_bound"`
+}
+
+type HostPCIDevice struct {
+	ID                 string    `json:"id"`
+	HostID             string    `json:"host_id"`
+	HostName           string    `json:"host_name,omitempty"`
+	ZoneID             string    `json:"zone_id,omitempty"`
+	PCIAddress         string    `json:"pci_address"`
+	VendorID           string    `json:"vendor_id"`
+	DeviceID           string    `json:"device_id"`
+	PCIClass           string    `json:"pci_class"`
+	DeviceType         string    `json:"device_type"`
+	VendorName         string    `json:"vendor_name,omitempty"`
+	DeviceName         string    `json:"device_name,omitempty"`
+	IOMMUGroup         int       `json:"iommu_group"`
+	Driver             string    `json:"driver,omitempty"`
+	VFIOBound          bool      `json:"vfio_bound"`
+	PassthroughEnabled bool      `json:"passthrough_enabled"`
+	Present            bool      `json:"present"`
+	InUse              bool      `json:"in_use"`
+	AttachedVMID       string    `json:"attached_vm_id,omitempty"`
+	AttachedProjectID  string    `json:"attached_project_id,omitempty"`
+	LastSeenAt         time.Time `json:"last_seen_at"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+type HostVMPCIDevice struct {
+	ID         string `json:"id"`
+	PCIAddress string `json:"pci_address"`
+	VendorID   string `json:"vendor_id"`
+	DeviceID   string `json:"device_id"`
+	DeviceType string `json:"device_type"`
+	IOMMUGroup int    `json:"iommu_group"`
+}
+
+type PCIDeviceStore interface {
+	ListHostPCIDevices(ctx context.Context, zoneID, hostID string) ([]HostPCIDevice, error)
+	SetHostPCIDevicePassthrough(ctx context.Context, actor Principal, zoneID, hostID, deviceID string, enabled bool) (HostPCIDevice, error)
+	ListProjectPCIDevices(ctx context.Context, projectID, zoneID, hostID, deviceType string, availableOnly bool) ([]HostPCIDevice, error)
+	ListVMPCIDevices(ctx context.Context, projectID, vmID string) ([]HostPCIDevice, error)
+	AttachVMPCIDevice(ctx context.Context, actor Principal, projectID, vmID, pciDeviceID string) (HostPCIDevice, error)
+	DetachVMPCIDevice(ctx context.Context, actor Principal, projectID, vmID, pciDeviceID string) error
+}
+
 type HostHeartbeat struct {
-	AgentVersion    string
-	Architecture    string
-	CPUs            int
-	MemoryBytes     int64
-	CPUPercent      float64
-	MemoryUsedBytes int64
-	Load1m          float64
-	KVMAvailable    bool
-	LibvirtVersion  string
+	AgentVersion         string
+	Architecture         string
+	CPUs                 int
+	MemoryBytes          int64
+	CPUPercent           float64
+	MemoryUsedBytes      int64
+	Load1m               float64
+	KVMAvailable         bool
+	IOMMUEnabled         bool
+	LibvirtVersion       string
 	StoragePools         []HostStoragePoolReport
 	VMMetrics            []HostVMMetricReport
 	RunningVMIDs         []string
 	RunningVMIDsReported bool
+	PCIDevices           []HostPCIDeviceReport
+	PCIDevicesReported   bool
 }
 
 type HostSpec struct {
@@ -535,6 +595,7 @@ type VMCreateSpec struct {
 	DataDisks            []VMDataDiskSpec
 	NetworkID            string
 	AdditionalNetworkIDs []string
+	PCIDeviceIDs         []string
 	StoragePoolID        string
 	Firmware             string
 	TPMEnabled           *bool
@@ -638,7 +699,8 @@ type HostVMTask struct {
 	BootISOSizeBytes int64             `json:"boot_iso_size_bytes,omitempty"`
 	BootFromISO      bool              `json:"boot_from_iso,omitempty"`
 	Interfaces       []HostVMInterface `json:"interfaces,omitempty"`
-	DataVolumes    []HostVMVolume    `json:"data_volumes,omitempty"`
+	DataVolumes      []HostVMVolume    `json:"data_volumes,omitempty"`
+	PCIDevices       []HostVMPCIDevice `json:"pci_devices,omitempty"`
 	CloudInit      *HostVMCloudInit  `json:"cloud_init,omitempty"`
 	MMDSJSON       string            `json:"mmds_json,omitempty"`
 	BootArgs       string            `json:"boot_args,omitempty"`
