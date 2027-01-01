@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -49,7 +50,7 @@ type Client struct {
 }
 
 // NewClient constructs an authenticated API client from resolved options.
-func NewClient(endpoint, apiKey, caFile string, insecure bool) (*Client, error) {
+func NewClient(endpoint, apiKey, caFile string, insecure, allowHTTP bool) (*Client, error) {
 	endpoint = strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	if endpoint == "" {
 		return nil, errors.New("controller endpoint is required (run `lve login` or pass --endpoint)")
@@ -57,6 +58,9 @@ func NewClient(endpoint, apiKey, caFile string, insecure bool) (*Client, error) 
 	parsed, err := url.Parse(endpoint)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return nil, fmt.Errorf("invalid controller endpoint %q (must start with http:// or https://)", endpoint)
+	}
+	if parsed.Scheme == "http" && !allowHTTP && !isLoopbackHost(parsed.Hostname()) {
+		return nil, fmt.Errorf("refusing to send API credentials over plaintext HTTP to %s; use https://, or pass --allow-http / set LVE_ALLOW_HTTP=true for a trusted network", parsed.Host)
 	}
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" {
@@ -96,6 +100,15 @@ func NewClient(endpoint, apiKey, caFile string, insecure bool) (*Client, error) 
 			},
 		},
 	}, nil
+}
+
+func isLoopbackHost(host string) bool {
+	host = strings.TrimSpace(strings.ToLower(host))
+	if host == "localhost" || host == "localhost." {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, headers map[string]string, out any) error {
@@ -157,12 +170,18 @@ func newIdempotencyKey(prefix string) string {
 	return fmt.Sprintf("lve-%s-%s", prefix, hex.EncodeToString(b[:]))
 }
 
+// AuthCapabilities holds system-wide permissions returned by GET /auth/me.
+type AuthCapabilities struct {
+	SystemView  bool `json:"system_view"`
+	SystemAdmin bool `json:"system_admin"`
+}
+
 // AuthMeResponse holds principal details returned by GET /auth/me.
 type AuthMeResponse struct {
-	Issuer        string `json:"issuer"`
-	Subject       string `json:"subject"`
-	PrincipalType string `json:"principal_type"`
-	SystemRole    string `json:"system_role,omitempty"`
+	Issuer        string           `json:"issuer"`
+	Subject       string           `json:"subject"`
+	PrincipalType string           `json:"principal_type"`
+	Capabilities  AuthCapabilities `json:"capabilities"`
 }
 
 func (c *Client) AuthMe(ctx context.Context) (AuthMeResponse, error) {

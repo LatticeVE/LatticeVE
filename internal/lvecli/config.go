@@ -20,6 +20,7 @@ type ContextConfig struct {
 	ProjectID string `json:"project_id,omitempty"`
 	CAFile    string `json:"ca_file,omitempty"`
 	Insecure  bool   `json:"insecure,omitempty"`
+	AllowHTTP bool   `json:"allow_http,omitempty"`
 }
 
 // Config holds named LatticeVE CLI contexts.
@@ -38,6 +39,7 @@ type GlobalFlags struct {
 	CAFile     string
 	Insecure   bool
 	HasInsec   bool
+	AllowHTTP  bool
 	JSON       bool
 }
 
@@ -51,6 +53,7 @@ type EffectiveOptions struct {
 	Project     string
 	CAFile      string
 	Insecure    bool
+	AllowHTTP   bool
 	JSON        bool
 }
 
@@ -184,6 +187,7 @@ func ResolveOptions(cfg *Config, flags GlobalFlags) EffectiveOptions {
 		opts.Project = saved.ProjectID
 		opts.CAFile = saved.CAFile
 		opts.Insecure = saved.Insecure
+		opts.AllowHTTP = saved.AllowHTTP
 	}
 
 	if v := firstEnv("LVE_ENDPOINT", "LATTICEVE_ENDPOINT"); v != "" {
@@ -203,6 +207,11 @@ func ResolveOptions(cfg *Config, flags GlobalFlags) EffectiveOptions {
 			opts.Insecure = b
 		}
 	}
+	if v := firstEnv("LVE_ALLOW_HTTP", "LATTICEVE_ALLOW_HTTP"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			opts.AllowHTTP = b
+		}
+	}
 
 	if v := strings.TrimSpace(flags.Endpoint); v != "" {
 		opts.Endpoint = v
@@ -218,6 +227,9 @@ func ResolveOptions(cfg *Config, flags GlobalFlags) EffectiveOptions {
 	}
 	if flags.HasInsec {
 		opts.Insecure = flags.Insecure
+	}
+	if flags.AllowHTTP {
+		opts.AllowHTTP = true
 	}
 	opts.Endpoint = strings.TrimRight(strings.TrimSpace(opts.Endpoint), "/")
 	return opts

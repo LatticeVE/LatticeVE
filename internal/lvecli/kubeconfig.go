@@ -1,38 +1,15 @@
 package lvecli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"go.yaml.in/yaml/v3"
 )
-
-type kubeEntry struct {
-	name   string
-	fields map[string]string
-	order  []string
-}
-
-func (e *kubeEntry) set(k, v string) {
-	if e.fields == nil {
-		e.fields = make(map[string]string)
-	}
-	if _, ok := e.fields[k]; !ok {
-		e.order = append(e.order, k)
-	}
-	e.fields[k] = v
-}
-
-type kubeConfigDoc struct {
-	apiVersion     string
-	kind           string
-	currentContext string
-	clusters       []*kubeEntry
-	contexts       []*kubeEntry
-	users          []*kubeEntry
-	extra          []string
-}
 
 // DefaultKubeconfigPath resolves the target kubeconfig path from --kubeconfig,
 // the first entry in $KUBECONFIG, or ~/.kube/config.
@@ -55,227 +32,154 @@ func DefaultKubeconfigPath(explicit string) (string, error) {
 	return filepath.Join(home, ".kube", "config"), nil
 }
 
-func unquoteYAML(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
-		return s[1 : len(s)-1]
-	}
-	return s
-}
-
-func parseKV(line string) (string, string, bool) {
-	idx := strings.IndexByte(line, ':')
-	if idx <= 0 {
-		return "", "", false
-	}
-	key := strings.TrimSpace(line[:idx])
-	val := unquoteYAML(line[idx+1:])
-	return key, val, true
-}
-
-func leadingSpaces(line string) int {
-	n := 0
-	for n < len(line) && line[n] == ' ' {
-		n++
-	}
-	return n
-}
-
-func parseKubeconfig(data []byte) (*kubeConfigDoc, error) {
-	doc := &kubeConfigDoc{
-		apiVersion: "v1",
-		kind:       "Config",
-	}
-	trimmed := strings.TrimSpace(string(data))
-	if trimmed == "" {
-		return doc, nil
-	}
-
-	section := ""
-	var current *kubeEntry
-	flush := func() {
-		if current == nil {
-			return
-		}
-		switch section {
-		case "clusters":
-			doc.clusters = append(doc.clusters, current)
-		case "contexts":
-			doc.contexts = append(doc.contexts, current)
-		case "users":
-			doc.users = append(doc.users, current)
-		}
-		current = nil
-	}
-
-	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
-	for _, raw := range lines {
-		line := strings.TrimRight(raw, " \t")
-		if strings.TrimSpace(line) == "" || strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		indent := leadingSpaces(line)
-		content := strings.TrimSpace(line)
-
-		if indent == 0 && !strings.HasPrefix(content, "- ") {
-			flush()
-			k, v, ok := parseKV(content)
-			if !ok {
-				continue
-			}
-			switch k {
-			case "apiVersion":
-				doc.apiVersion = v
-				section = ""
-			case "kind":
-				doc.kind = v
-				section = ""
-			case "current-context":
-				doc.currentContext = v
-				section = ""
-			case "clusters", "contexts", "users":
-				section = k
-			case "preferences":
-				section = "preferences"
-			default:
-				doc.extra = append(doc.extra, line)
-				section = ""
-			}
-			continue
-		}
-
-		if section == "clusters" || section == "contexts" || section == "users" {
-			if strings.HasPrefix(content, "- ") {
-				flush()
-				current = &kubeEntry{}
-				rest := strings.TrimSpace(strings.TrimPrefix(content, "- "))
-				if k, v, ok := parseKV(rest); ok && v != "" {
-					if k == "name" {
-						current.name = v
-					} else if k != "cluster" && k != "context" && k != "user" {
-						current.set(k, v)
-					}
-				}
-				continue
-			}
-			if current == nil {
-				continue
-			}
-			if k, v, ok := parseKV(content); ok {
-				if k == "name" && indent <= 4 {
-					current.name = v
-				} else if v != "" && k != "cluster" && k != "context" && k != "user" {
-					current.set(k, v)
-				} else if (k == "cluster" || k == "context" || k == "user") && v != "" {
-					current.set(k, v)
-				}
-			}
+func decodeKubeconfig(data []byte) (map[string]any, error) {
+	doc := map[string]any{}
+	if len(bytes.TrimSpace(data)) > 0 {
+		if err := yaml.Unmarshal(data, &doc); err != nil {
+			return nil, err
 		}
 	}
-	flush()
+	if doc == nil {
+		doc = map[string]any{}
+	}
+	if _, ok := doc["apiVersion"]; !ok {
+		doc["apiVersion"] = "v1"
+	}
+	if _, ok := doc["kind"]; !ok {
+		doc["kind"] = "Config"
+	}
 	return doc, nil
 }
 
-func upsertEntry(list []*kubeEntry, entry *kubeEntry) []*kubeEntry {
-	for i, existing := range list {
-		if existing.name == entry.name {
-			list[i] = entry
-			return list
-		}
+func kubeSectionList(doc map[string]any, section string) ([]any, error) {
+	if doc == nil {
+		return nil, nil
 	}
-	return append(list, entry)
+	value, ok := doc[section]
+	if !ok || value == nil {
+		return nil, nil
+	}
+	list, ok := value.([]any)
+	if !ok {
+		return nil, fmt.Errorf("%s must be a list", section)
+	}
+	return list, nil
 }
 
-func yamlQuote(v string) string {
-	if v == "" {
-		return `""`
+func kubeEntryName(entry any) string {
+	m, ok := entry.(map[string]any)
+	if !ok {
+		return ""
 	}
-	if strings.Contains(v, ": ") || strings.ContainsAny(v, "#{}[]&*!|>'\"%@` ") {
-		return `"` + strings.ReplaceAll(strings.ReplaceAll(v, `\`, `\\`), `"`, `\"`) + `"`
-	}
-	return v
+	name, _ := m["name"].(string)
+	return strings.TrimSpace(name)
 }
 
-func renderKubeconfig(doc *kubeConfigDoc) []byte {
-	var b strings.Builder
-	b.WriteString("apiVersion: " + doc.apiVersion + "\n")
-	b.WriteString("kind: " + doc.kind + "\n")
-	if doc.currentContext != "" {
-		b.WriteString("current-context: " + yamlQuote(doc.currentContext) + "\n")
+func kubeSectionBody(doc map[string]any, section, bodyKey string) (map[string]any, error) {
+	list, err := kubeSectionList(doc, section)
+	if err != nil {
+		return nil, err
 	}
-	b.WriteString("preferences: {}\n")
+	if len(list) == 0 {
+		return nil, fmt.Errorf("incoming kubeconfig contains no %s", section)
+	}
+	entry, ok := list[0].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("incoming %s entry is not a mapping", section)
+	}
+	body, ok := entry[bodyKey].(map[string]any)
+	if !ok || len(body) == 0 {
+		return nil, fmt.Errorf("incoming %s entry has no %s mapping", section, bodyKey)
+	}
+	return body, nil
+}
 
-	b.WriteString("clusters:\n")
-	for _, c := range doc.clusters {
-		b.WriteString("- name: " + yamlQuote(c.name) + "\n")
-		b.WriteString("  cluster:\n")
-		for _, k := range c.order {
-			b.WriteString("    " + k + ": " + yamlQuote(c.fields[k]) + "\n")
+func upsertKubeSection(doc map[string]any, section, name string, entry map[string]any) error {
+	list, err := kubeSectionList(doc, section)
+	if err != nil {
+		return err
+	}
+	out := make([]any, 0, len(list)+1)
+	for _, item := range list {
+		if kubeEntryName(item) == name {
+			continue
 		}
+		out = append(out, item)
 	}
-
-	b.WriteString("contexts:\n")
-	for _, c := range doc.contexts {
-		b.WriteString("- name: " + yamlQuote(c.name) + "\n")
-		b.WriteString("  context:\n")
-		for _, k := range c.order {
-			b.WriteString("    " + k + ": " + yamlQuote(c.fields[k]) + "\n")
-		}
-	}
-
-	b.WriteString("users:\n")
-	for _, u := range doc.users {
-		b.WriteString("- name: " + yamlQuote(u.name) + "\n")
-		b.WriteString("  user:\n")
-		for _, k := range u.order {
-			b.WriteString("    " + k + ": " + yamlQuote(u.fields[k]) + "\n")
-		}
-	}
-
-	return []byte(b.String())
+	out = append(out, entry)
+	doc[section] = out
+	return nil
 }
 
 // MergeKubeconfig merges the first cluster/user from incomingYAML into
-// existingYAML under contextName without disturbing unrelated entries.
+// existingYAML under contextName while preserving unrelated entries and
+// nested kubeconfig fields such as exec plugins.
 func MergeKubeconfig(existingYAML, incomingYAML []byte, contextName string, setCurrent bool) ([]byte, error) {
 	contextName = strings.TrimSpace(contextName)
 	if contextName == "" {
 		return nil, errors.New("context name is required")
 	}
-	existing, err := parseKubeconfig(existingYAML)
+	existing, err := decodeKubeconfig(existingYAML)
 	if err != nil {
 		return nil, fmt.Errorf("parse existing kubeconfig: %w", err)
 	}
-	incoming, err := parseKubeconfig(incomingYAML)
+	incoming, err := decodeKubeconfig(incomingYAML)
 	if err != nil {
 		return nil, fmt.Errorf("parse incoming kubeconfig: %w", err)
 	}
-	if len(incoming.clusters) == 0 {
-		return nil, errors.New("incoming kubeconfig contains no clusters")
+	clusterBody, err := kubeSectionBody(incoming, "clusters", "cluster")
+	if err != nil {
+		return nil, err
 	}
-	if len(incoming.users) == 0 {
-		return nil, errors.New("incoming kubeconfig contains no users")
+	userBody, err := kubeSectionBody(incoming, "users", "user")
+	if err != nil {
+		return nil, err
 	}
+	contextBody := map[string]any{}
+	if list, listErr := kubeSectionList(incoming, "contexts"); listErr == nil && len(list) > 0 {
+		if entry, ok := list[0].(map[string]any); ok {
+			if body, ok := entry["context"].(map[string]any); ok {
+				for k, v := range body {
+					contextBody[k] = v
+				}
+			}
+		}
+	}
+	contextBody["cluster"] = contextName
+	contextBody["user"] = contextName
 
-	cluster := &kubeEntry{name: contextName}
-	for _, k := range incoming.clusters[0].order {
-		cluster.set(k, incoming.clusters[0].fields[k])
+	if err := upsertKubeSection(existing, "clusters", contextName, map[string]any{
+		"name":    contextName,
+		"cluster": clusterBody,
+	}); err != nil {
+		return nil, err
 	}
-	user := &kubeEntry{name: contextName}
-	for _, k := range incoming.users[0].order {
-		user.set(k, incoming.users[0].fields[k])
+	if err := upsertKubeSection(existing, "users", contextName, map[string]any{
+		"name": contextName,
+		"user": userBody,
+	}); err != nil {
+		return nil, err
 	}
-	kctx := &kubeEntry{name: contextName}
-	kctx.set("cluster", contextName)
-	kctx.set("user", contextName)
-
-	existing.clusters = upsertEntry(existing.clusters, cluster)
-	existing.users = upsertEntry(existing.users, user)
-	existing.contexts = upsertEntry(existing.contexts, kctx)
-	if setCurrent || existing.currentContext == "" {
-		existing.currentContext = contextName
+	if err := upsertKubeSection(existing, "contexts", contextName, map[string]any{
+		"name":    contextName,
+		"context": contextBody,
+	}); err != nil {
+		return nil, err
 	}
-	return renderKubeconfig(existing), nil
+	current, _ := existing["current-context"].(string)
+	if setCurrent || strings.TrimSpace(current) == "" {
+		existing["current-context"] = contextName
+	}
+	var out bytes.Buffer
+	enc := yaml.NewEncoder(&out)
+	enc.SetIndent(2)
+	if err := enc.Encode(existing); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 // WriteFileAtomic writes data to path with 0600 permissions inside a 0700 parent dir.
