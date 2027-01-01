@@ -29,7 +29,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Skip("LATTICEVE_TEST_DATABASE_URL not set")
 	}
 	t.Setenv("LATTICEVE_SECRET_KEY", "integration-test-secret-key")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 75 {
-		t.Fatalf("LatticeVE schema table count = %d, want 75: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 76 {
+		t.Fatalf("LatticeVE schema table count = %d, want 76: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {

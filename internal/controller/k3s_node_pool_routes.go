@@ -72,6 +72,7 @@ func createK3sNodePool(clusters catalog.K3sClusters) func(http.ResponseWriter, *
 		var input struct {
 			Name             string                 `json:"name"`
 			OfferingID       string                 `json:"offering_id"`
+			InstanceTypeID   string                 `json:"instance_type_id"`
 			Architecture     string                 `json:"architecture"`
 			TemplateID       string                 `json:"template_id"`
 			StoragePoolID    string                 `json:"storage_pool_id"`
@@ -86,7 +87,12 @@ func createK3sNodePool(clusters catalog.K3sClusters) func(http.ResponseWriter, *
 			return
 		}
 		name := strings.TrimSpace(input.Name)
-		input.OfferingID = strings.TrimSpace(input.OfferingID)
+		resolvedOffering, err := resolveOfferingIDAlias(input.OfferingID, input.InstanceTypeID, "offering_id", "instance_type_id")
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		input.OfferingID = resolvedOffering
 		input.Architecture = strings.TrimSpace(input.Architecture)
 		input.TemplateID = strings.TrimSpace(input.TemplateID)
 		input.StoragePoolID = strings.TrimSpace(input.StoragePoolID)

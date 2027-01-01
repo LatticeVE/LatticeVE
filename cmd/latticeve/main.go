@@ -573,6 +573,7 @@ func run() error {
 		Storage:           catalogStore,
 		BackupTargets:     catalogStore,
 		Backups:           catalogStore,
+		Idempotency:       catalogStore,
 		ComputeGroups:     catalogStore,
 		AdvancedNet:       catalogStore,
 		Console:           consoleHub,

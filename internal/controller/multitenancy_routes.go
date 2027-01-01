@@ -19,14 +19,21 @@ func listSecurityGroups(sgs catalog.SecurityGroups) http.HandlerFunc {
 			writeProblem(w, "security groups are not configured", http.StatusServiceUnavailable)
 			return
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := sgs.ListSecurityGroups(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeProblem(w, "security group catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.SecurityGroup) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
 			SecurityGroups []catalog.SecurityGroup `json:"security_groups"`
-		}{items})
+			NextCursor     string                  `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -290,14 +297,21 @@ func listFloatingIPs(fips catalog.FloatingIPs) http.HandlerFunc {
 			writeProblem(w, "floating IPs are not configured", http.StatusServiceUnavailable)
 			return
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := fips.ListFloatingIPs(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeProblem(w, "floating IP catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.FloatingIP) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
 			FloatingIPs []catalog.FloatingIP `json:"floating_ips"`
-		}{items})
+			NextCursor  string               `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -437,14 +451,21 @@ func listProjectTemplates(pc catalog.ProjectCatalog) http.HandlerFunc {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
 			return
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := pc.ListProjectTemplates(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeProblem(w, "template catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.Template) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Templates []catalog.Template `json:"templates"`
-		}{items})
+			Templates  []catalog.Template `json:"templates"`
+			NextCursor string             `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 

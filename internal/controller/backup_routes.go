@@ -29,6 +29,11 @@ func writeBackupErr(w http.ResponseWriter, err error, fallback string) {
 
 func listBackupPolicies(store catalog.Backups) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		projectID := r.PathValue("projectID")
 		items, err := store.ListBackupPolicies(r.Context(), projectID)
 		if err != nil {
@@ -38,9 +43,11 @@ func listBackupPolicies(store catalog.Backups) func(http.ResponseWriter, *http.R
 		if items == nil {
 			items = []catalog.BackupPolicy{}
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.BackupPolicy) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
 			BackupPolicies []catalog.BackupPolicy `json:"backup_policies"`
-		}{items})
+			NextCursor     string                 `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -160,6 +167,11 @@ func runBackupPolicyNow(store catalog.Backups) func(http.ResponseWriter, *http.R
 
 func listBackups(store catalog.Backups) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := store.ListBackups(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeBackupErr(w, err, "failed to list backups")
@@ -168,9 +180,11 @@ func listBackups(store catalog.Backups) func(http.ResponseWriter, *http.Request,
 		if items == nil {
 			items = []catalog.Backup{}
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.Backup) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Backups []catalog.Backup `json:"backups"`
-		}{items})
+			Backups    []catalog.Backup `json:"backups"`
+			NextCursor string           `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -224,16 +238,23 @@ func createBackup(store catalog.Backups) func(http.ResponseWriter, *http.Request
 func restoreBackup(store catalog.Backups) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
 		var in struct {
-			Name          string `json:"name"`
-			ZoneID        string `json:"zone_id"`
-			HostID        string `json:"host_id"`
-			StoragePoolID string `json:"storage_pool_id"`
-			NetworkID     string `json:"network_id"`
-			OfferingID    string `json:"offering_id"`
+			Name           string `json:"name"`
+			ZoneID         string `json:"zone_id"`
+			HostID         string `json:"host_id"`
+			StoragePoolID  string `json:"storage_pool_id"`
+			NetworkID      string `json:"network_id"`
+			OfferingID     string `json:"offering_id"`
+			InstanceTypeID string `json:"instance_type_id"`
 		}
 		if !decodeJSON(w, r, &in) {
 			return
 		}
+		resolvedOffering, err := resolveOfferingIDAlias(in.OfferingID, in.InstanceTypeID, "offering_id", "instance_type_id")
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		in.OfferingID = resolvedOffering
 		res, err := store.RestoreBackup(r.Context(), catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type}, catalog.BackupRestoreSpec{
 			ProjectID:     r.PathValue("projectID"),
 			BackupID:      r.PathValue("backupID"),
