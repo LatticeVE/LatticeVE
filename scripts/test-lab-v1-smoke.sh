@@ -159,10 +159,10 @@ cleanup() {
 trap cleanup EXIT
 
 # Auto-discover defaults when not overridden.
-PROJECT_ID="${LATTICEVE_SMOKE_PROJECT_ID:-$(api_get "/api/v1/projects" | jq -r '.projects[0].id // empty')}"
-ZONE_ID="${LATTICEVE_SMOKE_ZONE_ID:-$(api_get "/api/v1/zones" | jq -r '.zones[0].id // empty')}"
-NETWORK_ID="${LATTICEVE_SMOKE_NETWORK_ID:-$(api_get "/api/v1/projects/${PROJECT_ID}/networks" | jq -r '.networks[0].id // empty')}"
-OFFERING_ID="${LATTICEVE_SMOKE_OFFERING_ID:-$(api_get "/api/v1/instance-types" | jq -r '.offerings[0].id // empty')}"
+PROJECT_ID="${LATTICEVE_SMOKE_PROJECT_ID:-$(api_get "/api/v1/projects" | jq -r '[.projects[] | select(.state == "enabled")][0].id // empty')}"
+ZONE_ID="${LATTICEVE_SMOKE_ZONE_ID:-$(api_get "/api/v1/zones" | jq -r '[.zones[] | select(.state == "enabled")][0].id // empty')}"
+NETWORK_ID="${LATTICEVE_SMOKE_NETWORK_ID:-$(api_get "/api/v1/projects/${PROJECT_ID}/networks" | jq -r '[.networks[] | select(.state == "ready")][0].id // empty')}"
+OFFERING_ID="${LATTICEVE_SMOKE_OFFERING_ID:-$(api_get "/api/v1/instance-types" | jq -r '[.instance_types[] | select(.state == "enabled")][0].id // empty')}"
 TEMPLATE_ID="${LATTICEVE_SMOKE_TEMPLATE_ID:-$(api_get "/api/v1/templates" | jq -r '[.templates[] | select(.state == "ready" and (.format // "raw") == "raw")][0].id // empty')}"
 STORAGE_POOL_ID="${LATTICEVE_SMOKE_STORAGE_POOL_ID:-}"
 BACKUP_TARGET_ID="${LATTICEVE_SMOKE_BACKUP_TARGET_ID:-}"
@@ -278,11 +278,11 @@ run_suite_cli() {
     return 0
   fi
   "$LVE_BIN" version >/dev/null
-  local ctx_args=(--url "$BASE_URL" --token "$TOKEN")
+  local ctx_args=(--endpoint "$BASE_URL" --api-key "$TOKEN" --project "$PROJECT_ID")
   if [[ -n "${LATTICEVE_SMOKE_CA_FILE:-}" ]]; then
     ctx_args+=(--ca-file "$LATTICEVE_SMOKE_CA_FILE")
   fi
-  "$LVE_BIN" vm list "${ctx_args[@]}" --project "$PROJECT_ID" >/dev/null || "$LVE_BIN" version >/dev/null
+  "$LVE_BIN" vm list "${ctx_args[@]}" >/dev/null
   PASSED_SUITES+=("cli")
 }
 
