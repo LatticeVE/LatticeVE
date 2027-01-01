@@ -518,6 +518,34 @@ func TestReconcileOnceContinuesAfterClusterError(t *testing.T) {
 	}
 }
 
+func TestHTTPUpgradeClientMatchesSanitizedFirecrackerNodeName(t *testing.T) {
+	longName := "k3s-A-Very-Long-Cluster-Name-With-Strong-Characters-Agent-0-0500aee1"
+	sanitized := SanitizeHostname(longName, "")
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/nodes" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{{
+				"metadata": map[string]any{"name": sanitized},
+				"status": map[string]any{
+					"addresses":  []map[string]string{{"type": "InternalIP", "address": "192.168.1.201"}},
+					"conditions": []map[string]string{{"type": "Ready", "status": "True"}},
+					"nodeInfo":   map[string]string{"kubeletVersion": "v1.37.4+k3s1"},
+				},
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	kc := testKubeconfigFromServer(srv)
+	ready, err := (HTTPUpgradeClient{}).IsNodeReadyAtVersion(context.Background(), kc, "192.168.1.201", longName, "v1.37.4+k3s1")
+	if err != nil || !ready {
+		t.Fatalf("expected sanitized Firecracker node match, got ready=%v err=%v", ready, err)
+	}
+}
+
 func TestHTTPUpgradeClientMatchesNameBeforeRecycledIPAndDeletesStaleNode(t *testing.T) {
 	var deleted []string
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

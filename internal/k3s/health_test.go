@@ -164,6 +164,53 @@ func TestK3sHealthProbeDetectsUnjoinedOrErroredWorkerNode(t *testing.T) {
 	}
 }
 
+func TestK3sHealthProbeMatchesSanitizedFirecrackerNodeName(t *testing.T) {
+	now := time.Date(2026, 12, 31, 23, 0, 0, 0, time.UTC)
+	longName := "k3s-A-Very-Long-Cluster-Name-With-Strong-Characters-Agent-0-0500aee1"
+	deletedLong := "k3s-Zzz-Deleted-Agent-With-A-Long-Name-That-Truncates-0500aee1"
+	sanitized := SanitizeHostname(longName, "n1")
+	if len(sanitized) >= len(strings.ToLower(longName)) {
+		t.Fatalf("expected sanitized hostname to be truncated/different, got %q for %q", sanitized, longName)
+	}
+	deletedSanitized := SanitizeHostname(deletedLong, "")
+	if deletedSanitized == sanitized {
+		t.Fatalf("test names unexpectedly share sanitized hostname %q", sanitized)
+	}
+	store := &fakeHealthStore{
+		clusters: []HealthClusterState{{
+			ID: "c1", Name: "long", State: "degraded", KubeconfigYAML: "fake",
+			Nodes: []HealthNodeState{
+				{ID: "n1", Role: "agent", Ordinal: 0, NodeName: longName, NodeIP: "192.168.1.201", State: "ready", VMState: "running", CreatedAt: now.Add(-30 * time.Minute)},
+			},
+			DeletedNodeNames: []string{deletedLong},
+		}},
+	}
+	probe := &fakeProbeClient{
+		ready: true,
+		liveNodes: []NodeHealthStatus{
+			{Name: sanitized, InternalIP: "192.168.1.201", Ready: true},
+			{Name: deletedSanitized, InternalIP: "192.168.1.202", Ready: false},
+		},
+	}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetUpgradeClient(probe)
+	rec.SetHealthFailureThreshold(1)
+	rec.now = func() time.Time { return now }
+
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.reports) != 1 || !store.reports[0].healthy {
+		t.Fatalf("expected sanitized Firecracker node to be healthy, got reports=%+v", store.reports)
+	}
+	if len(probe.deletedNodes) != 1 || probe.deletedNodes[0] != deletedSanitized {
+		t.Fatalf("expected sanitized deleted node to be pruned, got %v", probe.deletedNodes)
+	}
+}
+
 func TestK3sHealthProbeMatchesByNameFirstAndPrunesDeletedNotReadyNodes(t *testing.T) {
 	now := time.Date(2026, 12, 31, 23, 0, 0, 0, time.UTC)
 	store := &fakeHealthStore{

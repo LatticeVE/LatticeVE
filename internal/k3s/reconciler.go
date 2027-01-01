@@ -249,8 +249,8 @@ func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister Nod
 	var checkK8s []HealthNodeState
 	activeNames := make(map[string]struct{}, len(c.Nodes))
 	for _, n := range c.Nodes {
-		if n.NodeName != "" {
-			activeNames[strings.ToLower(n.NodeName)] = struct{}{}
+		for name := range nodeNameSet(n.NodeName, n.ID) {
+			activeNames[name] = struct{}{}
 		}
 		label := n.NodeName
 		if label == "" {
@@ -283,8 +283,8 @@ func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister Nod
 		// backing k3s_nodes row and VM have already been deleted (e.g. direct VM deletion).
 		deletedNames := make(map[string]struct{}, len(c.DeletedNodeNames))
 		for _, name := range c.DeletedNodeNames {
-			if name != "" {
-				deletedNames[strings.ToLower(name)] = struct{}{}
+			for candidate := range nodeNameSet(name, "") {
+				deletedNames[candidate] = struct{}{}
 			}
 		}
 		if hasDeleter && deleter != nil && len(deletedNames) > 0 {
@@ -326,13 +326,19 @@ func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister Nod
 				ln    NodeHealthStatus
 				found bool
 			)
-			if n.NodeName != "" {
-				ln, found = byName[strings.ToLower(n.NodeName)]
+			candidates := nodeNameSet(n.NodeName, n.ID)
+			for candidate := range candidates {
+				if live, ok := byName[candidate]; ok {
+					ln, found = live, true
+					break
+				}
 			}
 			if !found && n.NodeIP != "" {
 				if cand, ok := byIP[n.NodeIP]; ok {
 					// Avoid falsely matching a stale or different k3s-* node sharing a recycled IP.
-					if n.NodeName == "" || !strings.HasPrefix(strings.ToLower(cand.Name), "k3s-") {
+					candidateName := strings.ToLower(cand.Name)
+					_, expected := candidates[candidateName]
+					if n.NodeName == "" || !strings.HasPrefix(candidateName, "k3s-") || expected {
 						ln, found = cand, true
 					}
 				}
