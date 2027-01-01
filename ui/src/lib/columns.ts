@@ -4,7 +4,7 @@ import { bytes, keyOf, nameOf, time, title, type Data, type Kind, type Row } fro
 type Schemas = components['schemas'];
 type Resources = {
   vms: 'VM'; clusters: 'K3sCluster'; 'instance-groups': 'InstanceGroup'; 'affinity-groups': 'AffinityGroup'; 'autoscale-groups': 'AutoScaleGroup'; 'ssh-keys': 'SSHKey';
-  volumes: 'Volume'; 'volume-snapshots': 'VolumeSnapshot'; 'vm-snapshots': 'VMSnapshot';
+  volumes: 'Volume'; 'volume-snapshots': 'VolumeSnapshot'; 'vm-snapshots': 'VMSnapshot'; backups: 'Backup';
   hosts: 'Host'; templates: 'Template'; isos: 'ISO'; 'instance-types': 'InstanceType';
   networks: 'Network'; ports: 'Port'; vpcs: 'VPC'; 'vpc-peerings': 'VPCPeering'; 'load-balancers': 'LoadBalancer';
   'security-groups': 'SecurityGroup'; 'floating-ips': 'FloatingIP';
@@ -96,6 +96,10 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'size_bytes', label: 'Size', format: 'bytes' },
     { key: 'include_memory', label: 'Memory', format: 'boolean' },
     { key: 'quiesce', label: 'Quiesce', format: 'boolean', defaultHidden: true }, created],
+  backups: [name, state, { key: 'source_type', label: 'Source', format: 'enum' },
+    { key: 'source_name', label: 'Resource' },
+    { key: 'size_bytes', label: 'Size', format: 'bytes' },
+    { key: 'backup_target_id', label: 'Target', format: 'id', reference: 'backup-targets' }, created],
   hosts: [name, state, { key: 'management_address', label: 'Management IP', format: 'address' }, cpus,
     { key: 'cpu_percent', label: 'CPU %', format: 'percent' },
     memory,

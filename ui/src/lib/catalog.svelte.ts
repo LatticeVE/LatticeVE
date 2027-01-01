@@ -80,7 +80,7 @@ export class Catalog {
       const transitional = ['creating', 'reconciling', 'upgrading', 'deleting', 'provisioning', 'queued', 'pending', 'preparing'];
       const clusterReconciling = this.data.clusters.some(c => ['creating', 'reconciling', 'upgrading', 'deleting'].includes(c.state));
       const asgReconciling = this.data['autoscale-groups'].some(g => g.state === 'enabled' && g.current_members !== g.desired_members);
-      for (const k of ['clusters', 'vpcs', 'networks', 'ports', 'security-groups', 'floating-ips', 'vpc-peerings', 'load-balancers', 'templates', 'isos', 'vms'] as const) {
+      for (const k of ['clusters', 'vpcs', 'networks', 'ports', 'security-groups', 'floating-ips', 'vpc-peerings', 'load-balancers', 'templates', 'isos', 'vms', 'backups'] as const) {
         const vmNeedsPoll = k === 'vms' && (clusterReconciling || asgReconciling);
         if (vmNeedsPoll || this.data[k].some(row => transitional.includes(row.state))) void this.load(k);
       }
@@ -380,6 +380,7 @@ export class Catalog {
         case 'volumes': return (await unwrap(c.GET('/api/v1/projects/{projectID}/volumes', project))).volumes;
         case 'volume-snapshots': return (await unwrap(c.GET('/api/v1/projects/{projectID}/volume-snapshots', project))).snapshots;
         case 'vm-snapshots': return (await unwrap(c.GET('/api/v1/projects/{projectID}/vm-snapshots', project))).snapshots;
+        case 'backups': return (await unwrap(c.GET('/api/v1/projects/{projectID}/backups', project))).backups;
         case 'networks': return (await unwrap(c.GET('/api/v1/projects/{projectID}/networks', project))).networks;
         case 'ports': return (await unwrap(c.GET('/api/v1/projects/{projectID}/networks/{networkID}/ports', { params: { path: { projectID, networkID } } }))).ports;
         case 'vpcs': return (await unwrap(c.GET('/api/v1/projects/{projectID}/vpcs', project))).vpcs;

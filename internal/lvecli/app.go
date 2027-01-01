@@ -1502,18 +1502,22 @@ func (a *App) cmdPCI(ctx context.Context, g GlobalFlags, args []string) error {
 
 func (a *App) cmdBackup(ctx context.Context, g GlobalFlags, args []string) error {
 	if hasHelpFlag(args) || len(args) == 0 {
-		fmt.Fprintln(a.Stderr, "usage: lve backup target <list|create|test|delete> [flags]")
+		fmt.Fprintln(a.Stderr, "usage: lve backup <list|create|restore|delete|target|policy> [flags]")
 		return nil
 	}
-	if args[0] != "target" && args[0] != "targets" {
-		return fmt.Errorf("unknown backup subcommand %q (expected target)", args[0])
-	}
+	sub := args[0]
 	rest := args[1:]
+	if sub == "list" || sub == "ls" || sub == "create" || sub == "restore" || sub == "delete" || sub == "rm" || sub == "policy" || sub == "policies" {
+		return a.cmdBackupResource(ctx, g, sub, rest)
+	}
+	if sub != "target" && sub != "targets" {
+		return fmt.Errorf("unknown backup subcommand %q (expected list, create, restore, delete, target, or policy)", sub)
+	}
 	if len(rest) == 0 || hasHelpFlag(rest) {
 		fmt.Fprintln(a.Stderr, "usage: lve backup target <list|create|test|delete> [flags]")
 		return nil
 	}
-	sub := rest[0]
+	sub = rest[0]
 	rest = rest[1:]
 
 	_, opts, client, err := a.loadClient(g)
@@ -1672,5 +1676,275 @@ func (a *App) cmdBackup(ctx context.Context, g GlobalFlags, args []string) error
 
 	default:
 		return fmt.Errorf("unknown backup target subcommand %q (expected list, create, test, delete)", sub)
+	}
+}
+
+func (a *App) cmdBackupResource(ctx context.Context, g GlobalFlags, sub string, rest []string) error {
+	_, opts, client, err := a.loadClient(g)
+	if err != nil {
+		return err
+	}
+	projectID, err := client.ResolveProjectID(ctx, opts.Project)
+	if err != nil {
+		return err
+	}
+	resolveTargetID := func(ref string) (string, error) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			return "", nil
+		}
+		items, err := client.ListBackupTargets(ctx)
+		if err != nil {
+			return "", err
+		}
+		t, err := resolveByIDOrName("backup target", ref, items,
+			func(t catalog.BackupTarget) string { return t.ID },
+			func(t catalog.BackupTarget) string { return t.Name })
+		if err != nil {
+			return "", err
+		}
+		return t.ID, nil
+	}
+	resolveBackup := func(ref string) (catalog.Backup, error) {
+		items, err := client.ListBackups(ctx, projectID)
+		if err != nil {
+			return catalog.Backup{}, err
+		}
+		return resolveByIDOrName("backup", ref, items,
+			func(b catalog.Backup) string { return b.ID },
+			func(b catalog.Backup) string { return b.Name })
+	}
+
+	switch sub {
+	case "list", "ls":
+		items, err := client.ListBackups(ctx, projectID)
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(items)
+		}
+		tw := a.newTabWriter()
+		fmt.Fprintln(tw, "ID\tNAME\tSOURCE\tSIZE\tSTATE")
+		for _, b := range items {
+			fmt.Fprintf(tw, "%s\t%s\t%s/%s\t%d\t%s\n", shortID(b.ID), b.Name, b.SourceType, b.SourceName, b.SizeBytes, b.State)
+		}
+		return tw.Flush()
+
+	case "create":
+		fs := a.newFlagSet("lve backup create")
+		sourceType := fs.String("source-type", "", "Source type: vm, volume, or k3s_cluster")
+		sourceID := fs.String("source", "", "Source ID")
+		targetRef := fs.String("target", "", "Backup target ID or name (optional, uses default)")
+		name := fs.String("name", "", "Optional backup name")
+		quiesce := fs.Bool("quiesce", false, "Freeze guest filesystem on KVM")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*sourceType) == "" || strings.TrimSpace(*sourceID) == "" {
+			return errors.New("usage: lve backup create --source-type <vm|volume|k3s_cluster> --source <id> [flags]")
+		}
+		targetID, err := resolveTargetID(*targetRef)
+		if err != nil {
+			return err
+		}
+		payload := map[string]any{
+			"source_type": strings.TrimSpace(*sourceType),
+			"source_id":   strings.TrimSpace(*sourceID),
+			"quiesce":     *quiesce,
+		}
+		if targetID != "" {
+			payload["backup_target_id"] = targetID
+		}
+		if *name != "" {
+			payload["name"] = *name
+		}
+		created, err := client.CreateBackup(ctx, projectID, payload)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(created)
+		}
+		fmt.Fprintf(a.Stdout, "Created backup %s (%s, state=%s)\n", created.Name, created.ID, created.State)
+		return nil
+
+	case "restore":
+		fs := a.newFlagSet("lve backup restore")
+		name := fs.String("name", "", "Name for restored VM or volume (required)")
+		zoneID := fs.String("zone", "", "Target zone UUID (cross-zone restore)")
+		hostID := fs.String("host", "", "Target host UUID (cross-host restore)")
+		poolID := fs.String("storage-pool", "", "Target storage pool UUID")
+		netID := fs.String("network", "", "Target network UUID (for VM restore)")
+		offID := fs.String("instance-type", "", "Instance type UUID override (for VM restore)")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) == 0 {
+			return errors.New("usage: lve backup restore <id-or-name> --name <new-name> [flags]")
+		}
+		ref := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*name) == "" {
+			return errors.New("--name is required")
+		}
+		bk, err := resolveBackup(ref)
+		if err != nil {
+			return err
+		}
+		payload := map[string]any{"name": strings.TrimSpace(*name)}
+		if *zoneID != "" {
+			payload["zone_id"] = *zoneID
+		}
+		if *hostID != "" {
+			payload["host_id"] = *hostID
+		}
+		if *poolID != "" {
+			payload["storage_pool_id"] = *poolID
+		}
+		if *netID != "" {
+			payload["network_id"] = *netID
+		}
+		if *offID != "" {
+			payload["offering_id"] = *offID
+		}
+		res, err := client.RestoreBackup(ctx, projectID, bk.ID, payload)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(res)
+		}
+		fmt.Fprintf(a.Stdout, "Queued restore from backup %s (job=%s)\n", bk.Name, res.JobID)
+		return nil
+
+	case "delete", "rm":
+		if len(rest) != 1 {
+			return errors.New("usage: lve backup delete <id-or-name>")
+		}
+		bk, err := resolveBackup(rest[0])
+		if err != nil {
+			return err
+		}
+		del, err := client.DeleteBackup(ctx, projectID, bk.ID)
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(del)
+		}
+		fmt.Fprintf(a.Stdout, "Backup %s state=%s\n", del.Name, del.State)
+		return nil
+
+	case "policy", "policies":
+		if len(rest) == 0 || hasHelpFlag(rest) {
+			fmt.Fprintln(a.Stderr, "usage: lve backup policy <list|create|run|delete> [flags]")
+			return nil
+		}
+		psub := rest[0]
+		prest := rest[1:]
+		resolvePol := func(ref string) (catalog.BackupPolicy, error) {
+			items, err := client.ListBackupPolicies(ctx, projectID)
+			if err != nil {
+				return catalog.BackupPolicy{}, err
+			}
+			return resolveByIDOrName("backup policy", ref, items,
+				func(p catalog.BackupPolicy) string { return p.ID },
+				func(p catalog.BackupPolicy) string { return p.Name })
+		}
+		switch psub {
+		case "list", "ls":
+			items, err := client.ListBackupPolicies(ctx, projectID)
+			if err != nil {
+				return err
+			}
+			if opts.JSON {
+				return a.printJSON(items)
+			}
+			tw := a.newTabWriter()
+			fmt.Fprintln(tw, "ID\tNAME\tSOURCE\tINTERVAL\tRETENTION\tENABLED")
+			for _, p := range items {
+				fmt.Fprintf(tw, "%s\t%s\t%s/%s\t%dm\t%d / %dd\t%t\n",
+					shortID(p.ID), p.Name, p.SourceType, shortID(p.SourceID), p.IntervalMinutes, p.RetentionCount, p.RetentionDays, p.Enabled)
+			}
+			return tw.Flush()
+		case "create":
+			fs := a.newFlagSet("lve backup policy create")
+			sourceType := fs.String("source-type", "", "Source type: vm, volume, or k3s_cluster")
+			sourceID := fs.String("source", "", "Source ID")
+			targetRef := fs.String("target", "", "Backup target ID or name (optional)")
+			interval := fs.Int("interval", 1440, "Interval in minutes (15-43200)")
+			retainCount := fs.Int("retain-count", 7, "Retention count (1-100)")
+			retainDays := fs.Int("retain-days", 30, "Retention days (0-3650)")
+			quiesce := fs.Bool("quiesce", false, "Freeze guest filesystem on KVM")
+			asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+			if len(prest) == 0 {
+				return errors.New("usage: lve backup policy create <name> --source-type <type> --source <id> [flags]")
+			}
+			name := prest[0]
+			if err := fs.Parse(prest[1:]); err != nil {
+				return err
+			}
+			targetID, err := resolveTargetID(*targetRef)
+			if err != nil {
+				return err
+			}
+			payload := map[string]any{
+				"name":             name,
+				"source_type":      *sourceType,
+				"source_id":        *sourceID,
+				"interval_minutes": *interval,
+				"retention_count":  *retainCount,
+				"retention_days":   *retainDays,
+				"quiesce":          *quiesce,
+			}
+			if targetID != "" {
+				payload["backup_target_id"] = targetID
+			}
+			created, err := client.CreateBackupPolicy(ctx, projectID, payload)
+			if err != nil {
+				return err
+			}
+			if *asJSON {
+				return a.printJSON(created)
+			}
+			fmt.Fprintf(a.Stdout, "Created backup policy %s (%s)\n", created.Name, created.ID)
+			return nil
+		case "run":
+			if len(prest) != 1 {
+				return errors.New("usage: lve backup policy run <id-or-name>")
+			}
+			pol, err := resolvePol(prest[0])
+			if err != nil {
+				return err
+			}
+			bk, err := client.RunBackupPolicyNow(ctx, projectID, pol.ID)
+			if err != nil {
+				return err
+			}
+			if opts.JSON {
+				return a.printJSON(bk)
+			}
+			fmt.Fprintf(a.Stdout, "Triggered backup %s (%s, state=%s)\n", bk.Name, bk.ID, bk.State)
+			return nil
+		case "delete", "rm":
+			if len(prest) != 1 {
+				return errors.New("usage: lve backup policy delete <id-or-name>")
+			}
+			pol, err := resolvePol(prest[0])
+			if err != nil {
+				return err
+			}
+			if err := client.DeleteBackupPolicy(ctx, projectID, pol.ID); err != nil {
+				return err
+			}
+			fmt.Fprintf(a.Stdout, "Deleted backup policy %s (%s)\n", pol.Name, pol.ID)
+			return nil
+		default:
+			return fmt.Errorf("unknown backup policy subcommand %q (expected list, create, run, delete)", psub)
+		}
+	default:
+		return fmt.Errorf("unknown backup subcommand %q", sub)
 	}
 }

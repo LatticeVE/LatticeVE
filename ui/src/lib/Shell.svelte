@@ -26,6 +26,7 @@
   import SetupWizard from './SetupWizard.svelte';
   import OIDCSettings from './OIDCSettings.svelte';
   import BackupTargetsSettings from './BackupTargetsSettings.svelte';
+  import BackupsView from './BackupsView.svelte';
   import LocalUsersSettings from './LocalUsersSettings.svelte';
   import K3sCatalogDrawer from './K3sCatalogDrawer.svelte';
   import ProfileSettings from './ProfileSettings.svelte';
@@ -49,6 +50,7 @@
   let detailTick = $state(0);
   let openOIDCCreate = $state(false);
   let openBackupTargetCreate = $state(false);
+  let openBackupCreate = $state(false);
   let openLocalUserCreate = $state(false);
   let k3sCatalogOpen = $state(false);
   let changePWOpen = $state(false);
@@ -415,6 +417,8 @@
             {#if !me.capabilities || me.capabilities.system_admin}
               <button class="btn primary" onclick={()=>openBackupTargetCreate=true}><Plus size={16}/>{views['backup-targets'][2]}</button>
             {/if}
+          {:else if current === 'backups'}
+            <button class="btn primary" disabled={!!unavailable} onclick={()=>openBackupCreate=true}><Plus size={16}/>{views.backups[2]}</button>
           {:else if current === 'local-users'}
             {#if !me.capabilities || me.capabilities.system_admin}
               <button class="btn primary" onclick={()=>openLocalUserCreate=true}><Plus size={16}/>{views['local-users'][2]}</button>
@@ -448,6 +452,8 @@
         <OIDCSettings {catalog} {client} {me} {notify} bind:openCreate={openOIDCCreate}/>
       {:else if current === 'backup-targets'}
         <BackupTargetsSettings {catalog} {client} {me} {notify} bind:openCreate={openBackupTargetCreate}/>
+      {:else if current === 'backups'}
+        <BackupsView {catalog} {client} {notify} bind:openCreate={openBackupCreate}/>
       {:else if current === 'smtp'}
         <SMTPSettings {client} {me} {notify}/>
         <WebhookSettings {client} {me} {notify}/>

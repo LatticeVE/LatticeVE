@@ -54,6 +54,13 @@ func (e *VMExecutor) executeStorageWithJobResult(ctx context.Context, jobID stri
 		return "", e.storageVMSnapshotClone(ctx, task)
 	case "vm_export_template":
 		return "", e.storageVMExportTemplate(ctx, jobID, fence, task)
+	case "backup_create":
+		_, err := e.storageBackupCreate(ctx, task)
+		return "", err
+	case "backup_restore":
+		return "", e.storageBackupRestore(ctx, task)
+	case "backup_delete":
+		return "", e.storageBackupDelete(ctx, task)
 	default:
 		return "", fmt.Errorf("unsupported storage action %q", task.Kind)
 	}

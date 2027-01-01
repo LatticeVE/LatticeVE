@@ -335,6 +335,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	backupScheduler, err := worker.NewBackupScheduler(catalogStore)
+	if err != nil {
+		return err
+	}
 	snapshotScheduler, err := worker.NewSnapshotScheduler(snapshotPolicyAdapter{catalog: catalogStore})
 	if err != nil {
 		return err
@@ -428,6 +432,18 @@ func run() error {
 					}
 				}); err != nil {
 					log.Printf("autoscale reconciler stopped: %v", err)
+				}
+			}()
+			loops.Add(1)
+			go func() {
+				defer loops.Done()
+				if err := backupScheduler.Run(leadCtx, 30*time.Second, func(err error) {
+					controllerMetrics.RecordLoop(leadCtx, "backup_scheduler", err)
+					if err != nil {
+						log.Printf("backup scheduler failed: %v", err)
+					}
+				}); err != nil {
+					log.Printf("backup scheduler stopped: %v", err)
 				}
 			}()
 			if templateImporter != nil {
@@ -536,6 +552,7 @@ func run() error {
 		Ops:               catalogStore,
 		Storage:           catalogStore,
 		BackupTargets:     catalogStore,
+		Backups:           catalogStore,
 		ComputeGroups:     catalogStore,
 		AdvancedNet:       catalogStore,
 		Console:           consoleHub,

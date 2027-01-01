@@ -813,3 +813,75 @@ func (c *Client) TestBackupTarget(ctx context.Context, targetID string) (BackupT
 	}
 	return resp, nil
 }
+
+func (c *Client) ListBackupPolicies(ctx context.Context, projectID string) ([]catalog.BackupPolicy, error) {
+	var resp struct {
+		BackupPolicies []catalog.BackupPolicy `json:"backup_policies"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/projects/"+url.PathEscape(projectID)+"/backup-policies", nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.BackupPolicies, nil
+}
+
+func (c *Client) CreateBackupPolicy(ctx context.Context, projectID string, req map[string]any) (catalog.BackupPolicy, error) {
+	var resp struct {
+		BackupPolicy catalog.BackupPolicy `json:"backup_policy"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/backup-policies", req, nil, &resp); err != nil {
+		return catalog.BackupPolicy{}, err
+	}
+	return resp.BackupPolicy, nil
+}
+
+func (c *Client) RunBackupPolicyNow(ctx context.Context, projectID, policyID string) (catalog.Backup, error) {
+	var resp struct {
+		Backup catalog.Backup `json:"backup"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/backup-policies/"+url.PathEscape(policyID)+"/run", nil, nil, &resp); err != nil {
+		return catalog.Backup{}, err
+	}
+	return resp.Backup, nil
+}
+
+func (c *Client) DeleteBackupPolicy(ctx context.Context, projectID, policyID string) error {
+	return c.do(ctx, http.MethodDelete, "/api/v1/projects/"+url.PathEscape(projectID)+"/backup-policies/"+url.PathEscape(policyID), nil, nil, nil)
+}
+
+func (c *Client) ListBackups(ctx context.Context, projectID string) ([]catalog.Backup, error) {
+	var resp struct {
+		Backups []catalog.Backup `json:"backups"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/projects/"+url.PathEscape(projectID)+"/backups", nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Backups, nil
+}
+
+func (c *Client) CreateBackup(ctx context.Context, projectID string, req map[string]any) (catalog.Backup, error) {
+	var resp struct {
+		Backup catalog.Backup `json:"backup"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/backups", req, nil, &resp); err != nil {
+		return catalog.Backup{}, err
+	}
+	return resp.Backup, nil
+}
+
+func (c *Client) RestoreBackup(ctx context.Context, projectID, backupID string, req map[string]any) (catalog.BackupRestoreResult, error) {
+	var resp catalog.BackupRestoreResult
+	if err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/backups/"+url.PathEscape(backupID)+"/restore", req, nil, &resp); err != nil {
+		return catalog.BackupRestoreResult{}, err
+	}
+	return resp, nil
+}
+
+func (c *Client) DeleteBackup(ctx context.Context, projectID, backupID string) (catalog.Backup, error) {
+	var resp struct {
+		Backup catalog.Backup `json:"backup"`
+	}
+	if err := c.do(ctx, http.MethodDelete, "/api/v1/projects/"+url.PathEscape(projectID)+"/backups/"+url.PathEscape(backupID), nil, nil, &resp); err != nil {
+		return catalog.Backup{}, err
+	}
+	return resp.Backup, nil
+}

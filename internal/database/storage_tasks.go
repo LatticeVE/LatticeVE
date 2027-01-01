@@ -137,6 +137,10 @@ func completeStorageTaskTx(ctx context.Context, tx pgx.Tx, projectID, action str
 }
 
 func completeStorageTaskTxWithState(ctx context.Context, tx pgx.Tx, projectID, action string, task catalog.HostStorageTask, resultVMState string) error {
+	return completeStorageTaskTxWithBackupResult(ctx, tx, projectID, action, task, resultVMState, nil)
+}
+
+func completeStorageTaskTxWithBackupResult(ctx context.Context, tx pgx.Tx, projectID, action string, task catalog.HostStorageTask, resultVMState string, backupResult *catalog.HostBackupResult) error {
 	var query string
 	var args []any
 	switch action {
@@ -222,6 +226,37 @@ func completeStorageTaskTxWithState(ctx context.Context, tx pgx.Tx, projectID, a
 		query = `UPDATE latticeve.templates SET updated_at = clock_timestamp()
 			WHERE id = $1 AND state = 'ready'`
 		args = []any{task.TemplateID}
+	case "backup_create":
+		var size int64
+		var sha string
+		if backupResult != nil {
+			size = backupResult.SizeBytes
+			sha = backupResult.SHA256
+		}
+		query = `UPDATE latticeve.backups
+			SET state = 'ready', size_bytes = $3, sha256 = $4, error = '',
+				completed_at = clock_timestamp(), updated_at = clock_timestamp()
+			WHERE id = $1::uuid AND project_id = $2::uuid AND state IN ('queued', 'running')`
+		args = []any{task.BackupID, projectID, size, sha}
+	case "backup_restore":
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.backups
+			SET state = 'ready', error = '', updated_at = clock_timestamp()
+			WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'restoring'`, task.BackupID, projectID); err != nil {
+			return err
+		}
+		if task.BackupSourceType == "volume" {
+			query = `UPDATE latticeve.volumes SET state = 'available', updated_at = clock_timestamp()
+				WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'creating'`
+			args = []any{task.VolumeID, projectID}
+		} else {
+			query = `UPDATE latticeve.virtual_machines SET state = 'stopped', observed_generation = desired_generation, updated_at = clock_timestamp()
+				WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'provisioning'`
+			args = []any{task.VMID, projectID}
+		}
+	case "backup_delete":
+		query = `UPDATE latticeve.backups SET state = 'deleted', error = '', updated_at = clock_timestamp()
+			WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'deleting'`
+		args = []any{task.BackupID, projectID}
 	default:
 		return catalog.ErrInvalidSpecification
 	}
@@ -300,6 +335,29 @@ func markStorageResourceFailedTx(ctx context.Context, tx pgx.Tx, projectID, acti
 		query = `UPDATE latticeve.templates SET state = 'error', import_error = $2, updated_at = clock_timestamp()
 			WHERE id = $1 AND state = 'preparing'`
 		args = []any{task.TemplateID, message}
+	case "backup_create":
+		query = `UPDATE latticeve.backups SET state = 'error', error = $3, updated_at = clock_timestamp()
+			WHERE id = $1::uuid AND project_id = $2::uuid AND state IN ('queued', 'running')`
+		args = []any{task.BackupID, projectID, message}
+	case "backup_restore":
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.backups SET state = 'ready', error = $3, updated_at = clock_timestamp()
+			WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'restoring'`, task.BackupID, projectID, message); err != nil {
+			return err
+		}
+		if task.BackupSourceType == "volume" {
+			query = `UPDATE latticeve.volumes SET state = 'error', updated_at = clock_timestamp()
+				WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'creating'`
+			args = []any{task.VolumeID, projectID}
+		} else {
+			_ = releaseVMRootDiskReservationTx(ctx, tx, task.VMID)
+			query = `UPDATE latticeve.virtual_machines SET state = 'error', updated_at = clock_timestamp()
+				WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'provisioning'`
+			args = []any{task.VMID, projectID}
+		}
+	case "backup_delete":
+		query = `UPDATE latticeve.backups SET state = 'error', error = $3, updated_at = clock_timestamp()
+			WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'deleting'`
+		args = []any{task.BackupID, projectID, message}
 	default:
 		return catalog.ErrInvalidSpecification
 	}

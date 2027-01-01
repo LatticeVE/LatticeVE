@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -408,4 +410,100 @@ func (c *S3Client) DeleteObject(ctx context.Context, key string) error {
 		return errors.New(readS3ErrorMessage(resp))
 	}
 	return nil
+}
+
+// PutObjectFile streams a local file to key with AWS SigV4 signing and returns
+// the uploaded byte size and lowercase hex SHA-256 digest.
+func (c *S3Client) PutObjectFile(ctx context.Context, key, filePath, contentType string) (int64, string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return 0, "", err
+	}
+	defer f.Close()
+
+	hasher := sha256.New()
+	size, err := io.Copy(hasher, f)
+	if err != nil {
+		return 0, "", err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return 0, "", err
+	}
+	payloadHash := hex.EncodeToString(hasher.Sum(nil))
+
+	u, host := c.objectURL(key, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u.String(), f)
+	if err != nil {
+		return 0, "", err
+	}
+	req.Host = host
+	req.ContentLength = size
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	req.Header.Set("Content-Type", contentType)
+	c.signRequest(req, payloadHash, c.now())
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, "", errors.New(readS3ErrorMessage(resp))
+	}
+	return size, payloadHash, nil
+}
+
+// GetObjectToFile streams key into destPath atomically via a temporary file,
+// verifying expectedSHA256 when non-empty.
+func (c *S3Client) GetObjectToFile(ctx context.Context, key, destPath, expectedSHA256 string) (int64, string, error) {
+	resp, err := c.do(ctx, http.MethodGet, key, nil, nil, "")
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, "", errors.New(readS3ErrorMessage(resp))
+	}
+	dir := filepath.Dir(destPath)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return 0, "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".latticeve-dl-*")
+	if err != nil {
+		return 0, "", err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		_ = tmp.Close()
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	hasher := sha256.New()
+	size, err := io.Copy(io.MultiWriter(tmp, hasher), resp.Body)
+	if err != nil {
+		return 0, "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		return 0, "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, "", err
+	}
+	digest := hex.EncodeToString(hasher.Sum(nil))
+	if exp := strings.ToLower(strings.TrimSpace(expectedSHA256)); exp != "" && digest != exp {
+		return 0, "", fmt.Errorf("backup SHA-256 mismatch: got %s, want %s", digest, exp)
+	}
+	if err := os.Chmod(tmpName, 0o640); err != nil {
+		return 0, "", err
+	}
+	if err := os.Rename(tmpName, destPath); err != nil {
+		return 0, "", err
+	}
+	cleanup = false
+	return size, digest, nil
 }
