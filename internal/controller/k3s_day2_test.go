@@ -383,4 +383,14 @@ func TestK3sDay2EndpointsAndRBAC(t *testing.T) {
 	if rec.Code != http.StatusOK || store.lastScale.AutoHealEnabled == nil || !*store.lastScale.AutoHealEnabled {
 		t.Fatalf("POST scale auto_heal_enabled = %d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// 9. View can download cluster-scoped CSI manifest YAML.
+	perm = authz.View
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/csi-manifest", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "name: latticeve-block") || !strings.Contains(rec.Header().Get("Content-Type"), "application/yaml") {
+		t.Fatalf("GET csi-manifest = %d content-type=%q body=%s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
 }

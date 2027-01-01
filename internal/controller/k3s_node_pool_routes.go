@@ -110,7 +110,7 @@ func createK3sNodePool(clusters catalog.K3sClusters) func(http.ResponseWriter, *
 			writeProblem(w, "desired_count must be between 0 and 100", http.StatusBadRequest)
 			return
 		}
-		if err := k3s.ValidateNodeLabels(input.Labels); err != nil {
+		if err := k3s.ValidateNodePoolLabels(input.Labels); err != nil {
 			writeProblem(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -184,7 +184,7 @@ func updateK3sNodePool(clusters catalog.K3sClusters) func(http.ResponseWriter, *
 			MaxNodes:         input.MaxNodes,
 		}
 		if input.Labels != nil {
-			if err := k3s.ValidateNodeLabels(*input.Labels); err != nil {
+			if err := k3s.ValidateNodePoolLabels(*input.Labels); err != nil {
 				writeProblem(w, err.Error(), http.StatusBadRequest)
 				return
 			}

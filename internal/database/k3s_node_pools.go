@@ -68,9 +68,59 @@ func validateK3sNodePoolAutoscale(autoEnabled bool, desired, minN, maxN int) err
 	return nil
 }
 
+type k3sPendingPoolCapacity struct {
+	instances int64
+	cpus      int64
+	memory    int64
+	disk      int64
+}
+
+func pendingK3sNodePoolCapacityTx(ctx context.Context, tx pgx.Tx, projectID string) (k3sPendingPoolCapacity, error) {
+	rows, err := tx.Query(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes,
+			GREATEST(0, p.desired_count - coalesce(n.active, 0))::bigint
+		FROM latticeve.k3s_node_pools p
+		JOIN latticeve.k3s_clusters c ON c.id = p.cluster_id AND c.project_id = $1::uuid
+		JOIN latticeve.vm_offerings o ON o.id = p.offering_id
+		LEFT JOIN (
+			SELECT node_pool_id, count(*) AS active
+			FROM latticeve.k3s_nodes
+			WHERE state NOT IN ('deleted', 'deleting') AND node_pool_id IS NOT NULL
+			GROUP BY node_pool_id
+		) n ON n.node_pool_id = p.id
+		WHERE p.project_id = $1::uuid AND p.state NOT IN ('deleted', 'deleting')`, projectID)
+	if err != nil {
+		return k3sPendingPoolCapacity{}, err
+	}
+	defer rows.Close()
+	var total k3sPendingPoolCapacity
+	for rows.Next() {
+		var cpus int
+		var mem, disk, poolPending int64
+		if err := rows.Scan(&cpus, &mem, &disk, &poolPending); err != nil {
+			return k3sPendingPoolCapacity{}, err
+		}
+		if poolPending <= 0 {
+			continue
+		}
+		total.instances += poolPending
+		total.cpus += poolPending * int64(cpus)
+		total.memory += poolPending * mem
+		total.disk += poolPending * disk
+	}
+	return total, rows.Err()
+}
+
 func (c *Catalog) ListK3sNodePools(ctx context.Context, projectID, clusterID string) ([]catalog.K3sNodePool, error) {
 	if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(clusterID) {
 		return nil, catalog.ErrInvalidSpecification
+	}
+	var exists bool
+	if err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.k3s_clusters
+		WHERE id = $2::uuid AND project_id = $1::uuid AND state <> 'deleted')`, projectID, clusterID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, catalog.ErrNotFound
 	}
 	rows, err := c.pool.Query(ctx, `SELECT `+k3sNodePoolColumns+`
 		FROM latticeve.k3s_node_pools p
@@ -197,12 +247,12 @@ func (c *Catalog) CreateK3sNodePool(ctx context.Context, actor catalog.Principal
 	}
 
 	var minCPUs int
-	var minMem int64
+	var minMem, rawSize int64
 	var tplFormat, tplArch string
-	err = tx.QueryRow(ctx, `SELECT minimum_cpus, minimum_memory_bytes, format, architecture
+	err = tx.QueryRow(ctx, `SELECT minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), format, architecture
 		FROM latticeve.templates
 		WHERE id = $1::uuid AND state = 'ready' AND (project_id IS NULL OR project_id = $2::uuid) FOR SHARE`,
-		resolvedTplID, projectID).Scan(&minCPUs, &minMem, &tplFormat, &tplArch)
+		resolvedTplID, projectID).Scan(&minCPUs, &minMem, &rawSize, &tplFormat, &tplArch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.K3sNodePool{}, fmt.Errorf("%w: template not found or not in ready state", catalog.ErrNotFound)
 	}
@@ -233,6 +283,9 @@ func (c *Catalog) CreateK3sNodePool(ctx context.Context, actor catalog.Principal
 	if offMem < minMem {
 		return catalog.K3sNodePool{}, fmt.Errorf("%w: instance type provides %s memory, but template requires at least %s", catalog.ErrOfferingUnavailable, formatHumanBytes(offMem), formatHumanBytes(minMem))
 	}
+	if offDisk <= 0 || offDisk%512 != 0 || (rawSize > 0 && offDisk < rawSize) {
+		return catalog.K3sNodePool{}, fmt.Errorf("%w: instance type root disk (%s) is incompatible with template %q", catalog.ErrOfferingUnavailable, formatHumanBytes(offDisk), resolvedTplID)
+	}
 
 	var poolStoragePtr *string
 	if strings.TrimSpace(spec.StoragePoolID) != "" {
@@ -256,8 +309,12 @@ func (c *Catalog) CreateK3sNodePool(ctx context.Context, actor catalog.Principal
 		if err != nil {
 			return catalog.K3sNodePool{}, err
 		}
+		pending, err := pendingK3sNodePoolCapacityTx(ctx, tx, projectID)
+		if err != nil {
+			return catalog.K3sNodePool{}, err
+		}
 		n := int64(spec.DesiredCount)
-		if err := quotaState.check(n, n*int64(offCPUs), n*offMem, n*offDisk); err != nil {
+		if err := quotaState.check(pending.instances+n, pending.cpus+n*int64(offCPUs), pending.memory+n*offMem, pending.disk+n*offDisk); err != nil {
 			return catalog.K3sNodePool{}, err
 		}
 	}
@@ -438,7 +495,11 @@ func (c *Catalog) UpdateK3sNodePool(ctx context.Context, actor catalog.Principal
 			return catalog.K3sNodePool{}, err
 		}
 		add := int64(desired - cur.DesiredCount)
-		if err := quotaState.check(add, add*int64(offCPUs), add*offMem, add*offDisk); err != nil {
+		pending, err := pendingK3sNodePoolCapacityTx(ctx, tx, projectID)
+		if err != nil {
+			return catalog.K3sNodePool{}, err
+		}
+		if err := quotaState.check(pending.instances+add, pending.cpus+add*int64(offCPUs), pending.memory+add*offMem, pending.disk+add*offDisk); err != nil {
 			return catalog.K3sNodePool{}, err
 		}
 	}
@@ -575,7 +636,7 @@ func (c *Catalog) ProvisionK3sPoolNode(ctx context.Context, clusterID, poolID st
 }
 
 func (c *Catalog) ListK3sNodePoolsForAutoscaling(ctx context.Context) ([]k3s.NodePoolAutoscaleState, error) {
-	rows, err := c.pool.Query(ctx, `SELECT p.id::text, p.name, c.id::text, c.project_id::text, c.name, c.state,
+	rows, err := c.pool.Query(ctx, `SELECT p.id::text, p.name, p.architecture, p.labels, p.taints, c.id::text, c.project_id::text, c.name, c.state,
 			c.desired_generation, c.observed_generation, p.desired_count, p.autoscale_enabled, p.min_nodes, p.max_nodes,
 			c.scale_up_cpu_percent, c.scale_down_cpu_percent, c.cooldown_seconds, p.last_scaled_at, c.kubeconfig_yaml
 		FROM latticeve.k3s_node_pools p
@@ -590,7 +651,8 @@ func (c *Catalog) ListK3sNodePoolsForAutoscaling(ctx context.Context) ([]k3s.Nod
 	var out []k3s.NodePoolAutoscaleState
 	for rows.Next() {
 		var item k3s.NodePoolAutoscaleState
-		if err := rows.Scan(&item.PoolID, &item.PoolName,
+		var labelsRaw, taintsRaw []byte
+		if err := rows.Scan(&item.PoolID, &item.PoolName, &item.Architecture, &labelsRaw, &taintsRaw,
 			&item.Cluster.ID, &item.Cluster.ProjectID, &item.Cluster.Name, &item.Cluster.State,
 			&item.Cluster.DesiredGeneration, &item.Cluster.ObservedGeneration,
 			&item.Cluster.WorkerCount, &item.Cluster.AutoscaleEnabled,
@@ -598,6 +660,12 @@ func (c *Catalog) ListK3sNodePoolsForAutoscaling(ctx context.Context) ([]k3s.Nod
 			&item.Cluster.ScaleUpCPUPercent, &item.Cluster.ScaleDownCPUPercent,
 			&item.Cluster.CooldownSeconds, &item.Cluster.LastScaledAt, &item.Cluster.KubeconfigYAML); err != nil {
 			return nil, err
+		}
+		if len(labelsRaw) > 0 {
+			_ = json.Unmarshal(labelsRaw, &item.Labels)
+		}
+		if len(taintsRaw) > 0 {
+			_ = json.Unmarshal(taintsRaw, &item.Taints)
 		}
 		if item.Cluster.KubeconfigYAML != "" {
 			decrypted, err := c.decryptK3sText(ctx, item.Cluster.KubeconfigYAML)
@@ -679,7 +747,11 @@ func (c *Catalog) ApplyK3sNodePoolAutoscaleDecision(ctx context.Context, poolID 
 			return err
 		}
 		nodes := int64(newDesiredCount - desiredCount)
-		if quotaState.exceeds(nodes, nodes*int64(cpus), nodes*mem, nodes*disk) {
+		pending, err := pendingK3sNodePoolCapacityTx(ctx, tx, projectID)
+		if err != nil {
+			return err
+		}
+		if quotaState.exceeds(pending.instances+nodes, pending.cpus+nodes*int64(cpus), pending.memory+nodes*mem, pending.disk+nodes*disk) {
 			return catalog.ErrQuotaExceeded
 		}
 	}

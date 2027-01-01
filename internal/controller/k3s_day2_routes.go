@@ -363,3 +363,51 @@ func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = io.NopCloser(strings.NewReader(string(raw)))
 	return decodeJSON(w, r, dst)
 }
+
+func getK3sCSIManifest(clusters catalog.K3sClusters, publicURL string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if clusters == nil {
+			writeProblem(w, "k3s lifecycle is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		projectID := r.PathValue("projectID")
+		clusterID := r.PathValue("clusterID")
+		if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(clusterID) {
+			writeProblem(w, "projectID and clusterID must be UUIDs", http.StatusBadRequest)
+			return
+		}
+		cluster, err := clusters.GetK3sCluster(r.Context(), projectID, clusterID)
+		if mapK3sError(w, err) {
+			return
+		}
+		storagePoolID := strings.TrimSpace(r.URL.Query().Get("storage_pool_id"))
+		if storagePoolID != "" && !catalog.ValidUUID(storagePoolID) {
+			writeProblem(w, "storage_pool_id must be a valid UUID", http.StatusBadRequest)
+			return
+		}
+		if storagePoolID == "" {
+			storagePoolID = cluster.StoragePoolID
+		}
+		defaultClass := true
+		if rawDefault := strings.TrimSpace(r.URL.Query().Get("default_class")); strings.EqualFold(rawDefault, "false") || rawDefault == "0" {
+			defaultClass = false
+		}
+		manifest, err := k3s.RenderCSIManifest(k3s.CSIManifestOptions{
+			ControllerURL: publicURL,
+			ProjectID:     cluster.ProjectID,
+			ClusterID:     cluster.ID,
+			StoragePoolID: storagePoolID,
+			Image:         r.URL.Query().Get("image"),
+			DefaultClass:  defaultClass,
+		})
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/yaml")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Disposition", `attachment; filename="latticeve-csi-`+cluster.ID+`.yaml"`)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, manifest)
+	}
+}

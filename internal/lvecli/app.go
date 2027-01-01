@@ -217,7 +217,7 @@ Commands:
   context     Manage saved controller contexts
   project     List accessible projects
   vm          Manage virtual machines (list, get, create, start, stop, delete, console, ssh)
-  k3s         Manage K3s clusters (list, kubeconfig, replace-node, pool)
+  k3s         Manage K3s clusters (list, kubeconfig, replace-node, pool, csi-manifest)
   template    Manage templates (list, upload)
   dns         Manage VPC internal DNS records (list, add, delete)
   pci         Inspect passthrough-enabled PCI/GPU devices
@@ -876,11 +876,11 @@ func (a *App) cmdVM(ctx context.Context, g GlobalFlags, args []string) error {
 
 func (a *App) cmdK3s(ctx context.Context, g GlobalFlags, args []string) error {
 	if hasHelpFlag(args) {
-		fmt.Fprintln(a.Stderr, "usage: lve k3s <list|kubeconfig|replace-node|pool> ...")
+		fmt.Fprintln(a.Stderr, "usage: lve k3s <list|kubeconfig|replace-node|pool|csi-manifest> ...")
 		return nil
 	}
 	if len(args) == 0 {
-		return errors.New("usage: lve k3s <list|kubeconfig|replace-node|pool> ...")
+		return errors.New("usage: lve k3s <list|kubeconfig|replace-node|pool|csi-manifest> ...")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -1007,8 +1007,38 @@ func (a *App) cmdK3s(ctx context.Context, g GlobalFlags, args []string) error {
 	case "pool", "pools":
 		return a.cmdK3sPool(ctx, client, projectID, opts, rest)
 
+	case "csi-manifest":
+		fs := a.newFlagSet("lve k3s csi-manifest")
+		image := fs.String("image", "", "Override CSI driver container image")
+		storagePool := fs.String("storage-pool", "", "Override default storage pool UUID")
+		outputPath := fs.String("output", "", "Write manifest YAML to a file instead of stdout")
+		if len(rest) == 0 {
+			return errors.New("usage: lve k3s csi-manifest <cluster-id-or-name> [--image IMAGE] [--storage-pool UUID] [--output PATH]")
+		}
+		clusterRef := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		cluster, err := client.ResolveCluster(ctx, projectID, clusterRef)
+		if err != nil {
+			return err
+		}
+		manifest, err := client.GetK3sCSIManifest(ctx, projectID, cluster.ID, *image, *storagePool)
+		if err != nil {
+			return err
+		}
+		if *outputPath != "" {
+			if err := WriteFileAtomic(*outputPath, manifest); err != nil {
+				return err
+			}
+			fmt.Fprintf(a.Stdout, "Wrote CSI manifest for %q to %s\n", cluster.Name, *outputPath)
+			return nil
+		}
+		_, err = a.Stdout.Write(manifest)
+		return err
+
 	default:
-		return fmt.Errorf("unknown k3s subcommand %q (expected list, kubeconfig, replace-node, pool)", sub)
+		return fmt.Errorf("unknown k3s subcommand %q (expected list, kubeconfig, replace-node, pool, csi-manifest)", sub)
 	}
 }
 

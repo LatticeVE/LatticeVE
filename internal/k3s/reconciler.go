@@ -92,6 +92,7 @@ type Reconciler struct {
 	healthFailures         map[string]int
 	upgradeClient          UpgradeClient
 	pendingPodsFn          func(ctx context.Context, kubeconfigYAML string) (int, error)
+	pendingPoolsFn         func(ctx context.Context, kubeconfigYAML string, labels map[string]string, taints []catalog.K3sNodeTaint, architecture string) (int, error)
 	channelsFn             func(ctx context.Context) (map[string]string, error)
 	now                    func() time.Time
 }
@@ -110,6 +111,7 @@ func NewReconciler(store Store) (*Reconciler, error) {
 		upgradeClient:          HTTPUpgradeClient{},
 		loadBalancerClient:     HTTPLoadBalancerClient{},
 		pendingPodsFn:          CountUnschedulablePendingPods,
+		pendingPoolsFn:         CountUnschedulablePendingPodsForPool,
 		channelsFn:             feed.FetchChannels,
 		now:                    time.Now,
 	}
@@ -525,7 +527,11 @@ func (r *Reconciler) reconcileAutoscaling(ctx context.Context) error {
 				if p.Cluster.KubeconfigYAML == "" {
 					continue
 				}
-				pending, err := probe(ctx, p.Cluster.KubeconfigYAML)
+				poolProbe := r.pendingPoolsFn
+				if poolProbe == nil {
+					poolProbe = CountUnschedulablePendingPodsForPool
+				}
+				pending, err := poolProbe(ctx, p.Cluster.KubeconfigYAML, EffectivePoolLabels(p.PoolName, p.Labels), p.Taints, p.Architecture)
 				if err != nil {
 					continue
 				}
@@ -840,13 +846,16 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 				break
 			}
 		}
+		var poolErrs []error
 		if serversReady {
 			for _, pool := range cluster.NodePools {
 				if err := r.reconcileNodePool(ctx, cluster, pool, poolActive[pool.ID], poolDeleting[pool.ID]); err != nil {
-					return err
+					poolErrs = append(poolErrs, fmt.Errorf("node pool %s: %w", pool.Name, err))
 				}
 			}
 		}
+		syncErr := r.store.SyncK3sClusterState(ctx, cluster.ID)
+		return errors.Join(append(poolErrs, syncErr)...)
 	}
 
 	return r.store.SyncK3sClusterState(ctx, cluster.ID)
@@ -891,7 +900,10 @@ func (r *Reconciler) reconcileNodePool(ctx context.Context, cluster ClusterState
 		if len(active) <= pool.DesiredCount {
 			nextOrd := nextSurgeOrdinal(active, deleting)
 			if _, err := r.nodePoolStore.ProvisionK3sPoolNode(ctx, cluster.ID, pool.ID, nextOrd); err != nil {
-				return err
+				if !errors.Is(err, catalog.ErrQuotaExceeded) || len(outdated) == 0 {
+					return err
+				}
+				return r.drainAndDelete(ctx, cluster, outdated[len(outdated)-1], "")
 			}
 			return nil
 		}
@@ -939,30 +951,16 @@ func (r *Reconciler) fallbackQuotaBlockedReplacement(ctx context.Context, cluste
 	if target.Role != "server" {
 		return r.drainAndDelete(ctx, cluster, target, "")
 	}
-	survivingIP := ""
-	for _, srv := range activeServers {
-		if srv.ID != target.ID && srv.VMState == "running" && srv.NodeIP != "" {
-			survivingIP = srv.NodeIP
-			break
-		}
-	}
-	if survivingIP == "" {
-		for _, srv := range activeServers {
-			if srv.ID != target.ID && srv.NodeIP != "" {
-				survivingIP = srv.NodeIP
-				break
-			}
-		}
-	}
-	if len(activeServers) > 1 && survivingIP != "" {
-		return r.drainAndDelete(ctx, cluster, target, survivingIP)
-	}
+	// Never sacrifice control-plane membership when quota blocks a surge:
+	// deleting a server without proving the remaining etcd members retain
+	// quorum can take the whole cluster offline. Cancel the request and surface
+	// the quota requirement instead.
 	if canceler, ok := r.store.(ReplaceCancelStore); ok {
 		if err := canceler.CancelK3sNodeReplace(ctx, cluster.ID, target.ID, "quota exceeded while surging replacement"); err != nil {
 			return err
 		}
 	}
-	return fmt.Errorf("%w: cannot surge replacement for sole control-plane node %s", catalog.ErrQuotaExceeded, target.ID)
+	return fmt.Errorf("%w: cannot surge replacement for control-plane node %s", catalog.ErrQuotaExceeded, target.ID)
 }
 
 func nextSurgeOrdinal(active, deleting []NodeState) int {

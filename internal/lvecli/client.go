@@ -422,6 +422,35 @@ func (c *Client) DeleteK3sNodePool(ctx context.Context, projectID, clusterID, po
 	return resp.NodePool, err
 }
 
+func (c *Client) GetK3sCSIManifest(ctx context.Context, projectID, clusterID, image, storagePoolID string) ([]byte, error) {
+	q := url.Values{}
+	if strings.TrimSpace(image) != "" {
+		q.Set("image", strings.TrimSpace(image))
+	}
+	if strings.TrimSpace(storagePoolID) != "" {
+		q.Set("storage_pool_id", strings.TrimSpace(storagePoolID))
+	}
+	path := "/api/v1/projects/" + projectID + "/k3s-clusters/" + clusterID + "/csi-manifest"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Endpoint+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	req.Header.Set("Accept", "application/yaml, text/plain, */*")
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, decodeAPIError(resp)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+}
+
 func (c *Client) GetK3sKubeconfig(ctx context.Context, projectID, clusterID string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Endpoint+"/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/kubeconfig", nil)
 	if err != nil {

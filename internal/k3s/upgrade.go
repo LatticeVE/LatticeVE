@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 
 	"github.com/latticeve/latticeve/internal/catalog"
@@ -396,9 +397,14 @@ func (HTTPUpgradeClient) EnsureNodeLabelsAndTaints(ctx context.Context, kubeconf
 	if code != http.StatusOK {
 		return fmt.Errorf("get node %s returned HTTP %d", k8sName, code)
 	}
+	const (
+		managedLabelsAnnotation = "latticeve.io/managed-labels"
+		managedTaintsAnnotation = "latticeve.io/managed-taints"
+	)
 	var current struct {
 		Metadata struct {
-			Labels map[string]string `json:"labels"`
+			Labels      map[string]string `json:"labels"`
+			Annotations map[string]string `json:"annotations"`
 		} `json:"metadata"`
 		Spec struct {
 			Taints []k8sTaintPatch `json:"taints"`
@@ -407,21 +413,50 @@ func (HTTPUpgradeClient) EnsureNodeLabelsAndTaints(ctx context.Context, kubeconf
 	if err := json.Unmarshal(data, &current); err != nil {
 		return err
 	}
+	parseManaged := func(raw string) map[string]struct{} {
+		out := make(map[string]struct{})
+		var items []string
+		if json.Unmarshal([]byte(raw), &items) == nil {
+			for _, item := range items {
+				out[item] = struct{}{}
+			}
+		}
+		return out
+	}
+	managedLabels := parseManaged(current.Metadata.Annotations[managedLabelsAnnotation])
+	managedTaints := parseManaged(current.Metadata.Annotations[managedTaintsAnnotation])
 
-	labelPatch := make(map[string]string)
+	labelPatch := make(map[string]any)
 	for k, v := range labels {
 		if curV, ok := current.Metadata.Labels[k]; !ok || curV != v {
 			labelPatch[k] = v
 		}
 	}
+	for key := range managedLabels {
+		if _, keep := labels[key]; !keep {
+			if _, exists := current.Metadata.Labels[key]; exists {
+				labelPatch[key] = nil
+			}
+		}
+	}
 
+	wantTaintKeys := make(map[string]struct{}, len(taints))
+	for _, t := range taints {
+		wantTaintKeys[t.Key+"\x00"+t.Effect] = struct{}{}
+	}
 	existingTaints := make(map[string]string, len(current.Spec.Taints))
 	mergedTaints := make([]k8sTaintPatch, 0, len(current.Spec.Taints)+len(taints))
 	for _, t := range current.Spec.Taints {
-		existingTaints[t.Key+"\x00"+t.Effect] = t.Value
+		id := t.Key + "\x00" + t.Effect
+		existingTaints[id] = t.Value
+		if _, wasManaged := managedTaints[id]; wasManaged {
+			if _, keep := wantTaintKeys[id]; !keep {
+				continue
+			}
+		}
 		mergedTaints = append(mergedTaints, t)
 	}
-	taintsChanged := false
+	taintsChanged := len(mergedTaints) != len(current.Spec.Taints)
 	for _, want := range taints {
 		dk := want.Key + "\x00" + want.Effect
 		curVal, ok := existingTaints[dk]
@@ -439,12 +474,37 @@ func (HTTPUpgradeClient) EnsureNodeLabelsAndTaints(ctx context.Context, kubeconf
 		}
 	}
 
-	if len(labelPatch) == 0 && !taintsChanged {
+	wantLabelList := make([]string, 0, len(labels))
+	for k := range labels {
+		wantLabelList = append(wantLabelList, k)
+	}
+	sort.Strings(wantLabelList)
+	wantTaintList := make([]string, 0, len(wantTaintKeys))
+	for id := range wantTaintKeys {
+		wantTaintList = append(wantTaintList, id)
+	}
+	sort.Strings(wantTaintList)
+	annotationsPatch := make(map[string]string)
+	if labelsJSON, err := json.Marshal(wantLabelList); err == nil && string(labelsJSON) != current.Metadata.Annotations[managedLabelsAnnotation] {
+		annotationsPatch[managedLabelsAnnotation] = string(labelsJSON)
+	}
+	if taintsJSON, err := json.Marshal(wantTaintList); err == nil && string(taintsJSON) != current.Metadata.Annotations[managedTaintsAnnotation] {
+		annotationsPatch[managedTaintsAnnotation] = string(taintsJSON)
+	}
+
+	if len(labelPatch) == 0 && !taintsChanged && len(annotationsPatch) == 0 {
 		return nil
 	}
 	patch := make(map[string]any)
+	metadataPatch := make(map[string]any)
 	if len(labelPatch) > 0 {
-		patch["metadata"] = map[string]any{"labels": labelPatch}
+		metadataPatch["labels"] = labelPatch
+	}
+	if len(annotationsPatch) > 0 {
+		metadataPatch["annotations"] = annotationsPatch
+	}
+	if len(metadataPatch) > 0 {
+		patch["metadata"] = metadataPatch
 	}
 	if taintsChanged {
 		patch["spec"] = map[string]any{"taints": mergedTaints}

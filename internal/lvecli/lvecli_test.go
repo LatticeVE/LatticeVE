@@ -738,3 +738,36 @@ func TestK3sNodePoolCommands(t *testing.T) {
 		t.Fatal("expected pool delete request")
 	}
 }
+
+func TestK3sCSIManifestCommand(t *testing.T) {
+	const (
+		projID    = "11111111-1111-4111-8111-111111111111"
+		clusterID = "22222222-2222-4222-8222-222222222222"
+	)
+	var gotQuery string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"clusters": []catalog.K3sCluster{{ID: clusterID, ProjectID: projID, Name: "prod-k3s", State: "ready"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters/"+clusterID+"/csi-manifest":
+			gotQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "application/yaml")
+			_, _ = w.Write([]byte("apiVersion: storage.k8s.io/v1\nkind: StorageClass\nmetadata:\n  name: latticeve-block\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	var out, errBuf bytes.Buffer
+	app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }}
+	base := []string{"--endpoint", server.URL, "--api-key", "lve_ak_test", "--project", projID}
+	if err := app.Run(context.Background(), append(base, "k3s", "csi-manifest", "prod-k3s", "--image", "registry.example/csi:v1")); err != nil {
+		t.Fatalf("k3s csi-manifest: %v", err)
+	}
+	if !strings.Contains(out.String(), "name: latticeve-block") || !strings.Contains(gotQuery, "image=registry.example%2Fcsi%3Av1") {
+		t.Fatalf("unexpected csi-manifest output=%q query=%q", out.String(), gotQuery)
+	}
+}

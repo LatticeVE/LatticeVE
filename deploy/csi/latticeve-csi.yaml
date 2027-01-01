@@ -1,0 +1,206 @@
+# LatticeVE CSI Driver (csi.latticeve.io) & default latticeve-block StorageClass
+# Replace LATTICEVE_ENDPOINT and LATTICEVE_PROJECT_ID (or download a cluster-scoped
+# manifest via: lve k3s csi-manifest <cluster> > latticeve-csi.yaml).
+#
+# Create credentials first:
+#   kubectl -n kube-system create secret generic latticeve-csi-credentials \
+#     --from-literal=api-key="$LATTICEVE_API_KEY"
+---
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata:
+  name: csi.latticeve.io
+spec:
+  attachRequired: true
+  podInfoOnMount: false
+  fsGroupPolicy: File
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: latticeve-csi-controller
+  namespace: kube-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: latticeve-csi-node
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: latticeve-csi-controller
+rules:
+  - apiGroups: [""]
+    resources: [persistentvolumes, persistentvolumeclaims, nodes, events]
+    verbs: [get, list, watch, create, delete, patch, update]
+  - apiGroups: [storage.k8s.io]
+    resources: [storageclasses, csinodes, volumeattachments, volumeattachments/status]
+    verbs: [get, list, watch, create, delete, patch, update]
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshots, volumesnapshotcontents, volumesnapshotclasses, volumesnapshots/status, volumesnapshotcontents/status]
+    verbs: [get, list, watch, create, delete, patch, update]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, list, watch, create, delete, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: latticeve-csi-controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: latticeve-csi-controller
+subjects:
+  - kind: ServiceAccount
+    name: latticeve-csi-controller
+    namespace: kube-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: latticeve-csi-controller
+  namespace: kube-system
+  labels:
+    app: latticeve-csi-controller
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: latticeve-csi-controller
+  template:
+    metadata:
+      labels:
+        app: latticeve-csi-controller
+    spec:
+      serviceAccountName: latticeve-csi-controller
+      containers:
+        - name: latticeve-csi
+          image: "ghcr.io/latticeve/latticeve-csi:latest"
+          args:
+            - --mode=controller
+            - --endpoint=unix:///csi/csi.sock
+          env:
+            - name: LATTICEVE_ENDPOINT
+              value: "https://controller.example.invalid:8443"
+            - name: LATTICEVE_PROJECT_ID
+              value: "00000000-0000-0000-0000-000000000000"
+            - name: LATTICEVE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: latticeve-csi-credentials
+                  key: api-key
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-provisioner
+          image: registry.k8s.io/sig-storage/csi-provisioner:v5.2.0
+          args: [--csi-address=/csi/csi.sock, --feature-gates=Topology=true, --default-fstype=ext4]
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-attacher
+          image: registry.k8s.io/sig-storage/csi-attacher:v4.8.0
+          args: [--csi-address=/csi/csi.sock]
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-resizer
+          image: registry.k8s.io/sig-storage/csi-resizer:v1.13.2
+          args: [--csi-address=/csi/csi.sock]
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+        - name: csi-snapshotter
+          image: registry.k8s.io/sig-storage/csi-snapshotter:v8.2.1
+          args: [--csi-address=/csi/csi.sock]
+          volumeMounts:
+            - name: socket-dir
+              mountPath: /csi
+      volumes:
+        - name: socket-dir
+          emptyDir: {}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: latticeve-csi-node
+  namespace: kube-system
+  labels:
+    app: latticeve-csi-node
+spec:
+  selector:
+    matchLabels:
+      app: latticeve-csi-node
+  template:
+    metadata:
+      labels:
+        app: latticeve-csi-node
+    spec:
+      serviceAccountName: latticeve-csi-node
+      hostNetwork: true
+      containers:
+        - name: latticeve-csi
+          image: "ghcr.io/latticeve/latticeve-csi:latest"
+          securityContext:
+            privileged: true
+            capabilities:
+              add: [SYS_ADMIN]
+          args:
+            - --mode=node
+            - --endpoint=unix:///csi/csi.sock
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: kubelet-dir
+              mountPath: /var/lib/kubelet
+              mountPropagation: Bidirectional
+            - name: plugin-dir
+              mountPath: /csi
+            - name: device-dir
+              mountPath: /dev
+        - name: csi-node-driver-registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.13.0
+          args:
+            - --csi-address=/csi/csi.sock
+            - --kubelet-registration-path=/var/lib/kubelet/plugins/csi.latticeve.io/csi.sock
+          volumeMounts:
+            - name: plugin-dir
+              mountPath: /csi
+            - name: registration-dir
+              mountPath: /registration
+      volumes:
+        - name: kubelet-dir
+          hostPath:
+            path: /var/lib/kubelet
+            type: Directory
+        - name: plugin-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins/csi.latticeve.io
+            type: DirectoryOrCreate
+        - name: registration-dir
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+            type: Directory
+        - name: device-dir
+          hostPath:
+            path: /dev
+            type: Directory
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: latticeve-block
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: csi.latticeve.io
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+parameters:
+  fsType: ext4

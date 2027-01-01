@@ -5044,6 +5044,38 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/csi-manifest:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: image
+        in: query
+        schema: { type: string }
+      - name: storage_pool_id
+        in: query
+        schema: { type: string, format: uuid }
+      - name: default_class
+        in: query
+        schema: { type: boolean, default: true }
+    get:
+      tags: [Tenancy]
+      operationId: getK3sCSIManifest
+      summary: Download Kubernetes YAML manifest for the LatticeVE CSI driver and latticeve-block StorageClass
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Kubernetes multi-document YAML manifest for csi.latticeve.io and latticeve-block StorageClass.
+          content:
+            application/yaml:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/upgrade-plan:
     parameters:
       - $ref: '#/components/parameters/ProjectID'

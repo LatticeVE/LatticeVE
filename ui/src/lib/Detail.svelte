@@ -534,6 +534,28 @@
     finally { k8sActionBusy = false; }
   }
 
+  async function downloadCSIManifest() {
+    if (k8sActionBusy) return;
+    k8sActionBusy = true;
+    try {
+      const yaml = await unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/csi-manifest', {
+        params: { path: { projectID: row.project_id, clusterID: row.id } },
+        parseAs: 'text'
+      }));
+      const blob = new Blob([yaml], { type: 'application/yaml' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `latticeve-csi-${row.name || row.id}.yaml`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      notify(`Downloaded CSI manifest for ${row.name}.`);
+    } catch (e) { notify(message(e)); }
+    finally { k8sActionBusy = false; }
+  }
+
   async function replaceK3sNode(node: components['schemas']['K3sNode']) {
     if (mutationBlocked || k8sActionBusy || node.replace_requested_at || node.state === 'deleting') return;
     const label = node.node_name || `${node.role}-${node.ordinal}`;
@@ -1142,6 +1164,7 @@
         <button class="btn primary" type="button" disabled={row.state === 'upgrading'} onclick={() => upgradeModalOpen = true}><ArrowUpCircle size={14}/>Upgrade</button>
         <button class="btn" type="button" onclick={() => request('scale', [row])}>Scale or upgrade</button>
         {#if row.kubeconfig_ready}<button class="btn" type="button" onclick={() => request('kubeconfig', [row])}><Download size={14}/>Kubeconfig</button>{/if}
+        <button class="btn" type="button" disabled={k8sActionBusy} onclick={() => void downloadCSIManifest()}><Download size={14}/>CSI Manifest</button>
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'hosts' && row.state === 'discovered'}
         <button class="btn primary" type="button" onclick={() => request('enrollment', [row])}><KeyRound size={14}/>Issue enrollment token</button>

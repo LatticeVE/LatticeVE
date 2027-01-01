@@ -239,6 +239,105 @@ func resolveK3sUpgradeTemplateTx(ctx context.Context, tx pgx.Tx, projectID, clus
 	return tpl, nil
 }
 
+func advanceK3sNodePoolsForUpgradeTx(ctx context.Context, tx pgx.Tx, projectID, clusterID, version, runtime, clusterArch, targetTemplateID string) error {
+	rows, err := tx.Query(ctx, `SELECT id::text, architecture, coalesce(template_id::text, ''), offering_id::text
+		FROM latticeve.k3s_node_pools
+		WHERE cluster_id = $1::uuid AND state NOT IN ('deleted', 'deleting')`, clusterID)
+	if err != nil {
+		return err
+	}
+	type poolUpgrade struct {
+		id, arch, templateID, offeringID string
+	}
+	var pools []poolUpgrade
+	for rows.Next() {
+		var p poolUpgrade
+		if err := rows.Scan(&p.id, &p.arch, &p.templateID, &p.offeringID); err != nil {
+			rows.Close()
+			return err
+		}
+		pools = append(pools, p)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	wantFormat := "raw"
+	if runtime == "firecracker" {
+		wantFormat = "firecracker_ext4"
+	}
+	targetTemplate, err := loadK3sTemplateForUpgradeTx(ctx, tx, projectID, targetTemplateID)
+	if err != nil {
+		return err
+	}
+	for _, p := range pools {
+		var tpl catalog.Template
+		updatePoolTemplate := false
+		if p.templateID != "" {
+			current, err := loadK3sTemplateForUpgradeTx(ctx, tx, projectID, p.templateID)
+			if err != nil {
+				return fmt.Errorf("node pool %s template: %w", p.id, err)
+			}
+			if current.OfficialK3s {
+				resolved, err := resolveOfficialK3sTemplateRow(ctx, tx, version, wantFormat, p.arch)
+				if errors.Is(err, pgx.ErrNoRows) {
+					return fmt.Errorf("%w: no ready official K3s image found for node pool %s (%s, %s) at version %s", catalog.ErrK3sImageUnavailable, p.id, p.arch, wantFormat, version)
+				}
+				if err != nil {
+					return err
+				}
+				tpl = resolved
+				updatePoolTemplate = true
+			} else {
+				if runtime == "firecracker" {
+					return fmt.Errorf("%w: node pool %s uses a custom Firecracker template; replace it with a K3s %s image before upgrading", catalog.ErrK3sImageUnavailable, p.id, version)
+				}
+				tpl = current
+			}
+		} else if runtime == "firecracker" && p.arch != "" && p.arch != clusterArch {
+			resolved, err := resolveOfficialK3sTemplateRow(ctx, tx, version, wantFormat, p.arch)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("%w: no ready official K3s image found for node pool %s (%s, %s) at version %s", catalog.ErrK3sImageUnavailable, p.id, p.arch, wantFormat, version)
+			}
+			if err != nil {
+				return err
+			}
+			tpl = resolved
+		} else {
+			tpl = targetTemplate
+		}
+		if (runtime == "firecracker" && tpl.Format != "firecracker_ext4") || (runtime == "libvirt" && tpl.Format != "raw") {
+			return fmt.Errorf("%w: node pool %s template format %q is incompatible with runtime %q", catalog.ErrOfferingUnavailable, p.id, tpl.Format, runtime)
+		}
+		if p.arch != "" && tpl.Architecture != "" && p.arch != tpl.Architecture {
+			return fmt.Errorf("%w: node pool %s architecture %q does not match template architecture %q", catalog.ErrOfferingUnavailable, p.id, p.arch, tpl.Architecture)
+		}
+		var cpus int
+		var mem, disk int64
+		if err := tx.QueryRow(ctx, `SELECT cpus, memory_bytes, root_disk_bytes FROM latticeve.vm_offerings
+			WHERE id = $1 AND state = 'enabled' AND (project_id IS NULL OR project_id = $2::uuid) FOR SHARE`, p.offeringID, projectID).
+			Scan(&cpus, &mem, &disk); errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: node pool %s offering not found or disabled", catalog.ErrNotFound, p.id)
+		} else if err != nil {
+			return err
+		}
+		if cpus < tpl.MinimumCPUs || mem < tpl.MinimumMemoryBytes {
+			return fmt.Errorf("%w: node pool %s offering is too small for template %q", catalog.ErrOfferingUnavailable, p.id, tpl.Name)
+		}
+		if disk <= 0 || disk%512 != 0 || (tpl.RawSizeBytes > 0 && disk < tpl.RawSizeBytes) {
+			return fmt.Errorf("%w: node pool %s offering root disk is incompatible with template %q", catalog.ErrOfferingUnavailable, p.id, tpl.Name)
+		}
+		if updatePoolTemplate {
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_node_pools SET template_id = $2, updated_at = clock_timestamp() WHERE id = $1::uuid`, p.id, tpl.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func ensureTemplateOfferingCompatibilityTx(ctx context.Context, tx pgx.Tx, projectID, cpOfferingID, workerOfferingID string, tpl catalog.Template) error {
 	for _, item := range []struct {
 		label string

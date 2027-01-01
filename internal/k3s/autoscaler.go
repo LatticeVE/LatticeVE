@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/netguard"
 )
 
@@ -49,9 +50,12 @@ type AutoscaleStore interface {
 }
 
 type NodePoolAutoscaleState struct {
-	PoolID   string
-	PoolName string
-	Cluster  AutoscaleClusterState
+	PoolID       string
+	PoolName     string
+	Architecture string
+	Labels       map[string]string
+	Taints       []catalog.K3sNodeTaint
+	Cluster      AutoscaleClusterState
 }
 
 type NodePoolAutoscaleStore interface {
@@ -201,6 +205,67 @@ func ValidateKubeconfigForCluster(kubeconfigYAML string, serverIPs []string) (st
 
 // CountUnschedulablePendingPods queries the Kubernetes API for Pending pods with reason=Unschedulable.
 func CountUnschedulablePendingPods(ctx context.Context, kubeconfigYAML string) (int, error) {
+	return countUnschedulablePendingPods(ctx, kubeconfigYAML, nil)
+}
+
+// CountUnschedulablePendingPodsForPool counts pending unschedulable pods whose
+// node selector and tolerations make them compatible with the given pool.
+func CountUnschedulablePendingPodsForPool(ctx context.Context, kubeconfigYAML string, labels map[string]string, taints []catalog.K3sNodeTaint, architecture string) (int, error) {
+	return countUnschedulablePendingPods(ctx, kubeconfigYAML, func(selector map[string]string, tolerations []podToleration) bool {
+		if architecture != "" {
+			if want := selector["kubernetes.io/arch"]; want != "" && want != architecture {
+				return false
+			}
+		}
+		if want := selector["kubernetes.io/os"]; want != "" && want != "linux" {
+			return false
+		}
+		for k, v := range selector {
+			if labels[k] != v {
+				return false
+			}
+		}
+		for _, taint := range taints {
+			if taint.Effect != "NoSchedule" && taint.Effect != "NoExecute" {
+				continue
+			}
+			if !tolerationMatches(taint, tolerations) {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+type podToleration struct {
+	Key      string `json:"key"`
+	Operator string `json:"operator"`
+	Value    string `json:"value"`
+	Effect   string `json:"effect"`
+}
+
+func tolerationMatches(taint catalog.K3sNodeTaint, tolerations []podToleration) bool {
+	for _, tol := range tolerations {
+		if tol.Effect != "" && tol.Effect != taint.Effect {
+			continue
+		}
+		if tol.Key == "" && (tol.Operator == "Exists" || tol.Operator == "") {
+			return true
+		}
+		if tol.Key != taint.Key {
+			continue
+		}
+		if tol.Operator == "Exists" {
+			return true
+		}
+		if tol.Value == taint.Value {
+			return true
+		}
+	}
+	return false
+}
+
+func countUnschedulablePendingPods(ctx context.Context, kubeconfigYAML string, match func(map[string]string, []podToleration) bool) (int, error) {
 	server, client, token, err := ParseKubeconfigClient(kubeconfigYAML)
 	if err != nil {
 		return 0, err
@@ -227,6 +292,10 @@ func CountUnschedulablePendingPods(ctx context.Context, kubeconfigYAML string) (
 	}
 	var podList struct {
 		Items []struct {
+			Spec struct {
+				NodeSelector map[string]string `json:"nodeSelector"`
+				Tolerations  []podToleration   `json:"tolerations"`
+			} `json:"spec"`
 			Status struct {
 				Conditions []struct {
 					Type   string `json:"type"`
@@ -241,6 +310,9 @@ func CountUnschedulablePendingPods(ctx context.Context, kubeconfigYAML string) (
 	}
 	count := 0
 	for _, pod := range podList.Items {
+		if match != nil && !match(pod.Spec.NodeSelector, pod.Spec.Tolerations) {
+			continue
+		}
 		for _, cond := range pod.Status.Conditions {
 			if cond.Type == "PodScheduled" && cond.Status == "False" && cond.Reason == "Unschedulable" {
 				count++

@@ -73,6 +73,16 @@ func ValidateNodeLabels(labels map[string]string) error {
 	return nil
 }
 
+func ValidateNodePoolLabels(labels map[string]string) error {
+	if _, reserved := labels[NodePoolLabelKey]; reserved {
+		return fmt.Errorf("label key %q is managed by LatticeVE", NodePoolLabelKey)
+	}
+	if len(labels) > maxNodeLabels-1 {
+		return fmt.Errorf("labels cannot exceed %d entries (one label is reserved for the pool name)", maxNodeLabels-1)
+	}
+	return ValidateNodeLabels(labels)
+}
+
 func ValidateNodeTaints(taints []catalog.K3sNodeTaint) error {
 	if len(taints) > maxNodeTaints {
 		return fmt.Errorf("taints cannot exceed %d entries", maxNodeTaints)

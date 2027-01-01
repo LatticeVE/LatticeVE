@@ -548,6 +548,9 @@ func (c *Catalog) ScaleOrUpgradeK3sCluster(ctx context.Context, actor catalog.Pr
 		if err != nil {
 			return catalog.K3sCluster{}, err
 		}
+		if err := advanceK3sNodePoolsForUpgradeTx(ctx, tx, projectID, clusterID, spec.K3sVersion, cur.Runtime, cur.Architecture, targetTemplate.ID); err != nil {
+			return catalog.K3sCluster{}, err
+		}
 		version = spec.K3sVersion
 		nextTemplateID = targetTemplate.ID
 		nextState = "upgrading"
@@ -929,13 +932,7 @@ func (c *Catalog) provisionK3sNodeInternal(ctx context.Context, clusterID, role,
 		return k3s.NodeState{}, err
 	}
 
-	vmName := fmt.Sprintf("k3s-%s-%s-%d-%s", clusterName, role, ordinal, nodeID[:8])
-	if poolName != "" {
-		vmName = fmt.Sprintf("k3s-%s-%s-%d-%s", clusterName, poolName, ordinal, nodeID[:8])
-	}
-	if len([]rune(vmName)) > 128 {
-		vmName = string([]rune(vmName)[:128])
-	}
+	vmName := k3sNodeHostname(clusterName, poolName, role, ordinal, nodeID, runtime)
 	mac := deterministicPortMAC("latticeve-k3s-" + nodeID)
 	if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address)
 		VALUES ($1, $2, $3, 'k3s_node', $4, $5::macaddr)`, portID, projectID, networkID, nodeID, mac); err != nil {
@@ -982,10 +979,10 @@ func (c *Catalog) provisionK3sNodeInternal(ctx context.Context, clusterID, role,
 			mmds["node_ip"] = nodeIP
 		}
 		if len(nodeLabels) > 0 {
-			mmds["node_labels"] = k3s.SortedLabelArgs(nodeLabels)
+			mmds["node_labels"] = strings.Join(k3s.SortedLabelArgs(nodeLabels), ",")
 		}
 		if len(nodeTaintStrings) > 0 {
-			mmds["node_taints"] = nodeTaintStrings
+			mmds["node_taints"] = strings.Join(nodeTaintStrings, ",")
 		}
 		if role == "server" {
 			if nodeIP != "" {
@@ -1109,6 +1106,33 @@ func (c *Catalog) provisionK3sNodeInternal(ctx context.Context, clusterID, role,
 		ID: nodeID, ClusterID: clusterID, NodePoolID: poolIDParam, Role: role, Ordinal: ordinal,
 		VMID: vmID, VMState: "queued", NodeIP: nodeIP, K3sVersion: version, State: "provisioning",
 	}, nil
+}
+
+func k3sNodeHostname(clusterName, poolName, role string, ordinal int, nodeID, runtime string) string {
+	maxLen := 128
+	if runtime == "firecracker" {
+		maxLen = 63
+	}
+	suffix := fmt.Sprintf("-%d-%s", ordinal, nodeID[:min(8, len(nodeID))])
+	prefix := "k3s-" + clusterName
+	if poolName != "" {
+		prefix += "-" + poolName
+	} else {
+		prefix += "-" + role
+	}
+	prefixRunes := []rune(prefix)
+	maxPrefix := maxLen - len([]rune(suffix))
+	if maxPrefix < 4 {
+		maxPrefix = 4
+	}
+	if len(prefixRunes) > maxPrefix {
+		prefixRunes = prefixRunes[:maxPrefix]
+	}
+	host := strings.TrimRight(string(prefixRunes), "-.") + suffix
+	if runes := []rune(host); len(runes) > maxLen {
+		host = string(runes[:maxLen])
+	}
+	return host
 }
 
 func (c *Catalog) StartK3sNodeVM(ctx context.Context, nodeID string) error {
@@ -1464,6 +1488,7 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 	}
 
 	poolDesiredTotal := 0
+	allPoolsReady := true
 	for i := range pools {
 		ps := &pools[i]
 		nextPoolState := ps.state
@@ -1486,6 +1511,9 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 		}
 		if nextPoolState != "deleted" && nextPoolState != "deleting" {
 			poolDesiredTotal += ps.desired
+			if nextPoolState != "ready" {
+				allPoolsReady = false
+			}
 		}
 	}
 
@@ -1524,7 +1552,7 @@ func (c *Catalog) SyncK3sClusterState(ctx context.Context, clusterID string) err
 	}
 
 	wantNodes := cpCount + wCount + poolDesiredTotal
-	if readyMatchingCount == wantNodes && activeCount == wantNodes && !anyOutdated {
+	if readyMatchingCount == wantNodes && activeCount == wantNodes && !anyOutdated && allPoolsReady {
 		nextReadyState := "ready"
 		if state == "degraded" {
 			nextReadyState = "degraded"
@@ -1760,9 +1788,9 @@ func (c *Catalog) ListK3sClustersForAutoscaling(ctx context.Context) ([]k3s.Auto
 		var cpuCount int
 		var avgCPU float64
 		if err := c.pool.QueryRow(ctx, `SELECT
-			count(*) FILTER (WHERE n.state <> 'ready' OR vm.state <> 'running'),
-			count(*) FILTER (WHERE n.role = 'agent' AND vm.state = 'running' AND m.observed_at > now() - interval '2 minutes'),
-			coalesce(avg(m.cpu_percent) FILTER (WHERE n.role = 'agent' AND vm.state = 'running' AND m.observed_at > now() - interval '2 minutes'), 0)
+			count(*) FILTER (WHERE n.node_pool_id IS NULL AND (n.state <> 'ready' OR vm.state <> 'running')),
+			count(*) FILTER (WHERE n.node_pool_id IS NULL AND n.role = 'agent' AND vm.state = 'running' AND m.observed_at > now() - interval '2 minutes'),
+			coalesce(avg(m.cpu_percent) FILTER (WHERE n.node_pool_id IS NULL AND n.role = 'agent' AND vm.state = 'running' AND m.observed_at > now() - interval '2 minutes'), 0)
 			FROM latticeve.k3s_nodes n
 			LEFT JOIN latticeve.virtual_machines vm ON vm.id = n.vm_id
 			LEFT JOIN latticeve.vm_metrics m ON m.vm_id = vm.id
@@ -1898,11 +1926,11 @@ func (c *Catalog) ApplyK3sAutoUpgrade(ctx context.Context, clusterID, expectedVe
 	}
 	defer tx.Rollback(context.Background())
 
-	var projectID, name, state, currentVersion string
+	var projectID, name, state, currentVersion, runtime, architecture string
 	var autoEnabled bool
-	err = tx.QueryRow(ctx, `SELECT project_id::text, name, state, k3s_version, auto_upgrade_enabled
+	err = tx.QueryRow(ctx, `SELECT project_id::text, name, state, k3s_version, auto_upgrade_enabled, runtime, architecture
 		FROM latticeve.k3s_clusters WHERE id = $1::uuid FOR UPDATE`, clusterID).
-		Scan(&projectID, &name, &state, &currentVersion, &autoEnabled)
+		Scan(&projectID, &name, &state, &currentVersion, &autoEnabled, &runtime, &architecture)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -1920,6 +1948,15 @@ func (c *Catalog) ApplyK3sAutoUpgrade(ctx context.Context, clusterID, expectedVe
 			errors.Is(err, catalog.ErrNotFound) ||
 			errors.Is(err, catalog.ErrTemplateVersionMismatch) {
 			// No compatible published image yet; retry on a later reconcile.
+			return nil
+		}
+		return err
+	}
+	if err := advanceK3sNodePoolsForUpgradeTx(ctx, tx, projectID, clusterID, targetVersion, runtime, architecture, targetTemplate.ID); err != nil {
+		if errors.Is(err, catalog.ErrK3sImageUnavailable) ||
+			errors.Is(err, catalog.ErrOfferingUnavailable) ||
+			errors.Is(err, catalog.ErrNotFound) ||
+			errors.Is(err, catalog.ErrTemplateVersionMismatch) {
 			return nil
 		}
 		return err
