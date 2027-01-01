@@ -182,6 +182,9 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
       if (kind === 'isos') return form('Upload ISO image', 'Upload an ISO image into Secondary Storage. The controller computes its SHA-256 digest and marks the ISO ready.', { file: { type: 'file', required: true } });
       return form('Import image', 'Upload the raw disk image. The controller verifies its SHA-256 digest and marks the template ready.', { file: { type: 'file', required: true } });
     case 'create-template':
+      if (kind === 'vm-snapshots') {
+        return form('Create template from snapshot', 'Export this ready snapshot’s root disk into Secondary Storage as a reusable template without stopping the instance.', schemas.createTemplateFromSnapshot);
+      }
       return form('Create template from instance', 'Export this stopped instance’s root disk into Secondary Storage as a reusable template. The export runs in the background on the compute host.', schemas.createTemplateFromVM);
     case 'eject-iso':
       return {
@@ -391,7 +394,8 @@ export function initialValues(plan: Plan, action: Action, scope: Scope, row: Row
         if (key === 'name') values[key] = row?.name ? `${row.name}-template` : '';
         else if (key === 'minimum_cpus') values[key] = String(row?.cpus ?? 1);
         else if (key === 'minimum_memory_bytes') {
-          values[key] = String(Math.max(1, Math.round((row?.memory_bytes ?? 536870912) / (1024 ** 2))));
+          const fallbackBytes = plan.title.toLowerCase().includes('snapshot') ? 1024 * 1024 ** 2 : 536870912;
+          values[key] = String(Math.max(1, Math.round((row?.memory_bytes ?? fallbackBytes) / (1024 ** 2))));
           values['minimum_memory_bytes:unit'] = 'MiB';
         } else if (rule.type === 'boolean') values[key] = String(rule.default ?? false);
         else values[key] = String(rule.default ?? '');

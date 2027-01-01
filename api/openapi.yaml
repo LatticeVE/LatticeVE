@@ -3019,6 +3019,47 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/vms/{vmID}/clone:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: cloneVM
+      summary: Clone a VM directly into a new VM
+      description: Clones a stopped VM (or a running KVM VM with optional filesystem quiescing/pause) onto the same host and storage pool, optionally cloning attached data volumes.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VMCloneRequest' }
+      responses:
+        '201':
+          description: Cloned VM provisioning queued.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vm]
+                properties:
+                  vm: { $ref: '#/components/schemas/VM' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422':
+          description: Instance type does not meet the source template's minimum requirements.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/vms/{vmID}/iso/detach:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -6903,6 +6944,52 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/create-template:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: snapshotID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: createTemplateFromSnapshot
+      summary: Create a reusable template from a ready VM snapshot
+      description: Exports a ready snapshot's immutable root disk artifact into Secondary Storage without stopping the live VM. Requires project_operator or higher (plus system_admin if global=true).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name]
+              properties:
+                name: { $ref: '#/components/schemas/ResourceName' }
+                os_type: { type: string, default: linux, maxLength: 64 }
+                architecture: { type: string, enum: [amd64, arm64] }
+                minimum_cpus: { type: integer, minimum: 1, default: 1 }
+                minimum_memory_bytes: { type: integer, format: int64, minimum: 1, default: 536870912 }
+                global: { type: boolean, default: false, description: Make the exported template global (requires system_admin). }
+      responses:
+        '202':
+          description: Template export scheduled.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [template]
+                properties:
+                  template: { $ref: '#/components/schemas/Template' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/snapshot-policies:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -9401,6 +9488,22 @@ components:
         migrations:
           type: array
           items: { $ref: '#/components/schemas/VMMigration' }
+    VMCloneRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        offering_id: { type: string, format: uuid }
+        network_id: { type: string, format: uuid }
+        ssh_authorized_keys:
+          type: array
+          items: { type: string }
+        ssh_key_ids:
+          type: array
+          items: { type: string, format: uuid }
+        include_volumes: { type: boolean, default: false }
+        quiesce: { type: boolean, default: false }
     VMCloneFromSnapshotRequest:
       type: object
       additionalProperties: false

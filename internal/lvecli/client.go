@@ -885,3 +885,53 @@ func (c *Client) DeleteBackup(ctx context.Context, projectID, backupID string) (
 	}
 	return resp.Backup, nil
 }
+
+func (c *Client) CloneVM(ctx context.Context, projectID, vmID string, req map[string]any) (catalog.VM, error) {
+	var resp struct {
+		VM catalog.VM `json:"vm"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/vms/"+url.PathEscape(vmID)+"/clone", req, nil, &resp); err != nil {
+		return catalog.VM{}, err
+	}
+	return resp.VM, nil
+}
+
+func (c *Client) CreateTemplateFromVM(ctx context.Context, projectID, vmID string, req map[string]any) (catalog.Template, error) {
+	var resp struct {
+		Template catalog.Template `json:"template"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/vms/"+url.PathEscape(vmID)+"/create-template", req, nil, &resp); err != nil {
+		return catalog.Template{}, err
+	}
+	return resp.Template, nil
+}
+
+func (c *Client) ListVMSnapshots(ctx context.Context, projectID string) ([]catalog.VMSnapshot, error) {
+	var resp struct {
+		Snapshots []catalog.VMSnapshot `json:"snapshots"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/projects/"+url.PathEscape(projectID)+"/vm-snapshots", nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.Snapshots, nil
+}
+
+func (c *Client) CloneVMFromSnapshot(ctx context.Context, projectID, snapshotID string, req map[string]any) (catalog.VM, error) {
+	var resp struct {
+		VM catalog.VM `json:"vm"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/vm-snapshots/"+url.PathEscape(snapshotID)+"/clone", req, nil, &resp); err != nil {
+		return catalog.VM{}, err
+	}
+	return resp.VM, nil
+}
+
+func (c *Client) CreateTemplateFromSnapshot(ctx context.Context, projectID, snapshotID string, req map[string]any) (catalog.Template, error) {
+	var resp struct {
+		Template catalog.Template `json:"template"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+url.PathEscape(projectID)+"/vm-snapshots/"+url.PathEscape(snapshotID)+"/create-template", req, nil, &resp); err != nil {
+		return catalog.Template{}, err
+	}
+	return resp.Template, nil
+}

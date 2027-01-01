@@ -56,14 +56,28 @@ CREATE INDEX IF NOT EXISTS isos_pending_imports_idx
 	ON latticeve.isos (updated_at, id)
 	WHERE state = 'preparing' AND source_url <> '';
 
-ALTER TABLE latticeve.jobs
-	DROP CONSTRAINT IF EXISTS jobs_action_check;
-ALTER TABLE latticeve.jobs
-	ADD CONSTRAINT jobs_action_check CHECK (action IN (
-		'create', 'start', 'stop', 'delete', 'migrate',
-		'volume_attach', 'volume_detach', 'volume_resize', 'volume_delete',
-		'volume_snapshot_create', 'volume_snapshot_delete', 'volume_clone',
-		'vm_snapshot_create', 'vm_snapshot_revert', 'vm_snapshot_delete', 'vm_snapshot_clone',
-		'vm_export_template'
-	));
+DO $$
+BEGIN
+	IF NOT EXISTS (
+		SELECT 1 FROM latticeve.jobs
+		WHERE action NOT IN (
+			'create', 'start', 'stop', 'delete', 'migrate',
+			'volume_attach', 'volume_detach', 'volume_resize', 'volume_delete',
+			'volume_snapshot_create', 'volume_snapshot_delete', 'volume_clone',
+			'vm_snapshot_create', 'vm_snapshot_revert', 'vm_snapshot_delete', 'vm_snapshot_clone',
+			'vm_export_template'
+		)
+	) THEN
+		ALTER TABLE latticeve.jobs
+			DROP CONSTRAINT IF EXISTS jobs_action_check;
+		ALTER TABLE latticeve.jobs
+			ADD CONSTRAINT jobs_action_check CHECK (action IN (
+				'create', 'start', 'stop', 'delete', 'migrate',
+				'volume_attach', 'volume_detach', 'volume_resize', 'volume_delete',
+				'volume_snapshot_create', 'volume_snapshot_delete', 'volume_clone',
+				'vm_snapshot_create', 'vm_snapshot_revert', 'vm_snapshot_delete', 'vm_snapshot_clone',
+				'vm_export_template'
+			));
+	END IF;
+END $$;
 `

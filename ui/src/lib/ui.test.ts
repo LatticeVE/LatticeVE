@@ -256,6 +256,13 @@ test('ISO registration supports URL and file upload modes and VM create-template
   assert.equal(init['minimum_memory_bytes:unit'], 'MiB');
   assert.equal(init.architecture ?? '', '');
 
+  const snapExportPlan = workflow('vm-snapshots', 'create-template', [{ id: 'snap-1', name: 'web-snap' }], defaultScope);
+  const snapInit = initialValues(snapExportPlan, 'create-template', defaultScope, { id: 'snap-1', name: 'web-snap' }, '');
+  assert.equal(snapInit.name, 'web-snap-template');
+  assert.equal(snapInit.minimum_cpus, '1');
+  assert.equal(snapInit.minimum_memory_bytes, '1024');
+  assert.equal(snapInit['minimum_memory_bytes:unit'], 'MiB');
+
   const vmPlan = workflow('vms', 'create', [], defaultScope);
   const vmFields = vmPlan.steps.flatMap(s => s.fields);
   assert.ok(vmFields.some(f => f.key === 'iso_id'));

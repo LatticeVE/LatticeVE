@@ -223,6 +223,8 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("PATCH /api/v1/projects/{projectID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, updateProject(projects)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProject(projects)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/create-template", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createTemplateFromVM(projects, opts.TemplateStore, authorizer)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/create-template", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createTemplateFromSnapshot(projects, opts.TemplateStore, authorizer)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/clone", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, cloneVM(projects)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVM(projects)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/actions", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, queueVMAction(projects)))

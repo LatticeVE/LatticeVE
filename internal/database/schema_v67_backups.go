@@ -50,15 +50,30 @@ CREATE TABLE IF NOT EXISTS latticeve.backups (
 CREATE INDEX IF NOT EXISTS backups_project_state_idx ON latticeve.backups (project_id, state, created_at DESC);
 CREATE INDEX IF NOT EXISTS backups_policy_state_idx ON latticeve.backups (policy_id, state, created_at DESC) WHERE policy_id IS NOT NULL;
 
-ALTER TABLE latticeve.jobs
-	DROP CONSTRAINT IF EXISTS jobs_action_check;
-ALTER TABLE latticeve.jobs
-	ADD CONSTRAINT jobs_action_check CHECK (action IN (
-		'create', 'start', 'stop', 'delete', 'migrate',
-		'volume_attach', 'volume_detach', 'volume_resize', 'volume_delete',
-		'volume_snapshot_create', 'volume_snapshot_delete', 'volume_clone',
-		'vm_snapshot_create', 'vm_snapshot_revert', 'vm_snapshot_delete', 'vm_snapshot_clone',
-		'vm_export_template',
-		'backup_create', 'backup_restore', 'backup_delete'
-	));
+DO $$
+BEGIN
+	IF NOT EXISTS (
+		SELECT 1 FROM latticeve.jobs
+		WHERE action NOT IN (
+			'create', 'start', 'stop', 'delete', 'migrate',
+			'volume_attach', 'volume_detach', 'volume_resize', 'volume_delete',
+			'volume_snapshot_create', 'volume_snapshot_delete', 'volume_clone',
+			'vm_snapshot_create', 'vm_snapshot_revert', 'vm_snapshot_delete', 'vm_snapshot_clone',
+			'vm_export_template',
+			'backup_create', 'backup_restore', 'backup_delete'
+		)
+	) THEN
+		ALTER TABLE latticeve.jobs
+			DROP CONSTRAINT IF EXISTS jobs_action_check;
+		ALTER TABLE latticeve.jobs
+			ADD CONSTRAINT jobs_action_check CHECK (action IN (
+				'create', 'start', 'stop', 'delete', 'migrate',
+				'volume_attach', 'volume_detach', 'volume_resize', 'volume_delete',
+				'volume_snapshot_create', 'volume_snapshot_delete', 'volume_clone',
+				'vm_snapshot_create', 'vm_snapshot_revert', 'vm_snapshot_delete', 'vm_snapshot_clone',
+				'vm_export_template',
+				'backup_create', 'backup_restore', 'backup_delete'
+			));
+	END IF;
+END $$;
 `

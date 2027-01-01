@@ -52,6 +52,8 @@ func (e *VMExecutor) executeStorageWithJobResult(ctx context.Context, jobID stri
 		return "", e.storageVMSnapshotDelete(ctx, task)
 	case "vm_snapshot_clone":
 		return "", e.storageVMSnapshotClone(ctx, task)
+	case "vm_clone":
+		return "", e.storageVMClone(ctx, task)
 	case "vm_export_template":
 		return "", e.storageVMExportTemplate(ctx, jobID, fence, task)
 	case "backup_create":
@@ -67,7 +69,8 @@ func (e *VMExecutor) executeStorageWithJobResult(ctx context.Context, jobID stri
 }
 
 func (e *VMExecutor) storageVMExportTemplate(ctx context.Context, jobID string, fence int64, task catalog.HostStorageTask) error {
-	if !catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.RootDiskID) || !catalog.ValidUUID(task.TemplateID) {
+	fromSnapshot := catalog.ValidUUID(task.SourceSnapshotID)
+	if !catalog.ValidUUID(task.TemplateID) || (!fromSnapshot && (!catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.RootDiskID))) {
 		return errors.New("invalid vm_export_template task")
 	}
 	uploader, ok := e.Templates.(TemplateUploader)
@@ -78,39 +81,62 @@ func (e *VMExecutor) storageVMExportTemplate(ctx context.Context, jobID string, 
 	if err != nil {
 		return err
 	}
-	if task.Runtime != "firecracker" {
-		if e.Libvirt == nil {
-			return errors.New("libvirt manager is not configured")
+	var srcPath string
+	if fromSnapshot {
+		rootDisk := catalog.HostStorageDisk{Kind: "root", DiskID: task.RootDiskID}
+		if len(task.Disks) > 0 {
+			rootDisk = task.Disks[0]
 		}
-		domState, err := e.Libvirt.DomainState(ctx, task.VMID)
+		key, keyErr := storageDiskKey(rootDisk)
+		if keyErr != nil {
+			return keyErr
+		}
+		srcPath, err = vmSnapshotArtifactPath(poolPath, task.ProjectID, task.SourceSnapshotID, key)
 		if err != nil {
 			return err
 		}
-		if domState != "shut off" && domState != "missing" {
-			return fmt.Errorf("VM %s must be stopped before creating a template (state=%s)", task.VMID, domState)
+		info, statErr := os.Stat(srcPath)
+		if statErr != nil {
+			return fmt.Errorf("source snapshot root disk not found: %w", statErr)
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("source snapshot root disk is not a regular file")
 		}
 	} else {
-		if e.Firecracker == nil {
-			return errors.New("firecracker manager is not configured")
+		if task.Runtime != "firecracker" {
+			if e.Libvirt == nil {
+				return errors.New("libvirt manager is not configured")
+			}
+			domState, err := e.Libvirt.DomainState(ctx, task.VMID)
+			if err != nil {
+				return err
+			}
+			if domState != "shut off" && domState != "missing" {
+				return fmt.Errorf("VM %s must be stopped before creating a template (state=%s)", task.VMID, domState)
+			}
+		} else {
+			if e.Firecracker == nil {
+				return errors.New("firecracker manager is not configured")
+			}
+			if e.Firecracker.HasRunningUnit(ctx, task.VMID) {
+				return fmt.Errorf("VM %s must be stopped before creating a template", task.VMID)
+			}
 		}
-		if e.Firecracker.HasRunningUnit(ctx, task.VMID) {
-			return fmt.Errorf("VM %s must be stopped before creating a template", task.VMID)
-		}
-	}
 
-	fileName := "root.qcow2"
-	if task.Runtime == "firecracker" {
-		fileName = "rootfs.ext4"
-	}
-	diskID := strings.ToLower(task.RootDiskID)
-	projPath := filepath.Join(poolPath, "projects", strings.ToLower(task.ProjectID), diskID, fileName)
-	legacyPath := filepath.Join(poolPath, diskID, fileName)
-	srcPath := projPath
-	if _, statErr := os.Stat(srcPath); errors.Is(statErr, fs.ErrNotExist) {
-		srcPath = legacyPath
-	}
-	if _, statErr := os.Stat(srcPath); statErr != nil {
-		return fmt.Errorf("source VM root disk not found: %w", statErr)
+		fileName := "root.qcow2"
+		if task.Runtime == "firecracker" {
+			fileName = "rootfs.ext4"
+		}
+		diskID := strings.ToLower(task.RootDiskID)
+		projPath := filepath.Join(poolPath, "projects", strings.ToLower(task.ProjectID), diskID, fileName)
+		legacyPath := filepath.Join(poolPath, diskID, fileName)
+		srcPath = projPath
+		if _, statErr := os.Stat(srcPath); errors.Is(statErr, fs.ErrNotExist) {
+			srcPath = legacyPath
+		}
+		if _, statErr := os.Stat(srcPath); statErr != nil {
+			return fmt.Errorf("source VM root disk not found: %w", statErr)
+		}
 	}
 
 	uploadPath := srcPath
@@ -674,6 +700,123 @@ func (e *VMExecutor) storageVMSnapshotClone(ctx context.Context, task catalog.Ho
 			}
 		default:
 			return fmt.Errorf("unsupported clone disk kind %q", dstDisk.Kind)
+		}
+	}
+	return nil
+}
+
+func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorageTask) error {
+	if !catalog.ValidUUID(task.ProjectID) || !catalog.ValidUUID(task.SourceVMID) || !catalog.ValidUUID(task.VMID) ||
+		len(task.Disks) == 0 || len(task.Disks) != len(task.TargetDisks) {
+		return errors.New("invalid VM clone request")
+	}
+	if task.Runtime == "firecracker" {
+		if e.Firecracker == nil {
+			return errors.New("firecracker manager is not configured")
+		}
+		if e.Firecracker.HasRunningUnit(ctx, task.SourceVMID) {
+			return fmt.Errorf("source Firecracker VM %s must be stopped before cloning", task.SourceVMID)
+		}
+	}
+	type clonePair struct {
+		src     string
+		dst     string
+		dstDisk catalog.HostStorageDisk
+		diskDir string
+	}
+	pairs := make([]clonePair, 0, len(task.Disks))
+	for i, srcDisk := range task.Disks {
+		dstDisk := task.TargetDisks[i]
+		srcRoot, srcPoolPath, err := e.storagePool(srcDisk.StoragePoolID, srcDisk.PoolPath)
+		if err != nil {
+			return err
+		}
+		_, dstPoolPath, err := e.storagePool(dstDisk.StoragePoolID, dstDisk.PoolPath)
+		if err != nil {
+			return err
+		}
+		var srcPath, dstPath, diskDir string
+		switch dstDisk.Kind {
+		case "root":
+			if !catalog.ValidUUID(srcDisk.DiskID) || !catalog.ValidUUID(dstDisk.DiskID) {
+				return errors.New("invalid root disk ID for VM clone")
+			}
+			srcPath, err = e.resolveRootArtifactPath(srcRoot, srcPoolPath, task.ProjectID, srcDisk.DiskID, task.Runtime)
+			if err != nil {
+				return err
+			}
+			diskDir = filepath.Join(dstPoolPath, "projects", strings.ToLower(task.ProjectID), strings.ToLower(dstDisk.DiskID))
+			if err := os.MkdirAll(diskDir, 0o711); err != nil {
+				return err
+			}
+			fileName := "root.qcow2"
+			if task.Runtime == "firecracker" {
+				fileName = "rootfs.ext4"
+			}
+			dstPath = filepath.Join(diskDir, fileName)
+		case "data":
+			srcPath, err = volumeArtifactPath(srcPoolPath, task.ProjectID, srcDisk.VolumeID, srcDisk.Format)
+			if err != nil {
+				return err
+			}
+			dstPath, err = volumeArtifactPath(dstPoolPath, task.ProjectID, dstDisk.VolumeID, dstDisk.Format)
+			if err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("unsupported clone disk kind %q", dstDisk.Kind)
+		}
+		info, err := os.Stat(srcPath)
+		if err != nil {
+			return fmt.Errorf("clone source disk is not available: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("clone source disk is not a regular file")
+		}
+		pairs = append(pairs, clonePair{src: srcPath, dst: dstPath, dstDisk: dstDisk, diskDir: diskDir})
+	}
+	// Quiesce/pause the SOURCE VM, never the newly created target VM.
+	srcTask := task
+	srcTask.VMID = task.SourceVMID
+	if err := e.withQuiescedVM(ctx, srcTask, func() error {
+		for _, pair := range pairs {
+			if err := copyFileAtomic(ctx, pair.src, pair.dst); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, pair := range pairs {
+		if pair.dstDisk.Kind != "root" {
+			continue
+		}
+		if task.Runtime == "firecracker" && pair.dstDisk.SizeBytes > 0 {
+			if fi, statErr := os.Stat(pair.dst); statErr == nil && fi.Size() < pair.dstDisk.SizeBytes {
+				if err := os.Truncate(pair.dst, pair.dstDisk.SizeBytes); err != nil {
+					return err
+				}
+			}
+		}
+		manifest := diskManifest{
+			DiskIdentity: DiskIdentity{
+				DiskID:       pair.dstDisk.DiskID,
+				VMID:         task.VMID,
+				HostID:       e.HostID,
+				PoolID:       pair.dstDisk.StoragePoolID,
+				ProjectID:    strings.ToLower(task.ProjectID),
+				VMGeneration: 1,
+				SizeBytes:    pair.dstDisk.SizeBytes,
+			},
+			Version: 1,
+		}
+		manifestBytes, err := json.Marshal(manifest)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(pair.diskDir, "owner.json"), manifestBytes, 0o600); err != nil {
+			return err
 		}
 	}
 	return nil

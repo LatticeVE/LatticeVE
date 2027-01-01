@@ -1528,6 +1528,49 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("cloned VM state = %q err=%v, want stopped", clonedState, err)
 	}
 
+	// Direct VM clone from stopped VM.
+	directClone, err := storageCatalog.CloneVM(ctx, adminIdentity, catalog.VMCloneSpec{
+		ProjectID:      vmProjectID,
+		SourceVMID:     clonedVM.ID,
+		Name:           "direct-clone-vm",
+		IncludeVolumes: true,
+	})
+	if err != nil || directClone.State != "provisioning" {
+		t.Fatalf("CloneVM: %#v err=%v", directClone, err)
+	}
+	completeStorageTask("vm_clone")
+	var directCloneState string
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id=$1`, directClone.ID).Scan(&directCloneState); err != nil || directCloneState != "stopped" {
+		t.Fatalf("direct clone state = %q err=%v, want stopped", directCloneState, err)
+	}
+
+	// Export template from ready VM snapshot.
+	snapTpl, err := storageCatalog.CreateTemplateFromSnapshot(ctx, adminIdentity, catalog.CreateTemplateFromSnapshotSpec{
+		ProjectID:          vmProjectID,
+		SnapshotID:         vmSnap.ID,
+		Name:               "snap-exported-tpl",
+		OSType:             "linux",
+		MinimumCPUs:        1,
+		MinimumMemoryBytes: 512 << 20,
+	})
+	if err != nil || snapTpl.State != "preparing" || snapTpl.SourceVMID != vmSnap.VMID {
+		t.Fatalf("CreateTemplateFromSnapshot: %#v err=%v", snapTpl, err)
+	}
+	snapTplTask, ok, err := storageCatalog.ClaimHostVMTask(ctx, host.ID, renewedFingerprint[:], time.Minute)
+	if err != nil || !ok || snapTplTask.Action != "vm_export_template" || snapTplTask.Storage == nil || snapTplTask.Storage.SourceSnapshotID != vmSnap.ID || snapTplTask.Storage.TemplateID != snapTpl.ID {
+		t.Fatalf("ClaimHostVMTask snapshot vm_export_template = (%#v, %t, %v)", snapTplTask, ok, err)
+	}
+	if err := storageCatalog.HostCanUploadExportTemplate(ctx, host.ID, renewedFingerprint[:], snapTplTask.JobID, snapTplTask.FencingToken, snapTpl.ID); err != nil {
+		t.Fatalf("HostCanUploadExportTemplate snapshot: %v", err)
+	}
+	var snapDigest [32]byte
+	if err := storageCatalog.RecordVerifiedRawTemplate(ctx, snapTpl.ID, 4096, snapDigest, "", ""); err != nil {
+		t.Fatalf("RecordVerifiedRawTemplate snapshot: %v", err)
+	}
+	if err := storageCatalog.CompleteHostVMTask(ctx, host.ID, renewedFingerprint[:], snapTplTask.JobID, snapTplTask.FencingToken); err != nil {
+		t.Fatalf("CompleteHostVMTask snapshot vm_export_template: %v", err)
+	}
+
 	pol, err := storageCatalog.CreateSnapshotPolicy(ctx, catalog.SnapshotPolicySpec{
 		ProjectID:       vmProjectID,
 		Name:            "it-vm-policy",

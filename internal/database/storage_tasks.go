@@ -216,7 +216,7 @@ func completeStorageTaskTxWithBackupResult(ctx context.Context, tx pgx.Tx, proje
 		query = `UPDATE latticeve.vm_snapshots SET state = 'deleted', error = ''
 			WHERE id = $1 AND project_id = $2 AND state = 'deleting'`
 		args = []any{task.SnapshotID, projectID}
-	case "vm_snapshot_clone":
+	case "vm_snapshot_clone", "vm_clone":
 		query = `UPDATE latticeve.virtual_machines SET state = 'stopped', observed_generation = desired_generation, updated_at = now()
 			WHERE id = $1 AND project_id = $2 AND state = 'provisioning'`
 		args = []any{task.VMID, projectID}
@@ -315,7 +315,7 @@ func markStorageResourceFailedTx(ctx context.Context, tx pgx.Tx, projectID, acti
 		query = `UPDATE latticeve.virtual_machines SET state = 'error', updated_at = now()
 			WHERE id = $1 AND project_id = $2 AND state = 'provisioning'`
 		args = []any{task.VMID, projectID}
-	case "vm_snapshot_clone":
+	case "vm_snapshot_clone", "vm_clone":
 		if err := releaseVMRootDiskReservationTx(ctx, tx, task.VMID); err != nil {
 			return err
 		}
