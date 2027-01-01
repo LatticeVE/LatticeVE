@@ -2,6 +2,7 @@ VERSION ?= 0.5.0
 COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo none)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 ARCH ?= amd64
+CLI_GOOS ?= linux
 IMAGE ?= latticeve:$(VERSION)
 DOCKER_BUILD_ARGS ?=
 SKIP_UI ?= 0
@@ -16,7 +17,7 @@ NFPM_VERSION ?= v2.45.0
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo "go run github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION)")
 LDFLAGS = -s -w -X github.com/latticeve/latticeve/internal/version.Version=$(VERSION) -X github.com/latticeve/latticeve/internal/version.Commit=$(COMMIT) -X github.com/latticeve/latticeve/internal/version.BuildDate=$(BUILD_DATE)
 
-.PHONY: ui build-controller build-agent build pkg-deb pkg-rpm packages tarballs checksums fetch-firecracker pkg-firecracker-deb pkg-firecracker-rpm pkg-firecracker packages-all docker clean
+.PHONY: ui build-controller build-agent build-cli install-cli build pkg-deb pkg-rpm packages tarballs checksums fetch-firecracker pkg-firecracker-deb pkg-firecracker-rpm pkg-firecracker packages-all docker clean
 
 ui:
 	@if [ "$(SKIP_UI)" = "1" ]; then \
@@ -33,7 +34,14 @@ build-agent:
 	mkdir -p dist/bin/linux-$(ARCH)
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(ARCH) go build -trimpath -ldflags="$(LDFLAGS)" -o dist/bin/linux-$(ARCH)/latticeve-agent ./cmd/latticeve-agent
 
-build: build-controller build-agent
+build-cli:
+	mkdir -p dist/bin/$(CLI_GOOS)-$(ARCH)
+	CGO_ENABLED=0 GOOS=$(CLI_GOOS) GOARCH=$(ARCH) go build -trimpath -ldflags="$(LDFLAGS)" -o dist/bin/$(CLI_GOOS)-$(ARCH)/lve ./cmd/lve
+
+install-cli:
+	go install -trimpath -ldflags="$(LDFLAGS)" ./cmd/lve
+
+build: build-controller build-agent build-cli
 
 pkg-deb: build
 	mkdir -p dist/packages
