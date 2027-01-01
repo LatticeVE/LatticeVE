@@ -6191,7 +6191,7 @@ func testRemainingFeaturesPostgres(
 	}
 
 	// GPU / PCIe VFIO passthrough integration test.
-	pciHost, pciToken, _, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{
+	pciHost, _, pciToken, err := catalogStore.CreateHostAndEnrollment(ctx, catalog.HostSpec{
 		ZoneID: w1Zone.ID, Name: "gpu-host-1", ManagementAddress: "10.231.0.50",
 	})
 	if err != nil {
