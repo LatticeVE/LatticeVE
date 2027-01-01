@@ -261,3 +261,37 @@ func TestRenderDomainXMLUEFISecureBootAndTPM(t *testing.T) {
 		t.Fatalf("expected --nvram retry, got %v", runner.calls)
 	}
 }
+
+func TestMigrateDomainValidationAndTLSOptions(t *testing.T) {
+	const vmID = "00000000-0000-4000-8000-000000000001"
+	runner := &fakeLibvirtRunner{}
+	mgr := NewLibvirtManager(runner)
+
+	for _, bad := range []string{"10.0.0.1/evil", "host?foo=1", "host#frag", "user@host", "-bad.example", ""} {
+		if err := mgr.MigrateDomain(context.Background(), vmID, bad, true); err == nil {
+			t.Fatalf("expected invalid migration target %q to be rejected", bad)
+		}
+	}
+
+	t.Setenv("LATTICEVE_LIBVIRT_MIGRATE_URI_TEMPLATE", "qemu+unix://%s/system")
+	if err := mgr.MigrateDomain(context.Background(), vmID, "10.88.0.12", true); err == nil {
+		t.Fatal("expected unsupported URI scheme to be rejected")
+	}
+
+	t.Setenv("LATTICEVE_LIBVIRT_MIGRATE_URI_TEMPLATE", "qemu+tls://%s/%s/system")
+	if err := mgr.MigrateDomain(context.Background(), vmID, "10.88.0.12", true); err == nil {
+		t.Fatal("expected template with multiple placeholders to be rejected")
+	}
+
+	runner.calls = nil
+	t.Setenv("LATTICEVE_LIBVIRT_MIGRATE_URI_TEMPLATE", "qemu+tls://%s/system")
+	t.Setenv("LATTICEVE_LIBVIRT_MIGRATE_UNSAFE", "false")
+	if err := mgr.MigrateDomain(context.Background(), vmID, "host-2.lab.internal", true); err != nil {
+		t.Fatalf("MigrateDomain tls: %v", err)
+	}
+	got := strings.Join(runner.calls[0], " ")
+	want := "migrate --live --tls --persistent --undefinesource --migrateuri tcp://host-2.lab.internal " + vmID + " qemu+tls://host-2.lab.internal/system"
+	if got != want {
+		t.Fatalf("tls migrate args = %q, want %q", got, want)
+	}
+}

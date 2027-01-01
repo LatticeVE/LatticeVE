@@ -637,11 +637,20 @@ func (e *VMExecutor) storageVMSnapshotDelete(ctx context.Context, task catalog.H
 	return nil
 }
 
-func (e *VMExecutor) storageVMSnapshotClone(ctx context.Context, task catalog.HostStorageTask) error {
+func (e *VMExecutor) storageVMSnapshotClone(ctx context.Context, task catalog.HostStorageTask) (err error) {
 	if !catalog.ValidUUID(task.ProjectID) || !catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.SourceSnapshotID) ||
 		len(task.Disks) == 0 || len(task.Disks) != len(task.TargetDisks) {
 		return errors.New("invalid VM snapshot clone request")
 	}
+	var cleanupPaths []string
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			for i := len(cleanupPaths) - 1; i >= 0; i-- {
+				_ = os.RemoveAll(cleanupPaths[i])
+			}
+		}
+	}()
 	for i, srcDisk := range task.Disks {
 		dstDisk := task.TargetDisks[i]
 		_, poolPath, err := e.storagePool(dstDisk.StoragePoolID, dstDisk.PoolPath)
@@ -662,14 +671,22 @@ func (e *VMExecutor) storageVMSnapshotClone(ctx context.Context, task catalog.Ho
 				return errors.New("invalid target root disk ID")
 			}
 			diskDir := filepath.Join(poolPath, "projects", strings.ToLower(task.ProjectID), strings.ToLower(dstDisk.DiskID))
+			_, statErr := os.Stat(diskDir)
+			createdDir := os.IsNotExist(statErr)
 			if err := ensureDirAllUnderBase(poolPath, filepath.Join("projects", strings.ToLower(task.ProjectID), strings.ToLower(dstDisk.DiskID)), 0o711); err != nil {
 				return err
+			}
+			if createdDir {
+				cleanupPaths = append(cleanupPaths, diskDir)
 			}
 			fileName := "root.qcow2"
 			if task.Runtime == "firecracker" {
 				fileName = "rootfs.ext4"
 			}
 			dstPath := filepath.Join(diskDir, fileName)
+			if !createdDir {
+				cleanupPaths = append(cleanupPaths, dstPath)
+			}
 			if err := copyFileAtomic(ctx, srcPath, dstPath); err != nil {
 				return err
 			}
@@ -696,13 +713,24 @@ func (e *VMExecutor) storageVMSnapshotClone(ctx context.Context, task catalog.Ho
 			if err != nil {
 				return err
 			}
-			if err := os.WriteFile(filepath.Join(diskDir, "owner.json"), manifestBytes, 0o600); err != nil {
+			ownerPath := filepath.Join(diskDir, "owner.json")
+			if !createdDir {
+				cleanupPaths = append(cleanupPaths, ownerPath)
+			}
+			if err := writeFileAtomic(ownerPath, manifestBytes, 0o600); err != nil {
 				return err
 			}
 		case "data":
 			dstPath, err := volumeArtifactPath(poolPath, task.ProjectID, dstDisk.VolumeID, dstDisk.Format)
 			if err != nil {
 				return err
+			}
+			volDir := filepath.Dir(dstPath)
+			_, statErr := os.Stat(volDir)
+			if os.IsNotExist(statErr) {
+				cleanupPaths = append(cleanupPaths, volDir)
+			} else {
+				cleanupPaths = append(cleanupPaths, dstPath)
 			}
 			if err := copyFileAtomic(ctx, srcPath, dstPath); err != nil {
 				return err
@@ -711,10 +739,11 @@ func (e *VMExecutor) storageVMSnapshotClone(ctx context.Context, task catalog.Ho
 			return fmt.Errorf("unsupported clone disk kind %q", dstDisk.Kind)
 		}
 	}
+	succeeded = true
 	return nil
 }
 
-func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorageTask) error {
+func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorageTask) (err error) {
 	if !catalog.ValidUUID(task.ProjectID) || !catalog.ValidUUID(task.SourceVMID) || !catalog.ValidUUID(task.VMID) ||
 		len(task.Disks) == 0 || len(task.Disks) != len(task.TargetDisks) {
 		return errors.New("invalid VM clone request")
@@ -727,11 +756,21 @@ func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorag
 			return fmt.Errorf("source Firecracker VM %s must be stopped before cloning", task.SourceVMID)
 		}
 	}
+	var cleanupPaths []string
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			for i := len(cleanupPaths) - 1; i >= 0; i-- {
+				_ = os.RemoveAll(cleanupPaths[i])
+			}
+		}
+	}()
 	type clonePair struct {
-		src     string
-		dst     string
-		dstDisk catalog.HostStorageDisk
-		diskDir string
+		src        string
+		dst        string
+		dstDisk    catalog.HostStorageDisk
+		diskDir    string
+		createdDir bool
 	}
 	pairs := make([]clonePair, 0, len(task.Disks))
 	for i, srcDisk := range task.Disks {
@@ -745,6 +784,7 @@ func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorag
 			return err
 		}
 		var srcPath, dstPath, diskDir string
+		var createdDir bool
 		switch dstDisk.Kind {
 		case "root":
 			if !catalog.ValidUUID(srcDisk.DiskID) || !catalog.ValidUUID(dstDisk.DiskID) {
@@ -755,14 +795,22 @@ func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorag
 				return err
 			}
 			diskDir = filepath.Join(dstPoolPath, "projects", strings.ToLower(task.ProjectID), strings.ToLower(dstDisk.DiskID))
+			_, statErr := os.Stat(diskDir)
+			createdDir = os.IsNotExist(statErr)
 			if err := ensureDirAllUnderBase(dstPoolPath, filepath.Join("projects", strings.ToLower(task.ProjectID), strings.ToLower(dstDisk.DiskID)), 0o711); err != nil {
 				return err
+			}
+			if createdDir {
+				cleanupPaths = append(cleanupPaths, diskDir)
 			}
 			fileName := "root.qcow2"
 			if task.Runtime == "firecracker" {
 				fileName = "rootfs.ext4"
 			}
 			dstPath = filepath.Join(diskDir, fileName)
+			if !createdDir {
+				cleanupPaths = append(cleanupPaths, dstPath)
+			}
 		case "data":
 			srcPath, err = volumeArtifactPath(srcPoolPath, task.ProjectID, srcDisk.VolumeID, srcDisk.Format)
 			if err != nil {
@@ -771,6 +819,13 @@ func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorag
 			dstPath, err = volumeArtifactPath(dstPoolPath, task.ProjectID, dstDisk.VolumeID, dstDisk.Format)
 			if err != nil {
 				return err
+			}
+			volDir := filepath.Dir(dstPath)
+			_, statErr := os.Stat(volDir)
+			if os.IsNotExist(statErr) {
+				cleanupPaths = append(cleanupPaths, volDir)
+			} else {
+				cleanupPaths = append(cleanupPaths, dstPath)
 			}
 		default:
 			return fmt.Errorf("unsupported clone disk kind %q", dstDisk.Kind)
@@ -782,7 +837,7 @@ func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorag
 		if !info.Mode().IsRegular() {
 			return errors.New("clone source disk is not a regular file")
 		}
-		pairs = append(pairs, clonePair{src: srcPath, dst: dstPath, dstDisk: dstDisk, diskDir: diskDir})
+		pairs = append(pairs, clonePair{src: srcPath, dst: dstPath, dstDisk: dstDisk, diskDir: diskDir, createdDir: createdDir})
 	}
 	// Quiesce/pause the SOURCE VM, never the newly created target VM.
 	srcTask := task
@@ -824,10 +879,15 @@ func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorag
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(pair.diskDir, "owner.json"), manifestBytes, 0o600); err != nil {
+		ownerPath := filepath.Join(pair.diskDir, "owner.json")
+		if !pair.createdDir {
+			cleanupPaths = append(cleanupPaths, ownerPath)
+		}
+		if err := writeFileAtomic(ownerPath, manifestBytes, 0o600); err != nil {
 			return err
 		}
 	}
+	succeeded = true
 	return nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -670,25 +671,75 @@ func (m *LibvirtManager) UndefineDomain(ctx context.Context, vmID string) error 
 	return nil
 }
 
+func validMigrateTarget(target string) bool {
+	if _, err := netip.ParseAddr(target); err == nil {
+		return true
+	}
+	if len(target) == 0 || len(target) > 253 {
+		return false
+	}
+	if strings.ContainsAny(target, "/?#@%: \t\r\n\x00") {
+		return false
+	}
+	labels := strings.Split(target, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+			if !isAlphaNum && ch != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validateMigrateURITemplate(tmpl string) error {
+	if strings.ContainsAny(tmpl, " \t\r\n\x00") {
+		return errors.New("invalid migration URI template")
+	}
+	if strings.Count(tmpl, "%s") != 1 {
+		return errors.New("migration URI template must contain exactly one %s placeholder")
+	}
+	if !strings.HasPrefix(tmpl, "qemu+tls://") && !strings.HasPrefix(tmpl, "qemu+ssh://") && !strings.HasPrefix(tmpl, "qemu+tcp://") {
+		return errors.New("migration URI template must use qemu+tls://, qemu+ssh://, or qemu+tcp://")
+	}
+	return nil
+}
+
 func (m *LibvirtManager) MigrateDomain(ctx context.Context, vmID, targetAddress string, live bool) error {
 	targetAddress = strings.TrimSpace(targetAddress)
-	if !catalog.ValidUUID(vmID) || targetAddress == "" || strings.ContainsAny(targetAddress, " \t\r\n\x00") {
+	if !catalog.ValidUUID(vmID) || !validMigrateTarget(targetAddress) {
 		return errors.New("invalid migration target")
 	}
 	tmpl := strings.TrimSpace(os.Getenv("LATTICEVE_LIBVIRT_MIGRATE_URI_TEMPLATE"))
 	if tmpl == "" {
 		tmpl = "qemu+tcp://%s/system"
 	}
+	if err := validateMigrateURITemplate(tmpl); err != nil {
+		return err
+	}
 	destURI := fmt.Sprintf(tmpl, targetAddress)
 	args := []string{"migrate"}
 	if live {
 		args = append(args, "--live")
 	}
+	if strings.HasPrefix(tmpl, "qemu+tls://") {
+		args = append(args, "--tls")
+	}
+	unsafe := !strings.EqualFold(strings.TrimSpace(os.Getenv("LATTICEVE_LIBVIRT_MIGRATE_UNSAFE")), "false")
 	migrateHost := targetAddress
 	if strings.Contains(migrateHost, ":") && !strings.HasPrefix(migrateHost, "[") {
 		migrateHost = "[" + migrateHost + "]"
 	}
-	args = append(args, "--persistent", "--undefinesource", "--unsafe", "--migrateuri", "tcp://"+migrateHost, strings.ToLower(vmID), destURI)
+	args = append(args, "--persistent", "--undefinesource")
+	if unsafe {
+		args = append(args, "--unsafe")
+	}
+	args = append(args, "--migrateuri", "tcp://"+migrateHost, strings.ToLower(vmID), destURI)
 	if out, err := m.runner.Run(ctx, args...); err != nil {
 		return fmt.Errorf("virsh migrate: %w (%s)", err, strings.TrimSpace(string(out)))
 	}

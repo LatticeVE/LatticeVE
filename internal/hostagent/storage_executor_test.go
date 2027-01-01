@@ -702,3 +702,54 @@ func TestStorageExecutorVolumeDeleteAndPostRevertState(t *testing.T) {
 		t.Fatalf("ExecuteWithResult returned vmState=%q, want stopped", vmState)
 	}
 }
+
+func TestStorageExecutorVMCloneRollbackOnPartialFailure(t *testing.T) {
+	executor, _, poolPath := newStorageTestExecutor(t, "shut off")
+	srcRootDisk := "11111111-1111-4111-8111-111111111112"
+	dstRootDisk := "22222222-2222-4222-8222-222222222223"
+	srcVolID := "33333333-3333-4333-8333-333333333334"
+	dstVolID := "44444444-4444-4444-8444-444444444445"
+	srcVMID := "55555555-5555-4555-8555-555555555556"
+	dstVMID := "66666666-6666-4666-8666-666666666667"
+
+	srcRootPath := filepath.Join(poolPath, "projects", strings.ToLower(testProjectID), srcRootDisk, "root.qcow2")
+	writeTestFile(t, srcRootPath, "source-root-data")
+	srcVolPath, err := volumeArtifactPath(poolPath, testProjectID, srcVolID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, srcVolPath, "source-vol-data")
+
+	// Pre-create destination volume file as a directory so copying the second disk fails
+	// after the target root disk directory has already been created.
+	dstVolPath, err := volumeArtifactPath(poolPath, testProjectID, dstVolID, "raw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dstVolPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	cloneTask := catalog.HostStorageTask{
+		Kind:       "vm_clone",
+		ProjectID:  testProjectID,
+		SourceVMID: srcVMID,
+		VMID:       dstVMID,
+		Runtime:    "libvirt",
+		Disks: []catalog.HostStorageDisk{
+			{Kind: "root", DiskID: srcRootDisk, Format: "qcow2", SizeBytes: 1024, StoragePoolID: testPoolID, PoolPath: poolPath},
+			{Kind: "data", VolumeID: srcVolID, Format: "raw", SizeBytes: 1024, StoragePoolID: testPoolID, PoolPath: poolPath},
+		},
+		TargetDisks: []catalog.HostStorageDisk{
+			{Kind: "root", DiskID: dstRootDisk, Format: "qcow2", SizeBytes: 1024, StoragePoolID: testPoolID, PoolPath: poolPath},
+			{Kind: "data", VolumeID: dstVolID, Format: "raw", SizeBytes: 1024, StoragePoolID: testPoolID, PoolPath: poolPath},
+		},
+	}
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &cloneTask}); err == nil {
+		t.Fatal("expected partial vm_clone failure")
+	}
+	dstRootDir := filepath.Join(poolPath, "projects", strings.ToLower(testProjectID), dstRootDisk)
+	if _, err := os.Stat(dstRootDir); !os.IsNotExist(err) {
+		t.Fatalf("expected target root dir %s rolled back, stat err=%v", dstRootDir, err)
+	}
+}

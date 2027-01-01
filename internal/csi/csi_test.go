@@ -399,3 +399,23 @@ func TestCSIDriverFullLifecycleOverUnixSocket(t *testing.T) {
 		t.Fatalf("Serve error: %v", err)
 	}
 }
+
+func TestParseEndpointSecurityGuard(t *testing.T) {
+	t.Setenv("LATTICEVE_CSI_ALLOW_INSECURE_TCP", "")
+	if netw, addr, err := parseEndpoint("unix:///tmp/csi.sock"); err != nil || netw != "unix" || addr != "/tmp/csi.sock" {
+		t.Fatalf("unix endpoint = (%q, %q, %v)", netw, addr, err)
+	}
+	if netw, addr, err := parseEndpoint("tcp://127.0.0.1:9000"); err != nil || netw != "tcp" || addr != "127.0.0.1:9000" {
+		t.Fatalf("loopback tcp endpoint = (%q, %q, %v)", netw, addr, err)
+	}
+	if _, _, err := parseEndpoint("tcp://localhost:9000"); err != nil {
+		t.Fatalf("localhost tcp endpoint unexpectedly rejected: %v", err)
+	}
+	if _, _, err := parseEndpoint("tcp://0.0.0.0:9000"); err == nil {
+		t.Fatal("expected non-loopback tcp endpoint 0.0.0.0:9000 to be refused by default")
+	}
+	t.Setenv("LATTICEVE_CSI_ALLOW_INSECURE_TCP", "true")
+	if netw, addr, err := parseEndpoint("tcp://0.0.0.0:9000"); err != nil || netw != "tcp" || addr != "0.0.0.0:9000" {
+		t.Fatalf("non-loopback tcp endpoint with opt-in = (%q, %q, %v)", netw, addr, err)
+	}
+}

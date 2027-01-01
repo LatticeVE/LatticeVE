@@ -252,3 +252,54 @@ func TestCleanupStaleBackupStaging(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupExecutorCleansUpOrphanDiskOnManifestFailure(t *testing.T) {
+	const (
+		projID   = "11111111-1111-4111-8111-111111111111"
+		poolID   = "22222222-2222-4222-8222-222222222222"
+		volID    = "44444444-4444-4444-8444-444444444444"
+		backupID = "66666666-6666-4666-8666-666666666666"
+	)
+	poolDir := t.TempDir()
+	repoDir := t.TempDir()
+	objKey := "projects/" + projID + "/volume/" + volID + "/" + backupID
+
+	srcDir := filepath.Join(poolDir, "projects", projID, "volumes", volID)
+	if err := os.MkdirAll(srcDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "data.raw"), make([]byte, 512), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-create manifest.json as a directory so renaming the manifest file fails.
+	if err := os.MkdirAll(filepath.Join(repoDir, objKey, "manifest.json"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	poolRoot, err := os.OpenRoot(poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer poolRoot.Close()
+	exec := &VMExecutor{Pools: map[string]*os.Root{poolID: poolRoot}, PoolPaths: map[string]string{poolID: poolDir}}
+	_, _, err = exec.ExecuteWithBackupResult(context.Background(), catalog.HostVMTask{
+		JobID: "j-manifest-fail",
+		Storage: &catalog.HostStorageTask{
+			Kind:             "backup_create",
+			ProjectID:        projID,
+			VolumeID:         volID,
+			Format:           "raw",
+			StoragePoolID:    poolID,
+			PoolPath:         poolDir,
+			BackupID:         backupID,
+			BackupSourceType: "volume",
+			BackupObjectKey:  objKey,
+			BackupTarget:     &catalog.HostBackupTargetConfig{Kind: "nfs", NFSLocalPath: repoDir},
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "upload backup manifest") {
+		t.Fatalf("expected manifest upload error, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(repoDir, objKey, "disk.img")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected orphaned disk.img to be cleaned up, statErr=%v", statErr)
+	}
+}

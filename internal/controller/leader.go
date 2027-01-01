@@ -27,9 +27,25 @@ func RunAsLeader(ctx context.Context, store LeaseStore, leaseName, holderID stri
 
 	var leading bool
 	var leadCancel context.CancelFunc
+	var leaseDeadline time.Time
+	var leaseTimer *time.Timer
 	var wg sync.WaitGroup
 
+	stopTimer := func() {
+		if leaseTimer == nil {
+			return
+		}
+		if !leaseTimer.Stop() {
+			select {
+			case <-leaseTimer.C:
+			default:
+			}
+		}
+		leaseTimer = nil
+	}
+
 	stopLeading := func() {
+		stopTimer()
 		if !leading {
 			return
 		}
@@ -37,6 +53,17 @@ func RunAsLeader(ctx context.Context, store LeaseStore, leaseName, holderID stri
 		wg.Wait()
 		leading = false
 		leadCancel = nil
+		leaseDeadline = time.Time{}
+	}
+
+	armDeadlineTimer := func(deadline time.Time, cancel context.CancelFunc) {
+		stopTimer()
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			cancel()
+			return
+		}
+		leaseTimer = time.AfterFunc(rem, cancel)
 	}
 
 	defer func() {
@@ -50,7 +77,17 @@ func RunAsLeader(ctx context.Context, store LeaseStore, leaseName, holderID stri
 	defer ticker.Stop()
 
 	for {
-		attemptCtx, cancel := context.WithTimeout(ctx, interval*2)
+		attemptTimeout := interval
+		if leading && !leaseDeadline.IsZero() {
+			rem := time.Until(leaseDeadline)
+			if rem <= 0 {
+				stopLeading()
+			} else if rem < attemptTimeout {
+				attemptTimeout = rem
+			}
+		}
+		attemptStart := time.Now()
+		attemptCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		_, acquired, err := store.AcquireOrRenewLease(attemptCtx, leaseName, holderID, ttl)
 		cancel()
 
@@ -60,14 +97,23 @@ func RunAsLeader(ctx context.Context, store LeaseStore, leaseName, holderID stri
 			}
 			stopLeading()
 		} else if acquired && !leading {
-			leadCtx, cancelLead := context.WithCancel(ctx)
-			leadCancel = cancelLead
-			leading = true
-			wg.Add(1)
-			go func(c context.Context) {
-				defer wg.Done()
-				onLead(c)
-			}(leadCtx)
+			leaseDeadline = attemptStart.Add(ttl)
+			if !time.Now().Before(leaseDeadline) {
+				stopLeading()
+			} else {
+				leadCtx, cancelLead := context.WithCancel(ctx)
+				leadCancel = cancelLead
+				leading = true
+				armDeadlineTimer(leaseDeadline, cancelLead)
+				wg.Add(1)
+				go func(c context.Context) {
+					defer wg.Done()
+					onLead(c)
+				}(leadCtx)
+			}
+		} else if acquired && leading {
+			leaseDeadline = attemptStart.Add(ttl)
+			armDeadlineTimer(leaseDeadline, leadCancel)
 		} else if !acquired && leading {
 			stopLeading()
 		}

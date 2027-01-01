@@ -23,11 +23,40 @@ const (
 
 var encryptedBlobV2Magic = []byte{'L', 'V', '2', 0}
 
-func masterSecretKey() (string, error) {
-	if envKey := strings.TrimSpace(os.Getenv("LATTICEVE_SECRET_KEY")); envKey != "" {
-		return envKey, nil
+func masterSecretKeys() ([]string, error) {
+	var keys []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		k := strings.TrimSpace(raw)
+		if k == "" {
+			return
+		}
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
 	}
-	return "", catalog.ErrSecretKeyMissing
+	if envKey := strings.TrimSpace(os.Getenv("LATTICEVE_SECRET_KEY")); envKey != "" {
+		add(envKey)
+	}
+	if envKeys := strings.TrimSpace(os.Getenv("LATTICEVE_SECRET_KEYS")); envKeys != "" {
+		for _, part := range strings.Split(envKeys, ",") {
+			add(part)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, catalog.ErrSecretKeyMissing
+	}
+	return keys, nil
+}
+
+func masterSecretKey() (string, error) {
+	keys, err := masterSecretKeys()
+	if err != nil {
+		return "", err
+	}
+	return keys[0], nil
 }
 
 func legacyMasterKey(master string) [32]byte {
@@ -100,19 +129,36 @@ func encryptScopedBlob(domain, aad, plaintext string) ([]byte, error) {
 }
 
 func decryptScopedBlob(domain, aad string, blob []byte) (string, error) {
-	master, err := masterSecretKey()
+	keys, err := masterSecretKeys()
 	if err != nil {
 		return "", err
 	}
 	if bytes.HasPrefix(blob, encryptedBlobV2Magic) {
-		key, err := deriveDomainKey(master, domain)
-		if err != nil {
-			return "", err
+		var lastErr error
+		for _, master := range keys {
+			key, err := deriveDomainKey(master, domain)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			plain, err := decryptSecretAAD(key, []byte(aad), blob[len(encryptedBlobV2Magic):])
+			if err == nil {
+				return plain, nil
+			}
+			lastErr = err
 		}
-		return decryptSecretAAD(key, []byte(aad), blob[len(encryptedBlobV2Magic):])
+		return "", lastErr
 	}
 	// Backwards-compatible read of legacy v1 blobs without domain/AAD.
-	return decryptSecretAAD(legacyMasterKey(master), nil, blob)
+	var lastErr error
+	for _, master := range keys {
+		plain, err := decryptSecretAAD(legacyMasterKey(master), nil, blob)
+		if err == nil {
+			return plain, nil
+		}
+		lastErr = err
+	}
+	return "", lastErr
 }
 
 func encryptScopedText(domain, aad, plaintext string) (string, error) {
@@ -139,11 +185,7 @@ func decryptScopedText(domain, aad, stored string, allowLegacyV1 bool) (string, 
 		return "", nil
 	}
 	if strings.HasPrefix(stored, encryptedTextSecretV2Prefix) {
-		master, err := masterSecretKey()
-		if err != nil {
-			return "", err
-		}
-		key, err := deriveDomainKey(master, domain)
+		keys, err := masterSecretKeys()
 		if err != nil {
 			return "", err
 		}
@@ -151,10 +193,23 @@ func decryptScopedText(domain, aad, stored string, allowLegacyV1 bool) (string, 
 		if err != nil {
 			return "", errors.New("encrypted secret is malformed")
 		}
-		return decryptSecretAAD(key, []byte(aad), blob)
+		var lastErr error
+		for _, master := range keys {
+			key, err := deriveDomainKey(master, domain)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			plain, err := decryptSecretAAD(key, []byte(aad), blob)
+			if err == nil {
+				return plain, nil
+			}
+			lastErr = err
+		}
+		return "", lastErr
 	}
 	if allowLegacyV1 && strings.HasPrefix(stored, encryptedTextSecretPrefix) {
-		master, err := masterSecretKey()
+		keys, err := masterSecretKeys()
 		if err != nil {
 			return "", err
 		}
@@ -162,7 +217,18 @@ func decryptScopedText(domain, aad, stored string, allowLegacyV1 bool) (string, 
 		if err != nil {
 			return "", errors.New("encrypted secret is malformed")
 		}
-		return decryptSecretAAD(legacyMasterKey(master), nil, blob)
+		var lastErr error
+		for _, master := range keys {
+			plain, err := decryptSecretAAD(legacyMasterKey(master), nil, blob)
+			if err == nil {
+				return plain, nil
+			}
+			lastErr = err
+		}
+		return "", lastErr
+	}
+	if !allowLegacyV1 {
+		return "", errors.New("encrypted secret is missing version prefix")
 	}
 	return stored, nil
 }

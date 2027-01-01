@@ -1176,3 +1176,59 @@ func TestWave1HardeningOVNBehaviors(t *testing.T) {
 		t.Fatalf("expected PF delete before FIP delete: pfDelIdx=%d fipDelIdx=%d calls=%v", pfDelIdx, fipDelIdx, rDel.calls)
 	}
 }
+
+type gatewayChassisRunner struct {
+	calls  [][]string
+	output string
+}
+
+func (r *gatewayChassisRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string(nil), args...))
+	if len(args) >= 2 && args[0] == "--if-exists" && args[1] == "lrp-get-gateway-chassis" {
+		return []byte(r.output), nil
+	}
+	return nil, nil
+}
+
+func TestPruneStaleGatewayChassis(t *testing.T) {
+	const (
+		netID = "00000000-0000-4000-8000-000000000021"
+		vpcID = "00000000-0000-4000-8000-000000000022"
+	)
+	netLRP := RouterExtPortName(netID)
+	netRunner := &gatewayChassisRunner{
+		output: netLRP + "_lve-host-1 2\n" + netLRP + "_lve-host-stale 1\n",
+	}
+	netClient, err := NewClient(netRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netClient.pruneStaleGatewayChassis(context.Background(), netLRP, map[string]struct{}{"lve-host-1": {}}); err != nil {
+		t.Fatal(err)
+	}
+	var delCalls []string
+	for _, call := range netRunner.calls {
+		j := strings.Join(call, " ")
+		if strings.Contains(j, "lrp-del-gateway-chassis") {
+			delCalls = append(delCalls, j)
+		}
+	}
+	if len(delCalls) != 1 || delCalls[0] != "--if-exists lrp-del-gateway-chassis "+netLRP+" lve-host-stale" {
+		t.Fatalf("unexpected stale chassis delete calls: %v", delCalls)
+	}
+
+	vpcLRP := VPCRouterExtPortName(vpcID)
+	vpcRunner := &gatewayChassisRunner{output: vpcLRP + "_lve-host-2 1\n"}
+	vpcClient, err := NewClient(vpcRunner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vpcClient.pruneStaleGatewayChassis(context.Background(), vpcLRP, map[string]struct{}{"lve-host-2": {}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range vpcRunner.calls {
+		if strings.Contains(strings.Join(call, " "), "lrp-del-gateway-chassis") {
+			t.Fatalf("unexpected delete for active VPC chassis: %v", call)
+		}
+	}
+}
