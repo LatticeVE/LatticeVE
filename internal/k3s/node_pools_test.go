@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -182,6 +183,53 @@ func TestReconcileNodePoolScaleReplaceAndDelete(t *testing.T) {
 	}
 	if len(store.deleted) != 2 {
 		t.Fatalf("expected pool delete to remove one node per tick, got %+v", store.deleted)
+	}
+}
+
+type failingLabelProbeClient struct {
+	fakeProbeClient
+	err error
+}
+
+func (f *failingLabelProbeClient) EnsureNodeLabelsAndTaints(context.Context, string, string, string, map[string]string, []catalog.K3sNodeTaint) error {
+	return f.err
+}
+
+func TestReconcileNodePoolLabelErrorDoesNotBlockScaling(t *testing.T) {
+	store := &fakePoolReconcileStore{
+		fakeReplaceReconcileStore: fakeReplaceReconcileStore{
+			cluster: ClusterState{
+				ID:                "c1",
+				Name:              "prod",
+				K3sVersion:        "v1.32.1+k3s1",
+				ControlPlaneCount: 1,
+				WorkerCount:       0,
+				State:             "reconciling",
+				KubeconfigYAML:    "fake",
+				Nodes: []NodeState{
+					{ID: "srv-0", ClusterID: "c1", Role: "server", Ordinal: 0, VMState: "running", NodeName: "srv-0", NodeIP: "10.0.0.10", K3sVersion: "v1.32.1+k3s1", State: "ready"},
+					{ID: "pool-0", ClusterID: "c1", NodePoolID: "pool-gpu", Role: "agent", Ordinal: 0, VMState: "running", NodeName: "pool-0", NodeIP: "10.0.0.20", K3sVersion: "v1.32.1+k3s1", State: "ready"},
+				},
+				NodePools: []NodePoolState{
+					{ID: "pool-gpu", ClusterID: "c1", Name: "gpu", Architecture: "amd64", DesiredCount: 2, State: "reconciling"},
+				},
+			},
+		},
+	}
+	wantErr := errors.New("k8s api patch failed")
+	probe := &failingLabelProbeClient{fakeProbeClient: fakeProbeClient{ready: true}, err: wantErr}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetUpgradeClient(probe)
+
+	err = rec.ReconcileOnce(context.Background())
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("expected label/taint error %v, got %v", wantErr, err)
+	}
+	if len(store.poolProvisioned) != 1 || store.poolProvisioned[0].ordinal != 1 {
+		t.Fatalf("expected pool to still scale up ordinal 1 despite label error, got %+v", store.poolProvisioned)
 	}
 }
 
