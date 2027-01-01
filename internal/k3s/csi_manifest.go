@@ -60,6 +60,9 @@ func RenderCSIManifest(opts CSIManifestOptions) (string, error) {
 	}
 
 	return fmt.Sprintf(`# LatticeVE CSI Driver (csi.latticeve.io) & latticeve-block StorageClass
+# Requires KVM (libvirt) K3s clusters (online volume attach/detach); for
+# Firecracker clusters use an NFS or in-cluster CSI provisioner instead.
+# For private controller CAs, mount the CA bundle and set LATTICEVE_CA_FILE.
 # Create credentials first:
 #   kubectl -n kube-system create secret generic latticeve-csi-credentials \
 #     --from-literal=api-key="$LATTICEVE_API_KEY"
