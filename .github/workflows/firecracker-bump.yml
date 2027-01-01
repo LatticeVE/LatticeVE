@@ -109,7 +109,12 @@ jobs:
           git checkout -B "$branch"
           git add Makefile
           git commit -m "chore(firecracker): bump pinned VMM to v${TARGET}"
-          git push --force-with-lease origin "$branch"
+          remote_sha=$(git ls-remote origin "refs/heads/$branch" | awk '{print $1}')
+          if [ -n "$remote_sha" ]; then
+            git push --force-with-lease="refs/heads/$branch:${remote_sha}" origin "$branch"
+          else
+            git push origin "$branch"
+          fi
 
           body=$(cat <<EOF
           Automated weekly check detected a new upstream Firecracker release: **v${CURRENT} → v${TARGET}**.
