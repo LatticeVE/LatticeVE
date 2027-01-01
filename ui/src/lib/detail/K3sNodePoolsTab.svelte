@@ -341,7 +341,7 @@
                   max="100"
                   aria-label={`Desired nodes for ${pool.name}`}
                   bind:value={scaleDrafts[pool.id]}
-                  oninput={() => (scaleDirty[pool.id] = true)}
+                  oninput={() => (scaleDirty[pool.id] = Number(scaleDrafts[pool.id]) !== pool.desired_count)}
                   disabled={busy || !!mutationBlocked || pool.state === 'deleting'}
                 />
                 {#if scaleDrafts[pool.id] !== undefined && Number(scaleDrafts[pool.id]) !== pool.desired_count}
