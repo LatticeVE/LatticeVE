@@ -3039,8 +3039,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		reconAbsentVM, reconPresentVM, reconJobVM, projectID, vmTemplateID, vmOfferingID, execPool.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.jobs (id, project_id, resource_id, action, idempotency_key, request_payload, status)
-		VALUES ('34343434-3434-4343-8343-343434343434', $1, $2, 'start', 'recon-active-job-key', '{}'::jsonb, 'running')`,
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.jobs (id, project_id, resource_type, resource_id, action, idempotency_key, request, status, lease_owner, lease_until)
+		VALUES ('34343434-3434-4343-8343-343434343434', $1, 'vm', $2, 'start', 'recon-active-job-key', '{}'::jsonb, 'running', 'test-worker', clock_timestamp() + interval '1 minute')`,
 		projectID, reconJobVM); err != nil {
 		t.Fatal(err)
 	}
@@ -3080,7 +3080,7 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("active-job VM state = %q err=%v, want running", jobState, err)
 	}
 	// Clean up reconciliation test VMs so they don't affect later assertions.
-	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded' WHERE id = '34343434-3434-4343-8343-343434343434'`); err != nil {
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded', lease_owner = NULL, lease_until = NULL WHERE id = '34343434-3434-4343-8343-343434343434'`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.virtual_machines WHERE id IN ($1, $2, $3, $4)`, localVMID, reconAbsentVM, reconPresentVM, reconJobVM); err != nil {
