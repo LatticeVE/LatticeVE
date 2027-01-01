@@ -508,6 +508,9 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		}
 	}
 	if len(normalizedPCIIDs) > 0 {
+		if err := lockPCIDeviceGroupsForIDsTx(ctx, tx, normalizedPCIIDs); err != nil {
+			return catalog.VM{}, "", err
+		}
 		var pciHostID string
 		for _, devID := range normalizedPCIIDs {
 			var hostID, hostState, hostZoneID, pciAddr, attachedVM string

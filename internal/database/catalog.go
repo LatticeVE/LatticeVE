@@ -905,8 +905,8 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 				return catalog.Host{}, idErr
 			}
 			initialEnable := dev.VFIOBound && dev.IOMMUGroup >= 0
-			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_pci_devices
-				(id, host_id, pci_address, vendor_id, device_id, pci_class, device_type, vendor_name, device_name, iommu_group, driver, vfio_bound, passthrough_enabled, present, last_seen_at, updated_at)
+			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_pci_devices AS d
+					(id, host_id, pci_address, vendor_id, device_id, pci_class, device_type, vendor_name, device_name, iommu_group, driver, vfio_bound, passthrough_enabled, present, last_seen_at, updated_at)
 				VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true, clock_timestamp(), clock_timestamp())
 				ON CONFLICT (host_id, pci_address) DO UPDATE SET
 					vendor_id = EXCLUDED.vendor_id,
@@ -918,6 +918,27 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 					iommu_group = EXCLUDED.iommu_group,
 					driver = EXCLUDED.driver,
 					vfio_bound = EXCLUDED.vfio_bound,
+					passthrough_enabled = CASE
+						WHEN d.vendor_id <> EXCLUDED.vendor_id
+							OR d.device_id <> EXCLUDED.device_id
+							OR d.pci_class <> EXCLUDED.pci_class
+						THEN EXCLUDED.passthrough_enabled
+						ELSE d.passthrough_enabled
+					END,
+					attached_vm_id = CASE
+						WHEN d.vendor_id <> EXCLUDED.vendor_id
+							OR d.device_id <> EXCLUDED.device_id
+							OR d.pci_class <> EXCLUDED.pci_class
+						THEN NULL
+						ELSE d.attached_vm_id
+					END,
+					attached_project_id = CASE
+						WHEN d.vendor_id <> EXCLUDED.vendor_id
+							OR d.device_id <> EXCLUDED.device_id
+							OR d.pci_class <> EXCLUDED.pci_class
+						THEN NULL
+						ELSE d.attached_project_id
+					END,
 					present = true,
 					last_seen_at = clock_timestamp(),
 					updated_at = clock_timestamp()`,
