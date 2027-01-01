@@ -745,10 +745,42 @@ type HostStorageTask struct {
 	RootDiskID       string            `json:"root_disk_id,omitempty"`
 	Quiesce          bool              `json:"quiesce,omitempty"`
 	PauseVM          bool              `json:"pause_vm,omitempty"`
-	WasRunning       bool              `json:"was_running,omitempty"`
-	Disks            []HostStorageDisk `json:"disks,omitempty"`
-	TargetDisks      []HostStorageDisk `json:"target_disks,omitempty"`
-	Interfaces       []HostVMInterface `json:"interfaces,omitempty"`
+	WasRunning       bool                    `json:"was_running,omitempty"`
+	Disks            []HostStorageDisk       `json:"disks,omitempty"`
+	TargetDisks      []HostStorageDisk       `json:"target_disks,omitempty"`
+	Interfaces       []HostVMInterface       `json:"interfaces,omitempty"`
+	BackupID         string                  `json:"backup_id,omitempty"`
+	BackupTargetID   string                  `json:"backup_target_id,omitempty"`
+	BackupSourceType string                  `json:"backup_source_type,omitempty"`
+	BackupObjectKey  string                  `json:"backup_object_key,omitempty"`
+	BackupSHA256     string                  `json:"backup_sha256,omitempty"`
+	BackupTarget     *HostBackupTargetConfig `json:"backup_target,omitempty"`
+}
+
+// HostBackupTargetConfig carries decrypted target settings over verified mTLS
+// when a host agent claims a backup task. It is never persisted in jobs.request.
+type HostBackupTargetConfig struct {
+	Kind                 string `json:"kind"`
+	S3Endpoint           string `json:"s3_endpoint,omitempty"`
+	S3Region             string `json:"s3_region,omitempty"`
+	S3Bucket             string `json:"s3_bucket,omitempty"`
+	S3Prefix             string `json:"s3_prefix,omitempty"`
+	S3AccessKeyID        string `json:"s3_access_key_id,omitempty"`
+	S3SecretAccessKey    string `json:"s3_secret_access_key,omitempty"`
+	S3ForcePathStyle     bool   `json:"s3_force_path_style"`
+	S3InsecureSkipVerify bool   `json:"s3_insecure_skip_verify"`
+	S3CACertPEM          string `json:"s3_ca_cert_pem,omitempty"`
+	NFSServer            string `json:"nfs_server,omitempty"`
+	NFSExportPath        string `json:"nfs_export_path,omitempty"`
+	NFSMountOptions      string `json:"nfs_mount_options,omitempty"`
+	NFSLocalPath         string `json:"nfs_local_path,omitempty"`
+}
+
+// HostBackupResult reports size, digest, and optional manifest returned by the
+// host agent when a backup_create task finishes.
+type HostBackupResult struct {
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
 }
 
 type HostTasks interface {
@@ -2188,6 +2220,111 @@ type BackupTargets interface {
 	UpdateBackupTarget(ctx context.Context, targetID string, spec BackupTargetUpdateSpec) (BackupTarget, error)
 	DeleteBackupTarget(ctx context.Context, targetID string) error
 	RecordBackupTargetTest(ctx context.Context, targetID string, ok bool, message string) (BackupTarget, error)
+}
+
+type BackupPolicy struct {
+	ID              string     `json:"id"`
+	ProjectID       string     `json:"project_id"`
+	Name            string     `json:"name"`
+	SourceType      string     `json:"source_type"`
+	SourceID        string     `json:"source_id"`
+	BackupTargetID  string     `json:"backup_target_id"`
+	IntervalMinutes int        `json:"interval_minutes"`
+	RetentionCount  int        `json:"retention_count"`
+	RetentionDays   int        `json:"retention_days"`
+	Quiesce         bool       `json:"quiesce"`
+	Enabled         bool       `json:"enabled"`
+	LastRunAt       *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt       time.Time  `json:"next_run_at"`
+	LastError       string     `json:"last_error,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+}
+
+type BackupPolicySpec struct {
+	ProjectID       string
+	Name            string
+	SourceType      string
+	SourceID        string
+	BackupTargetID  string
+	IntervalMinutes int
+	RetentionCount  int
+	RetentionDays   int
+	Quiesce         bool
+	Enabled         *bool
+}
+
+type BackupPolicyUpdateSpec struct {
+	Name            *string
+	BackupTargetID  *string
+	IntervalMinutes *int
+	RetentionCount  *int
+	RetentionDays   *int
+	Quiesce         *bool
+	Enabled         *bool
+}
+
+type Backup struct {
+	ID             string     `json:"id"`
+	ProjectID      string     `json:"project_id"`
+	PolicyID       string     `json:"policy_id,omitempty"`
+	BackupTargetID string     `json:"backup_target_id"`
+	SourceType     string     `json:"source_type"`
+	SourceID       string     `json:"source_id"`
+	SourceName     string     `json:"source_name,omitempty"`
+	SourceZoneID   string     `json:"source_zone_id,omitempty"`
+	SourceHostID   string     `json:"source_host_id,omitempty"`
+	Name           string     `json:"name"`
+	ObjectKey      string     `json:"object_key"`
+	SizeBytes      int64      `json:"size_bytes"`
+	SHA256         string     `json:"sha256,omitempty"`
+	State          string     `json:"state"`
+	Error          string     `json:"error,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	CompletedAt    *time.Time `json:"completed_at,omitempty"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+type BackupCreateSpec struct {
+	ProjectID      string
+	PolicyID       string
+	BackupTargetID string
+	SourceType     string
+	SourceID       string
+	Name           string
+	Quiesce        bool
+}
+
+type BackupRestoreSpec struct {
+	ProjectID     string
+	BackupID      string
+	Name          string
+	ZoneID        string
+	HostID        string
+	StoragePoolID string
+	NetworkID     string
+	OfferingID    string
+}
+
+type BackupRestoreResult struct {
+	Backup Backup  `json:"backup"`
+	VM     *VM     `json:"vm,omitempty"`
+	Volume *Volume `json:"volume,omitempty"`
+	JobID  string  `json:"job_id,omitempty"`
+}
+
+type Backups interface {
+	ListBackupPolicies(ctx context.Context, projectID string) ([]BackupPolicy, error)
+	GetBackupPolicy(ctx context.Context, projectID, policyID string) (BackupPolicy, error)
+	CreateBackupPolicy(ctx context.Context, spec BackupPolicySpec) (BackupPolicy, error)
+	UpdateBackupPolicy(ctx context.Context, projectID, policyID string, spec BackupPolicyUpdateSpec) (BackupPolicy, error)
+	DeleteBackupPolicy(ctx context.Context, projectID, policyID string) error
+	RunBackupPolicyNow(ctx context.Context, actor Principal, projectID, policyID string) (Backup, error)
+	ListBackups(ctx context.Context, projectID string) ([]Backup, error)
+	GetBackup(ctx context.Context, projectID, backupID string) (Backup, error)
+	CreateBackup(ctx context.Context, actor Principal, spec BackupCreateSpec) (Backup, error)
+	RestoreBackup(ctx context.Context, actor Principal, spec BackupRestoreSpec) (BackupRestoreResult, error)
+	DeleteBackup(ctx context.Context, actor Principal, projectID, backupID string) (Backup, error)
 }
 
 // ValidUUID reports whether value is a canonical 36-character hexadecimal UUID string.

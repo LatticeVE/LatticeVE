@@ -623,6 +623,8 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       throw new Error('Use the SSO / OIDC settings view to manage providers.');
     case 'backup-targets':
       throw new Error('Use the Backup targets view to manage backup targets.');
+    case 'backups':
+      throw new Error('Use the Backups view to manage backups and schedules.');
     case 'local-users':
       throw new Error('Use the Local users settings view to manage local users.');
   }

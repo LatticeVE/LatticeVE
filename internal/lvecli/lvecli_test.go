@@ -831,3 +831,64 @@ func TestBackupTargetCommands(t *testing.T) {
 		t.Fatal("expected delete request")
 	}
 }
+
+func TestBackupAndPolicyCommands(t *testing.T) {
+	const (
+		projID   = "11111111-1111-4111-8111-111111111111"
+		targetID = "22222222-2222-4222-8222-222222222222"
+		policyID = "33333333-3333-4333-8333-333333333333"
+		backupID = "44444444-4444-4444-8444-444444444444"
+		volID    = "55555555-5555-4555-8555-555555555555"
+	)
+	var restored bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "/api/v1/projects/" + projID
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/backup-targets":
+			_ = json.NewEncoder(w).Encode(map[string]any{"backup_targets": []catalog.BackupTarget{{ID: targetID, Name: "minio"}}})
+		case r.Method == http.MethodPost && r.URL.Path == base+"/backup-policies":
+			_ = json.NewEncoder(w).Encode(map[string]any{"backup_policy": catalog.BackupPolicy{ID: policyID, Name: "nightly", SourceType: "volume", SourceID: volID, IntervalMinutes: 60}})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/backup-policies":
+			_ = json.NewEncoder(w).Encode(map[string]any{"backup_policies": []catalog.BackupPolicy{{ID: policyID, Name: "nightly", SourceType: "volume", SourceID: volID, IntervalMinutes: 60, RetentionCount: 7, RetentionDays: 30, Enabled: true}}})
+		case r.Method == http.MethodPost && r.URL.Path == base+"/backup-policies/"+policyID+"/run":
+			_ = json.NewEncoder(w).Encode(map[string]any{"backup": catalog.Backup{ID: backupID, Name: "nightly-1", SourceType: "volume", SourceName: "data", State: "queued"}})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/backups":
+			_ = json.NewEncoder(w).Encode(map[string]any{"backups": []catalog.Backup{{ID: backupID, Name: "nightly-1", SourceType: "volume", SourceName: "data", State: "ready", SizeBytes: 1024}}})
+		case r.Method == http.MethodPost && r.URL.Path == base+"/backups/"+backupID+"/restore":
+			restored = true
+			_ = json.NewEncoder(w).Encode(catalog.BackupRestoreResult{Backup: catalog.Backup{ID: backupID, Name: "nightly-1", State: "restoring"}, JobID: "job-1"})
+		case r.Method == http.MethodDelete && r.URL.Path == base+"/backups/"+backupID:
+			_ = json.NewEncoder(w).Encode(map[string]any{"backup": catalog.Backup{ID: backupID, Name: "nightly-1", State: "deleted"}})
+		case r.Method == http.MethodDelete && r.URL.Path == base+"/backup-policies/"+policyID:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	run := func(args ...string) string {
+		var out, errBuf bytes.Buffer
+		app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }}
+		base := []string{"--endpoint", server.URL, "--api-key", "lve_ak_test", "--project", projID}
+		if err := app.Run(context.Background(), append(base, args...)); err != nil {
+			t.Fatalf("args %v: %v", args, err)
+		}
+		return out.String()
+	}
+	if !strings.Contains(run("backup", "policy", "create", "nightly", "--source-type", "volume", "--source", volID, "--target", "minio", "--interval", "60"), "Created backup policy nightly") {
+		t.Fatal("unexpected policy create output")
+	}
+	if !strings.Contains(run("backup", "policy", "run", "nightly"), "Triggered backup nightly-1") {
+		t.Fatal("unexpected policy run output")
+	}
+	if !strings.Contains(run("backup", "list"), "nightly-1") {
+		t.Fatal("unexpected backup list output")
+	}
+	run("backup", "restore", "nightly-1", "--name", "restored-data")
+	if !restored {
+		t.Fatal("expected restore request")
+	}
+	run("backup", "delete", "nightly-1")
+	run("backup", "policy", "delete", "nightly")
+}

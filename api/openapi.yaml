@@ -1672,6 +1672,262 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/backup-policies:
+    parameters:
+      - name: projectID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Storage]
+      operationId: listBackupPolicies
+      summary: List scheduled backup policies in a project
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Backup policies in the project.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup_policies]
+                properties:
+                  backup_policies:
+                    type: array
+                    items: { $ref: '#/components/schemas/BackupPolicy' }
+    post:
+      tags: [Storage]
+      operationId: createBackupPolicy
+      summary: Create a scheduled off-cluster backup policy
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BackupPolicyCreateRequest' }
+      responses:
+        '201':
+          description: Created backup policy.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup_policy]
+                properties:
+                  backup_policy: { $ref: '#/components/schemas/BackupPolicy' }
+  /api/v1/projects/{projectID}/backup-policies/{policyID}:
+    parameters:
+      - name: projectID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: policyID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Storage]
+      operationId: getBackupPolicy
+      summary: Get a scheduled backup policy
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Backup policy details.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup_policy]
+                properties:
+                  backup_policy: { $ref: '#/components/schemas/BackupPolicy' }
+    patch:
+      tags: [Storage]
+      operationId: updateBackupPolicy
+      summary: Update a scheduled backup policy
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BackupPolicyUpdateRequest' }
+      responses:
+        '200':
+          description: Updated backup policy.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup_policy]
+                properties:
+                  backup_policy: { $ref: '#/components/schemas/BackupPolicy' }
+    delete:
+      tags: [Storage]
+      operationId: deleteBackupPolicy
+      summary: Delete a scheduled backup policy
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Backup policy deleted. }
+  /api/v1/projects/{projectID}/backup-policies/{policyID}/run:
+    parameters:
+      - name: projectID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: policyID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: runBackupPolicyNow
+      summary: Trigger an immediate backup for a policy
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '201':
+          description: Backup completed immediately.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup]
+                properties:
+                  backup: { $ref: '#/components/schemas/Backup' }
+        '202':
+          description: Backup queued asynchronously.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup]
+                properties:
+                  backup: { $ref: '#/components/schemas/Backup' }
+  /api/v1/projects/{projectID}/backups:
+    parameters:
+      - name: projectID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Storage]
+      operationId: listBackups
+      summary: List off-cluster backups in a project
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Backups in the project.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backups]
+                properties:
+                  backups:
+                    type: array
+                    items: { $ref: '#/components/schemas/Backup' }
+    post:
+      tags: [Storage]
+      operationId: createBackup
+      summary: Create an on-demand off-cluster backup
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BackupCreateRequest' }
+      responses:
+        '201':
+          description: Backup completed immediately.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup]
+                properties:
+                  backup: { $ref: '#/components/schemas/Backup' }
+        '202':
+          description: Backup queued asynchronously.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup]
+                properties:
+                  backup: { $ref: '#/components/schemas/Backup' }
+  /api/v1/projects/{projectID}/backups/{backupID}:
+    parameters:
+      - name: projectID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: backupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Storage]
+      operationId: getBackup
+      summary: Get backup metadata by ID
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Backup details.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup]
+                properties:
+                  backup: { $ref: '#/components/schemas/Backup' }
+    delete:
+      tags: [Storage]
+      operationId: deleteBackup
+      summary: Delete a backup and its remote artifact
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Backup deleted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup]
+                properties:
+                  backup: { $ref: '#/components/schemas/Backup' }
+        '202':
+          description: Backup deletion queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup]
+                properties:
+                  backup: { $ref: '#/components/schemas/Backup' }
+  /api/v1/projects/{projectID}/backups/{backupID}/restore:
+    parameters:
+      - name: projectID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: backupID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Storage]
+      operationId: restoreBackup
+      summary: Restore a backup into a new VM or volume (supports cross-host and cross-zone targets)
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BackupRestoreRequest' }
+      responses:
+        '202':
+          description: Restore job queued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BackupRestoreResponse' }
   /api/v1/cluster/oidc-providers:
     get:
       tags: [Cluster]
@@ -7918,6 +8174,98 @@ components:
         message: { type: string }
         latency_ms: { type: integer, format: int64 }
         backup_target: { $ref: '#/components/schemas/BackupTarget' }
+    BackupPolicy:
+      type: object
+      required: [id, project_id, name, source_type, source_id, backup_target_id, interval_minutes, retention_count, retention_days, quiesce, enabled, next_run_at, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        source_type: { type: string, enum: [vm, volume, k3s_cluster] }
+        source_id: { type: string, format: uuid }
+        backup_target_id: { type: string, format: uuid }
+        interval_minutes: { type: integer }
+        retention_count: { type: integer }
+        retention_days: { type: integer }
+        quiesce: { type: boolean }
+        enabled: { type: boolean }
+        last_run_at: { type: string, format: date-time }
+        next_run_at: { type: string, format: date-time }
+        last_error: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    BackupPolicyCreateRequest:
+      type: object
+      required: [name, source_type, source_id, interval_minutes]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        source_type: { type: string, enum: [vm, volume, k3s_cluster] }
+        source_id: { type: string, format: uuid }
+        backup_target_id: { type: string, format: uuid }
+        interval_minutes: { type: integer, minimum: 15, maximum: 43200 }
+        retention_count: { type: integer, minimum: 1, maximum: 100 }
+        retention_days: { type: integer, minimum: 0, maximum: 3650 }
+        quiesce: { type: boolean }
+        enabled: { type: boolean }
+    BackupPolicyUpdateRequest:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        backup_target_id: { type: string, format: uuid }
+        interval_minutes: { type: integer, minimum: 15, maximum: 43200 }
+        retention_count: { type: integer, minimum: 1, maximum: 100 }
+        retention_days: { type: integer, minimum: 0, maximum: 3650 }
+        quiesce: { type: boolean }
+        enabled: { type: boolean }
+    Backup:
+      type: object
+      required: [id, project_id, backup_target_id, source_type, source_id, name, object_key, size_bytes, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        policy_id: { type: string, format: uuid }
+        backup_target_id: { type: string, format: uuid }
+        source_type: { type: string, enum: [vm, volume, k3s_cluster] }
+        source_id: { type: string, format: uuid }
+        source_name: { type: string }
+        source_zone_id: { type: string, format: uuid }
+        source_host_id: { type: string, format: uuid }
+        name: { type: string }
+        object_key: { type: string }
+        size_bytes: { type: integer, format: int64 }
+        sha256: { type: string }
+        state: { type: string, enum: [queued, running, ready, restoring, deleting, deleted, error] }
+        error: { type: string }
+        created_at: { type: string, format: date-time }
+        completed_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    BackupCreateRequest:
+      type: object
+      required: [source_type, source_id]
+      properties:
+        name: { type: string, maxLength: 128 }
+        backup_target_id: { type: string, format: uuid }
+        source_type: { type: string, enum: [vm, volume, k3s_cluster] }
+        source_id: { type: string, format: uuid }
+        quiesce: { type: boolean }
+    BackupRestoreRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        zone_id: { type: string, format: uuid }
+        host_id: { type: string, format: uuid }
+        storage_pool_id: { type: string, format: uuid }
+        network_id: { type: string, format: uuid }
+        offering_id: { type: string, format: uuid }
+    BackupRestoreResponse:
+      type: object
+      required: [backup]
+      properties:
+        backup: { $ref: '#/components/schemas/Backup' }
+        vm: { $ref: '#/components/schemas/VM' }
+        volume: { $ref: '#/components/schemas/Volume' }
+        job_id: { type: string, format: uuid }
     OIDCProvider:
       type: object
       required: [id, name, display_name, preset, issuer, client_id, has_client_secret, redirect_url, scopes, enabled, created_at, updated_at]

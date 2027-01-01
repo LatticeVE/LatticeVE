@@ -72,6 +72,7 @@ type HandlerOptions struct {
 	Storage            catalog.StorageStore
 	VMStorageMaturity  catalog.VMStorageMaturityStore
 	BackupTargets      catalog.BackupTargets
+	Backups            catalog.Backups
 	BackupTargetTester func(context.Context, catalog.BackupTargetCredentials) (bool, string, int64)
 	ComputeGroups            catalog.ComputeGroupsStore
 	AdvancedNet              catalog.AdvancedNetworkStore
@@ -428,8 +429,9 @@ func completeHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
 			return
 		}
 		var input struct {
-			FencingToken int64  `json:"fencing_token"`
-			VMState      string `json:"vm_state,omitempty"`
+			FencingToken int64                     `json:"fencing_token"`
+			VMState      string                    `json:"vm_state,omitempty"`
+			BackupResult *catalog.HostBackupResult `json:"backup_result,omitempty"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -443,7 +445,11 @@ func completeHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
 			return
 		}
 		var err error
-		if withResult, ok := tasks.(interface {
+		if withBackup, ok := tasks.(interface {
+			CompleteHostVMTaskWithBackupResult(context.Context, string, []byte, string, int64, string, *catalog.HostBackupResult) error
+		}); ok && input.BackupResult != nil {
+			err = withBackup.CompleteHostVMTaskWithBackupResult(r.Context(), hostID, fingerprint, jobID, input.FencingToken, input.VMState, input.BackupResult)
+		} else if withResult, ok := tasks.(interface {
 			CompleteHostVMTaskWithResult(context.Context, string, []byte, string, int64, string) error
 		}); ok && input.VMState != "" {
 			err = withResult.CompleteHostVMTaskWithResult(r.Context(), hostID, fingerprint, jobID, input.FencingToken, input.VMState)

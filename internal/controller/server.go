@@ -139,6 +139,12 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	if backupTargetTester == nil {
 		backupTargetTester = backup.TestTarget
 	}
+	backupsStore := opts.Backups
+	if backupsStore == nil {
+		if store, ok := opts.Storage.(catalog.Backups); ok {
+			backupsStore = store
+		}
+	}
 	obsStore := opts.Observability
 	if obsStore == nil {
 		if store, ok := opts.Ops.(catalog.ObservabilityStore); ok {
@@ -564,6 +570,20 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("PATCH /api/v1/projects/{projectID}/snapshot-policies/{policyID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, updateSnapshotPolicy(vmMaturity)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/snapshot-policies/{policyID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteSnapshotPolicy(vmMaturity)))
 		mux.Handle("POST /api/v1/projects/{projectID}/snapshot-policies/{policyID}/run", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, runSnapshotPolicyNow(vmMaturity)))
+	}
+	if backupsStore != nil && accountAuthorizer != nil {
+		mux.Handle("GET /api/v1/projects/{projectID}/backup-policies", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, listBackupPolicies(backupsStore)))
+		mux.Handle("POST /api/v1/projects/{projectID}/backup-policies", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createBackupPolicy(backupsStore)))
+		mux.Handle("GET /api/v1/projects/{projectID}/backup-policies/{policyID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, getBackupPolicy(backupsStore)))
+		mux.Handle("PATCH /api/v1/projects/{projectID}/backup-policies/{policyID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, updateBackupPolicy(backupsStore)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/backup-policies/{policyID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteBackupPolicy(backupsStore)))
+		mux.Handle("POST /api/v1/projects/{projectID}/backup-policies/{policyID}/run", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, runBackupPolicyNow(backupsStore)))
+
+		mux.Handle("GET /api/v1/projects/{projectID}/backups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, listBackups(backupsStore)))
+		mux.Handle("POST /api/v1/projects/{projectID}/backups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createBackup(backupsStore)))
+		mux.Handle("GET /api/v1/projects/{projectID}/backups/{backupID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, getBackup(backupsStore)))
+		mux.Handle("POST /api/v1/projects/{projectID}/backups/{backupID}/restore", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, restoreBackup(backupsStore)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/backups/{backupID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteBackup(backupsStore)))
 	}
 	if opts.ComputeGroups != nil && accountAuthorizer != nil {
 		mux.Handle("GET /api/v1/projects/{projectID}/instance-groups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {

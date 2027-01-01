@@ -376,6 +376,29 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 			if err := tx.Commit(ctx); err != nil {
 				return catalog.HostVMTask{}, false, err
 			}
+			// Hydrate backup target credentials in memory only; secrets are never stored in jobs.request.
+			if storageTask.BackupTargetID != "" && (storageAction == "backup_create" || storageAction == "backup_restore" || storageAction == "backup_delete") {
+				creds, credErr := c.GetBackupTargetCredentials(ctx, storageTask.BackupTargetID)
+				if credErr != nil {
+					return catalog.HostVMTask{}, false, credErr
+				}
+				storageTask.BackupTarget = &catalog.HostBackupTargetConfig{
+					Kind:                 creds.Target.Kind,
+					S3Endpoint:           creds.Target.S3Endpoint,
+					S3Region:             creds.Target.S3Region,
+					S3Bucket:             creds.Target.S3Bucket,
+					S3Prefix:             creds.Target.S3Prefix,
+					S3AccessKeyID:        creds.Target.S3AccessKeyID,
+					S3SecretAccessKey:    creds.S3SecretAccessKey,
+					S3ForcePathStyle:     creds.Target.S3ForcePathStyle,
+					S3InsecureSkipVerify: creds.Target.S3InsecureSkipVerify,
+					S3CACertPEM:          creds.S3CACertPEM,
+					NFSServer:            creds.Target.NFSServer,
+					NFSExportPath:        creds.Target.NFSExportPath,
+					NFSMountOptions:      creds.Target.NFSMountOptions,
+					NFSLocalPath:         creds.Target.NFSLocalPath,
+				}
+			}
 			return catalog.HostVMTask{
 				JobID:        storageJobID,
 				Action:       storageAction,
@@ -908,6 +931,10 @@ func (c *Catalog) CompleteHostVMTask(ctx context.Context, hostID string, fingerp
 }
 
 func (c *Catalog) CompleteHostVMTaskWithResult(ctx context.Context, hostID string, fingerprint []byte, jobID string, fencingToken int64, resultVMState string) error {
+	return c.CompleteHostVMTaskWithBackupResult(ctx, hostID, fingerprint, jobID, fencingToken, resultVMState, nil)
+}
+
+func (c *Catalog) CompleteHostVMTaskWithBackupResult(ctx context.Context, hostID string, fingerprint []byte, jobID string, fencingToken int64, resultVMState string, backupResult *catalog.HostBackupResult) error {
 	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || !catalog.ValidUUID(jobID) || fencingToken <= 0 {
 		return catalog.ErrInvalidSpecification
 	}
@@ -942,7 +969,7 @@ func (c *Catalog) CompleteHostVMTaskWithResult(ctx context.Context, hostID strin
 		if err := json.Unmarshal(requestRaw, &storageTask); err != nil {
 			return catalog.ErrInvalidSpecification
 		}
-		if err := completeStorageTaskTxWithState(ctx, tx, projectID, action, storageTask, resultVMState); err != nil {
+		if err := completeStorageTaskTxWithBackupResult(ctx, tx, projectID, action, storageTask, resultVMState, backupResult); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)

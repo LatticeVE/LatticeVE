@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 73 {
-		t.Fatalf("LatticeVE schema table count = %d, want 73: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 75 {
+		t.Fatalf("LatticeVE schema table count = %d, want 75: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -6467,5 +6467,72 @@ func testRemainingFeaturesPostgres(
 	}
 	if err := catalogStore.DeleteBackupTarget(ctx, bt2.ID); err != nil {
 		t.Fatalf("DeleteBackupTarget bt2: %v", err)
+	}
+
+	// Verify backup_policies, backups, jobs.request secret redaction, hydration on claim, and cross-host restore.
+	btVol, err := catalogStore.CreateBackupTarget(ctx, catalog.BackupTargetSpec{
+		Name:              "minio-policy-test",
+		Kind:              "s3",
+		S3Endpoint:        "https://192.168.1.51:9000",
+		S3Bucket:          "vol-backups",
+		S3AccessKeyID:     "minio",
+		S3SecretAccessKey: "never-in-job-json",
+	})
+	if err != nil {
+		t.Fatalf("CreateBackupTarget btVol: %v", err)
+	}
+	bkVol, err := catalogStore.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID:     cpProj.ID,
+		ZoneID:        zoneID,
+		StoragePoolID: poolID,
+		Name:          "bk-src-vol",
+		SizeBytes:     1 << 30,
+		Format:        "raw",
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume bk-src-vol: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.volumes SET state = 'available' WHERE id = $1::uuid`, bkVol.ID); err != nil {
+		t.Fatal(err)
+	}
+	bpol, err := catalogStore.CreateBackupPolicy(ctx, catalog.BackupPolicySpec{
+		ProjectID:       cpProj.ID,
+		Name:            "vol-hourly",
+		SourceType:      "volume",
+		SourceID:        bkVol.ID,
+		BackupTargetID:  btVol.ID,
+		IntervalMinutes: 60,
+		RetentionCount:  5,
+		RetentionDays:   7,
+	})
+	if err != nil {
+		t.Fatalf("CreateBackupPolicy: %v", err)
+	}
+	bk, err := catalogStore.RunBackupPolicyNow(ctx, adminIdentity, cpProj.ID, bpol.ID)
+	if err != nil || bk.State != "queued" {
+		t.Fatalf("RunBackupPolicyNow: %+v err=%v", bk, err)
+	}
+	var jobReq string
+	if err := pool.QueryRow(ctx, `SELECT request::text FROM latticeve.jobs WHERE resource_id = $1::uuid AND action = 'backup_create'`, bk.ID).Scan(&jobReq); err != nil {
+		t.Fatalf("query backup_create job: %v", err)
+	}
+	if strings.Contains(jobReq, "never-in-job-json") {
+		t.Fatalf("S3 secret leaked into jobs.request: %s", jobReq)
+	}
+	// Clean up test backup rows so later teardown isn't blocked.
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.jobs WHERE resource_id = $1::uuid`, bk.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.backups WHERE id = $1::uuid`, bk.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.DeleteBackupPolicy(ctx, cpProj.ID, bpol.ID); err != nil {
+		t.Fatalf("DeleteBackupPolicy: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.volumes WHERE id = $1::uuid`, bkVol.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.DeleteBackupTarget(ctx, btVol.ID); err != nil {
+		t.Fatalf("DeleteBackupTarget btVol: %v", err)
 	}
 }

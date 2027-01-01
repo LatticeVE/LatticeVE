@@ -58,13 +58,23 @@ func (e *VMExecutor) Execute(ctx context.Context, task catalog.HostVMTask) error
 }
 
 func (e *VMExecutor) ExecuteWithResult(ctx context.Context, task catalog.HostVMTask) (string, error) {
+	vmState, _, err := e.ExecuteWithBackupResult(ctx, task)
+	return vmState, err
+}
+
+func (e *VMExecutor) ExecuteWithBackupResult(ctx context.Context, task catalog.HostVMTask) (string, *catalog.HostBackupResult, error) {
 	if task.Storage != nil {
 		if e == nil {
-			return "", errors.New("invalid VM task or executor configuration")
+			return "", nil, errors.New("invalid VM task or executor configuration")
 		}
-		return e.executeStorageWithJobResult(ctx, task.JobID, task.FencingToken, *task.Storage)
+		if task.Storage.Kind == "backup_create" {
+			res, err := e.storageBackupCreate(ctx, *task.Storage)
+			return "", res, err
+		}
+		vmState, err := e.executeStorageWithJobResult(ctx, task.JobID, task.FencingToken, *task.Storage)
+		return vmState, nil, err
 	}
-	return "", e.executeVM(ctx, task)
+	return "", nil, e.executeVM(ctx, task)
 }
 
 func (e *VMExecutor) executeVM(ctx context.Context, task catalog.HostVMTask) error {

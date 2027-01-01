@@ -104,10 +104,15 @@ func (c *TaskClient) Complete(ctx context.Context, jobID string, fencingToken in
 }
 
 func (c *TaskClient) CompleteWithVMState(ctx context.Context, jobID string, fencingToken int64, vmState string) error {
+	return c.CompleteWithResult(ctx, jobID, fencingToken, vmState, nil)
+}
+
+func (c *TaskClient) CompleteWithResult(ctx context.Context, jobID string, fencingToken int64, vmState string, backupResult *catalog.HostBackupResult) error {
 	return c.postTaskAction(ctx, "/api/agent/v1/tasks/"+strings.ToLower(jobID)+"/complete", struct {
-		FencingToken int64  `json:"fencing_token"`
-		VMState      string `json:"vm_state,omitempty"`
-	}{fencingToken, vmState})
+		FencingToken int64                     `json:"fencing_token"`
+		VMState      string                    `json:"vm_state,omitempty"`
+		BackupResult *catalog.HostBackupResult `json:"backup_result,omitempty"`
+	}{fencingToken, vmState, backupResult})
 }
 
 func (c *TaskClient) Fail(ctx context.Context, jobID string, fencingToken int64, cause error, retryAfter time.Duration) error {
@@ -330,8 +335,13 @@ func runTaskOnceWithMetrics(ctx context.Context, store TaskStore, executor TaskE
 	renewDone := make(chan error, 1)
 	go renewTaskWhileRunning(execCtx, cancel, store, task, leaseDuration, renewDone)
 	var vmState string
+	var backupResult *catalog.HostBackupResult
 	var execErr error
-	if withResult, ok := executor.(interface {
+	if withBackup, ok := executor.(interface {
+		ExecuteWithBackupResult(context.Context, catalog.HostVMTask) (string, *catalog.HostBackupResult, error)
+	}); ok {
+		vmState, backupResult, execErr = withBackup.ExecuteWithBackupResult(execCtx, task)
+	} else if withResult, ok := executor.(interface {
 		ExecuteWithResult(context.Context, catalog.HostVMTask) (string, error)
 	}); ok {
 		vmState, execErr = withResult.ExecuteWithResult(execCtx, task)
@@ -357,6 +367,14 @@ func runTaskOnceWithMetrics(ctx context.Context, store TaskStore, executor TaskE
 	if execErr != nil {
 		if err := store.Fail(reportCtx, task.JobID, task.FencingToken, execErr, 5*time.Second); err != nil {
 			return true, fmt.Errorf("report task failure: %w", err)
+		}
+		return true, nil
+	}
+	if withBackup, ok := store.(interface {
+		CompleteWithResult(context.Context, string, int64, string, *catalog.HostBackupResult) error
+	}); ok && backupResult != nil {
+		if err := withBackup.CompleteWithResult(reportCtx, task.JobID, task.FencingToken, vmState, backupResult); err != nil {
+			return true, fmt.Errorf("complete task: %w", err)
 		}
 		return true, nil
 	}

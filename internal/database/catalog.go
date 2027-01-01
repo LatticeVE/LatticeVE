@@ -1769,6 +1769,10 @@ func (c *Catalog) DeleteProject(ctx context.Context, projectID string) error {
 		UNION ALL
 		SELECT 1 FROM latticeve.vm_snapshots WHERE project_id = $1::uuid AND state <> 'deleted'
 		UNION ALL
+		SELECT 1 FROM latticeve.backup_policies WHERE project_id = $1::uuid
+		UNION ALL
+		SELECT 1 FROM latticeve.backups WHERE project_id = $1::uuid AND state <> 'deleted'
+		UNION ALL
 		SELECT 1 FROM latticeve.autoscale_groups WHERE project_id = $1::uuid AND state <> 'deleted'
 		UNION ALL
 		SELECT 1 FROM latticeve.instance_groups WHERE project_id = $1::uuid
@@ -1797,6 +1801,7 @@ func (c *Catalog) DeleteProject(ctx context.Context, projectID string) error {
 		`DELETE FROM latticeve.k3s_node_pools WHERE project_id = $1::uuid AND cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE project_id = $1::uuid AND state = 'deleted')`,
 		`DELETE FROM latticeve.k3s_clusters WHERE project_id = $1::uuid AND state = 'deleted'`,
 		`DELETE FROM latticeve.vm_snapshots WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.backups WHERE project_id = $1::uuid AND state = 'deleted'`,
 		`DELETE FROM latticeve.volume_snapshots WHERE project_id = $1::uuid AND state = 'deleted'`,
 		`DELETE FROM latticeve.volumes WHERE project_id = $1::uuid AND state = 'deleted'`,
 		`DELETE FROM latticeve.vm_root_disk_intents WHERE vm_id IN (SELECT id FROM latticeve.virtual_machines WHERE project_id = $1::uuid AND state = 'deleted')`,
