@@ -2,6 +2,16 @@
 # Replace LATTICEVE_ENDPOINT and LATTICEVE_PROJECT_ID (or download a cluster-scoped
 # manifest via: lve k3s csi-manifest <cluster> > latticeve-csi.yaml).
 #
+# Runtime requirement:
+#   latticeve-csi requires KVM (libvirt) K3s clusters because it depends on
+#   online virtio-blk volume attach/detach as pods schedule across nodes.
+#   Firecracker microVMs do not support online drive detach (or online attach
+#   with jailer enabled); use an NFS or in-cluster CSI provisioner instead.
+#
+# Private controller CA:
+#   If your controller uses a private CA, mount the CA bundle into the
+#   latticeve-csi-controller Deployment and set LATTICEVE_CA_FILE to its path.
+#
 # Create credentials first:
 #   kubectl -n kube-system create secret generic latticeve-csi-credentials \
 #     --from-literal=api-key="$LATTICEVE_API_KEY"

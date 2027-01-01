@@ -164,11 +164,14 @@ Run two or more controller nodes with identical configuration and the same Postg
    - Immediately promote: `latticeve agent-ca promote <sha256>` (running controllers reload the CA files when the active fingerprint changes).
    - Wait for enrolled agents to renew their client certificates onto the promoted CA, then retire the old CA: `latticeve agent-ca retire <old-sha256>`.
    - For homelab/private-LAN deployments hosting OIDC IdPs, alert webhooks, or K3s image mirrors on RFC1918/ULA/CGNAT/internal addresses, set `LATTICEVE_ALLOW_PRIVATE_URLS=true` (or per-feature `LATTICEVE_ALLOW_PRIVATE_OIDC`, `LATTICEVE_ALLOW_PRIVATE_WEBHOOKS`, `LATTICEVE_ALLOW_PRIVATE_K3S_MANIFEST`). Loopback and cloud metadata addresses remain blocked.
-6. **PostgreSQL HA and Backup/Restore:** PostgreSQL itself must be HA (managed service, synchronous/async replica with automated failover, or Patroni-style cluster). Back up:
+6. **Secret key rotation & backup timeouts:**
+   - **Secret key rotation (`LATTICEVE_SECRET_KEYS`):** `LATTICEVE_SECRET_KEY` is the active encryption key used for new writes. To rotate keys without downtime, move the previous key into the comma-separated `LATTICEVE_SECRET_KEYS` list so existing stored secrets remain readable during decryption (decryption fails closed if no configured key matches).
+   - **Backup transfer timeout (`LATTICEVE_BACKUP_TRANSFER_TIMEOUT`):** On compute hosts, set `LATTICEVE_BACKUP_TRANSFER_TIMEOUT` (duration, default `2h`, minimum `10s`) to tune host-agent S3/NFS off-cluster backup and restore transfer timeouts.
+7. **PostgreSQL HA and Backup/Restore:** PostgreSQL itself must be HA (managed service, synchronous/async replica with automated failover, or Patroni-style cluster). Back up:
    - PostgreSQL database (`pg_dump -Fc latticeve > latticeve.dump`),
    - `LATTICEVE_TEMPLATE_STORE_DIR`,
    - `/etc/latticeve/controller.env` and `/etc/latticeve/pki/` (TLS keys and host-agent CA cert/key).
-7. Keep firewall rules tight: only load balancer/admin networks reach controller 8443; only controllers reach PostgreSQL; only compute hosts exchange OVN tunnel traffic.
+8. Keep firewall rules tight: only load balancer/admin networks reach controller 8443; only controllers reach PostgreSQL; only compute hosts exchange OVN tunnel traffic.
 
 ### Compute hosts and failover behavior
 
@@ -178,7 +181,36 @@ Run two or more controller nodes with identical configuration and the same Postg
 - Each heartbeat reports actually running local VM IDs (`running_vm_ids`). After a short grace window, VMs recorded as `running` with no active job or migration that are absent from the enabled host's report transition to `stopped`.
 - Provider/CI reproducibility: packages include systemd units and tmpfiles; no Helm deployment is required.
 
-## 6. Hardened Compose Reference (single node)
+## 6. In-Place Package Upgrades (RPM/DEB & systemd)
+
+Upgrade controllers before host agents, and always run `latticeve migrate` before restarting `latticeve` (`serve` refuses to start against an unmigrated schema):
+
+1. Back up PostgreSQL, `/etc/latticeve/controller.env`, and `/etc/latticeve/pki/`:
+
+   ```sh
+   set -a && source /etc/latticeve/controller.env && set +a
+   pg_dump -Fc "$LATTICEVE_DATABASE_URL" > /tmp/latticeve-pre-upgrade.dump
+   cp -a /etc/latticeve/controller.env /etc/latticeve/pki /tmp/
+   ```
+
+2. Upgrade the controller package (`rpm -Uvh latticeve-*.rpm` on RPM hosts or `dpkg -i latticeve_*.deb` on DEB hosts).
+3. Source `/etc/latticeve/controller.env` and run migrations:
+
+   ```sh
+   set -a && source /etc/latticeve/controller.env && set +a
+   latticeve migrate
+   ```
+
+4. Restart the controller and confirm readiness returns `204`:
+
+   ```sh
+   systemctl restart latticeve
+   curl -fsS -o /dev/null -w "%{http_code}\n" https://127.0.0.1:8443/readyz
+   ```
+
+5. Upgrade `latticeve-agent` on each compute host (`rpm -Uvh latticeve-agent-*.rpm` or `dpkg -i latticeve-agent_*.deb`), restart if needed, and verify `systemctl is-active latticeve-agent` plus fresh heartbeats reporting `state: enabled` and the updated `agent_version`.
+
+## 7. Hardened Compose Reference (single node)
 
 For a containerized single-node install (not an HA topology), use `packaging/compose.yaml`:
 
@@ -197,7 +229,7 @@ docker compose -f packaging/compose.yaml up -d
 
 The reference requires a non-empty PostgreSQL password, does not publish PostgreSQL, binds the controller HTTPS port to loopback by default (`LATTICEVE_BIND_ADDRESS`/`LATTICEVE_HTTPS_PORT`), runs the controller read-only with all capabilities dropped and `no-new-privileges`, and persists `/var/lib/latticeve` plus the generated agent CA volume. Run migrations/init before normal startup, and use `latticeve setup-token` inside the controller container for the initial administrator code. For production HA, prefer the package/systemd deployment with external PostgreSQL and shared template storage.
 
-## 7. Verification Checklist
+## 8. Verification Checklist
 
 - `latticeve doctor --env-file /etc/latticeve/controller.env` reports zero `fail` checks on every controller.
 - `GET /readyz` returns 204 on every controller; `/healthz` returns 204.
