@@ -6346,6 +6346,15 @@ func testRemainingFeaturesPostgres(
 	}
 
 	// K3s worker node pools CRUD, ordinal uniqueness across pools, sync, and delete.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.project_quotas SET hard_limit = CASE resource
+		WHEN 'instances' THEN 64
+		WHEN 'vcpus' THEN 128
+		WHEN 'memory_bytes' THEN 549755813888
+		WHEN 'storage_bytes' THEN 2199023255552
+		ELSE hard_limit END
+		WHERE project_id = $1`, cpProj.ID); err != nil {
+		t.Fatalf("raise cpProj quota for node pool test: %v", err)
+	}
 	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_nodes SET replace_requested_at = NULL, replace_reason = '' WHERE id = $1`, dnsK3sNodeID); err != nil {
 		t.Fatalf("reset node before pool test: %v", err)
 	}
