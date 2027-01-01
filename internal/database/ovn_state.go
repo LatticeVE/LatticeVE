@@ -324,6 +324,12 @@ func (c *Catalog) MarkNetworkReconciled(ctx context.Context, id string, generati
 			)`, id); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(ctx, `DELETE FROM latticeve.k3s_node_pools
+			WHERE cluster_id IN (
+				SELECT id FROM latticeve.k3s_clusters WHERE network_id = $1 AND state = 'deleted'
+			)`, id); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM latticeve.k3s_clusters WHERE network_id = $1 AND state = 'deleted'`, id); err != nil {
 			return err
 		}

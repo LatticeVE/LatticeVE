@@ -104,7 +104,7 @@ func TestRenderDomainXML(t *testing.T) {
 		MemoryBytes:  1 << 30,
 		DiskPath:     "/var/lib/latticeve/pools/p1/d4/root.qcow2",
 		DataDisks: []DomainDataDisk{
-			{Path: "/var/lib/latticeve/pools/p1/volumes/v1/data.qcow2", DeviceName: "vdb", Format: "qcow2"},
+			{Path: "/var/lib/latticeve/pools/p1/volumes/v1/data.qcow2", DeviceName: "vdb", Format: "qcow2", Serial: volumeSerial("11111111-2222-4333-8444-555555555555")},
 			{Path: "/var/lib/latticeve/pools/p1/volumes/v2/data.raw", DeviceName: "vdc", Format: "raw"},
 		},
 	})
@@ -112,6 +112,7 @@ func TestRenderDomainXML(t *testing.T) {
 		t.Fatalf("dataXML failed: %v", err)
 	}
 	if !strings.Contains(string(dataXML), `dev="vdb" bus="virtio"`) || !strings.Contains(string(dataXML), `type="qcow2"`) ||
+		!strings.Contains(string(dataXML), `<serial>11111111222243338444</serial>`) ||
 		!strings.Contains(string(dataXML), `dev="vdc" bus="virtio"`) || !strings.Contains(string(dataXML), `type="raw"`) {
 		t.Fatalf("missing data disks in XML:\n%s", dataXML)
 	}

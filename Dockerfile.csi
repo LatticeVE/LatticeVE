@@ -1,0 +1,17 @@
+FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
+ARG TARGETOS=linux
+ARG TARGETARCH=amd64
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/latticeve-csi ./cmd/latticeve-csi
+COPY internal/csi ./internal/csi
+COPY internal/catalog ./internal/catalog
+COPY internal/version ./internal/version
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+	go build -trimpath -o /out/latticeve-csi ./cmd/latticeve-csi
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates e2fsprogs xfsprogs util-linux blkid
+COPY --from=builder /out/latticeve-csi /usr/local/bin/latticeve-csi
+ENTRYPOINT ["/usr/local/bin/latticeve-csi"]

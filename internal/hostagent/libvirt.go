@@ -37,6 +37,15 @@ type DomainDataDisk struct {
 	Path       string
 	DeviceName string
 	Format     string
+	Serial     string
+}
+
+func volumeSerial(volumeID string) string {
+	s := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(volumeID), "-", ""))
+	if len(s) > 20 {
+		s = s[:20]
+	}
+	return s
 }
 
 type DomainPCIDevice struct {
@@ -85,6 +94,9 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 	for _, d := range spec.DataDisks {
 		if !filepath.IsAbs(d.Path) || len(d.DeviceName) != 3 || !strings.HasPrefix(d.DeviceName, "vd") || d.DeviceName == "vda" || (d.Format != "raw" && d.Format != "qcow2") {
 			return nil, errors.New("invalid libvirt data disk specification")
+		}
+		if d.Serial != "" && (len(d.Serial) > 20 || strings.ContainsAny(d.Serial, " \t\r\n\x00<>\"'&")) {
+			return nil, errors.New("invalid libvirt data disk serial")
 		}
 	}
 	for _, iface := range spec.Interfaces {
@@ -140,6 +152,7 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 		Driver   diskDriver `xml:"driver"`
 		Source   diskSource `xml:"source"`
 		Target   diskTarget `xml:"target"`
+		Serial   string     `xml:"serial,omitempty"`
 		ReadOnly *struct{}  `xml:"readonly"`
 	}
 	type ifaceMAC struct {
@@ -286,6 +299,7 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 			Driver: diskDriver{Name: "qemu", Type: d.Format, Cache: "none"},
 			Source: diskSource{File: d.Path},
 			Target: diskTarget{Dev: d.DeviceName, Bus: "virtio"},
+			Serial: d.Serial,
 		})
 	}
 	cdBus := "sata"

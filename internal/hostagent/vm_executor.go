@@ -234,6 +234,7 @@ func (e *VMExecutor) buildDomainSpec(ctx context.Context, diskPath, poolPath str
 			Path:       volPath,
 			DeviceName: vol.DeviceName,
 			Format:     fmtName,
+			Serial:     volumeSerial(vol.VolumeID),
 		})
 	}
 	var bootISOPath string
