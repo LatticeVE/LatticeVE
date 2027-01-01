@@ -2165,7 +2165,7 @@ func (c *Catalog) ReplaceK3sNode(ctx context.Context, actor catalog.Principal, p
 	if err != nil {
 		return catalog.K3sNode{}, err
 	}
-	if clusterState != "ready" && clusterState != "degraded" && clusterState != "error" {
+	if clusterState == "deleting" || clusterState == "deleted" || clusterState == "upgrading" {
 		return catalog.K3sNode{}, fmt.Errorf("%w: cannot replace a node while cluster is in state %q", catalog.ErrInvalidState, clusterState)
 	}
 
