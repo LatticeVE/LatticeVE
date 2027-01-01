@@ -38,8 +38,12 @@ func activeStorageJobTx(ctx context.Context, tx pgx.Tx, projectID, resourceID st
 	var active bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM latticeve.jobs
-		WHERE project_id = $1 AND resource_id = $2 AND resource_type = 'storage'
+		WHERE project_id = $1 AND resource_type = 'storage'
 			AND status IN ('queued', 'running')
+			AND (
+				resource_id = $2::uuid
+				OR lower(coalesce(request->>'source_vm_id', '')) = lower($2::text)
+			)
 	)`, projectID, resourceID).Scan(&active)
 	return active, err
 }

@@ -312,10 +312,7 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 			if err != nil {
 				return catalog.VM{}, err
 			}
-			volName := name + "-" + d.DeviceName
-			if len([]rune(volName)) > 128 {
-				volName = string([]rune(volName)[:128])
-			}
+			volName := cloneVolumeName(name, d.DeviceName)
 			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.volumes
 				(id, project_id, zone_id, storage_pool_id, name, size_bytes, format, state, attached_vm_id, device_name)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, 'attached', $8, $9)`,
@@ -371,6 +368,19 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 
 // CloneVM directly clones a stopped VM (or a running KVM VM with optional
 // filesystem quiescing/pause) into a new VM on the same host and storage pool.
+func cloneVolumeName(name, deviceName string) string {
+	suffix := "-" + deviceName
+	runes := []rune(name)
+	maxPrefix := 128 - len([]rune(suffix))
+	if maxPrefix < 1 {
+		maxPrefix = 1
+	}
+	if len(runes) > maxPrefix {
+		runes = runes[:maxPrefix]
+	}
+	return strings.TrimRight(string(runes), "-") + suffix
+}
+
 func (c *Catalog) CloneVM(ctx context.Context, actor catalog.Principal, spec catalog.VMCloneSpec) (catalog.VM, error) {
 	name := strings.TrimSpace(spec.Name)
 	if !validIdentity(actor) || !catalog.ValidUUID(spec.ProjectID) || !catalog.ValidUUID(spec.SourceVMID) ||
@@ -399,6 +409,23 @@ func (c *Catalog) CloneVM(ctx context.Context, actor catalog.Principal, spec cat
 
 	if _, err := authorizeVMCreate(ctx, tx, actor, spec.ProjectID); err != nil {
 		return catalog.VM{}, err
+	}
+	// Lock attached data volumes before the source VM to match AttachVolume and
+	// other volume operations, which lock volume rows before the VM row.
+	if spec.IncludeVolumes {
+		lockRows, lockErr := tx.Query(ctx, `SELECT id FROM latticeve.volumes
+			WHERE project_id = $1 AND attached_vm_id = $2 AND state = 'attached'
+			ORDER BY id FOR SHARE`, spec.ProjectID, spec.SourceVMID)
+		if lockErr != nil {
+			return catalog.VM{}, lockErr
+		}
+		for lockRows.Next() {
+		}
+		if err := lockRows.Err(); err != nil {
+			lockRows.Close()
+			return catalog.VM{}, err
+		}
+		lockRows.Close()
 	}
 
 	var srcTemplateID, srcOfferingID, srcRuntime, srcFirmware, srcState, srcHostID, srcPoolID, srcRootDiskID string
@@ -488,7 +515,7 @@ func (c *Catalog) CloneVM(ctx context.Context, actor catalog.Principal, spec cat
 	var srcVols []srcVol
 	var totalDataBytes int64
 	if spec.IncludeVolumes {
-		vRows, err := tx.Query(ctx, `SELECT id::text, storage_pool_id::text, size_bytes, format, device_name
+		vRows, err := tx.Query(ctx, `SELECT id::text, coalesce(storage_pool_id::text, ''), size_bytes, format, device_name
 			FROM latticeve.volumes
 			WHERE project_id = $1 AND attached_vm_id = $2 AND state = 'attached'
 			ORDER BY device_name FOR SHARE`, spec.ProjectID, spec.SourceVMID)
@@ -500,6 +527,13 @@ func (c *Catalog) CloneVM(ctx context.Context, actor catalog.Principal, spec cat
 			if err := vRows.Scan(&v.id, &v.poolID, &v.sizeBytes, &v.format, &v.deviceName); err != nil {
 				vRows.Close()
 				return catalog.VM{}, err
+			}
+			if v.poolID == "" {
+				v.poolID = srcPoolID
+			}
+			if !catalog.ValidUUID(v.poolID) {
+				vRows.Close()
+				return catalog.VM{}, fmt.Errorf("%w: source volume has no storage pool", catalog.ErrConflict)
 			}
 			totalDataBytes += v.sizeBytes
 			srcVols = append(srcVols, v)
@@ -716,10 +750,7 @@ func (c *Catalog) CloneVM(ctx context.Context, actor catalog.Principal, spec cat
 		if err != nil {
 			return catalog.VM{}, err
 		}
-		volName := name + "-" + v.deviceName
-		if len([]rune(volName)) > 128 {
-			volName = string([]rune(volName)[:128])
-		}
+		volName := cloneVolumeName(name, v.deviceName)
 		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.volumes
 			(id, project_id, zone_id, storage_pool_id, name, size_bytes, format, state, attached_vm_id, device_name)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, 'attached', $8, $9)`,
@@ -752,7 +783,7 @@ func (c *Catalog) CloneVM(ctx context.Context, actor catalog.Principal, spec cat
 		VMID:        newVMID,
 		VMName:      name,
 		Runtime:     srcRuntime,
-		Quiesce:     spec.Quiesce,
+		Quiesce:     spec.Quiesce && srcState == "running",
 		PauseVM:     srcState == "running",
 		Disks:       sourceHostDisks,
 		TargetDisks: targetHostDisks,

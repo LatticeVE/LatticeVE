@@ -8232,7 +8232,7 @@ components:
         nfs_server: { type: string }
         nfs_export_path: { type: string }
         nfs_mount_options: { type: string }
-        nfs_local_path: { type: string }
+        nfs_local_path: { type: string, description: Mounted local NFS directory on the controller and host agents (required when kind is nfs). }
     BackupTargetUpdateRequest:
       type: object
       properties:
@@ -8252,7 +8252,7 @@ components:
         nfs_server: { type: string }
         nfs_export_path: { type: string }
         nfs_mount_options: { type: string }
-        nfs_local_path: { type: string }
+        nfs_local_path: { type: string, description: Mounted local NFS directory on the controller and host agents (required when kind is nfs). }
     BackupTargetTestResponse:
       type: object
       required: [ok, message, latency_ms, backup_target]

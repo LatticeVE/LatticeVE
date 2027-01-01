@@ -373,12 +373,11 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 			if err := json.Unmarshal(storageRequest, &storageTask); err != nil || storageTask.Kind != storageAction {
 				return catalog.HostVMTask{}, false, catalog.ErrInvalidSpecification
 			}
-			if err := tx.Commit(ctx); err != nil {
-				return catalog.HostVMTask{}, false, err
-			}
-			// Hydrate backup target credentials in memory only; secrets are never stored in jobs.request.
+			// Hydrate backup target credentials inside the claim transaction so a
+			// transient decryption/query failure rolls the claim back instead of
+			// consuming an attempt before the task is ever delivered.
 			if storageTask.BackupTargetID != "" && (storageAction == "backup_create" || storageAction == "backup_restore" || storageAction == "backup_delete") {
-				creds, credErr := c.GetBackupTargetCredentials(ctx, storageTask.BackupTargetID)
+				creds, credErr := getBackupTargetCredentialsTx(ctx, tx, storageTask.BackupTargetID)
 				if credErr != nil {
 					return catalog.HostVMTask{}, false, credErr
 				}
@@ -398,6 +397,9 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 					NFSMountOptions:      creds.Target.NFSMountOptions,
 					NFSLocalPath:         creds.Target.NFSLocalPath,
 				}
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return catalog.HostVMTask{}, false, err
 			}
 			return catalog.HostVMTask{
 				JobID:        storageJobID,

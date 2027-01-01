@@ -262,7 +262,8 @@ func vmHasActiveJob(ctx context.Context, tx pgx.Tx, projectID, vmID string) (boo
 			AND (
 				j.resource_id = $2::uuid
 				OR (j.resource_type = 'storage' AND (
-					lower(j.request->>'vm_id') = lower($2::text)
+					lower(coalesce(j.request->>'vm_id', '')) = lower($2::text)
+					OR lower(coalesce(j.request->>'source_vm_id', '')) = lower($2::text)
 					OR j.resource_id IN (
 						SELECT id FROM latticeve.volumes
 						WHERE project_id = $1 AND attached_vm_id = $2::uuid
@@ -1322,9 +1323,10 @@ func (c *Catalog) DeleteVMSnapshot(ctx context.Context, projectID, snapshotID st
 	var cloneActive bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (
 		SELECT 1 FROM latticeve.jobs
-		WHERE project_id = $1 AND resource_type = 'storage' AND action = 'vm_snapshot_clone'
+		WHERE project_id = $1 AND resource_type = 'storage'
+			AND action IN ('vm_snapshot_clone', 'vm_export_template')
 			AND status IN ('queued', 'running')
-			AND lower(request->>'source_snapshot_id') = lower($2::text)
+			AND lower(coalesce(request->>'source_snapshot_id', '')) = lower($2::text)
 	)`, projectID, snapshotID).Scan(&cloneActive); err != nil {
 		return err
 	}

@@ -3,7 +3,6 @@ package backup
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"strings"
 	"time"
@@ -47,32 +46,27 @@ func TestTarget(ctx context.Context, creds catalog.BackupTargetCredentials) (ok 
 		return true, fmt.Sprintf("Connected to s3://%s", t.S3Bucket), 0
 
 	case "nfs":
-		if local := strings.TrimSpace(t.NFSLocalPath); local != "" {
-			info, err := os.Stat(local)
-			if err != nil {
-				return false, fmt.Sprintf("NFS local path check failed: %v", err), 0
-			}
-			if !info.IsDir() {
-				return false, fmt.Sprintf("NFS local path %q is not a directory", local), 0
-			}
-			f, err := os.CreateTemp(local, ".latticeve-probe-*")
-			if err != nil {
-				return false, fmt.Sprintf("NFS local path is not writable: %v", err), 0
-			}
-			name := f.Name()
-			_ = f.Close()
-			if err := os.Remove(name); err != nil {
-				return false, fmt.Sprintf("NFS probe cleanup failed: %v", err), 0
-			}
-			return true, fmt.Sprintf("Verified writable NFS mount at %s", local), 0
+		local := strings.TrimSpace(t.NFSLocalPath)
+		if local == "" {
+			return false, "NFS backup target requires nfs_local_path to be mounted on the host", 0
 		}
-		dialer := net.Dialer{Timeout: 5 * time.Second}
-		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(t.NFSServer, "2049"))
+		info, err := os.Stat(local)
 		if err != nil {
-			return false, fmt.Sprintf("NFS server %s:2049 unreachable: %v", t.NFSServer, err), 0
+			return false, fmt.Sprintf("NFS local path check failed: %v", err), 0
 		}
-		_ = conn.Close()
-		return true, fmt.Sprintf("NFS server reachable at %s:2049 (%s)", t.NFSServer, t.NFSExportPath), 0
+		if !info.IsDir() {
+			return false, fmt.Sprintf("NFS local path %q is not a directory", local), 0
+		}
+		f, err := os.CreateTemp(local, ".latticeve-probe-*")
+		if err != nil {
+			return false, fmt.Sprintf("NFS local path is not writable: %v", err), 0
+		}
+		name := f.Name()
+		_ = f.Close()
+		if err := os.Remove(name); err != nil {
+			return false, fmt.Sprintf("NFS probe cleanup failed: %v", err), 0
+		}
+		return true, fmt.Sprintf("Verified writable NFS mount at %s", local), 0
 
 	default:
 		return false, fmt.Sprintf("unsupported backup target kind %q", t.Kind), 0

@@ -329,6 +329,10 @@ export class Catalog {
     }
   }
   private async load(k: Kind) {
+    // Backup target listing is a controller-wide, system-scoped catalog.
+    // Project principals cannot read it, and their backups use the default
+    // target (or target IDs already present in project backups/policies).
+    if (k === 'backup-targets' && !this.systemView) return;
     if (this.missing(k)) return;
     if (k === 'jobs') { await this.jobs(); return; }
     const { projectID, accountID, zoneID, networkID, memberScope } = this.scope;
@@ -367,7 +371,14 @@ export class Catalog {
           : (await unwrap(c.GET('/api/v1/network-profiles'))).network_profiles;
         case 'agent-ca': return (await unwrap(c.GET('/api/v1/cluster/agent-ca'))).agent_cas;
         case 'oidc-providers': return (await unwrap(c.GET('/api/v1/cluster/oidc-providers'))).oidc_providers;
-        case 'backup-targets': return (await unwrap(c.GET('/api/v1/backup-targets'))).backup_targets;
+        case 'backup-targets':
+          try { return (await unwrap(c.GET('/api/v1/backup-targets'))).backup_targets; }
+          catch (e) {
+            // Preserve target names/options already loaded if the request is
+            // forbidden (for example after a role change) instead of clearing them.
+            if (e instanceof APIError && e.status === 403) return this.data['backup-targets'] as Row[];
+            throw e;
+          }
         case 'local-users': return (await unwrap(c.GET('/api/v1/local-users'))).local_users;
         case 'smtp': return [];
         case 'vms': return (await unwrap(c.GET('/api/v1/projects/{projectID}/vms', project))).vms;

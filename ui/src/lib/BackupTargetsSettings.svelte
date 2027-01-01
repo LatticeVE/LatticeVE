@@ -15,6 +15,7 @@
   } = $props();
 
   const canAdmin = $derived(!me.capabilities || me.capabilities.system_admin);
+  const canView = $derived(!me.capabilities || me.capabilities.system_view || me.capabilities.system_admin);
   const targets = $derived(catalog.data['backup-targets'] as BackupTarget[]);
 
   let modalOpen = $state(false);
@@ -202,64 +203,71 @@
 </script>
 
 <div class="stack gap-4">
-  <p class="text-sm muted">Configure off-cluster S3-compatible object stores (MinIO, R2, B2, AWS S3) or dedicated NFS exports for VM, volume, and K3s etcd backups. Secret keys are encrypted at rest with <code>LATTICEVE_SECRET_KEY</code> and never returned by the API.</p>
-
-  {#if catalog.errors['backup-targets']}
-    <div class="error" role="alert">{catalog.errors['backup-targets']}</div>
-  {/if}
-
-  {#if targets.length === 0}
+  {#if !canView}
     <div class="panel p-8 text-center stack justify-items-center gap-2">
-      <p class="font-medium">No backup targets configured</p>
-      <p class="text-xs muted">Add an S3 bucket or NFS export to enable off-cluster backup and disaster recovery.</p>
-      {#if canAdmin}
-        <button class="btn primary mt-2" type="button" onclick={openNew}>Add backup target</button>
-      {/if}
+      <p class="font-medium">Backup targets are managed by system administrators</p>
+      <p class="text-xs muted">You can use the default enabled target or a target already used in this project when creating backups and policies.</p>
     </div>
   {:else}
-    <div class="stack gap-3">
-      {#each targets as target (target.id)}
-        <div class="panel p-4 stack gap-2">
-          <div class="row justify-between flex-wrap gap-2">
-            <div class="row gap-2 flex-wrap">
-              <span class="font-medium">{target.name}</span>
-              <Badge value={target.kind.toUpperCase()} />
-              {#if target.is_default}<Badge value="default" />{/if}
-              <Badge value={target.enabled ? 'enabled' : 'disabled'} />
+    <p class="text-sm muted">Configure off-cluster S3-compatible object stores (MinIO, R2, B2, AWS S3) or dedicated NFS exports for VM, volume, and K3s etcd backups. Secret keys are encrypted at rest with <code>LATTICEVE_SECRET_KEY</code> and never returned by the API.</p>
+
+    {#if catalog.errors['backup-targets']}
+      <div class="error" role="alert">{catalog.errors['backup-targets']}</div>
+    {/if}
+
+    {#if targets.length === 0}
+      <div class="panel p-8 text-center stack justify-items-center gap-2">
+        <p class="font-medium">No backup targets configured</p>
+        <p class="text-xs muted">Add an S3 bucket or NFS export to enable off-cluster backup and disaster recovery.</p>
+        {#if canAdmin}
+          <button class="btn primary mt-2" type="button" onclick={openNew}>Add backup target</button>
+        {/if}
+      </div>
+    {:else}
+      <div class="stack gap-3">
+        {#each targets as target (target.id)}
+          <div class="panel p-4 stack gap-2">
+            <div class="row justify-between flex-wrap gap-2">
+              <div class="row gap-2 flex-wrap">
+                <span class="font-medium">{target.name}</span>
+                <Badge value={target.kind.toUpperCase()} />
+                {#if target.is_default}<Badge value="default" />{/if}
+                <Badge value={target.enabled ? 'enabled' : 'disabled'} />
+              </div>
+              {#if canAdmin}
+                <div class="row gap-1">
+                  <button class="btn small" type="button" disabled={testingId === target.id} onclick={() => void testTarget(target)}>
+                    {#if testingId === target.id}<LoaderCircle size={13} class="animate-spin" />{:else}<Play size={13} />{/if}
+                    Test
+                  </button>
+                  <button class="btn small" type="button" onclick={() => openEdit(target)}><Pencil size={13} />Edit</button>
+                  <button class="btn small danger" type="button" onclick={() => void deleteTarget(target)}><Trash2 size={13} />Delete</button>
+                </div>
+              {/if}
             </div>
-            {#if canAdmin}
-              <div class="row gap-1">
-                <button class="btn small" type="button" disabled={testingId === target.id} onclick={() => void testTarget(target)}>
-                  {#if testingId === target.id}<LoaderCircle size={13} class="animate-spin" />{:else}<Play size={13} />{/if}
-                  Test
-                </button>
-                <button class="btn small" type="button" onclick={() => openEdit(target)}><Pencil size={13} />Edit</button>
-                <button class="btn small danger" type="button" onclick={() => void deleteTarget(target)}><Trash2 size={13} />Delete</button>
+            {#if target.description}<p class="text-xs muted">{target.description}</p>{/if}
+            <div class="text-xs mono muted">
+              {#if target.kind === 's3'}
+                {target.s3_endpoint} · s3://{target.s3_bucket}{target.s3_prefix ? `/${target.s3_prefix}` : ''} · {target.s3_region || 'us-east-1'}
+              {:else}
+                {target.nfs_server}:{target.nfs_export_path}{target.nfs_local_path ? ` (mount: ${target.nfs_local_path})` : ''}
+              {/if}
+            </div>
+            {#if rowResult[target.id]}
+              <div class="row gap-1 text-xs {rowResult[target.id].ok ? 'text-success' : 'text-error'}">
+                {#if rowResult[target.id].ok}<CheckCircle2 size={13} />{:else}<TriangleAlert size={13} />{/if}
+                <span>{rowResult[target.id].detail}</span>
+              </div>
+            {:else if target.last_tested_at}
+              <div class="row gap-1 text-xs {target.last_test_ok ? 'text-success' : 'text-error'}">
+                {#if target.last_test_ok}<CheckCircle2 size={13} />{:else}<TriangleAlert size={13} />{/if}
+                <span>Last test: {target.last_test_message || (target.last_test_ok ? 'OK' : 'Failed')}</span>
               </div>
             {/if}
           </div>
-          {#if target.description}<p class="text-xs muted">{target.description}</p>{/if}
-          <div class="text-xs mono muted">
-            {#if target.kind === 's3'}
-              {target.s3_endpoint} · s3://{target.s3_bucket}{target.s3_prefix ? `/${target.s3_prefix}` : ''} · {target.s3_region || 'us-east-1'}
-            {:else}
-              {target.nfs_server}:{target.nfs_export_path}{target.nfs_local_path ? ` (mount: ${target.nfs_local_path})` : ''}
-            {/if}
-          </div>
-          {#if rowResult[target.id]}
-            <div class="row gap-1 text-xs {rowResult[target.id].ok ? 'text-success' : 'text-error'}">
-              {#if rowResult[target.id].ok}<CheckCircle2 size={13} />{:else}<TriangleAlert size={13} />{/if}
-              <span>{rowResult[target.id].detail}</span>
-            </div>
-          {:else if target.last_tested_at}
-            <div class="row gap-1 text-xs {target.last_test_ok ? 'text-success' : 'text-error'}">
-              {#if target.last_test_ok}<CheckCircle2 size={13} />{:else}<TriangleAlert size={13} />{/if}
-              <span>Last test: {target.last_test_message || (target.last_test_ok ? 'OK' : 'Failed')}</span>
-            </div>
-          {/if}
-        </div>
-      {/each}
-    </div>
+        {/each}
+      </div>
+    {/if}
   {/if}
 </div>
 
@@ -347,8 +355,8 @@
               <input class="input mono" bind:value={nfsMountOptions} placeholder="vers=4.2,hard,timeo=600" />
             </label>
             <label class="stack gap-1 text-xs flex-1">
-              <span>Local mount path (optional)</span>
-              <input class="input mono" bind:value={nfsLocalPath} placeholder="/var/lib/latticeve/backups" />
+              <span>Local mount path</span>
+              <input class="input mono" required bind:value={nfsLocalPath} placeholder="/var/lib/latticeve/backups" />
             </label>
           </div>
         {/if}
