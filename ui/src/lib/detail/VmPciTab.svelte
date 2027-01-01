@@ -64,6 +64,9 @@
       } else {
         available = [];
       }
+      if (selectedDeviceID && !available.some(dev => dev.id === selectedDeviceID)) {
+        selectedDeviceID = '';
+      }
     } catch (err) {
       if (seq !== loadSeq) return;
       error = message(err);
