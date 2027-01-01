@@ -1,6 +1,9 @@
 FROM --platform=$BUILDPLATFORM golang:1.27 AS builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILD_DATE=unknown
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -9,9 +12,19 @@ COPY internal/csi ./internal/csi
 COPY internal/catalog ./internal/catalog
 COPY internal/version ./internal/version
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
-	go build -trimpath -o /out/latticeve-csi ./cmd/latticeve-csi
+	go build -trimpath -ldflags="-s -w -X github.com/latticeve/latticeve/internal/version.Version=${VERSION} -X github.com/latticeve/latticeve/internal/version.Commit=${COMMIT} -X github.com/latticeve/latticeve/internal/version.BuildDate=${BUILD_DATE}" -o /out/latticeve-csi ./cmd/latticeve-csi
 
 FROM alpine:3.21
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILD_DATE=unknown
+LABEL org.opencontainers.image.title="LatticeVE CSI Driver" \
+      org.opencontainers.image.description="LatticeVE Kubernetes CSI driver for dynamic block volumes" \
+      org.opencontainers.image.source="https://github.com/LatticeVE/LatticeVE" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${COMMIT}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.licenses="Apache-2.0"
 RUN apk add --no-cache ca-certificates e2fsprogs xfsprogs util-linux blkid
 COPY --from=builder /out/latticeve-csi /usr/local/bin/latticeve-csi
 ENTRYPOINT ["/usr/local/bin/latticeve-csi"]

@@ -17,7 +17,7 @@ NFPM_VERSION ?= v2.45.0
 NFPM ?= $(shell command -v nfpm 2>/dev/null || echo "go run github.com/goreleaser/nfpm/v2/cmd/nfpm@$(NFPM_VERSION)")
 LDFLAGS = -s -w -X github.com/latticeve/latticeve/internal/version.Version=$(VERSION) -X github.com/latticeve/latticeve/internal/version.Commit=$(COMMIT) -X github.com/latticeve/latticeve/internal/version.BuildDate=$(BUILD_DATE)
 
-.PHONY: ui build-controller build-agent build-cli build-csi install-cli build pkg-deb pkg-rpm packages tarballs checksums fetch-firecracker pkg-firecracker-deb pkg-firecracker-rpm pkg-firecracker packages-all docker clean
+.PHONY: ui build-controller build-agent build-cli build-csi install-cli build pkg-deb pkg-rpm packages tarballs tarballs-cli checksums fetch-firecracker pkg-firecracker-deb pkg-firecracker-rpm pkg-firecracker packages-all docker clean
 
 ui:
 	@if [ "$(SKIP_UI)" = "1" ]; then \
@@ -45,7 +45,7 @@ build-csi:
 install-cli:
 	go install -trimpath -ldflags="$(LDFLAGS)" ./cmd/lve
 
-build: build-controller build-agent build-cli
+build: build-controller build-agent build-cli build-csi
 
 pkg-deb: build
 	mkdir -p dist/packages
@@ -77,6 +77,17 @@ tarballs: build
 	install -m 0755 "dist/bin/linux-$(ARCH)/latticeve-agent" "$$tmpdir/$$agent_dir/latticeve-agent"; \
 	cp LICENSE packaging/latticeve-agent.service packaging/latticeve-agent.tmpfiles packaging/agent.env.example "$$tmpdir/$$agent_dir/"; \
 	tar -czf "dist/packages/$${agent_dir}.tar.gz" -C "$$tmpdir" "$$agent_dir"
+
+tarballs-cli: build-cli
+	mkdir -p dist/packages
+	@set -e; \
+	cli_dir="lve_$(VERSION)_$(CLI_GOOS)_$(ARCH)"; \
+	tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	mkdir -p "$$tmpdir/$$cli_dir"; \
+	install -m 0755 "dist/bin/$(CLI_GOOS)-$(ARCH)/lve" "$$tmpdir/$$cli_dir/lve"; \
+	cp LICENSE "$$tmpdir/$$cli_dir/"; \
+	tar -czf "dist/packages/$${cli_dir}.tar.gz" -C "$$tmpdir" "$$cli_dir"
 
 checksums:
 	@cd dist/packages && { \
