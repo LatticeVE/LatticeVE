@@ -223,6 +223,11 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vpcs/{vpcID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPC(opts.VPCs)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vpcs/{vpcID}/routes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, addVPCRoute(opts.VPCs)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vpcs/{vpcID}/routes/{routeID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPCRoute(opts.VPCs)))
+		mux.Handle("GET /api/v1/projects/{projectID}/vpcs/{vpcID}/dns-records", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listVPCDNSRecords(opts.VPCs)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/vpcs/{vpcID}/dns-records", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVPCDNSRecord(opts.VPCs)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/vpcs/{vpcID}/dns-records/{recordID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVPCDNSRecord(opts.VPCs)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vpc-peerings", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listVPCPeerings(opts.VPCs)(w, r)
 		}))

@@ -256,6 +256,18 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 		}
 	}
 
+	if dnsStore, ok := r.store.(DNSStore); ok {
+		if zones, err := dnsStore.ListDNSZonesToReconcile(ctx); err != nil {
+			errs = append(errs, err)
+		} else {
+			for _, zone := range zones {
+				if err := r.client.EnsureDNSZone(ctx, zone); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
+
 	for _, p := range deletingPeerings {
 		if err := r.client.DeleteVPCPeering(ctx, p); err != nil {
 			_ = r.store.MarkVPCPeeringError(ctx, p.ID, p.Generation, err.Error())

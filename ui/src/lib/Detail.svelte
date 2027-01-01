@@ -13,6 +13,7 @@
   import VmMigrateModal from './VmMigrateModal.svelte';
   import VmResizeModal from './detail/VmResizeModal.svelte';
   import VmNetworkTab from './detail/VmNetworkTab.svelte';
+  import VpcDnsTab from './detail/VpcDnsTab.svelte';
   import VmSecurityGroups from './VmSecurityGroups.svelte';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
@@ -135,7 +136,7 @@
       : kind === 'security-groups' ? ['Rules', 'Ports']
       : kind === 'networks' ? ['Ports']
       : kind === 'floating-ips' ? ['Port forwarding']
-      : kind === 'vpcs' ? ['Subnets', 'Routes', 'Peerings', 'Load balancers', 'VPN', 'BGP', 'Details']
+      : kind === 'vpcs' ? ['Subnets', 'Routes', 'Peerings', 'Load balancers', 'DNS', 'VPN', 'BGP', 'Details']
       : kind === 'projects' ? ['Members', 'Invites', 'Quotas']
       : kind === 'accounts' ? ['Projects', 'Members', 'Invites']
       : []),
@@ -663,6 +664,7 @@
           Routes: vpcDetailData.routes?.length ?? 0,
           Peerings: vpcDetailData.peerings?.length ?? 0,
           'Load balancers': vpcDetailData.load_balancers?.length ?? 0,
+          DNS: vpcDetailData.dns_records?.length ?? 0,
           VPN: catalog.data['vpn-tunnels'].filter(t => t.vpc_id === row.id).length,
           BGP: catalog.data['bgp-peers'].filter(p => p.vpc_id === row.id).length
         }
@@ -3088,6 +3090,17 @@
                   </tbody>
                 </table>
               {:else}<p class="muted">No load balancers in this VPC.</p>{/if}
+            {:else if label === 'DNS'}
+              <VpcDnsTab
+                projectID={row.project_id}
+                vpcID={row.id}
+                refreshTick={tick}
+                {mutationBlocked}
+                {client}
+                {resourceHref}
+                onChanged={() => refreshAll()}
+                {notify}
+              />
             {:else if label === 'Projects'}
               {#if accountProjects.length}
                 <table class="sub-table">
