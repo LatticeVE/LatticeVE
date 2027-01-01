@@ -236,7 +236,7 @@ func (c *Catalog) UpdateBackupPolicy(ctx context.Context, projectID, policyID st
 	if spec.Name != nil {
 		cur.Name = strings.TrimSpace(*spec.Name)
 	}
-	if spec.BackupTargetID != nil && strings.TrimSpace(*spec.BackupTargetID) != "" {
+	if spec.BackupTargetID != nil {
 		targetID, err := resolveEnabledBackupTargetTx(ctx, tx, *spec.BackupTargetID)
 		if err != nil {
 			return catalog.BackupPolicy{}, err
@@ -317,12 +317,29 @@ func (c *Catalog) ExecuteBackupPolicy(ctx context.Context, policyID string) erro
 	if !catalog.ValidUUID(policyID) {
 		return catalog.ErrInvalidSpecification
 	}
-	p, err := scanBackupPolicy(c.pool.QueryRow(ctx, `SELECT `+backupPolicyColumns+`
-		FROM latticeve.backup_policies WHERE id = $1::uuid`, policyID))
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+	// Claim the due policy atomically. A concurrent scheduler tick blocks on the
+	// row update and then re-evaluates the due predicate, so it cannot create a
+	// duplicate backup for the same interval.
+	p, err := scanBackupPolicy(tx.QueryRow(ctx, `UPDATE latticeve.backup_policies
+		SET next_run_at = clock_timestamp() + make_interval(mins => interval_minutes),
+		    updated_at = clock_timestamp()
+		WHERE id = $1::uuid AND enabled = true AND next_run_at <= clock_timestamp()
+		RETURNING `+backupPolicyColumns, policyID))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.ErrNotFound
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		return nil
 	}
 	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
 	actor := catalog.Principal{Issuer: "system", Subject: "backup-scheduler", Type: "system"}
@@ -356,12 +373,17 @@ func (c *Catalog) runPolicyAndPrune(ctx context.Context, actor catalog.Principal
 	if err != nil {
 		lastErr = sanitizeImportError(err.Error())
 	}
-	_, _ = c.pool.Exec(ctx, `UPDATE latticeve.backup_policies
+	if _, updateErr := c.pool.Exec(ctx, `UPDATE latticeve.backup_policies
 		SET last_run_at = clock_timestamp(),
 		    next_run_at = clock_timestamp() + make_interval(mins => $2::int),
 		    last_error = $3,
 		    updated_at = clock_timestamp()
-		WHERE id = $1::uuid`, p.ID, p.IntervalMinutes, lastErr)
+		WHERE id = $1::uuid`, p.ID, p.IntervalMinutes, lastErr); updateErr != nil {
+		if err != nil {
+			return catalog.Backup{}, errors.Join(err, updateErr)
+		}
+		return catalog.Backup{}, updateErr
+	}
 	if err != nil {
 		return catalog.Backup{}, err
 	}
@@ -478,21 +500,21 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 
 	switch sourceType {
 	case "vm":
-		var runtime, firmware, offeringID, networkID, rootDiskID, templateID string
+		var runtime, firmware, offeringID, networkID, rootDiskID, templateID, vmState string
 		var cpus int
 		var memBytes, diskBytes int64
 		var tpmEnabled bool
 		err = tx.QueryRow(ctx, `SELECT vm.name, coalesce(vm.host_id::text,''), coalesce(vm.storage_pool_id::text,''),
 				vm.runtime, vm.firmware, vm.tpm_enabled, vm.offering_id::text, coalesce(vm.template_id::text,''),
 				coalesce(vm.root_disk_id::text,''), vm.cpus, vm.memory_bytes, vm.root_disk_bytes,
-				coalesce(h.zone_id::text,''), coalesce((SELECT np.network_id::text FROM latticeve.network_ports np WHERE np.owner_type='vm' AND np.owner_id=vm.id ORDER BY np.nic_index LIMIT 1),'')
+				coalesce(h.zone_id::text,''), coalesce((SELECT np.network_id::text FROM latticeve.network_ports np WHERE np.owner_type='vm' AND np.owner_id=vm.id ORDER BY np.nic_index LIMIT 1),''), vm.state
 			FROM latticeve.virtual_machines vm
 			LEFT JOIN latticeve.hosts h ON h.id = vm.host_id
 			WHERE vm.id = $1::uuid AND vm.project_id = $2::uuid AND vm.state NOT IN ('deleting','deleted')`,
 			spec.SourceID, spec.ProjectID).Scan(
 			&sourceName, &sourceHostID, &poolID, &runtime, &firmware, &tpmEnabled,
 			&offeringID, &templateID, &rootDiskID, &cpus, &memBytes, &diskBytes,
-			&sourceZoneID, &networkID,
+			&sourceZoneID, &networkID, &vmState,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.Backup{}, fmt.Errorf("%w: VM not found", catalog.ErrNotFound)
@@ -502,6 +524,9 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 		}
 		if sourceHostID == "" || poolID == "" || rootDiskID == "" {
 			return catalog.Backup{}, fmt.Errorf("%w: VM has no placed host, storage pool, or root disk yet", catalog.ErrConflict)
+		}
+		if spec.Quiesce && runtime == "firecracker" {
+			return catalog.Backup{}, fmt.Errorf("%w: filesystem quiescing (quiesce=true) is not supported for Firecracker VMs", catalog.ErrUnsupportedFeature)
 		}
 		poolPath, err = hostPoolPathTx(ctx, tx, sourceHostID, poolID)
 		if err != nil {
@@ -515,15 +540,18 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 			"root_disk_id": rootDiskID, "cpus": cpus, "memory_bytes": memBytes, "root_disk_bytes": diskBytes,
 		}
 		storageTask = catalog.HostStorageTask{
-			ProjectID:        spec.ProjectID,
-			VMID:             spec.SourceID,
-			VMName:           sourceName,
-			Runtime:          runtime,
-			RootDiskID:       rootDiskID,
-			StoragePoolID:    poolID,
-			PoolPath:         poolPath,
-			SizeBytes:        diskBytes,
-			Quiesce:          spec.Quiesce,
+			ProjectID:     spec.ProjectID,
+			VMID:          spec.SourceID,
+			VMName:        sourceName,
+			Runtime:       runtime,
+			RootDiskID:    rootDiskID,
+			StoragePoolID: poolID,
+			PoolPath:      poolPath,
+			SizeBytes:     diskBytes,
+			// Pause/freeze a running VM only while the host stages the local
+			// point-in-time copy; stopped VMs need neither operation.
+			Quiesce:          spec.Quiesce && vmState == "running",
+			PauseVM:          vmState == "running",
 			BackupID:         backupID,
 			BackupTargetID:   targetID,
 			BackupSourceType: "vm",
@@ -531,15 +559,17 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 		}
 
 	case "volume":
-		var format, attachedVMID string
+		var format, attachedVMID, attachedState, attachedRuntime, attachedVMHost string
 		var sizeBytes int64
 		err = tx.QueryRow(ctx, `SELECT v.name, v.zone_id::text, coalesce(v.storage_pool_id::text,''),
-				v.format, v.size_bytes, coalesce(v.attached_vm_id::text,''), coalesce(vm.host_id::text,'')
+				v.format, v.size_bytes, coalesce(v.attached_vm_id::text,''), coalesce(vm.host_id::text,''),
+				coalesce(vm.state,''), coalesce(vm.runtime,'')
 			FROM latticeve.volumes v
 			LEFT JOIN latticeve.virtual_machines vm ON vm.id = v.attached_vm_id
 			WHERE v.id = $1::uuid AND v.project_id = $2::uuid AND v.state NOT IN ('deleting','deleted')`,
 			spec.SourceID, spec.ProjectID).Scan(
-			&sourceName, &sourceZoneID, &poolID, &format, &sizeBytes, &attachedVMID, &sourceHostID,
+			&sourceName, &sourceZoneID, &poolID, &format, &sizeBytes, &attachedVMID, &attachedVMHost,
+			&attachedState, &attachedRuntime,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.Backup{}, fmt.Errorf("%w: volume not found", catalog.ErrNotFound)
@@ -550,10 +580,14 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 		if poolID == "" {
 			return catalog.Backup{}, fmt.Errorf("%w: volume has no storage pool assigned", catalog.ErrConflict)
 		}
-		sourceHostID, err = selectHostForStoragePool(ctx, tx, sourceHostID, sourceZoneID, poolID)
+		if spec.Quiesce && attachedVMID != "" && attachedRuntime == "firecracker" {
+			return catalog.Backup{}, fmt.Errorf("%w: filesystem quiescing (quiesce=true) is not supported for volumes attached to Firecracker VMs", catalog.ErrUnsupportedFeature)
+		}
+		sourceHostID, err = selectHostForStoragePool(ctx, tx, attachedVMHost, sourceZoneID, poolID)
 		if err != nil {
 			return catalog.Backup{}, fmt.Errorf("%w: no online host available for volume storage pool", catalog.ErrConflict)
 		}
+		canPauseVM := attachedVMID != "" && attachedState == "running" && strings.EqualFold(sourceHostID, attachedVMHost)
 		poolPath, err = hostPoolPathTx(ctx, tx, sourceHostID, poolID)
 		if err != nil {
 			return catalog.Backup{}, err
@@ -567,8 +601,11 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 			ProjectID:        spec.ProjectID,
 			VolumeID:         spec.SourceID,
 			VMID:             attachedVMID,
+			Runtime:          attachedRuntime,
 			Format:           format,
 			SizeBytes:        sizeBytes,
+			Quiesce:          spec.Quiesce && canPauseVM && attachedRuntime != "firecracker",
+			PauseVM:          canPauseVM,
 			StoragePoolID:    poolID,
 			PoolPath:         poolPath,
 			BackupID:         backupID,
@@ -597,7 +634,9 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 			"k3s_version": k3sVersion, "network_id": networkID, "architecture": arch,
 			"runtime": runtime, "control_plane_count": cpCount, "worker_count": workerCount,
 		}
-		initialState = "ready"
+		// The manifest is uploaded synchronously below; keep the row in a
+		// non-ready state until the upload succeeds.
+		initialState = "running"
 	}
 
 	manifestBytes, err := json.Marshal(manifest)
@@ -607,13 +646,6 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 	var sizeBytes int64
 	var digest string
 	var completedAt *time.Time
-	if sourceType == "k3s_cluster" {
-		sum := sha256.Sum256(manifestBytes)
-		digest = hex.EncodeToString(sum[:])
-		sizeBytes = int64(len(manifestBytes))
-		now := time.Now().UTC()
-		completedAt = &now
-	}
 
 	created, err := scanBackup(tx.QueryRow(ctx, `INSERT INTO latticeve.backups
 		(id, project_id, policy_id, backup_target_id, source_type, source_id, source_name,
@@ -636,11 +668,36 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 		return catalog.Backup{}, err
 	}
 	if sourceType == "k3s_cluster" {
-		if creds, credErr := c.GetBackupTargetCredentials(ctx, targetID); credErr == nil {
-			if repo, repoErr := backup.NewRepository(creds); repoErr == nil {
-				_, _, _ = repo.PutBytes(ctx, objectKey+"/manifest.json", manifestBytes, "application/json")
-			}
+		failUpload := func(uploadErr error) (catalog.Backup, error) {
+			_, _ = c.pool.Exec(ctx, `UPDATE latticeve.backups
+				SET state = 'error', error = $3, updated_at = clock_timestamp()
+				WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'running'`,
+				created.ID, spec.ProjectID, sanitizeImportError(uploadErr.Error()))
+			return catalog.Backup{}, fmt.Errorf("upload k3s backup manifest: %w", uploadErr)
 		}
+		creds, credErr := c.GetBackupTargetCredentials(ctx, targetID)
+		if credErr != nil {
+			return failUpload(credErr)
+		}
+		repo, repoErr := backup.NewRepository(creds)
+		if repoErr != nil {
+			return failUpload(repoErr)
+		}
+		sum := sha256.Sum256(manifestBytes)
+		digest = hex.EncodeToString(sum[:])
+		sizeBytes = int64(len(manifestBytes))
+		if _, _, err := repo.PutBytes(ctx, objectKey+"/manifest.json", manifestBytes, "application/json"); err != nil {
+			return failUpload(err)
+		}
+		updated, err := scanBackup(c.pool.QueryRow(ctx, `UPDATE latticeve.backups
+			SET state = 'ready', error = '', size_bytes = $3, sha256 = $4,
+				completed_at = clock_timestamp(), updated_at = clock_timestamp()
+			WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'running'
+			RETURNING `+backupColumns, created.ID, spec.ProjectID, sizeBytes, digest))
+		if err != nil {
+			return failUpload(err)
+		}
+		created = updated
 	}
 	_ = c.RecordAuditEvent(ctx, catalog.EventSpec{
 		ProjectID:    spec.ProjectID,
@@ -711,12 +768,8 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 	}
 
 	targetZoneID := strings.TrimSpace(spec.ZoneID)
-	if targetZoneID == "" {
-		targetZoneID = strField("zone_id")
-	}
 	targetPoolID := strings.TrimSpace(spec.StoragePoolID)
 	targetHostID := strings.TrimSpace(spec.HostID)
-
 	if targetZoneID != "" && !catalog.ValidUUID(targetZoneID) {
 		return catalog.BackupRestoreResult{}, fmt.Errorf("%w: zone_id must be a valid UUID", catalog.ErrInvalidSpecification)
 	}
@@ -726,11 +779,63 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 	if targetHostID != "" && !catalog.ValidUUID(targetHostID) {
 		return catalog.BackupRestoreResult{}, fmt.Errorf("%w: host_id must be a valid UUID", catalog.ErrInvalidSpecification)
 	}
+	if targetZoneID == "" {
+		switch {
+		case targetPoolID != "":
+			var poolZone, poolState string
+			err := tx.QueryRow(ctx, `SELECT zone_id::text, state FROM latticeve.storage_pools WHERE id = $1::uuid`, targetPoolID).Scan(&poolZone, &poolState)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return catalog.BackupRestoreResult{}, fmt.Errorf("%w: target storage pool not found", catalog.ErrNotFound)
+			}
+			if err != nil {
+				return catalog.BackupRestoreResult{}, err
+			}
+			if poolState != "enabled" {
+				return catalog.BackupRestoreResult{}, fmt.Errorf("%w: target storage pool is not enabled", catalog.ErrConflict)
+			}
+			targetZoneID = poolZone
+		case targetHostID != "":
+			var hostZone, hostState string
+			var ready bool
+			err := tx.QueryRow(ctx, `SELECT zone_id::text, state, last_heartbeat_at IS NOT NULL FROM latticeve.hosts WHERE id = $1::uuid`, targetHostID).Scan(&hostZone, &hostState, &ready)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return catalog.BackupRestoreResult{}, fmt.Errorf("%w: target host not found", catalog.ErrNotFound)
+			}
+			if err != nil {
+				return catalog.BackupRestoreResult{}, err
+			}
+			if hostState != "enabled" || !ready {
+				return catalog.BackupRestoreResult{}, fmt.Errorf("%w: target host is offline or disabled", catalog.ErrConflict)
+			}
+			targetZoneID = hostZone
+		default:
+			targetZoneID = strField("zone_id")
+		}
+	}
+	if targetZoneID == "" || !catalog.ValidUUID(targetZoneID) {
+		return catalog.BackupRestoreResult{}, fmt.Errorf("%w: target zone_id is required to restore this backup", catalog.ErrInvalidSpecification)
+	}
 
 	selectTargetPoolHost := func(preferredPool string) (string, string, string, error) {
 		pool := targetPoolID
 		if pool == "" && targetZoneID == strField("zone_id") {
 			pool = preferredPool
+		}
+		if pool != "" {
+			var poolZone, poolState string
+			err := tx.QueryRow(ctx, `SELECT zone_id::text, state FROM latticeve.storage_pools WHERE id = $1::uuid`, pool).Scan(&poolZone, &poolState)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return "", "", "", fmt.Errorf("%w: target storage pool not found", catalog.ErrNotFound)
+			}
+			if err != nil {
+				return "", "", "", err
+			}
+			if poolState != "enabled" {
+				return "", "", "", fmt.Errorf("%w: target storage pool is not enabled", catalog.ErrConflict)
+			}
+			if !strings.EqualFold(poolZone, targetZoneID) {
+				return "", "", "", fmt.Errorf("%w: target storage pool is not in the requested zone", catalog.ErrConflict)
+			}
 		}
 		if pool == "" {
 			err := tx.QueryRow(ctx, `SELECT sp.id::text FROM latticeve.storage_pools sp
@@ -740,9 +845,28 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 				return "", "", "", fmt.Errorf("%w: no enabled storage pool in target zone", catalog.ErrConflict)
 			}
 		}
-		host, err := selectHostForStoragePool(ctx, tx, targetHostID, targetZoneID, pool)
-		if err != nil {
-			return "", "", "", fmt.Errorf("%w: no online host mounted to target storage pool", catalog.ErrConflict)
+		host := ""
+		if targetHostID != "" {
+			var ok bool
+			err := tx.QueryRow(ctx, `SELECT EXISTS (
+				SELECT 1 FROM latticeve.host_storage_pools hsp
+				JOIN latticeve.hosts h ON h.id = hsp.host_id
+				WHERE hsp.host_id = $1::uuid AND hsp.storage_pool_id = $2::uuid AND hsp.state = 'enabled'
+					AND h.state = 'enabled' AND h.last_heartbeat_at IS NOT NULL AND h.zone_id = $3::uuid
+			)`, targetHostID, pool, targetZoneID).Scan(&ok)
+			if err != nil {
+				return "", "", "", err
+			}
+			if !ok {
+				return "", "", "", fmt.Errorf("%w: target host is not an online host for the target storage pool in the target zone", catalog.ErrConflict)
+			}
+			host = targetHostID
+		} else {
+			var err error
+			host, err = selectHostForStoragePool(ctx, tx, "", targetZoneID, pool)
+			if err != nil {
+				return "", "", "", fmt.Errorf("%w: no online host mounted to target storage pool", catalog.ErrConflict)
+			}
 		}
 		pPath, err := hostPoolPathTx(ctx, tx, host, pool)
 		if err != nil {
@@ -758,9 +882,15 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 		if format == "" {
 			format = "raw"
 		}
+		if format != "raw" && format != "qcow2" {
+			return catalog.BackupRestoreResult{}, fmt.Errorf("%w: backup volume format %q is not supported", catalog.ErrInvalidSpecification, format)
+		}
 		sizeBytes := int64Field("size_bytes")
 		if sizeBytes < minVolumeSizeBytes {
 			sizeBytes = minVolumeSizeBytes
+		}
+		if sizeBytes <= 0 || sizeBytes%512 != 0 {
+			return catalog.BackupRestoreResult{}, fmt.Errorf("%w: backup volume size must be 512-byte aligned", catalog.ErrInvalidSpecification)
 		}
 		if err := c.checkStorageQuotaTx(ctx, tx, spec.ProjectID, sizeBytes); err != nil {
 			return catalog.BackupRestoreResult{}, err
@@ -812,6 +942,9 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 		if runtime == "" {
 			runtime = "libvirt"
 		}
+		if runtime != "libvirt" && runtime != "firecracker" {
+			return catalog.BackupRestoreResult{}, fmt.Errorf("%w: unsupported VM runtime %q in backup manifest", catalog.ErrInvalidSpecification, runtime)
+		}
 		firmware := strField("firmware")
 		if firmware == "" {
 			firmware = "bios"
@@ -825,17 +958,159 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 		}
 		var cpus int
 		var memBytes, diskBytes int64
-		if err := tx.QueryRow(ctx, `SELECT cpus, memory_bytes, root_disk_bytes FROM latticeve.vm_offerings WHERE id = $1::uuid AND state = 'enabled'`, offeringID).
-			Scan(&cpus, &memBytes, &diskBytes); err != nil {
+		err := tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes
+			FROM latticeve.vm_offerings o
+			WHERE o.id = $1::uuid AND o.state = 'enabled' AND (o.project_id IS NULL OR o.project_id = $2::uuid)
+			FOR SHARE OF o`, offeringID, spec.ProjectID).Scan(&cpus, &memBytes, &diskBytes)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.BackupRestoreResult{}, fmt.Errorf("%w: instance type not found or disabled", catalog.ErrNotFound)
+		}
+		if err != nil {
+			return catalog.BackupRestoreResult{}, err
 		}
 		if srcDisk := int64Field("root_disk_bytes"); srcDisk > diskBytes {
 			diskBytes = srcDisk
 		}
+		if diskBytes <= 0 || diskBytes%512 != 0 {
+			return catalog.BackupRestoreResult{}, fmt.Errorf("%w: restored root disk size must be positive and 512-byte aligned", catalog.ErrOfferingUnavailable)
+		}
+
+		var tplPtr *string
+		var tplArch string
+		if tpl := strField("template_id"); tpl != "" {
+			if !catalog.ValidUUID(tpl) {
+				return catalog.BackupRestoreResult{}, fmt.Errorf("%w: template_id in backup manifest is invalid", catalog.ErrInvalidSpecification)
+			}
+			var tplMinCPUs int
+			var tplMinMem, tplRawSize int64
+			var tplFormat string
+			err := tx.QueryRow(ctx, `SELECT minimum_cpus, minimum_memory_bytes, coalesce(raw_size_bytes, 0), format, architecture
+				FROM latticeve.templates
+				WHERE id = $1::uuid AND state = 'ready' AND (project_id IS NULL OR project_id = $2::uuid)
+				FOR SHARE`, tpl, spec.ProjectID).Scan(&tplMinCPUs, &tplMinMem, &tplRawSize, &tplFormat, &tplArch)
+			if errors.Is(err, pgx.ErrNoRows) {
+				if runtime == "firecracker" {
+					return catalog.BackupRestoreResult{}, fmt.Errorf("%w: source template is not available to restore Firecracker VM backup (required for guest kernel)", catalog.ErrNotFound)
+				}
+				tplArch = ""
+			} else if err != nil {
+				return catalog.BackupRestoreResult{}, err
+			} else {
+				if cpus < tplMinCPUs || memBytes < tplMinMem {
+					return catalog.BackupRestoreResult{}, fmt.Errorf("%w: instance type is too small for the backup's template", catalog.ErrOfferingUnavailable)
+				}
+				if tplRawSize > diskBytes {
+					return catalog.BackupRestoreResult{}, fmt.Errorf("%w: root disk is smaller than the backup's template image", catalog.ErrOfferingUnavailable)
+				}
+				if runtime == "firecracker" && tplFormat != "" && tplFormat != "firecracker_ext4" {
+					return catalog.BackupRestoreResult{}, fmt.Errorf("%w: Firecracker VM backup references a non-Firecracker template", catalog.ErrConflict)
+				}
+				if runtime == "libvirt" && tplFormat != "" && tplFormat != "raw" {
+					return catalog.BackupRestoreResult{}, fmt.Errorf("%w: libvirt VM backup references an incompatible template format %q", catalog.ErrConflict, tplFormat)
+				}
+				tplPtr = &tpl
+			}
+		}
+
+		if err := lockProjectQuotaTx(ctx, tx, spec.ProjectID); err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+		var usedInstances, usedCPUs int64
+		var usedMemory int64
+		if err := tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(cpus),0), COALESCE(sum(memory_bytes),0)
+			FROM latticeve.virtual_machines WHERE project_id = $1 AND state <> 'deleted'`, spec.ProjectID).
+			Scan(&usedInstances, &usedCPUs, &usedMemory); err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+		usedDisk, err := storageUsedBytesTx(ctx, tx, spec.ProjectID)
+		if err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+		limits := make(map[string]int64)
+		qRows, err := tx.Query(ctx, `SELECT resource, hard_limit FROM latticeve.project_quotas WHERE project_id = $1`, spec.ProjectID)
+		if err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+		for qRows.Next() {
+			var resource string
+			var limit int64
+			if err := qRows.Scan(&resource, &limit); err != nil {
+				qRows.Close()
+				return catalog.BackupRestoreResult{}, err
+			}
+			limits[resource] = limit
+		}
+		if err := qRows.Err(); err != nil {
+			qRows.Close()
+			return catalog.BackupRestoreResult{}, err
+		}
+		qRows.Close()
+		if err := quotaExceededErr(limits, "instances", usedInstances, 1); err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+		if err := quotaExceededErr(limits, "vcpus", usedCPUs, int64(cpus)); err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+		if err := quotaExceededErr(limits, "memory_bytes", usedMemory, memBytes); err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+		if err := quotaExceededErr(limits, "storage_bytes", usedDisk, diskBytes); err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+
 		poolID, hostID, poolPath, err := selectTargetPoolHost(strField("storage_pool_id"))
 		if err != nil {
 			return catalog.BackupRestoreResult{}, err
 		}
+		if tplPtr != nil && strings.TrimSpace(tplArch) != "" {
+			var hostArch string
+			if err := tx.QueryRow(ctx, `SELECT coalesce(architecture, '') FROM latticeve.hosts WHERE id = $1::uuid`, hostID).Scan(&hostArch); err != nil {
+				return catalog.BackupRestoreResult{}, err
+			}
+			if ha := strings.ToLower(strings.TrimSpace(hostArch)); ha != "" && ha != strings.ToLower(strings.TrimSpace(tplArch)) {
+				return catalog.BackupRestoreResult{}, fmt.Errorf("%w: target host architecture %q does not match backup template architecture %q", catalog.ErrConflict, ha, tplArch)
+			}
+		}
+		var capacityBytes, reservedBytes int64
+		if err := tx.QueryRow(ctx, `SELECT capacity_bytes, reserved_bytes FROM latticeve.storage_pools WHERE id = $1::uuid FOR UPDATE`, poolID).
+			Scan(&capacityBytes, &reservedBytes); err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+		if capacityBytes-reservedBytes < diskBytes {
+			return catalog.BackupRestoreResult{}, fmt.Errorf("%w: target storage pool has %s available, but VM restore requires %s",
+				catalog.ErrConflict, formatHumanBytes(capacityBytes-reservedBytes), formatHumanBytes(diskBytes))
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.storage_pools SET reserved_bytes = reserved_bytes + $2, updated_at = clock_timestamp()
+			WHERE id = $1::uuid`, poolID, diskBytes); err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+
+		networkID := strings.TrimSpace(spec.NetworkID)
+		if networkID == "" && targetZoneID == strField("zone_id") {
+			networkID = strField("network_id")
+		}
+		var netZoneID string
+		if networkID != "" {
+			if !catalog.ValidUUID(networkID) {
+				return catalog.BackupRestoreResult{}, fmt.Errorf("%w: network_id must be a valid UUID", catalog.ErrInvalidSpecification)
+			}
+			var netState string
+			err := tx.QueryRow(ctx, `SELECT state, zone_id::text FROM latticeve.networks WHERE id = $1::uuid AND project_id = $2::uuid FOR SHARE`,
+				networkID, spec.ProjectID).Scan(&netState, &netZoneID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return catalog.BackupRestoreResult{}, fmt.Errorf("%w: network not found in project", catalog.ErrNotFound)
+			}
+			if err != nil {
+				return catalog.BackupRestoreResult{}, err
+			}
+			if netState == "deleting" || netState == "error" {
+				return catalog.BackupRestoreResult{}, fmt.Errorf("%w: network is in state %q", catalog.ErrConflict, netState)
+			}
+			if netZoneID != "" && !strings.EqualFold(netZoneID, targetZoneID) {
+				return catalog.BackupRestoreResult{}, fmt.Errorf("%w: network belongs to a different zone than the restore target", catalog.ErrConflict)
+			}
+		}
+
 		newVMID, err := newUUID()
 		if err != nil {
 			return catalog.BackupRestoreResult{}, err
@@ -843,10 +1118,6 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 		newRootDiskID, err := newUUID()
 		if err != nil {
 			return catalog.BackupRestoreResult{}, err
-		}
-		var tplPtr *string
-		if tpl := strField("template_id"); catalog.ValidUUID(tpl) {
-			tplPtr = &tpl
 		}
 		vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
 			(id, project_id, name, template_id, offering_id, runtime, firmware, tpm_enabled, state, cpus, memory_bytes, root_disk_bytes,
@@ -859,11 +1130,7 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 		if err != nil {
 			return catalog.BackupRestoreResult{}, mapConflict(err)
 		}
-		networkID := strings.TrimSpace(spec.NetworkID)
-		if networkID == "" && targetZoneID == strField("zone_id") {
-			networkID = strField("network_id")
-		}
-		if networkID != "" && catalog.ValidUUID(networkID) {
+		if networkID != "" {
 			portID, err := newUUID()
 			if err != nil {
 				return catalog.BackupRestoreResult{}, err
@@ -878,9 +1145,14 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 				return catalog.BackupRestoreResult{}, err
 			}
 			alloc, err := allocateAutoPortIPsInTx(ctx, tx, spec.ProjectID, networkID, portID, portMAC)
-			if err == nil && (alloc.IPv4 != "" || alloc.IPv6 != "") {
+			if err != nil {
+				return catalog.BackupRestoreResult{}, err
+			}
+			if alloc.IPv4 != "" || alloc.IPv6 != "" {
 				netCfg := renderCloudInitNetworkConfig(portMAC, alloc)
-				_, _ = tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET cloud_init_network_config = $2 WHERE id = $1::uuid`, newVMID, netCfg)
+				if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET cloud_init_network_config = $2 WHERE id = $1::uuid`, newVMID, netCfg); err != nil {
+					return catalog.BackupRestoreResult{}, err
+				}
 			}
 		}
 		jobID, err := insertBackupStorageJobTx(ctx, tx, spec.ProjectID, hostID, b.ID, "backup_restore", catalog.HostStorageTask{
@@ -899,6 +1171,12 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 			BackupSHA256:     b.SHA256,
 		})
 		if err != nil {
+			return catalog.BackupRestoreResult{}, err
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.vm_root_disk_intents
+			(id, vm_id, create_job_id, vm_generation, host_id, storage_pool_id, size_bytes)
+			VALUES ($1::uuid, $2::uuid, $3::uuid, 1, $4::uuid, $5::uuid, $6)`,
+			newRootDiskID, newVMID, jobID, hostID, poolID, diskBytes); err != nil {
 			return catalog.BackupRestoreResult{}, err
 		}
 		res.VM = &vm
@@ -940,17 +1218,62 @@ func (c *Catalog) DeleteBackup(ctx context.Context, actor catalog.Principal, pro
 	if err != nil {
 		return catalog.Backup{}, err
 	}
-	if cur.State == "restoring" {
-		return catalog.Backup{}, fmt.Errorf("%w: cannot delete a backup while a restore is in progress", catalog.ErrConflict)
+	if cur.State == "restoring" || cur.State == "running" {
+		return catalog.Backup{}, fmt.Errorf("%w: cannot delete a backup while a backup or restore is in progress", catalog.ErrConflict)
 	}
 	if cur.State == "deleted" || cur.State == "deleting" {
 		_ = tx.Commit(ctx)
 		return cur, nil
 	}
+	if cur.State == "queued" {
+		var runningCreate bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM latticeve.jobs
+			WHERE project_id = $1::uuid AND resource_id = $2::uuid AND resource_type = 'storage'
+				AND action = 'backup_create' AND status = 'running'
+		)`, projectID, backupID).Scan(&runningCreate); err != nil {
+			return catalog.Backup{}, err
+		}
+		if runningCreate {
+			return catalog.Backup{}, fmt.Errorf("%w: cannot delete a backup while its create job is running", catalog.ErrConflict)
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.jobs
+			SET status = 'failed', lease_owner = NULL, lease_until = NULL,
+				last_error = 'backup deleted before execution', updated_at = now()
+			WHERE project_id = $1::uuid AND resource_id = $2::uuid AND resource_type = 'storage'
+				AND action = 'backup_create' AND status = 'queued'`, projectID, backupID); err != nil {
+			return catalog.Backup{}, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.backups
+			SET state = 'deleting', error = '', updated_at = clock_timestamp()
+			WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'queued'`, backupID, projectID); err != nil {
+			return catalog.Backup{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return catalog.Backup{}, err
+		}
+		if err := c.deleteBackupObjects(ctx, cur); err != nil {
+			_, _ = c.pool.Exec(ctx, `UPDATE latticeve.backups
+				SET state = 'error', error = $3, updated_at = clock_timestamp()
+				WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'deleting'`,
+				backupID, projectID, sanitizeImportError(err.Error()))
+			return catalog.Backup{}, err
+		}
+		updated, err := scanBackup(c.pool.QueryRow(ctx, `UPDATE latticeve.backups
+			SET state = 'deleted', error = '', updated_at = clock_timestamp()
+			WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'deleting'
+			RETURNING `+backupColumns, backupID, projectID))
+		if err != nil {
+			return catalog.Backup{}, err
+		}
+		return updated, nil
+	}
 
 	if cur.SourceHostID != "" && cur.SourceType != "k3s_cluster" && cur.State != "error" {
 		var online bool
-		_ = tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.hosts WHERE id = $1::uuid AND state = 'enabled' AND last_heartbeat_at IS NOT NULL)`, cur.SourceHostID).Scan(&online)
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.hosts WHERE id = $1::uuid AND state = 'enabled' AND last_heartbeat_at IS NOT NULL)`, cur.SourceHostID).Scan(&online); err != nil {
+			return catalog.Backup{}, err
+		}
 		if online {
 			updated, err := scanBackup(tx.QueryRow(ctx, `UPDATE latticeve.backups SET state = 'deleting', updated_at = clock_timestamp()
 				WHERE id = $1::uuid AND project_id = $2::uuid RETURNING `+backupColumns, backupID, projectID))
@@ -973,20 +1296,45 @@ func (c *Catalog) DeleteBackup(ctx context.Context, actor catalog.Principal, pro
 		}
 	}
 
-	updated, err := scanBackup(tx.QueryRow(ctx, `UPDATE latticeve.backups SET state = 'deleted', updated_at = clock_timestamp()
-		WHERE id = $1::uuid AND project_id = $2::uuid RETURNING `+backupColumns, backupID, projectID))
-	if err != nil {
+	if _, err := tx.Exec(ctx, `UPDATE latticeve.backups SET state = 'deleting', updated_at = clock_timestamp()
+		WHERE id = $1::uuid AND project_id = $2::uuid`, backupID, projectID); err != nil {
 		return catalog.Backup{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Backup{}, err
 	}
-	if creds, credErr := c.GetBackupTargetCredentials(ctx, cur.BackupTargetID); credErr == nil {
-		if repo, repoErr := backup.NewRepository(creds); repoErr == nil {
-			_ = repo.Delete(ctx, cur.ObjectKey+"/disk.img")
-			_ = repo.Delete(ctx, cur.ObjectKey+"/manifest.json")
-		}
+	if err := c.deleteBackupObjects(ctx, cur); err != nil {
+		_, _ = c.pool.Exec(ctx, `UPDATE latticeve.backups
+			SET state = 'error', error = $3, updated_at = clock_timestamp()
+			WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'deleting'`,
+			backupID, projectID, sanitizeImportError(err.Error()))
+		return catalog.Backup{}, err
+	}
+	updated, err := scanBackup(c.pool.QueryRow(ctx, `UPDATE latticeve.backups
+		SET state = 'deleted', error = '', updated_at = clock_timestamp()
+		WHERE id = $1::uuid AND project_id = $2::uuid AND state = 'deleting'
+		RETURNING `+backupColumns, backupID, projectID))
+	if err != nil {
+		return catalog.Backup{}, err
 	}
 	_ = actor
 	return updated, nil
+}
+
+func (c *Catalog) deleteBackupObjects(ctx context.Context, b catalog.Backup) error {
+	creds, err := c.GetBackupTargetCredentials(ctx, b.BackupTargetID)
+	if err != nil {
+		return fmt.Errorf("load backup target credentials: %w", err)
+	}
+	repo, err := backup.NewRepository(creds)
+	if err != nil {
+		return fmt.Errorf("open backup repository: %w", err)
+	}
+	var errs []error
+	for _, key := range []string{b.ObjectKey + "/disk.img", b.ObjectKey + "/manifest.json"} {
+		if err := repo.Delete(ctx, key); err != nil {
+			errs = append(errs, fmt.Errorf("delete backup object %s: %w", key, err))
+		}
+	}
+	return errors.Join(errs...)
 }

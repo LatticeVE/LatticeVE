@@ -181,6 +181,9 @@ func validateBackupTargetFields(t *catalog.BackupTarget, secretKey, caCertPEM st
 		if err != nil {
 			return fmt.Errorf("%w: nfs_local_path must be an absolute path without '..'", catalog.ErrInvalidSpecification)
 		}
+		if localPath == "" {
+			return fmt.Errorf("%w: nfs_local_path is required for NFS backup targets", catalog.ErrInvalidSpecification)
+		}
 		t.NFSLocalPath = localPath
 		t.S3Endpoint = ""
 		t.S3Region = ""
@@ -239,23 +242,22 @@ func (c *Catalog) GetBackupTarget(ctx context.Context, targetID string) (catalog
 	return item, err
 }
 
-func (c *Catalog) GetBackupTargetCredentials(ctx context.Context, targetID string) (catalog.BackupTargetCredentials, error) {
-	if !catalog.ValidUUID(targetID) {
-		return catalog.BackupTargetCredentials{}, catalog.ErrInvalidSpecification
-	}
+const backupTargetCredentialQuery = `SELECT id::text, name, description, kind, enabled, is_default,
+		s3_endpoint, s3_region, s3_bucket, s3_prefix, s3_access_key_id,
+		(s3_secret_access_key_enc <> ''), s3_force_path_style, s3_insecure_skip_verify,
+		(s3_ca_cert_pem <> ''),
+		nfs_server, nfs_export_path, nfs_mount_options, nfs_local_path,
+		last_tested_at, last_test_ok, last_test_message, created_at, updated_at,
+		s3_secret_access_key_enc, s3_ca_cert_pem
+	FROM latticeve.backup_targets WHERE id = $1::uuid`
+
+func scanBackupTargetCredentials(ctx context.Context, row pgx.Row) (catalog.BackupTargetCredentials, error) {
 	var (
 		t         catalog.BackupTarget
 		secretEnc string
 		caPEM     string
 	)
-	err := c.pool.QueryRow(ctx, `SELECT id::text, name, description, kind, enabled, is_default,
-			s3_endpoint, s3_region, s3_bucket, s3_prefix, s3_access_key_id,
-			(s3_secret_access_key_enc <> ''), s3_force_path_style, s3_insecure_skip_verify,
-			(s3_ca_cert_pem <> ''),
-			nfs_server, nfs_export_path, nfs_mount_options, nfs_local_path,
-			last_tested_at, last_test_ok, last_test_message, created_at, updated_at,
-			s3_secret_access_key_enc, s3_ca_cert_pem
-		FROM latticeve.backup_targets WHERE id = $1::uuid`, targetID).Scan(
+	err := row.Scan(
 		&t.ID, &t.Name, &t.Description, &t.Kind, &t.Enabled, &t.IsDefault,
 		&t.S3Endpoint, &t.S3Region, &t.S3Bucket, &t.S3Prefix, &t.S3AccessKeyID,
 		&t.HasSecretKey, &t.S3ForcePathStyle, &t.S3InsecureSkipVerify,
@@ -279,6 +281,20 @@ func (c *Catalog) GetBackupTargetCredentials(ctx context.Context, targetID strin
 		creds.S3SecretAccessKey = plain
 	}
 	return creds, nil
+}
+
+func (c *Catalog) GetBackupTargetCredentials(ctx context.Context, targetID string) (catalog.BackupTargetCredentials, error) {
+	if !catalog.ValidUUID(targetID) {
+		return catalog.BackupTargetCredentials{}, catalog.ErrInvalidSpecification
+	}
+	return scanBackupTargetCredentials(ctx, c.pool.QueryRow(ctx, backupTargetCredentialQuery, targetID))
+}
+
+func getBackupTargetCredentialsTx(ctx context.Context, tx pgx.Tx, targetID string) (catalog.BackupTargetCredentials, error) {
+	if !catalog.ValidUUID(targetID) {
+		return catalog.BackupTargetCredentials{}, catalog.ErrInvalidSpecification
+	}
+	return scanBackupTargetCredentials(ctx, tx.QueryRow(ctx, backupTargetCredentialQuery, targetID))
 }
 
 func (c *Catalog) CreateBackupTarget(ctx context.Context, spec catalog.BackupTargetSpec) (catalog.BackupTarget, error) {
@@ -500,18 +516,38 @@ func (c *Catalog) DeleteBackupTarget(ctx context.Context, targetID string) error
 	if !catalog.ValidUUID(targetID) {
 		return catalog.ErrInvalidSpecification
 	}
-	tag, err := c.pool.Exec(ctx, `DELETE FROM latticeve.backup_targets WHERE id = $1::uuid`, targetID)
+	tx, err := c.pool.Begin(ctx)
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+	var lockedID string
+	if err := tx.QueryRow(ctx, `SELECT id::text FROM latticeve.backup_targets WHERE id = $1::uuid FOR UPDATE`, targetID).Scan(&lockedID); errors.Is(err, pgx.ErrNoRows) {
+		return catalog.ErrNotFound
+	} else if err != nil {
+		return err
+	}
+	var policyRefs, liveBackups bool
+	if err := tx.QueryRow(ctx, `SELECT
+		EXISTS (SELECT 1 FROM latticeve.backup_policies WHERE backup_target_id = $1::uuid),
+		EXISTS (SELECT 1 FROM latticeve.backups WHERE backup_target_id = $1::uuid AND state <> 'deleted')`, targetID).
+		Scan(&policyRefs, &liveBackups); err != nil {
+		return err
+	}
+	if policyRefs || liveBackups {
+		return fmt.Errorf("%w: backup target is referenced by existing policies or backups", catalog.ErrConflict)
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM latticeve.backups WHERE backup_target_id = $1::uuid AND state = 'deleted'`, targetID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM latticeve.backup_targets WHERE id = $1::uuid`, targetID); err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23503" {
 			return fmt.Errorf("%w: backup target is referenced by existing policies or backups", catalog.ErrConflict)
 		}
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return catalog.ErrNotFound
-	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (c *Catalog) RecordBackupTargetTest(ctx context.Context, targetID string, ok bool, message string) (catalog.BackupTarget, error) {

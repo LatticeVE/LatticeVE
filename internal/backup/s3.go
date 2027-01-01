@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -109,8 +110,8 @@ func NewS3Client(cfg S3Config) (*S3Client, error) {
 		cfg.Region = "us-east-1"
 	}
 	cfg.Prefix = strings.Trim(strings.TrimSpace(cfg.Prefix), "/")
-	if cfg.Timeout <= 0 {
-		cfg.Timeout = 30 * time.Second
+	if cfg.Timeout < 0 {
+		cfg.Timeout = 0
 	}
 
 	tlsCfg := &tls.Config{
@@ -124,14 +125,22 @@ func NewS3Client(cfg S3Config) (*S3Client, error) {
 		}
 		tlsCfg.RootCAs = pool
 	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
-		Proxy:           http.ProxyFromEnvironment,
-		TLSClientConfig: tlsCfg,
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		TLSClientConfig:       tlsCfg,
 	}
 	return &S3Client{
 		cfg:     cfg,
 		baseURL: u,
 		httpClient: &http.Client{
+			// Timeout is an optional explicit total client timeout. Leave it
+			// zero by default so large streamed backups are governed by the
+			// caller's context rather than a fixed 30-second transfer limit.
 			Timeout:   cfg.Timeout,
 			Transport: tr,
 			CheckRedirect: func(*http.Request, []*http.Request) error {

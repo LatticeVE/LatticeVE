@@ -13,6 +13,28 @@ import (
 	"github.com/latticeve/latticeve/internal/catalog"
 )
 
+func TestNewS3ClientDoesNotSetDefaultTotalTimeout(t *testing.T) {
+	prev := allowLoopbackForTest
+	allowLoopbackForTest = true
+	defer func() { allowLoopbackForTest = prev }()
+	client, err := NewS3Client(S3Config{
+		Endpoint:        "https://127.0.0.1:9000",
+		Bucket:          "latticeve-backups",
+		AccessKeyID:     "access",
+		SecretAccessKey: "secret",
+	})
+	if err != nil {
+		t.Fatalf("NewS3Client: %v", err)
+	}
+	if client.httpClient.Timeout != 0 {
+		t.Fatalf("default S3 client total timeout = %v, want 0 for streamed transfers", client.httpClient.Timeout)
+	}
+	tr, ok := client.httpClient.Transport.(*http.Transport)
+	if !ok || tr.ResponseHeaderTimeout <= 0 {
+		t.Fatalf("S3 transport must bound response headers, got %#v", client.httpClient.Transport)
+	}
+}
+
 func TestS3ClientSigV4AndOperations(t *testing.T) {
 	prev := allowLoopbackForTest
 	allowLoopbackForTest = true

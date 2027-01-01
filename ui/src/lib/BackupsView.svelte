@@ -31,6 +31,18 @@
   const projectID = $derived(catalog.scope.projectID);
   const backups = $derived((catalog.data.backups ?? []) as Backup[]);
   const targets = $derived((catalog.data['backup-targets'] ?? []) as BackupTarget[]);
+  // System viewers receive the full target catalog. Project users cannot list
+  // backup targets, so offer the default plus target IDs already referenced by
+  // this project's backups and policies (which the API accepts by ID).
+  const targetOptions = $derived.by(() => {
+    if (targets.length) {
+      return targets.filter(t => t.enabled).map(t => ({ id: t.id, label: `${t.name} (${t.kind.toUpperCase()})` }));
+    }
+    const known = new Set<string>();
+    for (const backup of backups) if (backup.backup_target_id) known.add(backup.backup_target_id);
+    for (const policy of policies) if (policy.backup_target_id) known.add(policy.backup_target_id);
+    return [...known].map(id => ({ id, label: targetName(id) }));
+  });
   const zones = $derived(catalog.data.zones ?? []);
   const vms = $derived(catalog.data.vms ?? []);
   const volumes = $derived(catalog.data.volumes ?? []);
@@ -537,10 +549,13 @@
           <span>Backup target</span>
           <select class="input" bind:value={backupTargetID}>
             <option value="">Default enabled target</option>
-            {#each targets.filter(t => t.enabled) as target (target.id)}
-              <option value={target.id}>{target.name} ({target.kind.toUpperCase()})</option>
+            {#each targetOptions as target (target.id)}
+              <option value={target.id}>{target.label}</option>
             {/each}
           </select>
+          {#if !targets.length}
+            <span class="text-xs muted">Additional backup targets are managed by system administrators.</span>
+          {/if}
         </label>
         {#if backupSourceType === 'vm'}
           <label class="row gap-2 text-xs">
@@ -597,10 +612,13 @@
           <span>Backup target</span>
           <select class="input" bind:value={policyTargetID}>
             <option value="">Default enabled target</option>
-            {#each targets.filter(t => t.enabled) as target (target.id)}
-              <option value={target.id}>{target.name} ({target.kind.toUpperCase()})</option>
+            {#each targetOptions as target (target.id)}
+              <option value={target.id}>{target.label}</option>
             {/each}
           </select>
+          {#if !targets.length}
+            <span class="text-xs muted">Additional backup targets are managed by system administrators.</span>
+          {/if}
         </label>
         <div class="row gap-3">
           <label class="stack gap-1 text-xs flex-1">

@@ -6480,6 +6480,7 @@ func testRemainingFeaturesPostgres(
 		Kind:          "nfs",
 		NFSServer:     "192.168.1.50",
 		NFSExportPath: "/export/backups",
+		NFSLocalPath:  "/mnt/latticeve/backups",
 	}); !errors.Is(err, catalog.ErrConflict) {
 		t.Fatalf("expected duplicate case-insensitive backup target name conflict, got %v", err)
 	}
@@ -6493,6 +6494,7 @@ func testRemainingFeaturesPostgres(
 		IsDefault:     true,
 		NFSServer:     "192.168.1.60",
 		NFSExportPath: "/export/archive",
+		NFSLocalPath:  "/mnt/latticeve/archive",
 	})
 	if err != nil || !bt2.IsDefault {
 		t.Fatalf("CreateBackupTarget nfs: %+v err=%v", bt2, err)

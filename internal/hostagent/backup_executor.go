@@ -38,18 +38,12 @@ func (e *VMExecutor) backupSourcePath(poolPath string, task catalog.HostStorageT
 		if !catalog.ValidUUID(task.VolumeID) {
 			return "", errors.New("backup_create volume task requires volume_id")
 		}
-		ext := "raw"
-		if task.Format == "qcow2" {
-			ext = "qcow2"
+		p, err := volumeArtifactPath(poolPath, task.ProjectID, task.VolumeID, task.Format)
+		if err != nil {
+			return "", err
 		}
-		volFile := strings.ToLower(task.VolumeID) + "." + ext
-		p := filepath.Join(projDir, "volumes", volFile)
 		if _, err := os.Stat(p); err == nil {
 			return p, nil
-		}
-		legacy := filepath.Join(poolPath, "volumes", volFile)
-		if _, err := os.Stat(legacy); err == nil {
-			return legacy, nil
 		}
 		return "", fmt.Errorf("source volume disk not found for %s", task.VolumeID)
 	default:
@@ -73,11 +67,7 @@ func (e *VMExecutor) backupRestoreDestPath(poolPath string, task catalog.HostSto
 		if !catalog.ValidUUID(task.VolumeID) {
 			return "", errors.New("backup_restore volume task requires volume_id")
 		}
-		ext := "raw"
-		if task.Format == "qcow2" {
-			ext = "qcow2"
-		}
-		return filepath.Join(projDir, "volumes", strings.ToLower(task.VolumeID)+"."+ext), nil
+		return volumeArtifactPath(poolPath, task.ProjectID, task.VolumeID, task.Format)
 	default:
 		return "", fmt.Errorf("unsupported backup source type %q", task.BackupSourceType)
 	}
@@ -99,7 +89,21 @@ func (e *VMExecutor) storageBackupCreate(ctx context.Context, task catalog.HostS
 	if err != nil {
 		return nil, err
 	}
-	size, digest, err := repo.PutFile(ctx, task.BackupObjectKey+"/disk.img", srcPath)
+	// Take a stable point-in-time local snapshot before uploading. Quiesce or
+	// pause the source VM only while this local copy is made; the long off-host
+	// upload then operates on an immutable staged file.
+	stageDir, err := os.MkdirTemp(poolPath, ".backup-stage-*")
+	if err != nil {
+		return nil, fmt.Errorf("create backup staging directory: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+	stagePath := filepath.Join(stageDir, "disk.img")
+	if err := e.withQuiescedVM(ctx, task, func() error {
+		return copyFileAtomic(ctx, srcPath, stagePath)
+	}); err != nil {
+		return nil, fmt.Errorf("stage backup disk: %w", err)
+	}
+	size, digest, err := repo.PutFile(ctx, task.BackupObjectKey+"/disk.img", stagePath)
 	if err != nil {
 		return nil, fmt.Errorf("upload backup disk: %w", err)
 	}
@@ -119,13 +123,64 @@ func (e *VMExecutor) storageBackupRestore(ctx context.Context, task catalog.Host
 	if !catalog.ValidUUID(task.BackupID) || strings.TrimSpace(task.BackupObjectKey) == "" {
 		return errors.New("invalid backup_restore task")
 	}
-	_, poolPath, err := e.storagePool(task.StoragePoolID, task.PoolPath)
+	pool, poolPath, err := e.storagePool(task.StoragePoolID, task.PoolPath)
 	if err != nil {
 		return err
 	}
 	repo, err := backup.NewRepositoryFromHostConfig(task.BackupTarget)
 	if err != nil {
 		return err
+	}
+	if task.BackupSourceType == "vm" {
+		if !catalog.ValidUUID(task.VMID) || !catalog.ValidUUID(task.RootDiskID) || task.SizeBytes <= 0 || task.SizeBytes%512 != 0 {
+			return errors.New("invalid VM backup restore task")
+		}
+		projRoot, projPath, err := openBackupProjectRoot(pool, poolPath, task.ProjectID)
+		if err != nil {
+			return err
+		}
+		defer projRoot.Close()
+		identity := DiskIdentity{
+			DiskID:       task.RootDiskID,
+			VMID:         task.VMID,
+			HostID:       e.HostID,
+			PoolID:       task.StoragePoolID,
+			ProjectID:    strings.ToLower(task.ProjectID),
+			VMGeneration: 1,
+			SizeBytes:    task.SizeBytes,
+		}
+		return WithLocalDiskLock(projRoot, task.RootDiskID, func() error {
+			if _, err := initializeRootDiskLocked(projRoot, identity); err != nil {
+				return err
+			}
+			fileName := "root.qcow2"
+			format := "qcow2"
+			if task.Runtime == "firecracker" {
+				fileName = "rootfs.ext4"
+				format = "raw"
+			}
+			destPath := filepath.Join(projPath, strings.ToLower(task.RootDiskID), fileName)
+			if _, _, err := repo.GetToFile(ctx, task.BackupObjectKey+"/disk.img", destPath, task.BackupSHA256); err != nil {
+				return fmt.Errorf("download backup disk: %w", err)
+			}
+			if err := resizeVolumeArtifact(ctx, e.Runner, destPath, format, task.SizeBytes); err != nil {
+				return fmt.Errorf("restore root disk size: %w", err)
+			}
+			var state DiskArtifactState
+			var inspectErr error
+			if task.Runtime == "firecracker" {
+				state, inspectErr = InspectExt4RootDisk(projRoot, identity)
+			} else {
+				state, inspectErr = InspectRootDisk(projRoot, identity)
+			}
+			if inspectErr != nil {
+				return inspectErr
+			}
+			if state != DiskPresent {
+				return fmt.Errorf("restored root disk %s is not ready (state=%s)", task.RootDiskID, state)
+			}
+			return nil
+		})
 	}
 	destPath, err := e.backupRestoreDestPath(poolPath, task)
 	if err != nil {
@@ -134,7 +189,30 @@ func (e *VMExecutor) storageBackupRestore(ctx context.Context, task catalog.Host
 	if _, _, err := repo.GetToFile(ctx, task.BackupObjectKey+"/disk.img", destPath, task.BackupSHA256); err != nil {
 		return fmt.Errorf("download backup disk: %w", err)
 	}
+	if task.BackupSourceType == "volume" {
+		if err := resizeVolumeArtifact(ctx, e.Runner, destPath, task.Format, task.SizeBytes); err != nil {
+			return fmt.Errorf("restore volume disk size: %w", err)
+		}
+	}
 	return nil
+}
+
+func openBackupProjectRoot(pool *os.Root, poolPath, projectID string) (*os.Root, string, error) {
+	if !catalog.ValidUUID(projectID) {
+		return nil, "", errors.New("invalid backup project ID")
+	}
+	if err := ensureDirMode(pool, "projects", 0o711); err != nil {
+		return nil, "", err
+	}
+	rel := filepath.Join("projects", strings.ToLower(projectID))
+	if err := ensureDirMode(pool, rel, 0o711); err != nil {
+		return nil, "", err
+	}
+	root, err := pool.OpenRoot(rel)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, filepath.Join(poolPath, rel), nil
 }
 
 func (e *VMExecutor) storageBackupDelete(ctx context.Context, task catalog.HostStorageTask) error {
@@ -149,4 +227,42 @@ func (e *VMExecutor) storageBackupDelete(ctx context.Context, task catalog.HostS
 		return err
 	}
 	return repo.Delete(ctx, task.BackupObjectKey+"/manifest.json")
+}
+
+// CleanupStaleBackupStaging removes leftover .backup-stage-* directories from
+// configured storage pools. Call on host-agent startup before accepting tasks.
+func (e *VMExecutor) CleanupStaleBackupStaging() error {
+	if e == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(e.PoolPaths))
+	var errs []error
+	for _, raw := range e.PoolPaths {
+		poolPath := strings.TrimSpace(raw)
+		if poolPath == "" {
+			continue
+		}
+		clean := filepath.Clean(poolPath)
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		entries, err := os.ReadDir(clean)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("read storage pool %s: %w", clean, err))
+			continue
+		}
+		for _, entry := range entries {
+			if !strings.HasPrefix(entry.Name(), ".backup-stage-") || !entry.IsDir() {
+				continue
+			}
+			if err := os.RemoveAll(filepath.Join(clean, entry.Name())); err != nil {
+				errs = append(errs, fmt.Errorf("remove stale backup staging dir %s: %w", entry.Name(), err))
+			}
+		}
+	}
+	return errors.Join(errs...)
 }

@@ -823,9 +823,20 @@ func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorag
 }
 
 func (e *VMExecutor) withQuiescedVM(ctx context.Context, task catalog.HostStorageTask, fn func() error) (err error) {
-	quiesce := task.Quiesce && task.Runtime != "firecracker" && e.Libvirt != nil
+	quiesce := task.Quiesce && task.Runtime != "firecracker" && e.Libvirt != nil && catalog.ValidUUID(task.VMID)
 	pause := task.PauseVM && catalog.ValidUUID(task.VMID)
 	var frozen, suspended bool
+	if quiesce {
+		state, stateErr := e.Libvirt.DomainState(ctx, task.VMID)
+		if stateErr != nil {
+			return stateErr
+		}
+		if state == "shut off" || state == "missing" {
+			quiesce = false
+		} else if state != "running" && state != "paused" {
+			return fmt.Errorf("cannot quiesce VM %s in state %q", task.VMID, state)
+		}
+	}
 	if quiesce {
 		if err := e.Libvirt.FreezeFS(ctx, task.VMID); err != nil {
 			return err

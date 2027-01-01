@@ -272,6 +272,9 @@ func run() error {
 			ISOCacheDir:         isoCacheDir,
 			Templates:           taskClient,
 		}
+		if err := executor.CleanupStaleBackupStaging(); err != nil {
+			log.Printf("cleanup stale backup staging dirs: %v", err)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
