@@ -1,0 +1,1135 @@
+package lvecli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/version"
+	"golang.org/x/term"
+)
+
+// App encapsulates CLI IO and hooks so commands can be unit tested cleanly.
+type App struct {
+	Stdin   io.Reader
+	Stdout  io.Writer
+	Stderr  io.Writer
+	IsTTY   func() bool
+	ExecSSH func(ctx context.Context, args []string) error
+}
+
+// NewApp creates an App wired to standard OS streams and the system ssh binary.
+func NewApp() *App {
+	app := &App{
+		Stdin:  os.Stdin,
+		Stdout: os.Stdout,
+		Stderr: os.Stderr,
+		IsTTY: func() bool {
+			return term.IsTerminal(int(os.Stdin.Fd()))
+		},
+	}
+	app.ExecSSH = func(ctx context.Context, args []string) error {
+		cmd := exec.CommandContext(ctx, "ssh", args...)
+		cmd.Stdin = app.Stdin
+		cmd.Stdout = app.Stdout
+		cmd.Stderr = app.Stderr
+		return cmd.Run()
+	}
+	return app
+}
+
+func (a *App) printJSON(v any) error {
+	enc := json.NewEncoder(a.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func (a *App) newTabWriter() *tabwriter.Writer {
+	return tabwriter.NewWriter(a.Stdout, 0, 4, 2, ' ', 0)
+}
+
+func formatBytes(b int64) string {
+	const (
+		gib = int64(1 << 30)
+		mib = int64(1 << 20)
+	)
+	switch {
+	case b >= gib && b%gib == 0:
+		return fmt.Sprintf("%d GiB", b/gib)
+	case b >= gib:
+		return fmt.Sprintf("%.1f GiB", float64(b)/float64(gib))
+	case b >= mib:
+		return fmt.Sprintf("%d MiB", b/mib)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}
+
+func parseGlobalFlags(args []string) (GlobalFlags, []string, error) {
+	var g GlobalFlags
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		key := arg
+		val := ""
+		hasEq := false
+		if eq := strings.IndexByte(arg, '='); eq > 0 {
+			key = arg[:eq]
+			val = arg[eq+1:]
+			hasEq = true
+		}
+		next := func() (string, error) {
+			if hasEq {
+				return val, nil
+			}
+			if i+1 >= len(args) {
+				return "", fmt.Errorf("flag %s requires a value", key)
+			}
+			i++
+			return args[i], nil
+		}
+		switch key {
+		case "--config":
+			v, err := next()
+			if err != nil {
+				return g, nil, err
+			}
+			g.ConfigPath = v
+		case "--context", "-c":
+			v, err := next()
+			if err != nil {
+				return g, nil, err
+			}
+			g.Context = v
+		case "--endpoint":
+			v, err := next()
+			if err != nil {
+				return g, nil, err
+			}
+			g.Endpoint = v
+		case "--api-key":
+			v, err := next()
+			if err != nil {
+				return g, nil, err
+			}
+			g.APIKey = v
+		case "--project", "-p":
+			v, err := next()
+			if err != nil {
+				return g, nil, err
+			}
+			g.Project = v
+		case "--ca-file":
+			v, err := next()
+			if err != nil {
+				return g, nil, err
+			}
+			g.CAFile = v
+		case "--insecure":
+			g.HasInsec = true
+			if hasEq {
+				g.Insecure = val == "true" || val == "1"
+			} else {
+				g.Insecure = true
+			}
+		case "--json":
+			g.JSON = true
+		default:
+			rest = append(rest, args[i:]...)
+			return g, rest, nil
+		}
+	}
+	return g, rest, nil
+}
+
+func (a *App) printRootUsage() {
+	fmt.Fprint(a.Stderr, `lve — LatticeVE operator CLI
+
+Usage:
+  lve [global flags] <command> [subcommand] [flags]
+
+Global flags:
+  --config PATH       Path to CLI config file (default: ~/.config/latticeve/config.json)
+  --context, -c NAME  Override active context
+  --endpoint URL      Override controller URL (env: LVE_ENDPOINT)
+  --api-key KEY       Override API key (env: LVE_API_KEY)
+  --project, -p REF   Override project ID or name (env: LVE_PROJECT)
+  --ca-file PATH      Custom CA PEM bundle (env: LVE_CA_FILE)
+  --insecure          Skip TLS certificate verification
+  --json              Emit machine-readable JSON output
+
+Commands:
+  login       Authenticate and save a named controller context
+  context     Manage saved controller contexts
+  project     List accessible projects
+  vm          Manage virtual machines (list, get, create, start, stop, delete, console, ssh)
+  k3s         Manage K3s clusters (list, kubeconfig)
+  template    Manage templates (list, upload)
+  dns         Manage VPC internal DNS records (list, add, delete)
+  pci         Inspect passthrough-enabled PCI/GPU devices
+  version     Print CLI version information
+  help        Show help for lve
+`)
+}
+
+// Run executes the CLI command line and returns an error on failure.
+func (a *App) Run(ctx context.Context, args []string) error {
+	g, rest, err := parseGlobalFlags(args)
+	if err != nil {
+		return err
+	}
+	if len(rest) == 0 {
+		a.printRootUsage()
+		return nil
+	}
+	cmd := rest[0]
+	subArgs := rest[1:]
+
+	switch cmd {
+	case "help", "-h", "--help":
+		a.printRootUsage()
+		return nil
+	case "version":
+		return a.cmdVersion(g, subArgs)
+	case "login":
+		return a.cmdLogin(ctx, g, subArgs)
+	case "context", "ctx":
+		return a.cmdContext(g, subArgs)
+	case "project", "projects":
+		return a.cmdProject(ctx, g, subArgs)
+	case "vm", "vms":
+		return a.cmdVM(ctx, g, subArgs)
+	case "k3s":
+		return a.cmdK3s(ctx, g, subArgs)
+	case "template", "templates":
+		return a.cmdTemplate(ctx, g, subArgs)
+	case "dns":
+		return a.cmdDNS(ctx, g, subArgs)
+	case "pci":
+		return a.cmdPCI(ctx, g, subArgs)
+	default:
+		return fmt.Errorf("unknown command %q (run `lve help` for usage)", cmd)
+	}
+}
+
+func (a *App) loadClient(g GlobalFlags) (*Config, EffectiveOptions, *Client, error) {
+	cfgPath := strings.TrimSpace(g.ConfigPath)
+	if cfgPath == "" {
+		cfgPath = ConfigPath()
+	}
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		return nil, EffectiveOptions{}, nil, err
+	}
+	opts := ResolveOptions(cfg, g)
+	client, err := NewClient(opts.Endpoint, opts.APIKey, opts.CAFile, opts.Insecure)
+	if err != nil {
+		return nil, opts, nil, err
+	}
+	return cfg, opts, client, nil
+}
+
+func (a *App) newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	return fs
+}
+
+func (a *App) cmdVersion(g GlobalFlags, args []string) error {
+	fs := a.newFlagSet("lve version")
+	asJSON := fs.Bool("json", g.JSON, "Print version as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *asJSON {
+		return a.printJSON(map[string]string{
+			"version":    version.Version,
+			"commit":     version.Commit,
+			"build_date": version.BuildDate,
+		})
+	}
+	fmt.Fprintln(a.Stdout, version.Format("lve"))
+	return nil
+}
+
+func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) error {
+	fs := a.newFlagSet("lve login")
+	endpoint := fs.String("endpoint", g.Endpoint, "Controller base URL (e.g. https://cloud.example.com:8443)")
+	apiKey := fs.String("api-key", g.APIKey, "API key (lve_ak_...) or bearer token")
+	apiKeyStdin := fs.Bool("api-key-stdin", false, "Read API key from stdin")
+	ctxName := fs.String("context", g.Context, "Context name to save (default: active or 'default')")
+	project := fs.String("project", g.Project, "Default project ID or name")
+	caFile := fs.String("ca-file", g.CAFile, "PEM CA bundle file for verifying the controller")
+	insecure := fs.Bool("insecure", g.Insecure, "Skip TLS certificate verification")
+	asJSON := fs.Bool("json", g.JSON, "Emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfgPath := strings.TrimSpace(g.ConfigPath)
+	if cfgPath == "" {
+		cfgPath = ConfigPath()
+	}
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+	name := strings.TrimSpace(*ctxName)
+	if name == "" {
+		name = cfg.CurrentContext
+	}
+	if name == "" {
+		name = DefaultContextName
+	}
+
+	ep := strings.TrimRight(strings.TrimSpace(*endpoint), "/")
+	if ep == "" {
+		ep = firstEnv("LVE_ENDPOINT", "LATTICEVE_ENDPOINT")
+	}
+	key := strings.TrimSpace(*apiKey)
+	if *apiKeyStdin {
+		raw, err := io.ReadAll(io.LimitReader(a.Stdin, 4096))
+		if err != nil {
+			return fmt.Errorf("read API key from stdin: %w", err)
+		}
+		key = strings.TrimSpace(string(raw))
+	}
+	if key == "" {
+		key = firstEnv("LVE_API_KEY", "LATTICEVE_API_KEY")
+	}
+	if key == "" && a.IsTTY != nil && a.IsTTY() {
+		fmt.Fprint(a.Stderr, "API key: ")
+		raw, err := term.ReadPassword(int(os.Stdin.Fd()))
+		fmt.Fprintln(a.Stderr)
+		if err != nil {
+			return fmt.Errorf("read API key: %w", err)
+		}
+		key = strings.TrimSpace(string(raw))
+	}
+
+	client, err := NewClient(ep, key, *caFile, *insecure)
+	if err != nil {
+		return err
+	}
+	me, err := client.AuthMe(ctx)
+	if err != nil {
+		return fmt.Errorf("verify credentials against %s: %w", ep, err)
+	}
+
+	projectID := strings.TrimSpace(*project)
+	if projectID != "" {
+		projectID, err = client.ResolveProjectID(ctx, projectID)
+		if err != nil {
+			return err
+		}
+	} else if projects, pErr := client.ListProjects(ctx); pErr == nil && len(projects) == 1 {
+		projectID = projects[0].ID
+	}
+
+	cfg.Contexts[name] = &ContextConfig{
+		Endpoint:  ep,
+		APIKey:    key,
+		ProjectID: projectID,
+		CAFile:    strings.TrimSpace(*caFile),
+		Insecure:  *insecure,
+	}
+	cfg.CurrentContext = name
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		return err
+	}
+	if *asJSON {
+		return a.printJSON(map[string]any{
+			"context":     name,
+			"endpoint":    ep,
+			"project_id":  projectID,
+			"subject":     me.Subject,
+			"system_role": me.SystemRole,
+			"config_path": cfgPath,
+		})
+	}
+	fmt.Fprintf(a.Stdout, "Logged in as %s on context %q (%s)\n", me.Subject, name, ep)
+	if projectID != "" {
+		fmt.Fprintf(a.Stdout, "Default project: %s\n", projectID)
+	}
+	fmt.Fprintf(a.Stdout, "Saved config: %s\n", cfgPath)
+	return nil
+}
+
+func (a *App) cmdContext(g GlobalFlags, args []string) error {
+	sub := "list"
+	if len(args) > 0 {
+		sub = args[0]
+		args = args[1:]
+	}
+	cfgPath := strings.TrimSpace(g.ConfigPath)
+	if cfgPath == "" {
+		cfgPath = ConfigPath()
+	}
+	cfg, err := LoadConfig(cfgPath)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "list", "ls":
+		names := cfg.SortedContextNames()
+		if g.JSON {
+			return a.printJSON(cfg)
+		}
+		if len(names) == 0 {
+			fmt.Fprintln(a.Stdout, "No contexts configured. Run `lve login --endpoint <url>` to add one.")
+			return nil
+		}
+		tw := a.newTabWriter()
+		fmt.Fprintln(tw, "CURRENT\tNAME\tENDPOINT\tPROJECT")
+		for _, n := range names {
+			c := cfg.Contexts[n]
+			mark := ""
+			if n == cfg.CurrentContext {
+				mark = "*"
+			}
+			proj := c.ProjectID
+			if proj == "" {
+				proj = "-"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", mark, n, c.Endpoint, proj)
+		}
+		return tw.Flush()
+	case "current":
+		if cfg.CurrentContext == "" {
+			return errors.New("no active context")
+		}
+		fmt.Fprintln(a.Stdout, cfg.CurrentContext)
+		return nil
+	case "use":
+		if len(args) != 1 {
+			return errors.New("usage: lve context use <name>")
+		}
+		name := strings.TrimSpace(args[0])
+		if _, ok := cfg.Contexts[name]; !ok {
+			return fmt.Errorf("context %q not found", name)
+		}
+		cfg.CurrentContext = name
+		if err := SaveConfig(cfgPath, cfg); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "Switched to context %q\n", name)
+		return nil
+	case "set-project":
+		if len(args) != 1 {
+			return errors.New("usage: lve context set-project <project-id-or-name>")
+		}
+		name := cfg.CurrentContext
+		if g.Context != "" {
+			name = g.Context
+		}
+		saved, ok := cfg.Contexts[name]
+		if !ok {
+			return fmt.Errorf("context %q not found", name)
+		}
+		client, err := NewClient(saved.Endpoint, saved.APIKey, saved.CAFile, saved.Insecure)
+		if err != nil {
+			return err
+		}
+		projectID, err := client.ResolveProjectID(context.Background(), args[0])
+		if err != nil {
+			return err
+		}
+		saved.ProjectID = projectID
+		if err := SaveConfig(cfgPath, cfg); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "Set default project for context %q to %s\n", name, projectID)
+		return nil
+	case "delete", "rm":
+		if len(args) != 1 {
+			return errors.New("usage: lve context delete <name>")
+		}
+		name := strings.TrimSpace(args[0])
+		if _, ok := cfg.Contexts[name]; !ok {
+			return fmt.Errorf("context %q not found", name)
+		}
+		delete(cfg.Contexts, name)
+		if cfg.CurrentContext == name {
+			remaining := cfg.SortedContextNames()
+			if len(remaining) > 0 {
+				cfg.CurrentContext = remaining[0]
+			} else {
+				cfg.CurrentContext = ""
+			}
+		}
+		if err := SaveConfig(cfgPath, cfg); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "Deleted context %q\n", name)
+		return nil
+	default:
+		return fmt.Errorf("unknown context subcommand %q (expected list, current, use, set-project, delete)", sub)
+	}
+}
+
+func (a *App) cmdProject(ctx context.Context, g GlobalFlags, args []string) error {
+	sub := "list"
+	if len(args) > 0 {
+		sub = args[0]
+	}
+	if sub != "list" && sub != "ls" {
+		return fmt.Errorf("unknown project subcommand %q (expected list)", sub)
+	}
+	_, _, client, err := a.loadClient(g)
+	if err != nil {
+		return err
+	}
+	projects, err := client.ListProjects(ctx)
+	if err != nil {
+		return err
+	}
+	if g.JSON {
+		return a.printJSON(projects)
+	}
+	tw := a.newTabWriter()
+	fmt.Fprintln(tw, "ID\tNAME\tSTATE")
+	for _, p := range projects {
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", p.ID, p.Name, p.State)
+	}
+	return tw.Flush()
+}
+
+func (a *App) cmdVM(ctx context.Context, g GlobalFlags, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: lve vm <list|get|create|start|stop|delete|console|ssh> ...")
+	}
+	sub := args[0]
+	rest := args[1:]
+	_, opts, client, err := a.loadClient(g)
+	if err != nil {
+		return err
+	}
+	projectID, err := client.ResolveProjectID(ctx, opts.Project)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "list", "ls":
+		vms, err := client.ListVMs(ctx, projectID)
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(vms)
+		}
+		tw := a.newTabWriter()
+		fmt.Fprintln(tw, "ID\tNAME\tSTATE\tRUNTIME\tVCPU\tMEMORY\tDISK\tHOST")
+		for _, vm := range vms {
+			host := "-"
+			if vm.HostID != "" {
+				host = shortID(vm.HostID)
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+				shortID(vm.ID), vm.Name, vm.State, vm.Runtime, vm.CPUs,
+				formatBytes(vm.MemoryBytes), formatBytes(vm.RootDiskBytes), host)
+		}
+		return tw.Flush()
+
+	case "get":
+		if len(rest) != 1 {
+			return errors.New("usage: lve vm get <vm-id-or-name>")
+		}
+		vm, err := client.ResolveVM(ctx, projectID, rest[0])
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(vm)
+		}
+		nics, _ := client.ListVMNICs(ctx, projectID, vm.ID)
+		pci, _ := client.ListVMPCIDevices(ctx, projectID, vm.ID)
+		tw := a.newTabWriter()
+		fmt.Fprintf(tw, "ID:\t%s\nName:\t%s\nState:\t%s\nRuntime:\t%s\nCPUs:\t%d\nMemory:\t%s\nRoot Disk:\t%s\n",
+			vm.ID, vm.Name, vm.State, vm.Runtime, vm.CPUs, formatBytes(vm.MemoryBytes), formatBytes(vm.RootDiskBytes))
+		if vm.HostID != "" {
+			fmt.Fprintf(tw, "Host:\t%s\n", vm.HostID)
+		}
+		if vm.Firmware != "" {
+			fmt.Fprintf(tw, "Firmware:\t%s\n", vm.Firmware)
+		}
+		for i, n := range nics {
+			fmt.Fprintf(tw, "NIC %d:\t%s ips=%s fip=%s\n", i, n.MAC, strings.Join(n.IPAddresses, ","), n.FloatingIP)
+		}
+		for _, d := range pci {
+			fmt.Fprintf(tw, "PCI:\t%s %s (%s)\n", d.PCIAddress, d.DeviceName, d.DeviceType)
+		}
+		return tw.Flush()
+
+	case "create":
+		fs := a.newFlagSet("lve vm create")
+		tplRef := fs.String("template", "", "Template ID or name")
+		isoRef := fs.String("iso", "", "Boot ISO UUID")
+		offRef := fs.String("instance-type", "", "Instance type ID or name")
+		netRef := fs.String("network", "", "Network ID or name")
+		sshKeyRef := fs.String("ssh-key", "", "SSH key ID or name")
+		poolID := fs.String("storage-pool", "", "Storage pool UUID")
+		firmware := fs.String("firmware", "", "Guest firmware (bios, uefi, uefi_secure)")
+		tpm := fs.Bool("tpm", false, "Enable emulated vTPM 2.0")
+		rootDiskGiB := fs.Int64("root-disk-gb", 0, "Custom root disk size in GiB")
+		pciList := fs.String("pci-device", "", "Comma-separated PCI device UUIDs")
+		userDataFile := fs.String("user-data-file", "", "Path to cloud-init user-data file")
+		wait := fs.Bool("wait", false, "Wait for VM creation job to finish")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) == 0 {
+			return errors.New("usage: lve vm create <name> --template <tpl> --instance-type <type> [flags]")
+		}
+		vmName := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if *tplRef == "" && *isoRef == "" {
+			return errors.New("one of --template or --iso is required")
+		}
+		if *offRef == "" {
+			return errors.New("--instance-type is required")
+		}
+
+		req := VMCreateRequest{
+			Name:          vmName,
+			StoragePoolID: strings.TrimSpace(*poolID),
+			Firmware:      strings.TrimSpace(*firmware),
+		}
+		if *tpm {
+			v := true
+			req.TPMEnabled = &v
+		}
+		if *rootDiskGiB > 0 {
+			req.RootDiskBytes = *rootDiskGiB << 30
+		}
+		if *tplRef != "" {
+			tpl, err := client.ResolveTemplate(ctx, projectID, *tplRef)
+			if err != nil {
+				return err
+			}
+			req.TemplateID = tpl.ID
+		}
+		if *isoRef != "" {
+			req.ISOID = strings.TrimSpace(*isoRef)
+		}
+		off, err := client.ResolveOffering(ctx, projectID, *offRef)
+		if err != nil {
+			return err
+		}
+		req.OfferingID = off.ID
+		if *netRef != "" {
+			netObj, err := client.ResolveNetwork(ctx, projectID, *netRef)
+			if err != nil {
+				return err
+			}
+			req.NetworkID = netObj.ID
+		}
+		if *sshKeyRef != "" {
+			keyObj, err := client.ResolveSSHKey(ctx, projectID, *sshKeyRef)
+			if err != nil {
+				return err
+			}
+			req.SSHKeyIDs = []string{keyObj.ID}
+		}
+		if *pciList != "" {
+			for _, id := range strings.Split(*pciList, ",") {
+				if trimmed := strings.TrimSpace(id); trimmed != "" {
+					req.PCIDeviceIDs = append(req.PCIDeviceIDs, trimmed)
+				}
+			}
+		}
+		if *userDataFile != "" {
+			raw, err := os.ReadFile(*userDataFile)
+			if err != nil {
+				return err
+			}
+			req.CloudInitUserData = string(raw)
+		}
+
+		vm, jobID, err := client.CreateVM(ctx, projectID, req, "")
+		if err != nil {
+			return err
+		}
+		if *wait && jobID != "" {
+			if _, err := client.WaitJob(ctx, projectID, jobID, 2*time.Second); err != nil {
+				return err
+			}
+			if refreshed, rErr := client.ResolveVM(ctx, projectID, vm.ID); rErr == nil {
+				vm = refreshed
+			}
+		}
+		if *asJSON {
+			return a.printJSON(map[string]any{"vm": vm, "job_id": jobID})
+		}
+		fmt.Fprintf(a.Stdout, "VM %s (%s) state=%s job=%s\n", vm.Name, vm.ID, vm.State, jobID)
+		return nil
+
+	case "start", "stop", "delete", "rm":
+		action := sub
+		if action == "rm" {
+			action = "delete"
+		}
+		fs := a.newFlagSet("lve vm " + sub)
+		wait := fs.Bool("wait", false, "Wait for job completion")
+		if len(rest) == 0 {
+			return fmt.Errorf("usage: lve vm %s <vm-id-or-name> [--wait]", sub)
+		}
+		vmRef := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		vm, err := client.ResolveVM(ctx, projectID, vmRef)
+		if err != nil {
+			return err
+		}
+		updated, jobID, err := client.ActOnVM(ctx, projectID, vm.ID, action, "")
+		if err != nil {
+			return err
+		}
+		if *wait && jobID != "" {
+			if _, err := client.WaitJob(ctx, projectID, jobID, 2*time.Second); err != nil {
+				return err
+			}
+		}
+		if opts.JSON {
+			return a.printJSON(map[string]any{"vm": updated, "job_id": jobID})
+		}
+		fmt.Fprintf(a.Stdout, "Queued %s for VM %s (%s), job=%s\n", action, vm.Name, vm.ID, jobID)
+		return nil
+
+	case "console":
+		fs := a.newFlagSet("lve vm console")
+		urlOnly := fs.Bool("url-only", false, "Print only the web console URL for KVM VMs")
+		localPort := fs.Int("local-port", 0, "Local TCP port for KVM VNC proxy (0 = ephemeral)")
+		if len(rest) == 0 {
+			return errors.New("usage: lve vm console <vm-id-or-name> [--url-only] [--local-port PORT]")
+		}
+		vmRef := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		vm, err := client.ResolveVM(ctx, projectID, vmRef)
+		if err != nil {
+			return err
+		}
+		return RunConsole(ctx, client, projectID, vm, ConsoleOptions{
+			URLOnly:   *urlOnly,
+			LocalPort: *localPort,
+			Stdin:     a.Stdin,
+			Stdout:    a.Stdout,
+			Stderr:    a.Stderr,
+			IsTTY:     a.IsTTY,
+		})
+
+	case "ssh":
+		fs := a.newFlagSet("lve vm ssh")
+		user := fs.String("user", "", "SSH username")
+		identity := fs.String("identity", "", "Path to SSH private key")
+		port := fs.Int("port", 22, "SSH port")
+		printIP := fs.Bool("print-ip", false, "Print selected IP address and exit")
+		dryRun := fs.Bool("dry-run", false, "Print ssh command without executing")
+		fs.StringVar(user, "l", "", "SSH username")
+		fs.StringVar(identity, "i", "", "Path to SSH private key")
+		fs.IntVar(port, "p", 22, "SSH port")
+		if len(rest) == 0 {
+			return errors.New("usage: lve vm ssh <vm-id-or-name> [flags] [-- ssh-args...]")
+		}
+		vmRef := rest[0]
+		var flagPart, extraSSH []string
+		for i := 1; i < len(rest); i++ {
+			if rest[i] == "--" {
+				extraSSH = rest[i+1:]
+				break
+			}
+			flagPart = append(flagPart, rest[i])
+		}
+		if err := fs.Parse(flagPart); err != nil {
+			return err
+		}
+		vm, err := client.ResolveVM(ctx, projectID, vmRef)
+		if err != nil {
+			return err
+		}
+		nics, err := client.ListVMNICs(ctx, projectID, vm.ID)
+		if err != nil {
+			return err
+		}
+		addr, err := SelectSSHAddress(nics)
+		if err != nil {
+			return err
+		}
+		if *printIP {
+			fmt.Fprintln(a.Stdout, addr)
+			return nil
+		}
+		sshArgs := BuildSSHArgs(addr, *user, *identity, *port, extraSSH)
+		if *dryRun {
+			fmt.Fprintf(a.Stdout, "ssh %s\n", strings.Join(sshArgs, " "))
+			return nil
+		}
+		return a.ExecSSH(ctx, sshArgs)
+
+	default:
+		return fmt.Errorf("unknown vm subcommand %q", sub)
+	}
+}
+
+func (a *App) cmdK3s(ctx context.Context, g GlobalFlags, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: lve k3s <list|kubeconfig> ...")
+	}
+	sub := args[0]
+	rest := args[1:]
+	_, opts, client, err := a.loadClient(g)
+	if err != nil {
+		return err
+	}
+	projectID, err := client.ResolveProjectID(ctx, opts.Project)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "list", "ls":
+		clusters, err := client.ListK3sClusters(ctx, projectID)
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(clusters)
+		}
+		tw := a.newTabWriter()
+		fmt.Fprintln(tw, "ID\tNAME\tSTATE\tVERSION\tRUNTIME\tCP/WORKERS\tCNI")
+		for _, c := range clusters {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d/%d\t%s\n",
+				shortID(c.ID), c.Name, c.State, c.K3sVersion, c.Runtime,
+				c.ControlPlaneCount, c.WorkerCount, c.CNI)
+		}
+		return tw.Flush()
+
+	case "kubeconfig":
+		fs := a.newFlagSet("lve k3s kubeconfig")
+		merge := fs.Bool("merge", false, "Merge into ~/.kube/config (or --kubeconfig)")
+		kubeconfigPath := fs.String("kubeconfig", "", "Target kubeconfig path for --merge")
+		outputPath := fs.String("output", "", "Write kubeconfig to a file instead of stdout")
+		contextName := fs.String("context-name", "", "Context name when merging (default: lve-<cluster>)")
+		setCurrent := fs.Bool("set-current", true, "Set merged cluster as current-context")
+		if len(rest) == 0 {
+			return errors.New("usage: lve k3s kubeconfig <cluster-id-or-name> [--merge] [--output PATH]")
+		}
+		clusterRef := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		cluster, err := client.ResolveCluster(ctx, projectID, clusterRef)
+		if err != nil {
+			return err
+		}
+		incoming, err := client.GetK3sKubeconfig(ctx, projectID, cluster.ID)
+		if err != nil {
+			return err
+		}
+		if *merge {
+			targetPath, err := DefaultKubeconfigPath(*kubeconfigPath)
+			if err != nil {
+				return err
+			}
+			var existing []byte
+			if raw, rErr := os.ReadFile(targetPath); rErr == nil {
+				existing = raw
+			} else if !errors.Is(rErr, os.ErrNotExist) {
+				return rErr
+			}
+			ctxName := strings.TrimSpace(*contextName)
+			if ctxName == "" {
+				ctxName = "lve-" + strings.ToLower(strings.ReplaceAll(cluster.Name, " ", "-"))
+			}
+			merged, err := MergeKubeconfig(existing, incoming, ctxName, *setCurrent)
+			if err != nil {
+				return err
+			}
+			if err := WriteFileAtomic(targetPath, merged); err != nil {
+				return err
+			}
+			fmt.Fprintf(a.Stdout, "Merged context %q into %s\n", ctxName, targetPath)
+			return nil
+		}
+		if *outputPath != "" {
+			if err := WriteFileAtomic(*outputPath, incoming); err != nil {
+				return err
+			}
+			fmt.Fprintf(a.Stdout, "Wrote kubeconfig for %q to %s\n", cluster.Name, *outputPath)
+			return nil
+		}
+		_, err = a.Stdout.Write(incoming)
+		return err
+
+	default:
+		return fmt.Errorf("unknown k3s subcommand %q (expected list, kubeconfig)", sub)
+	}
+}
+
+func (a *App) cmdTemplate(ctx context.Context, g GlobalFlags, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: lve template <list|upload> ...")
+	}
+	sub := args[0]
+	rest := args[1:]
+	_, opts, client, err := a.loadClient(g)
+	if err != nil {
+		return err
+	}
+	projectID, err := client.ResolveProjectID(ctx, opts.Project)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "list", "ls":
+		items, err := client.ListTemplates(ctx, projectID)
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(items)
+		}
+		tw := a.newTabWriter()
+		fmt.Fprintln(tw, "ID\tNAME\tOS\tFORMAT\tARCH\tSTATE\tSIZE")
+		for _, t := range items {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				shortID(t.ID), t.Name, t.OSType, t.Format, t.Architecture, t.State, formatBytes(t.RawSizeBytes))
+		}
+		return tw.Flush()
+
+	case "upload":
+		fs := a.newFlagSet("lve template upload")
+		name := fs.String("name", "", "Template name (required)")
+		imageRef := fs.String("image-ref", "", "Image reference (defaults to base filename)")
+		osType := fs.String("os", "linux", "OS type (linux, windows, freebsd, other)")
+		format := fs.String("format", "raw", "Template format (raw, firecracker_ext4)")
+		arch := fs.String("arch", "amd64", "Architecture (amd64, arm64)")
+		firmware := fs.String("firmware", "bios", "Default firmware (bios, uefi, uefi_secure)")
+		tpm := fs.Bool("tpm", false, "Default vTPM enabled")
+		minCPUs := fs.Int("min-cpus", 1, "Minimum vCPUs")
+		minMemMiB := fs.Int64("min-memory-mb", 512, "Minimum memory in MiB")
+		global := fs.Bool("global", false, "Create as global template (requires system_admin)")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) == 0 {
+			return errors.New("usage: lve template upload <file> --name <name> [flags]")
+		}
+		filePath := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*name) == "" {
+			return errors.New("--name is required")
+		}
+		f, err := os.Open(filePath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() <= 0 {
+			return fmt.Errorf("%s must be a non-empty regular file", filePath)
+		}
+		imgRef := strings.TrimSpace(*imageRef)
+		if imgRef == "" {
+			imgRef = filepath.Base(filePath)
+		}
+		tpl, err := client.CreateTemplate(ctx, projectID, *global, TemplateCreateRequest{
+			Name:               strings.TrimSpace(*name),
+			ImageRef:           imgRef,
+			OSType:             strings.TrimSpace(*osType),
+			Format:             strings.TrimSpace(*format),
+			Architecture:       strings.TrimSpace(*arch),
+			Firmware:           strings.TrimSpace(*firmware),
+			TPMEnabled:         *tpm,
+			MinimumCPUs:        *minCPUs,
+			MinimumMemoryBytes: *minMemMiB << 20,
+		})
+		if err != nil {
+			return fmt.Errorf("create template record: %w", err)
+		}
+		fmt.Fprintf(a.Stderr, "Uploading %s (%s) to template %s...\n", filePath, formatBytes(info.Size()), tpl.ID)
+		res, err := client.UploadTemplate(ctx, projectID, tpl.ID, *global, f, info.Size())
+		if err != nil {
+			return fmt.Errorf("upload template bytes: %w", err)
+		}
+		if *asJSON {
+			return a.printJSON(res)
+		}
+		fmt.Fprintf(a.Stdout, "Template %s (%s) state=%s size=%s sha256=%s\n",
+			tpl.Name, res.TemplateID, res.State, formatBytes(res.RawSizeBytes), res.RawSHA256)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown template subcommand %q (expected list, upload)", sub)
+	}
+}
+
+func (a *App) cmdDNS(ctx context.Context, g GlobalFlags, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: lve dns <list|add|delete> <vpc> ...")
+	}
+	sub := args[0]
+	rest := args[1:]
+	_, opts, client, err := a.loadClient(g)
+	if err != nil {
+		return err
+	}
+	projectID, err := client.ResolveProjectID(ctx, opts.Project)
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "list", "ls":
+		if len(rest) != 1 {
+			return errors.New("usage: lve dns list <vpc-id-or-name>")
+		}
+		vpc, err := client.ResolveVPC(ctx, projectID, rest[0])
+		if err != nil {
+			return err
+		}
+		custom, auto, err := client.ListVPCDNS(ctx, projectID, vpc.ID)
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(map[string]any{"records": custom, "auto_records": auto})
+		}
+		tw := a.newTabWriter()
+		fmt.Fprintln(tw, "KIND\tHOSTNAME\tIPS\tSOURCE/ID")
+		for _, r := range custom {
+			fmt.Fprintf(tw, "custom\t%s\t%s\t%s\n", r.Hostname, strings.Join(r.IPAddresses, ","), shortID(r.ID))
+		}
+		for _, r := range auto {
+			status := r.SourceType + ":" + r.SourceName
+			if r.Overridden {
+				status += " (overridden)"
+			}
+			fmt.Fprintf(tw, "auto\t%s\t%s\t%s\n", r.Hostname, strings.Join(r.IPAddresses, ","), status)
+		}
+		return tw.Flush()
+
+	case "add":
+		if len(rest) < 3 {
+			return errors.New("usage: lve dns add <vpc-id-or-name> <hostname> <ip...>")
+		}
+		vpc, err := client.ResolveVPC(ctx, projectID, rest[0])
+		if err != nil {
+			return err
+		}
+		rec, err := client.CreateVPCDNS(ctx, projectID, vpc.ID, rest[1], rest[2:])
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(rec)
+		}
+		fmt.Fprintf(a.Stdout, "Added DNS record %s -> %s (%s)\n", rec.Hostname, strings.Join(rec.IPAddresses, ","), rec.ID)
+		return nil
+
+	case "delete", "rm":
+		if len(rest) != 2 {
+			return errors.New("usage: lve dns delete <vpc-id-or-name> <record-id-or-hostname>")
+		}
+		vpc, err := client.ResolveVPC(ctx, projectID, rest[0])
+		if err != nil {
+			return err
+		}
+		custom, _, err := client.ListVPCDNS(ctx, projectID, vpc.ID)
+		if err != nil {
+			return err
+		}
+		rec, err := resolveByIDOrName("DNS record", rest[1], custom,
+			func(r catalog.VPCDNSRecord) string { return r.ID },
+			func(r catalog.VPCDNSRecord) string { return r.Hostname })
+		if err != nil {
+			return err
+		}
+		if err := client.DeleteVPCDNS(ctx, projectID, vpc.ID, rec.ID); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "Deleted DNS record %s (%s)\n", rec.Hostname, rec.ID)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown dns subcommand %q (expected list, add, delete)", sub)
+	}
+}
+
+func (a *App) cmdPCI(ctx context.Context, g GlobalFlags, args []string) error {
+	sub := "list"
+	rest := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		rest = args[1:]
+	}
+	if sub != "list" && sub != "ls" {
+		return fmt.Errorf("unknown pci subcommand %q (expected list)", sub)
+	}
+	fs := a.newFlagSet("lve pci list")
+	hostID := fs.String("host", "", "Filter by host UUID")
+	devType := fs.String("type", "", "Filter by device type (gpu, audio, nic, storage, usb, accelerator, other)")
+	available := fs.Bool("available", false, "Show only unattached devices")
+	if err := fs.Parse(rest); err != nil {
+		return err
+	}
+	_, opts, client, err := a.loadClient(g)
+	if err != nil {
+		return err
+	}
+	projectID, err := client.ResolveProjectID(ctx, opts.Project)
+	if err != nil {
+		return err
+	}
+	devices, err := client.ListProjectPCIDevices(ctx, projectID, *hostID, *devType, *available)
+	if err != nil {
+		return err
+	}
+	if opts.JSON {
+		return a.printJSON(devices)
+	}
+	tw := a.newTabWriter()
+	fmt.Fprintln(tw, "ID\tHOST\tADDRESS\tTYPE\tIOMMU\tMODEL\tSTATUS")
+	for _, d := range devices {
+		status := "available"
+		if d.InUse {
+			status = "in_use"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+			shortID(d.ID), d.HostName, d.PCIAddress, d.DeviceType, d.IOMMUGroup, d.DeviceName, status)
+	}
+	return tw.Flush()
+}
