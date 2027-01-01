@@ -3,6 +3,8 @@ package ovn
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -43,16 +45,74 @@ type PortForwardingStore interface {
 	MarkPortForwardingRuleError(ctx context.Context, id string, generation int64, message string) error
 }
 
+const (
+	defaultFullReconcileInterval = 5 * time.Minute
+	minFullReconcileInterval     = 30 * time.Second
+	maxFullReconcileInterval     = 24 * time.Hour
+)
+
+type fullReconcileContextKey struct{}
+
+// WithFullReconcile marks a reconciliation context so database queries return
+// all non-deleted OVN resources for drift repair, not only stale generations.
+func WithFullReconcile(ctx context.Context) context.Context {
+	return context.WithValue(ctx, fullReconcileContextKey{}, true)
+}
+
+// IsFullReconcile reports whether ctx requests a full OVN drift-repair pass.
+func IsFullReconcile(ctx context.Context) bool {
+	v, _ := ctx.Value(fullReconcileContextKey{}).(bool)
+	return v
+}
+
+// ParseFullReconcileInterval parses LATTICEVE_OVN_FULL_RECONCILE_INTERVAL.
+// Empty defaults to 5m; "0", "off", or "false" disables periodic full drift repair.
+func ParseFullReconcileInterval(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return defaultFullReconcileInterval, nil
+	}
+	switch strings.ToLower(trimmed) {
+	case "0", "off", "false":
+		return 0, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("invalid LATTICEVE_OVN_FULL_RECONCILE_INTERVAL %q: %w", trimmed, err)
+	}
+	if d < minFullReconcileInterval || d > maxFullReconcileInterval {
+		return 0, fmt.Errorf("LATTICEVE_OVN_FULL_RECONCILE_INTERVAL must be between %s and %s (or 0/off to disable)", minFullReconcileInterval, maxFullReconcileInterval)
+	}
+	return d, nil
+}
+
 type Reconciler struct {
-	store  Store
-	client *Client
+	store                 Store
+	client                *Client
+	fullReconcileInterval time.Duration
 }
 
 func NewReconciler(store Store, client *Client) (*Reconciler, error) {
 	if store == nil || client == nil {
 		return nil, errors.New("OVN reconciler requires store and client")
 	}
-	return &Reconciler{store: store, client: client}, nil
+	return &Reconciler{
+		store:                 store,
+		client:                client,
+		fullReconcileInterval: defaultFullReconcileInterval,
+	}, nil
+}
+
+// SetFullReconcileInterval configures how often Run executes a full OVN
+// drift-repair pass across all resources. Zero disables periodic full sweeps.
+func (r *Reconciler) SetFullReconcileInterval(d time.Duration) {
+	if r == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	r.fullReconcileInterval = d
 }
 
 func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
@@ -308,10 +368,22 @@ func (r *Reconciler) Run(ctx context.Context, interval time.Duration, reportErro
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	lastFull := time.Now()
 	for {
-		reconcileCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		full := r.fullReconcileInterval > 0 && time.Since(lastFull) >= r.fullReconcileInterval
+		timeout := 30 * time.Second
+		if full {
+			timeout = 2 * time.Minute
+		}
+		reconcileCtx, cancel := context.WithTimeout(ctx, timeout)
+		if full {
+			reconcileCtx = WithFullReconcile(reconcileCtx)
+		}
 		err := r.ReconcileOnce(reconcileCtx)
 		cancel()
+		if full {
+			lastFull = time.Now()
+		}
 		if ctx.Err() == nil && reportError != nil {
 			reportError(err)
 		}

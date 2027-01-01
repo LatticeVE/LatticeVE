@@ -264,6 +264,11 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		fullInterval, err := ovn.ParseFullReconcileInterval(os.Getenv("LATTICEVE_OVN_FULL_RECONCILE_INTERVAL"))
+		if err != nil {
+			return err
+		}
+		ovnReconciler.SetFullReconcileInterval(fullInterval)
 	}
 	alertMailer := mailer.New()
 	webhookDispatcher := observability.NewWebhookDispatcher(catalogStore)

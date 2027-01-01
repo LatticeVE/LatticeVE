@@ -60,11 +60,7 @@ func NewRepository(creds catalog.BackupTargetCredentials) (Repository, error) {
 		return &s3Repo{client: client, prefix: strings.Trim(strings.TrimSpace(t.S3Prefix), "/")}, nil
 
 	case "nfs":
-		root := strings.TrimSpace(t.NFSLocalPath)
-		if root == "" {
-			return nil, errors.New("NFS backup target requires nfs_local_path to be mounted on the host")
-		}
-		cleanRoot, err := filepath.Abs(root)
+		cleanRoot, err := ValidateNFSLocalPath(t.NFSLocalPath)
 		if err != nil {
 			return nil, err
 		}
@@ -157,6 +153,96 @@ func (r *s3Repo) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	return r.client.DeleteObject(ctx, fk)
+}
+
+// resolvePathWithExistingSymlinks resolves symlinks for the deepest existing
+// ancestor of cleanPath and re-joins any non-existent trailing segments so
+// containment checks compare consistently across platforms (e.g. macOS /var -> /private/var)
+// and catch symlink escapes inside allowed roots.
+func resolvePathWithExistingSymlinks(cleanPath string) (string, error) {
+	cur := cleanPath
+	var tail []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", err
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(cleanPath), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// ValidateNFSLocalPath validates an NFS backup target's local mount path.
+// When LATTICEVE_BACKUP_NFS_ROOT is set (comma-separated absolute directories),
+// localPath must reside at or beneath one of the configured roots after
+// symlink resolution. When unset, any clean absolute path is permitted.
+func ValidateNFSLocalPath(localPath string) (string, error) {
+	trimmed := strings.TrimSpace(localPath)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: nfs_local_path is required for NFS backup targets", catalog.ErrInvalidSpecification)
+	}
+	if strings.ContainsRune(trimmed, '\x00') || !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("%w: nfs_local_path must be an absolute path without '..'", catalog.ErrInvalidSpecification)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(trimmed), "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("%w: nfs_local_path must be an absolute path without '..'", catalog.ErrInvalidSpecification)
+		}
+	}
+	cleanPath, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid nfs_local_path", catalog.ErrInvalidSpecification)
+	}
+
+	rawRoots := strings.TrimSpace(os.Getenv("LATTICEVE_BACKUP_NFS_ROOT"))
+	if rawRoots == "" {
+		return cleanPath, nil
+	}
+
+	resolvedCandidate, err := resolvePathWithExistingSymlinks(cleanPath)
+	if err != nil {
+		return "", fmt.Errorf("%w: failed to resolve nfs_local_path: %v", catalog.ErrInvalidSpecification, err)
+	}
+
+	var roots []string
+	for _, part := range strings.Split(rawRoots, ",") {
+		r := strings.TrimSpace(part)
+		if r == "" {
+			continue
+		}
+		if strings.ContainsRune(r, '\x00') || !filepath.IsAbs(r) {
+			return "", fmt.Errorf("%w: LATTICEVE_BACKUP_NFS_ROOT entry %q must be an absolute path", catalog.ErrInvalidSpecification, r)
+		}
+		absRoot, err := filepath.Abs(r)
+		if err != nil {
+			return "", fmt.Errorf("%w: invalid LATTICEVE_BACKUP_NFS_ROOT entry %q", catalog.ErrInvalidSpecification, r)
+		}
+		resolvedRoot, err := resolvePathWithExistingSymlinks(absRoot)
+		if err != nil {
+			return "", fmt.Errorf("%w: failed to resolve LATTICEVE_BACKUP_NFS_ROOT entry %q: %v", catalog.ErrInvalidSpecification, r, err)
+		}
+		roots = append(roots, resolvedRoot)
+	}
+	if len(roots) == 0 {
+		return cleanPath, nil
+	}
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, resolvedCandidate)
+		if err == nil && (rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))) {
+			return cleanPath, nil
+		}
+	}
+	return "", fmt.Errorf("%w: nfs_local_path %q is outside LATTICEVE_BACKUP_NFS_ROOT", catalog.ErrInvalidSpecification, cleanPath)
 }
 
 type nfsRepo struct {

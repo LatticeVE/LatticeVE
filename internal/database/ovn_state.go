@@ -241,8 +241,8 @@ func (c *Catalog) ListNetworksToReconcile(ctx context.Context) ([]ovn.NetworkDes
 		LEFT JOIN latticeve.network_provider_bindings b ON b.network_id = n.id
 		LEFT JOIN latticeve.provider_networks pn ON pn.id = b.provider_network_id
 		LEFT JOIN latticeve.provider_networks epn ON epn.id = n.external_provider_network_id
-		WHERE n.observed_generation < n.desired_generation OR n.state = 'deleting'
-		ORDER BY n.created_at, n.id`)
+		WHERE $1 OR n.observed_generation < n.desired_generation OR n.state = 'deleting'
+		ORDER BY n.created_at, n.id`, ovn.IsFullReconcile(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -363,9 +363,9 @@ func (c *Catalog) ListPortsToReconcile(ctx context.Context) ([]ovn.PortDesiredSt
 		JOIN latticeve.networks n ON n.id = p.network_id
 		LEFT JOIN latticeve.ip_allocations a ON a.port_id = p.id
 		LEFT JOIN latticeve.port_security_groups psg ON psg.port_id = p.id
-		WHERE p.observed_generation < p.desired_generation OR p.state = 'deleting'
+		WHERE $1 OR p.observed_generation < p.desired_generation OR p.state = 'deleting'
 		GROUP BY p.id, n.id
-		ORDER BY p.created_at, p.id`)
+		ORDER BY p.created_at, p.id`, ovn.IsFullReconcile(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -432,9 +432,9 @@ func (c *Catalog) ListSecurityGroupsToReconcile(ctx context.Context) ([]ovn.Secu
 			coalesce(array_agg(DISTINCT psg.port_id::text) FILTER (WHERE psg.port_id IS NOT NULL), '{}')
 		FROM latticeve.security_groups sg
 		LEFT JOIN latticeve.port_security_groups psg ON psg.security_group_id = sg.id
-		WHERE sg.observed_generation < sg.desired_generation OR sg.state = 'deleting'
+		WHERE $1 OR sg.observed_generation < sg.desired_generation OR sg.state = 'deleting'
 		GROUP BY sg.id
-		ORDER BY sg.created_at, sg.id`)
+		ORDER BY sg.created_at, sg.id`, ovn.IsFullReconcile(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -500,8 +500,8 @@ func (c *Catalog) ListFloatingIPsToReconcile(ctx context.Context) ([]ovn.Floatin
 	rows, err := c.pool.Query(ctx, `SELECT f.id::text, coalesce(f.network_id::text, ''), coalesce(n.vpc_id::text, ''), host(f.address), coalesce(host(f.fixed_ip), ''), f.state, f.desired_generation
 		FROM latticeve.floating_ips f
 		LEFT JOIN latticeve.networks n ON n.id = f.network_id
-		WHERE f.observed_generation < f.desired_generation OR f.state = 'deleting'
-		ORDER BY f.created_at, f.id`)
+		WHERE $1 OR f.observed_generation < f.desired_generation OR f.state = 'deleting'
+		ORDER BY f.created_at, f.id`, ovn.IsFullReconcile(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -542,8 +542,8 @@ func (c *Catalog) ListVPCsToReconcile(ctx context.Context) ([]ovn.VPCDesiredStat
 			coalesce(host(v.snat_ip), ''), v.state, v.desired_generation
 		FROM latticeve.vpcs v
 		LEFT JOIN latticeve.provider_networks epn ON epn.id = v.external_provider_network_id
-		WHERE v.observed_generation < v.desired_generation OR v.state = 'deleting'
-		ORDER BY v.created_at, v.id`)
+		WHERE $1 OR v.observed_generation < v.desired_generation OR v.state = 'deleting'
+		ORDER BY v.created_at, v.id`, ovn.IsFullReconcile(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -636,8 +636,8 @@ func (c *Catalog) ListVPCPeeringsToReconcile(ctx context.Context) ([]ovn.VPCPeer
 		FROM latticeve.vpc_peerings p
 		JOIN latticeve.vpcs va ON va.id = p.vpc_a_id
 		JOIN latticeve.vpcs vb ON vb.id = p.vpc_b_id
-		WHERE p.observed_generation < p.desired_generation OR p.state = 'deleting'
-		ORDER BY p.created_at, p.id`)
+		WHERE $1 OR p.observed_generation < p.desired_generation OR p.state = 'deleting'
+		ORDER BY p.created_at, p.id`, ovn.IsFullReconcile(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -685,9 +685,9 @@ func (c *Catalog) ListLoadBalancersToReconcile(ctx context.Context) ([]ovn.LoadB
 		FROM latticeve.load_balancers lb
 		LEFT JOIN latticeve.networks n ON lb.vpc_id IS NOT NULL AND n.vpc_id = lb.vpc_id
 		LEFT JOIN latticeve.networks sn ON lb.network_id IS NOT NULL AND sn.id = lb.network_id
-		WHERE lb.observed_generation < lb.desired_generation OR lb.state = 'deleting'
+		WHERE $1 OR lb.observed_generation < lb.desired_generation OR lb.state = 'deleting'
 		GROUP BY lb.id, sn.id, sn.topology, sn.external_provider_network_id, sn.snat_ip, sn.state
-		ORDER BY lb.created_at, lb.id`)
+		ORDER BY lb.created_at, lb.id`, ovn.IsFullReconcile(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -737,8 +737,8 @@ func (c *Catalog) ListPortForwardingRulesToReconcile(ctx context.Context) ([]ovn
 		FROM latticeve.port_forwarding_rules pf
 		JOIN latticeve.floating_ips f ON f.id = pf.floating_ip_id
 		LEFT JOIN latticeve.networks n ON n.id = f.network_id
-		WHERE pf.observed_generation < pf.desired_generation OR pf.state = 'deleting'
-		ORDER BY pf.created_at, pf.id`)
+		WHERE $1 OR pf.observed_generation < pf.desired_generation OR pf.state = 'deleting'
+		ORDER BY pf.created_at, pf.id`, ovn.IsFullReconcile(ctx))
 	if err != nil {
 		return nil, err
 	}

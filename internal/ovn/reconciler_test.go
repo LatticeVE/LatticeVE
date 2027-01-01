@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeRunner struct {
@@ -1230,5 +1231,69 @@ func TestPruneStaleGatewayChassis(t *testing.T) {
 		if strings.Contains(strings.Join(call, " "), "lrp-del-gateway-chassis") {
 			t.Fatalf("unexpected delete for active VPC chassis: %v", call)
 		}
+	}
+}
+
+func TestParseFullReconcileInterval(t *testing.T) {
+	if got, err := ParseFullReconcileInterval(""); err != nil || got != 5*time.Minute {
+		t.Fatalf("empty = (%v, %v), want (5m, nil)", got, err)
+	}
+	for _, off := range []string{"0", "off", "OFF", "false"} {
+		if got, err := ParseFullReconcileInterval(off); err != nil || got != 0 {
+			t.Fatalf("%q = (%v, %v), want (0, nil)", off, got, err)
+		}
+	}
+	if got, err := ParseFullReconcileInterval("2m"); err != nil || got != 2*time.Minute {
+		t.Fatalf("2m = (%v, %v), want (2m, nil)", got, err)
+	}
+	for _, bad := range []string{"5s", "48h", "not-a-duration"} {
+		if _, err := ParseFullReconcileInterval(bad); err == nil {
+			t.Fatalf("expected error for %q", bad)
+		}
+	}
+}
+
+type fullFlagStore struct {
+	fakeOVNStore
+	flags []bool
+}
+
+func (f *fullFlagStore) ListVPCsToReconcile(ctx context.Context) ([]VPCDesiredState, error) {
+	f.flags = append(f.flags, IsFullReconcile(ctx))
+	return nil, nil
+}
+
+func TestReconcilerRunTriggersFullSweep(t *testing.T) {
+	st := &fullFlagStore{}
+	client, err := NewClient(&fakeRunner{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := NewReconciler(st, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetFullReconcileInterval(25 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Millisecond)
+	defer cancel()
+	if err := rec.Run(ctx, 10*time.Millisecond, nil); err != nil {
+		t.Fatalf("Run err = %v", err)
+	}
+	if len(st.flags) < 2 {
+		t.Fatalf("expected multiple ticks, got %v", st.flags)
+	}
+	if st.flags[0] {
+		t.Fatalf("expected first immediate tick to be incremental, got %v", st.flags)
+	}
+	sawFull := false
+	for _, flag := range st.flags {
+		if flag {
+			sawFull = true
+			break
+		}
+	}
+	if !sawFull {
+		t.Fatalf("expected at least one full reconcile tick, got %v", st.flags)
 	}
 }
