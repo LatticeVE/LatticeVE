@@ -9,10 +9,46 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
 )
+
+var (
+	validCSIDeviceName  = regexp.MustCompile(`^vd[b-z]$`)
+	validCSIMountOption = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_=.:/-]*$`)
+)
+
+func validateCSIDeviceName(deviceName string) (string, error) {
+	dev := strings.TrimSpace(deviceName)
+	dev = strings.TrimPrefix(dev, "/dev/")
+	if !validCSIDeviceName.MatchString(dev) {
+		return "", fmt.Errorf("invalid CSI block device name %q (must match vd[b-z])", deviceName)
+	}
+	return "/dev/" + dev, nil
+}
+
+func validateCSIFSType(fsType string) (string, error) {
+	if fsType == "" {
+		return "ext4", nil
+	}
+	switch fsType {
+	case "ext4", "xfs":
+		return fsType, nil
+	default:
+		return "", fmt.Errorf("unsupported filesystem type %q", fsType)
+	}
+}
+
+func validateCSIMountOptions(options []string) error {
+	for _, opt := range options {
+		if !validCSIMountOption.MatchString(opt) {
+			return fmt.Errorf("invalid mount option %q", opt)
+		}
+	}
+	return nil
+}
 
 type linuxMounter struct{}
 
@@ -29,9 +65,10 @@ func (linuxMounter) FindBlockDevice(ctx context.Context, volumeID, deviceName st
 	if id := strings.TrimSpace(volumeID); id != "" {
 		candidates = append(candidates, "/dev/disk/by-id/virtio-"+id)
 	}
-	if dev := strings.TrimSpace(deviceName); dev != "" {
-		if !strings.HasPrefix(dev, "/dev/") {
-			dev = "/dev/" + dev
+	if devRaw := strings.TrimSpace(deviceName); devRaw != "" {
+		dev, err := validateCSIDeviceName(devRaw)
+		if err != nil {
+			return "", err
 		}
 		candidates = append(candidates, dev)
 	}
@@ -75,8 +112,13 @@ func (m linuxMounter) IsMountPoint(target string) (bool, error) {
 }
 
 func (m linuxMounter) FormatAndMount(ctx context.Context, source, target, fsType string, options []string) error {
-	if fsType == "" {
-		fsType = "ext4"
+	var err error
+	fsType, err = validateCSIFSType(fsType)
+	if err != nil {
+		return err
+	}
+	if err := validateCSIMountOptions(options); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(target, 0o750); err != nil {
 		return err
@@ -89,11 +131,9 @@ func (m linuxMounter) FormatAndMount(ctx context.Context, source, target, fsType
 		var mkfsArgs []string
 		switch fsType {
 		case "ext4":
-			mkfsArgs = []string{"-F", "-m", "0", source}
+			mkfsArgs = []string{"-F", "-m", "0", "--", source}
 		case "xfs":
-			mkfsArgs = []string{"-f", source}
-		default:
-			return fmt.Errorf("unsupported filesystem type %q", fsType)
+			mkfsArgs = []string{"-f", "--", source}
 		}
 		cmd := exec.CommandContext(ctx, "mkfs."+fsType, mkfsArgs...)
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -104,7 +144,7 @@ func (m linuxMounter) FormatAndMount(ctx context.Context, source, target, fsType
 	if len(options) > 0 {
 		args = append(args, "-o", strings.Join(options, ","))
 	}
-	args = append(args, source, target)
+	args = append(args, "--", source, target)
 	cmd := exec.CommandContext(ctx, "mount", args...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("mount %s %s: %w (%s)", source, target, err, strings.TrimSpace(string(out)))
@@ -113,6 +153,9 @@ func (m linuxMounter) FormatAndMount(ctx context.Context, source, target, fsType
 }
 
 func (m linuxMounter) BindMount(ctx context.Context, source, target string, readOnly bool, options []string) error {
+	if err := validateCSIMountOptions(options); err != nil {
+		return err
+	}
 	info, err := os.Stat(source)
 	if err != nil {
 		return err
@@ -138,7 +181,7 @@ func (m linuxMounter) BindMount(ctx context.Context, source, target string, read
 	if readOnly {
 		opts = append(opts, "ro")
 	}
-	cmd := exec.CommandContext(ctx, "mount", "-o", strings.Join(opts, ","), source, target)
+	cmd := exec.CommandContext(ctx, "mount", "-o", strings.Join(opts, ","), "--", source, target)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("bind mount %s %s: %w (%s)", source, target, err, strings.TrimSpace(string(out)))
 	}
@@ -150,7 +193,7 @@ func (m linuxMounter) Unmount(ctx context.Context, target string) error {
 	if err != nil || !mounted {
 		return nil
 	}
-	cmd := exec.CommandContext(ctx, "umount", target)
+	cmd := exec.CommandContext(ctx, "umount", "--", target)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("umount %s: %w (%s)", target, err, strings.TrimSpace(string(out)))
 	}
@@ -164,12 +207,12 @@ func (linuxMounter) ResizeFS(ctx context.Context, devicePath, mountPath string) 
 	}
 	switch fsType {
 	case "ext4", "ext3", "ext2":
-		cmd := exec.CommandContext(ctx, "resize2fs", devicePath)
+		cmd := exec.CommandContext(ctx, "resize2fs", "--", devicePath)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("resize2fs %s: %w (%s)", devicePath, err, strings.TrimSpace(string(out)))
 		}
 	case "xfs":
-		cmd := exec.CommandContext(ctx, "xfs_growfs", mountPath)
+		cmd := exec.CommandContext(ctx, "xfs_growfs", "--", mountPath)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("xfs_growfs %s: %w (%s)", mountPath, err, strings.TrimSpace(string(out)))
 		}
@@ -201,7 +244,7 @@ func (linuxMounter) VolumeStats(targetPath string) (VolumeStats, error) {
 }
 
 func detectFS(ctx context.Context, devicePath string) (string, error) {
-	cmd := exec.CommandContext(ctx, "blkid", "-o", "value", "-s", "TYPE", devicePath)
+	cmd := exec.CommandContext(ctx, "blkid", "-o", "value", "-s", "TYPE", "--", devicePath)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err

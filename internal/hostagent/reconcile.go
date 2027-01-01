@@ -57,7 +57,7 @@ func (r *HostVMReconciler) DiscoverLocalVMs(ctx context.Context, runningOnly boo
 	if r.Libvirt != nil {
 		args := []string{"list", "--all", "--name"}
 		if runningOnly {
-			args = []string{"list", "--name", "--state-running"}
+			args = []string{"list", "--name", "--state-running", "--state-paused"}
 		}
 		if out, err := r.runner().Run(ctx, "virsh", args...); err == nil {
 			libvirtIDs = parsePrefixedUUIDLines(out, "latticeve-", "")
@@ -119,7 +119,7 @@ func (r *HostVMReconciler) DiscoverRunningVMs(ctx context.Context) ([]string, er
 		}
 	}
 	if r.Libvirt != nil {
-		out, err := r.runner().Run(ctx, "virsh", "list", "--name", "--state-running")
+		out, err := r.runner().Run(ctx, "virsh", "list", "--name", "--state-running", "--state-paused")
 		if err != nil {
 			return nil, err
 		}
@@ -136,13 +136,15 @@ func (r *HostVMReconciler) DiscoverRunningVMs(ctx context.Context) ([]string, er
 	return ids, nil
 }
 
-func (r *HostVMReconciler) FenceAllRunning(ctx context.Context) []string {
+func (r *HostVMReconciler) FenceAllRunning(ctx context.Context) ([]string, bool) {
 	libvirtIDs, fcIDs := r.DiscoverLocalVMs(ctx, true)
 	var stopped []string
+	allStopped := true
 	for _, id := range libvirtIDs {
 		r.log("self-fencing running libvirt VM %s after sustained controller heartbeat loss", id)
 		if _, err := r.runner().Run(ctx, "virsh", "destroy", "latticeve-"+id); err != nil {
 			r.log("self-fence destroy libvirt VM %s failed: %v", id, err)
+			allStopped = false
 			continue
 		}
 		stopped = append(stopped, id)
@@ -151,20 +153,21 @@ func (r *HostVMReconciler) FenceAllRunning(ctx context.Context) []string {
 		r.log("self-fencing running Firecracker microVM %s after sustained controller heartbeat loss", id)
 		if err := r.Firecracker.StopMicroVM(ctx, id, nil); err != nil {
 			r.log("self-fence stop Firecracker microVM %s failed: %v", id, err)
+			allStopped = false
 			continue
 		}
 		stopped = append(stopped, id)
 	}
-	return stopped
+	return stopped, allStopped
 }
 
-func (r *HostVMReconciler) FenceVMs(ctx context.Context, targetVMIDs []string) []string {
+func (r *HostVMReconciler) FenceVMs(ctx context.Context, targetVMIDs []string) ([]string, bool) {
 	if targetVMIDs == nil {
 		return r.FenceAllRunning(ctx)
 	}
 	if len(targetVMIDs) == 0 {
 		r.log("skipping self-fence: no shared-storage HA-fencible VMs assigned to this host")
-		return nil
+		return nil, true
 	}
 	allowed := make(map[string]struct{}, len(targetVMIDs))
 	for _, id := range targetVMIDs {
@@ -172,6 +175,7 @@ func (r *HostVMReconciler) FenceVMs(ctx context.Context, targetVMIDs []string) [
 	}
 	libvirtIDs, fcIDs := r.DiscoverLocalVMs(ctx, true)
 	var stopped []string
+	allStopped := true
 	for _, id := range libvirtIDs {
 		if _, ok := allowed[id]; !ok {
 			continue
@@ -179,6 +183,7 @@ func (r *HostVMReconciler) FenceVMs(ctx context.Context, targetVMIDs []string) [
 		r.log("self-fencing running libvirt VM %s after sustained controller heartbeat loss", id)
 		if _, err := r.runner().Run(ctx, "virsh", "destroy", "latticeve-"+id); err != nil {
 			r.log("self-fence destroy libvirt VM %s failed: %v", id, err)
+			allStopped = false
 			continue
 		}
 		stopped = append(stopped, id)
@@ -190,9 +195,10 @@ func (r *HostVMReconciler) FenceVMs(ctx context.Context, targetVMIDs []string) [
 		r.log("self-fencing running Firecracker microVM %s after sustained controller heartbeat loss", id)
 		if err := r.Firecracker.StopMicroVM(ctx, id, nil); err != nil {
 			r.log("self-fence stop Firecracker microVM %s failed: %v", id, err)
+			allStopped = false
 			continue
 		}
 		stopped = append(stopped, id)
 	}
-	return stopped
+	return stopped, allStopped
 }

@@ -22,7 +22,7 @@ func (f *fakeReconcileRunner) Run(_ context.Context, name string, args ...string
 	switch {
 	case joined == "virsh list --all --name":
 		return []byte(f.libvirtListAll), f.libvirtErr
-	case joined == "virsh list --name --state-running":
+	case joined == "virsh list --name --state-running --state-paused":
 		return []byte(f.libvirtListRunning), f.libvirtErr
 	case strings.HasPrefix(joined, "systemctl list-units"):
 		return []byte(f.fcUnits), f.fcErr
@@ -112,9 +112,9 @@ func TestHostVMReconcilerFenceAllRunning(t *testing.T) {
 		Firecracker: fcMgr,
 		Runner:      runner,
 	}
-	stopped := reconciler.FenceAllRunning(context.Background())
-	if len(stopped) != 2 {
-		t.Fatalf("FenceAllRunning stopped = %v, want 2", stopped)
+	stopped, ok := reconciler.FenceAllRunning(context.Background())
+	if !ok || len(stopped) != 2 {
+		t.Fatalf("FenceAllRunning stopped=%v ok=%v, want 2/true", stopped, ok)
 	}
 }
 
@@ -181,20 +181,20 @@ func TestHostVMReconcilerFenceVMs(t *testing.T) {
 		Runner:      runner,
 	}
 
-	if stopped := reconciler.FenceVMs(context.Background(), []string{}); len(stopped) != 0 {
-		t.Fatalf("FenceVMs empty stopped = %v, want none", stopped)
+	if stopped, ok := reconciler.FenceVMs(context.Background(), []string{}); !ok || len(stopped) != 0 {
+		t.Fatalf("FenceVMs empty stopped=%v ok=%v, want none/true", stopped, ok)
 	}
 	if len(runner.calls) != 0 {
 		t.Fatalf("FenceVMs empty invoked commands: %v", runner.calls)
 	}
 
-	stopped := reconciler.FenceVMs(context.Background(), []string{strings.ToUpper(vmShared), vmFCShared})
-	if len(stopped) != 2 || stopped[0] != vmShared || stopped[1] != vmFCShared {
-		t.Fatalf("FenceVMs targeted stopped = %v, want [%s %s]", stopped, vmShared, vmFCShared)
+	stopped, ok := reconciler.FenceVMs(context.Background(), []string{strings.ToUpper(vmShared), vmFCShared})
+	if !ok || len(stopped) != 2 || stopped[0] != vmShared || stopped[1] != vmFCShared {
+		t.Fatalf("FenceVMs targeted stopped=%v ok=%v, want [%s %s]/true", stopped, ok, vmShared, vmFCShared)
 	}
 
-	stopped = reconciler.FenceVMs(context.Background(), nil)
-	if len(stopped) != 4 {
-		t.Fatalf("FenceVMs nil fallback stopped = %v, want 4", stopped)
+	stopped, ok = reconciler.FenceVMs(context.Background(), nil)
+	if !ok || len(stopped) != 4 {
+		t.Fatalf("FenceVMs nil fallback stopped=%v ok=%v, want 4/true", stopped, ok)
 	}
 }

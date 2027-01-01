@@ -304,7 +304,7 @@ func (e *VMExecutor) ensureBootISO(ctx context.Context, poolPath string, task ca
 	if cacheDir == "" {
 		cacheDir = filepath.Join(poolPath, ".iso-cache")
 	}
-	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+	if err := ensureDirAllMode(cacheDir, 0o755); err != nil {
 		return "", fmt.Errorf("create ISO cache dir: %w", err)
 	}
 	cachedPath := filepath.Join(cacheDir, sha+".iso")
@@ -565,6 +565,20 @@ func (e *VMExecutor) deleteRootDisk(ctx context.Context, pool *os.Root, identity
 			_ = dir.Close()
 			return err
 		}
+		if f, readErr := dir.Open("."); readErr == nil {
+			if entries, err := f.ReadDir(-1); err == nil {
+				for _, entry := range entries {
+					n := entry.Name()
+					if strings.HasPrefix(n, ".root-") || strings.HasPrefix(n, ".owner-") ||
+						strings.HasPrefix(n, ".cidata-work-") || strings.HasPrefix(n, ".latticeve-") {
+						if rmErr := dir.Remove(n); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) && entry.IsDir() {
+							_ = os.RemoveAll(filepath.Join(filepath.Dir(diskPath), n))
+						}
+					}
+				}
+			}
+			_ = f.Close()
+		}
 		_ = dir.Close()
 		if err := pool.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -573,9 +587,45 @@ func (e *VMExecutor) deleteRootDisk(ctx context.Context, pool *os.Root, identity
 	})
 }
 
+// ensureDirMode creates a directory under root if missing and explicitly chmods
+// it to mode so process UMask (e.g. UMask=0027 in systemd) cannot strip o+x
+// bits needed by QEMU/libvirt to traverse pool paths.
 func ensureDirMode(root *os.Root, name string, mode fs.FileMode) error {
 	if err := root.Mkdir(name, mode); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
+	}
+	return root.Chmod(name, mode)
+}
+
+// ensureDirAllMode creates path (and any missing parents) and explicitly chmods
+// the final directory to mode so UMask cannot strip traverse bits.
+func ensureDirAllMode(path string, mode fs.FileMode) error {
+	if err := os.MkdirAll(path, mode); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
+}
+
+// ensureDirAllUnderBase creates rel beneath base, enforcing mode on every
+// segment under base so UMask=0027 cannot leave any intermediate directory
+// non-traversable by QEMU.
+func ensureDirAllUnderBase(base, rel string, mode fs.FileMode) error {
+	if err := ensureDirAllMode(base, mode); err != nil {
+		return err
+	}
+	cleanRel := filepath.Clean(rel)
+	if cleanRel == "." || cleanRel == "" {
+		return nil
+	}
+	cur := base
+	for _, seg := range strings.Split(cleanRel, string(filepath.Separator)) {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		if err := ensureDirAllMode(cur, mode); err != nil {
+			return err
+		}
 	}
 	return nil
 }

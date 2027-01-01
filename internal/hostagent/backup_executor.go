@@ -186,6 +186,15 @@ func (e *VMExecutor) storageBackupRestore(ctx context.Context, task catalog.Host
 	if err != nil {
 		return err
 	}
+	if task.BackupSourceType == "volume" {
+		if rel, relErr := filepath.Rel(poolPath, filepath.Dir(destPath)); relErr == nil && !strings.HasPrefix(rel, "..") {
+			if err := ensureDirAllUnderBase(poolPath, rel, 0o711); err != nil {
+				return err
+			}
+		} else if err := ensureDirAllMode(filepath.Dir(destPath), 0o711); err != nil {
+			return err
+		}
+	}
 	if _, _, err := repo.GetToFile(ctx, task.BackupObjectKey+"/disk.img", destPath, task.BackupSHA256); err != nil {
 		return fmt.Errorf("download backup disk: %w", err)
 	}
@@ -256,11 +265,17 @@ func (e *VMExecutor) CleanupStaleBackupStaging() error {
 			continue
 		}
 		for _, entry := range entries {
-			if !strings.HasPrefix(entry.Name(), ".backup-stage-") || !entry.IsDir() {
+			name := entry.Name()
+			isStaleDir := entry.IsDir() && (strings.HasPrefix(name, ".backup-stage-") ||
+				strings.HasPrefix(name, ".latticeve-clone-") ||
+				strings.HasPrefix(name, ".cidata-work-"))
+			isStaleFile := !entry.IsDir() && (strings.HasPrefix(name, ".latticeve-copy-") ||
+				(strings.HasPrefix(name, ".iso-download-") && strings.HasSuffix(name, ".tmp")))
+			if !isStaleDir && !isStaleFile {
 				continue
 			}
-			if err := os.RemoveAll(filepath.Join(clean, entry.Name())); err != nil {
-				errs = append(errs, fmt.Errorf("remove stale backup staging dir %s: %w", entry.Name(), err))
+			if err := os.RemoveAll(filepath.Join(clean, name)); err != nil {
+				errs = append(errs, fmt.Errorf("remove stale backup staging entry %s: %w", name, err))
 			}
 		}
 	}

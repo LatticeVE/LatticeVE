@@ -34,10 +34,8 @@ func initializeRootDiskLocked(pool *os.Root, identity DiskIdentity) (DiskArtifac
 		return "", ErrDiskOwnershipConflict
 	}
 	name := strings.ToLower(identity.DiskID)
-	if current == DiskMissing {
-		if err := pool.Mkdir(name, 0711); err != nil {
-			return "", err
-		}
+	if err := ensureDirMode(pool, name, 0o711); err != nil {
+		return "", err
 	}
 	dir, err := pool.OpenRoot(name)
 	if err != nil {

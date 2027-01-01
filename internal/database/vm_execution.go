@@ -230,6 +230,9 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		if err := releaseVMRootDiskReservationTx(ctx, tx, expiredVMID); err != nil {
 			return catalog.HostVMTask{}, false, err
 		}
+		if err := releaseVMPCIDevicesTx(ctx, tx, expiredVMID); err != nil {
+			return catalog.HostVMTask{}, false, err
+		}
 	}
 	if err := failExpiredStorageJobsTx(ctx, tx); err != nil {
 		return catalog.HostVMTask{}, false, err

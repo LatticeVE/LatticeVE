@@ -203,11 +203,11 @@ func (c *Catalog) CreateK3sNodePool(ctx context.Context, actor catalog.Principal
 		return catalog.K3sNodePool{}, err
 	}
 
-	var clusterName, clusterRuntime, clusterArch, clusterVersion, clusterTemplateID, clusterState string
-	err = tx.QueryRow(ctx, `SELECT name, runtime, architecture, k3s_version, template_id::text, state
+	var clusterName, clusterRuntime, clusterArch, clusterVersion, clusterTemplateID, clusterNetworkID, clusterState string
+	err = tx.QueryRow(ctx, `SELECT name, runtime, architecture, k3s_version, template_id::text, coalesce(network_id::text, ''), state
 		FROM latticeve.k3s_clusters
 		WHERE id = $1::uuid AND project_id = $2::uuid FOR UPDATE`, clusterID, projectID).
-		Scan(&clusterName, &clusterRuntime, &clusterArch, &clusterVersion, &clusterTemplateID, &clusterState)
+		Scan(&clusterName, &clusterRuntime, &clusterArch, &clusterVersion, &clusterTemplateID, &clusterNetworkID, &clusterState)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.K3sNodePool{}, fmt.Errorf("%w: k3s cluster not found", catalog.ErrNotFound)
 	}
@@ -289,8 +289,8 @@ func (c *Catalog) CreateK3sNodePool(ctx context.Context, actor catalog.Principal
 
 	var poolStoragePtr *string
 	if strings.TrimSpace(spec.StoragePoolID) != "" {
-		var spState string
-		err = tx.QueryRow(ctx, `SELECT state FROM latticeve.storage_pools WHERE id = $1::uuid FOR SHARE`, spec.StoragePoolID).Scan(&spState)
+		var spState, spZoneID string
+		err = tx.QueryRow(ctx, `SELECT state, coalesce(zone_id::text, '') FROM latticeve.storage_pools WHERE id = $1::uuid FOR SHARE`, spec.StoragePoolID).Scan(&spState, &spZoneID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.K3sNodePool{}, fmt.Errorf("%w: storage pool not found", catalog.ErrNotFound)
 		}
@@ -299,6 +299,15 @@ func (c *Catalog) CreateK3sNodePool(ctx context.Context, actor catalog.Principal
 		}
 		if spState != "enabled" {
 			return catalog.K3sNodePool{}, fmt.Errorf("%w: storage pool is in state %q and must be enabled", catalog.ErrConflict, spState)
+		}
+		if clusterNetworkID != "" && spZoneID != "" {
+			var netZoneID string
+			if err := tx.QueryRow(ctx, `SELECT coalesce(zone_id::text, '') FROM latticeve.networks WHERE id = $1::uuid FOR SHARE`, clusterNetworkID).Scan(&netZoneID); err != nil {
+				return catalog.K3sNodePool{}, err
+			}
+			if netZoneID != "" && !strings.EqualFold(netZoneID, spZoneID) {
+				return catalog.K3sNodePool{}, fmt.Errorf("%w: storage pool belongs to a different zone than the cluster network", catalog.ErrConflict)
+			}
 		}
 		s := spec.StoragePoolID
 		poolStoragePtr = &s

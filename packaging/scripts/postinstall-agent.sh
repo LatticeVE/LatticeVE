@@ -7,12 +7,16 @@ if getent group latticeve >/dev/null 2>&1; then
         install -d -o root -g root -m 700 /etc/latticeve/pki
     fi
     if [ ! -d /var/lib/latticeve ]; then
-        install -d -o root -g latticeve -m 750 /var/lib/latticeve
+        install -d -o root -g latticeve -m 751 /var/lib/latticeve
     fi
 else
     install -d -o root -g root -m 750 /etc/latticeve
     install -d -o root -g root -m 700 /etc/latticeve/pki
     install -d -o root -g root -m 711 /var/lib/latticeve
+fi
+if [ ! -f /etc/latticeve/agent.env ] && [ -f /etc/latticeve/agent.env.rpmsave ]; then
+    mv /etc/latticeve/agent.env.rpmsave /etc/latticeve/agent.env
+    chmod 600 /etc/latticeve/agent.env
 fi
 install -d -o root -g root -m 711 /var/lib/latticeve/pools
 install -d -o root -g root -m 755 /var/lib/latticeve/firecracker

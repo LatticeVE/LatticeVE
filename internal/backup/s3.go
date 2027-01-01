@@ -64,24 +64,32 @@ func isDisallowedEndpointHost(host string) bool {
 	if h == "" || h == "metadata.google.internal" || h == "metadata.goog" {
 		return true
 	}
+	if (h == "localhost" || strings.HasSuffix(h, ".localhost")) && !allowLoopbackForTest {
+		return true
+	}
 	if addr, err := netip.ParseAddr(h); err == nil {
-		addr = addr.Unmap()
-		if addr.IsLoopback() {
-			return !allowLoopbackForTest
-		}
-		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() || addr.Zone() != "" {
+		return isDisallowedEndpointAddr(addr)
+	}
+	return false
+}
+
+func isDisallowedEndpointAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		return !allowLoopbackForTest
+	}
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() || addr.Zone() != "" {
+		return true
+	}
+	if addr.Is4() {
+		if netip.MustParsePrefix("0.0.0.0/8").Contains(addr) ||
+			netip.MustParsePrefix("100.100.100.200/32").Contains(addr) ||
+			netip.MustParsePrefix("169.254.0.0/16").Contains(addr) {
 			return true
 		}
-		if addr.Is4() {
-			if netip.MustParsePrefix("0.0.0.0/8").Contains(addr) ||
-				netip.MustParsePrefix("100.100.100.200/32").Contains(addr) ||
-				netip.MustParsePrefix("169.254.0.0/16").Contains(addr) {
-				return true
-			}
-		} else if netip.MustParsePrefix("fd00:ec2::254/128").Contains(addr) ||
-			netip.MustParsePrefix("fe80::/10").Contains(addr) {
-			return true
-		}
+	} else if netip.MustParsePrefix("fd00:ec2::254/128").Contains(addr) ||
+		netip.MustParsePrefix("fe80::/10").Contains(addr) {
+		return true
 	}
 	return false
 }
@@ -126,9 +134,45 @@ func NewS3Client(cfg S3Config) (*S3Client, error) {
 		tlsCfg.RootCAs = pool
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	safeDial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if isDisallowedEndpointHost(host) {
+			return nil, fmt.Errorf("S3 endpoint host %q is not allowed", host)
+		}
+		var ips []netip.Addr
+		if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+			ips = []netip.Addr{addr}
+		} else {
+			resolved, lookupErr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			ips = resolved
+		}
+		var lastErr error
+		for _, ip := range ips {
+			if isDisallowedEndpointAddr(ip) {
+				return nil, fmt.Errorf("S3 endpoint resolved to disallowed IP %s", ip)
+			}
+		}
+		for _, ip := range ips {
+			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no addresses resolved for %s", host)
+		}
+		return nil, lastErr
+	}
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialer.DialContext,
+		Proxy:                 nil,
+		DialContext:           safeDial,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		ExpectContinueTimeout: time.Second,
@@ -476,7 +520,7 @@ func (c *S3Client) GetObjectToFile(ctx context.Context, key, destPath, expectedS
 		return 0, "", errors.New(readS3ErrorMessage(resp))
 	}
 	dir := filepath.Dir(destPath)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := os.MkdirAll(dir, 0o711); err != nil {
 		return 0, "", err
 	}
 	tmp, err := os.CreateTemp(dir, ".latticeve-dl-*")
