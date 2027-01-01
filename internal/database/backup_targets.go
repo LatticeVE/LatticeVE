@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/latticeve/latticeve/internal/backup"
 	"github.com/latticeve/latticeve/internal/catalog"
 )
 
@@ -183,6 +184,10 @@ func validateBackupTargetFields(t *catalog.BackupTarget, secretKey, caCertPEM st
 		}
 		if localPath == "" {
 			return fmt.Errorf("%w: nfs_local_path is required for NFS backup targets", catalog.ErrInvalidSpecification)
+		}
+		localPath, err = backup.ValidateNFSLocalPath(localPath)
+		if err != nil {
+			return err
 		}
 		t.NFSLocalPath = localPath
 		t.S3Endpoint = ""

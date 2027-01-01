@@ -177,3 +177,60 @@ func TestNFSRepoPermissionsAndSymlinkConfinement(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateNFSLocalPathAllowlist(t *testing.T) {
+	t.Run("unset allows any clean absolute path", func(t *testing.T) {
+		t.Setenv("LATTICEVE_BACKUP_NFS_ROOT", "")
+		got, err := ValidateNFSLocalPath("/mnt/custom/backups")
+		if err != nil || got != "/mnt/custom/backups" {
+			t.Fatalf("got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("single root allows root and child and rejects sibling/outside/symlink", func(t *testing.T) {
+		root := t.TempDir()
+		sibling := root + "2"
+		if err := os.MkdirAll(sibling, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sibling) })
+		outside := t.TempDir()
+		link := filepath.Join(root, "escape-link")
+		if err := os.Symlink(outside, link); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("LATTICEVE_BACKUP_NFS_ROOT", root)
+		if _, err := ValidateNFSLocalPath(root); err != nil {
+			t.Fatalf("expected exact root allowed: %v", err)
+		}
+		if _, err := ValidateNFSLocalPath(filepath.Join(root, "sub", "repo")); err != nil {
+			t.Fatalf("expected subdir allowed: %v", err)
+		}
+		if _, err := ValidateNFSLocalPath(sibling); err == nil {
+			t.Fatal("expected sibling prefix directory to be rejected")
+		}
+		if _, err := ValidateNFSLocalPath(outside); err == nil {
+			t.Fatal("expected outside directory to be rejected")
+		}
+		if _, err := ValidateNFSLocalPath(filepath.Join(link, "repo")); err == nil {
+			t.Fatal("expected symlink escape to be rejected")
+		}
+	})
+
+	t.Run("supports comma-separated multiple roots", func(t *testing.T) {
+		rootA := t.TempDir()
+		rootB := t.TempDir()
+		t.Setenv("LATTICEVE_BACKUP_NFS_ROOT", rootA+" , "+rootB)
+		if _, err := ValidateNFSLocalPath(filepath.Join(rootB, "archive")); err != nil {
+			t.Fatalf("expected second root allowed: %v", err)
+		}
+	})
+
+	t.Run("rejects relative root in allowlist", func(t *testing.T) {
+		t.Setenv("LATTICEVE_BACKUP_NFS_ROOT", "relative/path")
+		if _, err := ValidateNFSLocalPath("/mnt/backups"); err == nil {
+			t.Fatal("expected invalid relative root to fail closed")
+		}
+	})
+}
