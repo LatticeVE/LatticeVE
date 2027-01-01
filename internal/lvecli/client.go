@@ -351,6 +351,29 @@ func (c *Client) ListK3sClusters(ctx context.Context, projectID string) ([]catal
 	return resp.Clusters, nil
 }
 
+func (c *Client) GetK3sCluster(ctx context.Context, projectID, clusterID string) (catalog.K3sCluster, []catalog.K3sNode, error) {
+	var resp struct {
+		Cluster catalog.K3sCluster `json:"cluster"`
+		Nodes   []catalog.K3sNode  `json:"nodes"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID, nil, nil, &resp); err != nil {
+		return catalog.K3sCluster{}, nil, err
+	}
+	return resp.Cluster, resp.Nodes, nil
+}
+
+func (c *Client) ReplaceK3sNode(ctx context.Context, projectID, clusterID, nodeID, reason string) (catalog.K3sNode, error) {
+	var body any
+	if trimmed := strings.TrimSpace(reason); trimmed != "" {
+		body = map[string]string{"reason": trimmed}
+	}
+	var resp struct {
+		Node catalog.K3sNode `json:"node"`
+	}
+	err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/nodes/"+nodeID+"/replace", body, nil, &resp)
+	return resp.Node, err
+}
+
 func (c *Client) GetK3sKubeconfig(ctx context.Context, projectID, clusterID string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Endpoint+"/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/kubeconfig", nil)
 	if err != nil {

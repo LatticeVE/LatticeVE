@@ -217,7 +217,7 @@ Commands:
   context     Manage saved controller contexts
   project     List accessible projects
   vm          Manage virtual machines (list, get, create, start, stop, delete, console, ssh)
-  k3s         Manage K3s clusters (list, kubeconfig)
+  k3s         Manage K3s clusters (list, kubeconfig, replace-node)
   template    Manage templates (list, upload)
   dns         Manage VPC internal DNS records (list, add, delete)
   pci         Inspect passthrough-enabled PCI/GPU devices
@@ -876,11 +876,11 @@ func (a *App) cmdVM(ctx context.Context, g GlobalFlags, args []string) error {
 
 func (a *App) cmdK3s(ctx context.Context, g GlobalFlags, args []string) error {
 	if hasHelpFlag(args) {
-		fmt.Fprintln(a.Stderr, "usage: lve k3s <list|kubeconfig> ...")
+		fmt.Fprintln(a.Stderr, "usage: lve k3s <list|kubeconfig|replace-node> ...")
 		return nil
 	}
 	if len(args) == 0 {
-		return errors.New("usage: lve k3s <list|kubeconfig> ...")
+		return errors.New("usage: lve k3s <list|kubeconfig|replace-node> ...")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -968,8 +968,44 @@ func (a *App) cmdK3s(ctx context.Context, g GlobalFlags, args []string) error {
 		_, err = a.Stdout.Write(incoming)
 		return err
 
+	case "replace-node":
+		fs := a.newFlagSet("lve k3s replace-node")
+		reason := fs.String("reason", "", "Reason for replacing the node")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) < 2 {
+			return errors.New("usage: lve k3s replace-node <cluster-id-or-name> <node-id-or-name> [--reason TEXT]")
+		}
+		clusterRef := rest[0]
+		nodeRef := rest[1]
+		if err := fs.Parse(rest[2:]); err != nil {
+			return err
+		}
+		cluster, err := client.ResolveCluster(ctx, projectID, clusterRef)
+		if err != nil {
+			return err
+		}
+		_, nodes, err := client.GetK3sCluster(ctx, projectID, cluster.ID)
+		if err != nil {
+			return err
+		}
+		node, err := resolveByIDOrName("k3s node", nodeRef, nodes,
+			func(n catalog.K3sNode) string { return n.ID },
+			func(n catalog.K3sNode) string { return n.NodeName })
+		if err != nil {
+			return err
+		}
+		replaced, err := client.ReplaceK3sNode(ctx, projectID, cluster.ID, node.ID, *reason)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(replaced)
+		}
+		fmt.Fprintf(a.Stdout, "Queued replacement for %s node %s (%s) in cluster %s\n", replaced.Role, replaced.NodeName, replaced.ID, cluster.Name)
+		return nil
+
 	default:
-		return fmt.Errorf("unknown k3s subcommand %q (expected list, kubeconfig)", sub)
+		return fmt.Errorf("unknown k3s subcommand %q (expected list, kubeconfig, replace-node)", sub)
 	}
 }
 

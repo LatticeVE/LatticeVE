@@ -96,6 +96,7 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 			CooldownSeconds        *int     `json:"cooldown_seconds"`
 			AutoUpgradeEnabled     bool     `json:"auto_upgrade_enabled"`
 			UpgradeChannel         string   `json:"upgrade_channel"`
+			AutoHealEnabled        bool     `json:"auto_heal_enabled"`
 			SSHAuthorizedKeys      []string `json:"ssh_authorized_keys"`
 			SSHKeyIDs              []string `json:"ssh_key_ids"`
 		}
@@ -195,6 +196,7 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 				CooldownSeconds:        input.CooldownSeconds,
 				AutoUpgradeEnabled:     input.AutoUpgradeEnabled,
 				UpgradeChannel:         input.UpgradeChannel,
+				AutoHealEnabled:        input.AutoHealEnabled,
 				SSHAuthorizedKeys:      input.SSHAuthorizedKeys,
 				SSHKeyIDs:              input.SSHKeyIDs,
 			})
@@ -234,6 +236,7 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 			CooldownSeconds     *int   `json:"cooldown_seconds"`
 			AutoUpgradeEnabled  *bool  `json:"auto_upgrade_enabled"`
 			UpgradeChannel      string `json:"upgrade_channel"`
+			AutoHealEnabled     *bool  `json:"auto_heal_enabled"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -244,7 +247,7 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 		if input.ControlPlaneCount == nil && input.WorkerCount == nil && input.K3sVersion == "" && input.TemplateID == "" &&
 			input.AutoscaleEnabled == nil && input.MinWorkers == nil && input.MaxWorkers == nil &&
 			input.ScaleUpCPUPercent == nil && input.ScaleDownCPUPercent == nil && input.CooldownSeconds == nil &&
-			input.AutoUpgradeEnabled == nil && input.UpgradeChannel == "" {
+			input.AutoUpgradeEnabled == nil && input.UpgradeChannel == "" && input.AutoHealEnabled == nil {
 			writeProblem(w, "at least one cluster field is required", http.StatusBadRequest)
 			return
 		}
@@ -284,6 +287,7 @@ func scaleK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *ht
 				CooldownSeconds:     input.CooldownSeconds,
 				AutoUpgradeEnabled:  input.AutoUpgradeEnabled,
 				UpgradeChannel:      input.UpgradeChannel,
+				AutoHealEnabled:     input.AutoHealEnabled,
 			})
 		if mapK3sError(w, err) {
 			return

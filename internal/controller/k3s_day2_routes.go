@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -302,4 +303,63 @@ func (a k3sClusterLBAdapter) SyncK3sClusterLoadBalancerPort(ctx context.Context,
 
 func (a k3sClusterLBAdapter) PruneK3sClusterLoadBalancers(ctx context.Context, clusterID string, keepIDs []string) error {
 	return a.store.PruneK3sClusterLoadBalancers(ctx, clusterID, keepIDs)
+}
+
+func replaceK3sNode(clusters catalog.K3sClusters) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
+		if clusters == nil {
+			writeProblem(w, "k3s lifecycle is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		replacer, ok := clusters.(catalog.K3sNodeReplacer)
+		if !ok {
+			writeProblem(w, "k3s node replacement is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		projectID := r.PathValue("projectID")
+		clusterID := r.PathValue("clusterID")
+		nodeID := r.PathValue("nodeID")
+		if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(clusterID) || !catalog.ValidUUID(nodeID) {
+			writeProblem(w, "projectID, clusterID, and nodeID must be UUIDs", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			Reason string `json:"reason"`
+		}
+		if r.Body != nil && r.ContentLength != 0 {
+			if !decodeOptionalJSON(w, r, &input) {
+				return
+			}
+		}
+		reason := strings.TrimSpace(input.Reason)
+		if !utf8.ValidString(reason) || strings.ContainsRune(reason, '\x00') || len([]rune(reason)) > 256 {
+			writeProblem(w, "reason must be valid UTF-8 and at most 256 characters", http.StatusBadRequest)
+			return
+		}
+		node, err := replacer.ReplaceK3sNode(r.Context(),
+			catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type},
+			projectID, clusterID, nodeID, reason)
+		if mapK3sError(w, err) {
+			return
+		}
+		writeJSON(w, http.StatusAccepted, struct {
+			Node catalog.K3sNode `json:"node"`
+		}{node})
+	}
+}
+
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if r.Body == nil {
+		return true
+	}
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil {
+		writeProblem(w, "failed to read request body", http.StatusBadRequest)
+		return false
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return true
+	}
+	r.Body = io.NopCloser(strings.NewReader(string(raw)))
+	return decodeJSON(w, r, dst)
 }

@@ -6,23 +6,40 @@ import (
 )
 
 type HealthNodeState struct {
-	ID        string
-	Role      string
-	Ordinal   int
-	NodeName  string
-	NodeIP    string
-	State     string
-	VMState   string
-	CreatedAt time.Time
+	ID               string
+	Role             string
+	Ordinal          int
+	NodeName         string
+	NodeIP           string
+	State            string
+	VMState          string
+	ReplaceRequested bool
+	CreatedAt        time.Time
 }
 
 type HealthClusterState struct {
-	ID               string
-	Name             string
-	State            string
-	KubeconfigYAML   string
-	Nodes            []HealthNodeState
-	DeletedNodeNames []string
+	ID                string
+	Name              string
+	State             string
+	AutoHealEnabled   bool
+	ControlPlaneCount int
+	LastHealedAt      *time.Time
+	KubeconfigYAML    string
+	Nodes             []HealthNodeState
+	DeletedNodeNames  []string
+}
+
+type UnhealthyNode struct {
+	NodeID   string
+	NodeName string
+	Role     string
+	Reason   string
+}
+
+// AutoHealStore is optionally implemented by stores that trigger rolling
+// replacement of unhealthy K3s nodes when auto_heal_enabled is true.
+type AutoHealStore interface {
+	TriggerK3sNodeAutoHeal(ctx context.Context, clusterID, nodeID, reason string) error
 }
 
 type NodeHealthStatus struct {

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: LatticeVE API
-  version: 0.5.0
+  version: 0.6.0
   description: >-
     Initial control-plane API. This contract describes implemented routes only;
     it does not imply VM, OVN, or Kubernetes lifecycle support.
@@ -4323,6 +4323,7 @@ paths:
                 cooldown_seconds: { type: integer, minimum: 0, default: 300 }
                 auto_upgrade_enabled: { type: boolean, default: false }
                 upgrade_channel: { type: string, enum: [stable, latest, patch], default: stable }
+                auto_heal_enabled: { type: boolean, default: false }
                 ssh_authorized_keys:
                   type: array
                   maxItems: 16
@@ -4836,6 +4837,47 @@ paths:
         '500': { $ref: '#/components/responses/InternalError' }
         '502': { $ref: '#/components/responses/K3sBadGateway' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/nodes/{nodeID}/replace:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: nodeID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Tenancy]
+      operationId: replaceK3sNode
+      summary: Replace a K3s node using zero-downtime surge and drain
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 256 }
+      responses:
+        '202':
+          description: Node replacement queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node]
+                properties:
+                  node: { $ref: '#/components/schemas/K3sNode' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/internal/k3s/{clusterID}/kubeconfig:
     parameters:
       - name: clusterID
@@ -5078,6 +5120,7 @@ paths:
                 cooldown_seconds: { type: integer, minimum: 0 }
                 auto_upgrade_enabled: { type: boolean }
                 upgrade_channel: { type: string, enum: [stable, latest, patch] }
+                auto_heal_enabled: { type: boolean }
       responses:
         '200':
           description: Cluster desired state updated.
@@ -7616,6 +7659,8 @@ components:
         auto_upgrade_enabled: { type: boolean }
         upgrade_channel: { type: string, enum: [stable, latest, patch] }
         last_upgraded_at: { type: string, format: date-time }
+        auto_heal_enabled: { type: boolean }
+        last_healed_at: { type: string, format: date-time }
         api_endpoint: { type: string }
         kubeconfig_ready: { type: boolean }
         state: { type: string, enum: [creating, reconciling, ready, degraded, upgrading, deleting, deleted, error] }
@@ -7640,6 +7685,8 @@ components:
         k3s_version: { type: string }
         state: { type: string, enum: [pending, provisioning, joining, ready, deleting, deleted, error] }
         vm_state: { type: string, enum: [queued, provisioning, running, stopped, error, deleting, deleted] }
+        replace_requested_at: { type: string, format: date-time }
+        replace_reason: { type: string }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
     VM:

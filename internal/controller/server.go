@@ -297,6 +297,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes/{nodeName}/action", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			actionK3sClusterLiveNode(opts.K3sClusters, k3sInspector)(w, r)
 		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/nodes/{nodeID}/replace", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, replaceK3sNode(opts.K3sClusters)))
 		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, scaleK3sCluster(opts.K3sClusters)))
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/upgrade-plan", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			getK3sUpgradePlan(opts.K3sClusters, opts.ProjectCatalog, k3sInspector)(w, r)

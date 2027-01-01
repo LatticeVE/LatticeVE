@@ -18,6 +18,7 @@
     currentVersion,
     clusterRuntime = 'firecracker',
     clusterArchitecture = 'amd64',
+    autoHealEnabled = false,
     templates = [],
     client,
     notify,
@@ -31,6 +32,7 @@
     currentVersion: string;
     clusterRuntime?: string;
     clusterArchitecture?: string;
+    autoHealEnabled?: boolean;
     templates?: Row[];
     client: Client;
     notify?: (msg: string) => void;
@@ -41,6 +43,8 @@
   let targetVersion = $state('');
   let manualVersion = $state('');
   let templateID = $state('');
+  let autoHeal = $state(false);
+  let savingAutoHeal = $state(false);
   let loading = $state(false);
   let submitting = $state(false);
   let error = $state('');
@@ -154,12 +158,31 @@
         targetVersion = '';
         manualVersion = '';
         templateID = '';
+        autoHeal = !!autoHealEnabled;
         plan = null;
         void loadCatalog();
       }
       void loadPlan(isInitial);
     }
   });
+
+  async function saveAutoHeal() {
+    if (savingAutoHeal || submitting) return;
+    savingAutoHeal = true;
+    error = '';
+    try {
+      await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/scale', {
+        params: { path: { projectID, clusterID } },
+        body: { auto_heal_enabled: autoHeal }
+      }));
+      notify?.(`Auto-heal ${autoHeal ? 'enabled' : 'disabled'} for ${clusterName}.`);
+      onUpgraded();
+    } catch (err) {
+      error = message(err);
+    } finally {
+      savingAutoHeal = false;
+    }
+  }
 
   async function startUpgrade() {
     if (!effectiveVersion || !plan?.can_upgrade || submitting) return;
@@ -170,7 +193,8 @@
         params: { path: { projectID, clusterID } },
         body: {
           k3s_version: effectiveVersion,
-          ...(templateID.trim() ? { template_id: templateID.trim() } : {})
+          ...(templateID.trim() ? { template_id: templateID.trim() } : {}),
+          ...(autoHeal !== !!autoHealEnabled ? { auto_heal_enabled: autoHeal } : {})
         }
       }));
       onUpgraded();
@@ -260,6 +284,21 @@
             </div>
           </div>
         {/if}
+
+        <div class="panel p-3 flex items-start justify-between gap-3 text-xs">
+          <label class="flex items-start gap-2.5 cursor-pointer">
+            <input type="checkbox" class="mt-0.5" bind:checked={autoHeal} disabled={submitting || savingAutoHeal}/>
+            <span class="grid gap-0.5">
+              <span class="font-medium">Auto-heal unhealthy nodes</span>
+              <span class="muted">Automatically replace unhealthy workers (and control-plane nodes in 3+ server clusters) via surge and drain with a 15-minute cooldown.</span>
+            </span>
+          </label>
+          {#if autoHeal !== !!autoHealEnabled}
+            <button class="btn small shrink-0" type="button" disabled={submitting || savingAutoHeal} onclick={() => void saveAutoHeal()}>
+              {savingAutoHeal ? 'Saving…' : 'Save'}
+            </button>
+          {/if}
+        </div>
 
         <div class="grid gap-2">
           <div class="row">

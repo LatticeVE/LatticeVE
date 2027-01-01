@@ -47,6 +47,7 @@ const labels: Values = {
   k3s_version: 'K3s version', cni: 'CNI', ssh_authorized_keys: 'SSH public keys',
   firmware: 'Guest firmware', tpm_enabled: 'Virtual TPM 2.0',
   auto_upgrade_enabled: 'Auto-upgrade', upgrade_channel: 'Upgrade channel',
+  auto_heal_enabled: 'Auto-heal unhealthy nodes',
   cloud_init_user_data: 'Cloud-init user data', image_ref: 'Image reference', os_type: 'OS type',
   import_source: 'Image source', source_url: 'Image URL (HTTPS)', source_sha256: 'Expected SHA-256 (optional)',
   cpus: 'vCPUs', minimum_cpus: 'Minimum vCPUs', minimum_memory_bytes: 'Minimum memory',

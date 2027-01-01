@@ -577,3 +577,78 @@ func TestNewClientRejectsRemotePlaintextHTTP(t *testing.T) {
 		t.Fatalf("explicit allow-http should be allowed: %v", err)
 	}
 }
+
+func TestK3sReplaceNodeCommand(t *testing.T) {
+	const (
+		projID    = "11111111-1111-4111-8111-111111111111"
+		clusterID = "22222222-2222-4222-8222-222222222222"
+		nodeID    = "33333333-3333-4333-8333-333333333333"
+	)
+	var gotReason string
+	var gotList, gotDetail, gotReplace bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters":
+			gotList = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"clusters": []catalog.K3sCluster{{ID: clusterID, ProjectID: projID, Name: "prod-k3s", State: "ready"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters/"+clusterID:
+			gotDetail = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cluster": catalog.K3sCluster{ID: clusterID, ProjectID: projID, Name: "prod-k3s", State: "ready"},
+				"nodes": []catalog.K3sNode{{
+					ID: nodeID, ClusterID: clusterID, ProjectID: projID, Role: "agent", Ordinal: 0,
+					NodeName: "k3s-prod-agent-0", State: "ready",
+				}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters/"+clusterID+"/nodes/"+nodeID+"/replace":
+			gotReplace = true
+			var body struct {
+				Reason string `json:"reason"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode replace body: %v", err)
+			}
+			gotReason = body.Reason
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"node": catalog.K3sNode{
+					ID: nodeID, ClusterID: clusterID, ProjectID: projID, Role: "agent", Ordinal: 0,
+					NodeName: "k3s-prod-agent-0", State: "ready", ReplaceReason: body.Reason,
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	var out, errBuf bytes.Buffer
+	app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }}
+	base := []string{"--endpoint", server.URL, "--api-key", "lve_ak_test", "--project", projID}
+	if err := app.Run(context.Background(), append(base, "k3s", "replace-node", "prod-k3s", "k3s-prod-agent-0", "--reason", "kernel upgrade")); err != nil {
+		t.Fatalf("k3s replace-node: %v", err)
+	}
+	if !gotList || !gotDetail || !gotReplace {
+		t.Fatalf("expected list/detail/replace requests, got list=%v detail=%v replace=%v", gotList, gotDetail, gotReplace)
+	}
+	if gotReason != "kernel upgrade" {
+		t.Fatalf("reason = %q, want %q", gotReason, "kernel upgrade")
+	}
+	if !strings.Contains(out.String(), "Queued replacement for agent node k3s-prod-agent-0") {
+		t.Fatalf("unexpected stdout: %q", out.String())
+	}
+
+	out.Reset()
+	if err := app.Run(context.Background(), append(base, "k3s", "replace-node", "prod-k3s", "k3s-prod-agent-0", "--reason", "json check", "--json")); err != nil {
+		t.Fatalf("k3s replace-node --json: %v", err)
+	}
+	var gotNode catalog.K3sNode
+	if err := json.Unmarshal(out.Bytes(), &gotNode); err != nil {
+		t.Fatalf("decode --json output: %v\n%s", err, out.String())
+	}
+	if gotNode.ID != nodeID || gotNode.ReplaceReason != "json check" {
+		t.Fatalf("unexpected --json node: %+v", gotNode)
+	}
+}
