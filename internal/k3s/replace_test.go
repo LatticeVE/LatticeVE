@@ -2,9 +2,12 @@ package k3s
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/catalog"
 )
 
 type fakeAutoHealStore struct {
@@ -36,13 +39,15 @@ func (f *fakeAutoHealStore) TriggerK3sNodeAutoHeal(_ context.Context, clusterID,
 }
 
 type fakeReplaceReconcileStore struct {
-	cluster     ClusterState
-	provisioned []struct {
+	cluster      ClusterState
+	provisionErr error
+	provisioned  []struct {
 		role    string
 		ordinal int
 	}
-	deleted []string
-	synced  int
+	deleted   []string
+	cancelled []string
+	synced    int
 }
 
 func (f *fakeReplaceReconcileStore) ListK3sClustersToReconcile(context.Context) ([]ClusterState, error) {
@@ -50,6 +55,9 @@ func (f *fakeReplaceReconcileStore) ListK3sClustersToReconcile(context.Context) 
 }
 
 func (f *fakeReplaceReconcileStore) ProvisionK3sNode(_ context.Context, clusterID, role string, ordinal int) (NodeState, error) {
+	if f.provisionErr != nil {
+		return NodeState{}, f.provisionErr
+	}
 	f.provisioned = append(f.provisioned, struct {
 		role    string
 		ordinal int
@@ -84,6 +92,16 @@ func (f *fakeReplaceReconcileStore) DeleteK3sNode(_ context.Context, nodeID stri
 
 func (f *fakeReplaceReconcileStore) SyncK3sClusterState(context.Context, string) error {
 	f.synced++
+	return nil
+}
+
+func (f *fakeReplaceReconcileStore) CancelK3sNodeReplace(_ context.Context, _, nodeID, _ string) error {
+	f.cancelled = append(f.cancelled, nodeID)
+	for i := range f.cluster.Nodes {
+		if f.cluster.Nodes[i].ID == nodeID {
+			f.cluster.Nodes[i].ReplaceRequested = false
+		}
+	}
 	return nil
 }
 
@@ -127,6 +145,59 @@ func TestReconcileReplaceRequestedNodeZeroDowntime(t *testing.T) {
 	}
 	if len(store.deleted) != 1 || store.deleted[0] != "wrk-0" {
 		t.Fatalf("expected wrk-0 to be deleted, got %+v", store.deleted)
+	}
+}
+
+func TestReconcileReplacementFallsBackWhenQuotaExceeded(t *testing.T) {
+	store := &fakeReplaceReconcileStore{
+		provisionErr: catalog.ErrQuotaExceeded,
+		cluster: ClusterState{
+			ID: "c1", Name: "prod", K3sVersion: "v1.32.1+k3s1", ControlPlaneCount: 1, WorkerCount: 1,
+			State: "reconciling", KubeconfigYAML: "fake",
+			Nodes: []NodeState{
+				{ID: "srv-0", ClusterID: "c1", Role: "server", Ordinal: 0, VMState: "running", NodeIP: "10.0.0.10", K3sVersion: "v1.32.1+k3s1", State: "ready"},
+				{ID: "wrk-0", ClusterID: "c1", Role: "agent", Ordinal: 0, VMState: "running", NodeName: "k3s-prod-agent-0", NodeIP: "10.0.0.11", K3sVersion: "v1.32.1+k3s1", State: "ready", ReplaceRequested: true},
+			},
+		},
+	}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetUpgradeClient(&fakeProbeClient{ready: true})
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.deleted) != 1 || store.deleted[0] != "wrk-0" {
+		t.Fatalf("expected quota fallback to drain/delete old worker first, deleted=%+v provisioned=%+v", store.deleted, store.provisioned)
+	}
+}
+
+func TestReconcileSoleServerQuotaBlocksAndCancelsReplacement(t *testing.T) {
+	store := &fakeReplaceReconcileStore{
+		provisionErr: catalog.ErrQuotaExceeded,
+		cluster: ClusterState{
+			ID: "c1", Name: "prod", K3sVersion: "v1.32.1+k3s1", ControlPlaneCount: 1, WorkerCount: 0,
+			State: "reconciling", KubeconfigYAML: "fake",
+			Nodes: []NodeState{
+				{ID: "srv-0", ClusterID: "c1", Role: "server", Ordinal: 0, VMState: "running", NodeIP: "10.0.0.10", K3sVersion: "v1.32.1+k3s1", State: "ready", ReplaceRequested: true},
+			},
+		},
+	}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetUpgradeClient(&fakeProbeClient{ready: true})
+	err = rec.ReconcileOnce(context.Background())
+	if !errors.Is(err, catalog.ErrQuotaExceeded) {
+		t.Fatalf("expected quota error, got %v", err)
+	}
+	if len(store.cancelled) != 1 || store.cancelled[0] != "srv-0" {
+		t.Fatalf("expected replacement cancellation, got %+v", store.cancelled)
+	}
+	if len(store.deleted) != 0 {
+		t.Fatalf("must not delete sole control plane, deleted=%+v", store.deleted)
 	}
 }
 

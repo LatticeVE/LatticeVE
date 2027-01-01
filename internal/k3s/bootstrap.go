@@ -27,6 +27,8 @@ type NodeBootstrapSpec struct {
 	IsInitServer      bool
 	SANs              []string
 	SSHAuthorizedKeys []string
+	NodeLabels        map[string]string
+	NodeTaints        []string
 }
 
 // RenderCloudInitUserData generates a cloud-config YAML payload that writes
@@ -71,6 +73,14 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 			return nil, errors.New("invalid SSH authorized key")
 		}
 	}
+	if err := ValidateNodeLabels(spec.NodeLabels); err != nil {
+		return nil, err
+	}
+	for _, taint := range spec.NodeTaints {
+		if strings.TrimSpace(taint) == "" || !utf8.ValidString(taint) || strings.ContainsAny(taint, " \t\r\n\x00'\"`$;|&<>\\") {
+			return nil, fmt.Errorf("invalid node taint %q", taint)
+		}
+	}
 
 	var cfg bytes.Buffer
 	fmt.Fprintf(&cfg, "token: %q\n", spec.JoinToken)
@@ -97,6 +107,18 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 		}
 	} else {
 		fmt.Fprintf(&cfg, "server: %q\n", spec.ServerURL)
+	}
+	if labelArgs := SortedLabelArgs(spec.NodeLabels); len(labelArgs) > 0 {
+		cfg.WriteString("node-label:\n")
+		for _, lbl := range labelArgs {
+			fmt.Fprintf(&cfg, "  - %q\n", lbl)
+		}
+	}
+	if len(spec.NodeTaints) > 0 {
+		cfg.WriteString("node-taint:\n")
+		for _, taint := range spec.NodeTaints {
+			fmt.Fprintf(&cfg, "  - %q\n", taint)
+		}
 	}
 
 	var out bytes.Buffer

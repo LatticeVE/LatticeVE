@@ -62,10 +62,17 @@ func getK3sCluster(clusters catalog.K3sClusters) http.HandlerFunc {
 			writeProblem(w, "k3s node catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		var nodePools []catalog.K3sNodePool
+		if poolStore, ok := clusters.(catalog.K3sNodePools); ok && poolStore != nil {
+			if list, pErr := poolStore.ListK3sNodePools(r.Context(), projectID, clusterID); pErr == nil {
+				nodePools = list
+			}
+		}
 		writeJSON(w, http.StatusOK, struct {
-			Cluster catalog.K3sCluster `json:"cluster"`
-			Nodes   []catalog.K3sNode  `json:"nodes"`
-		}{cluster, nodes})
+			Cluster   catalog.K3sCluster    `json:"cluster"`
+			Nodes     []catalog.K3sNode     `json:"nodes"`
+			NodePools []catalog.K3sNodePool `json:"node_pools,omitempty"`
+		}{cluster, nodes, nodePools})
 	}
 }
 

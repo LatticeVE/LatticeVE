@@ -217,7 +217,7 @@ Commands:
   context     Manage saved controller contexts
   project     List accessible projects
   vm          Manage virtual machines (list, get, create, start, stop, delete, console, ssh)
-  k3s         Manage K3s clusters (list, kubeconfig, replace-node)
+  k3s         Manage K3s clusters (list, kubeconfig, replace-node, pool)
   template    Manage templates (list, upload)
   dns         Manage VPC internal DNS records (list, add, delete)
   pci         Inspect passthrough-enabled PCI/GPU devices
@@ -876,11 +876,11 @@ func (a *App) cmdVM(ctx context.Context, g GlobalFlags, args []string) error {
 
 func (a *App) cmdK3s(ctx context.Context, g GlobalFlags, args []string) error {
 	if hasHelpFlag(args) {
-		fmt.Fprintln(a.Stderr, "usage: lve k3s <list|kubeconfig|replace-node> ...")
+		fmt.Fprintln(a.Stderr, "usage: lve k3s <list|kubeconfig|replace-node|pool> ...")
 		return nil
 	}
 	if len(args) == 0 {
-		return errors.New("usage: lve k3s <list|kubeconfig|replace-node> ...")
+		return errors.New("usage: lve k3s <list|kubeconfig|replace-node|pool> ...")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -1004,8 +1004,197 @@ func (a *App) cmdK3s(ctx context.Context, g GlobalFlags, args []string) error {
 		fmt.Fprintf(a.Stdout, "Queued replacement for %s node %s (%s) in cluster %s\n", replaced.Role, replaced.NodeName, replaced.ID, cluster.Name)
 		return nil
 
+	case "pool", "pools":
+		return a.cmdK3sPool(ctx, client, projectID, opts, rest)
+
 	default:
-		return fmt.Errorf("unknown k3s subcommand %q (expected list, kubeconfig, replace-node)", sub)
+		return fmt.Errorf("unknown k3s subcommand %q (expected list, kubeconfig, replace-node, pool)", sub)
+	}
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func parseTaintSpec(raw string) (catalog.K3sNodeTaint, error) {
+	keyPart, effect, ok := strings.Cut(raw, ":")
+	if !ok || strings.TrimSpace(keyPart) == "" || strings.TrimSpace(effect) == "" {
+		return catalog.K3sNodeTaint{}, fmt.Errorf("invalid taint %q (expected key=value:Effect or key:Effect)", raw)
+	}
+	key, val, _ := strings.Cut(keyPart, "=")
+	return catalog.K3sNodeTaint{Key: strings.TrimSpace(key), Value: strings.TrimSpace(val), Effect: strings.TrimSpace(effect)}, nil
+}
+
+func (a *App) cmdK3sPool(ctx context.Context, client *Client, projectID string, opts EffectiveOptions, args []string) error {
+	if len(args) == 0 || hasHelpFlag(args) {
+		fmt.Fprintln(a.Stderr, "usage: lve k3s pool <list|create|scale|delete> <cluster> ...")
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+	if len(rest) == 0 {
+		return fmt.Errorf("usage: lve k3s pool %s <cluster-id-or-name> ...", sub)
+	}
+	cluster, err := client.ResolveCluster(ctx, projectID, rest[0])
+	if err != nil {
+		return err
+	}
+	rest = rest[1:]
+
+	switch sub {
+	case "list", "ls":
+		pools, err := client.ListK3sNodePools(ctx, projectID, cluster.ID)
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(pools)
+		}
+		tw := a.newTabWriter()
+		fmt.Fprintln(tw, "ID\tNAME\tARCH\tREADY/DESIRED\tAUTOSCALE\tSTATE")
+		for _, p := range pools {
+			as := "off"
+			if p.AutoscaleEnabled {
+				as = fmt.Sprintf("%d-%d", p.MinNodes, p.MaxNodes)
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d/%d\t%s\t%s\n",
+				shortID(p.ID), p.Name, p.Architecture, p.ReadyCount, p.DesiredCount, as, p.State)
+		}
+		return tw.Flush()
+
+	case "create":
+		fs := a.newFlagSet("lve k3s pool create")
+		offRef := fs.String("instance-type", "", "Instance type ID or name (required)")
+		count := fs.Int("count", 1, "Initial desired node count")
+		arch := fs.String("arch", "", "Architecture (amd64 or arm64)")
+		tplRef := fs.String("template", "", "Template ID or name override")
+		poolStorage := fs.String("storage-pool", "", "Storage pool UUID override")
+		autoscale := fs.Bool("autoscale", false, "Enable autoscaling for this pool")
+		minNodes := fs.Int("min", 0, "Minimum nodes when autoscaling")
+		maxNodes := fs.Int("max", 5, "Maximum nodes when autoscaling")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		var labelFlags, taintFlags stringSliceFlag
+		fs.Var(&labelFlags, "label", "Node label key=value (repeatable)")
+		fs.Var(&taintFlags, "taint", "Node taint key=value:Effect (repeatable)")
+		if len(rest) == 0 {
+			return errors.New("usage: lve k3s pool create <cluster> <name> --instance-type <type> [flags]")
+		}
+		poolName := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*offRef) == "" {
+			return errors.New("--instance-type is required")
+		}
+		off, err := client.ResolveOffering(ctx, projectID, *offRef)
+		if err != nil {
+			return err
+		}
+		req := K3sNodePoolCreateRequest{
+			Name:             poolName,
+			OfferingID:       off.ID,
+			Architecture:     strings.TrimSpace(*arch),
+			StoragePoolID:    strings.TrimSpace(*poolStorage),
+			DesiredCount:     *count,
+			AutoscaleEnabled: *autoscale,
+			MinNodes:         minNodes,
+			MaxNodes:         maxNodes,
+		}
+		if *tplRef != "" {
+			tpl, err := client.ResolveTemplate(ctx, projectID, *tplRef)
+			if err != nil {
+				return err
+			}
+			req.TemplateID = tpl.ID
+		}
+		if len(labelFlags) > 0 {
+			req.Labels = make(map[string]string, len(labelFlags))
+			for _, raw := range labelFlags {
+				k, v, ok := strings.Cut(raw, "=")
+				if !ok || strings.TrimSpace(k) == "" {
+					return fmt.Errorf("invalid label %q (expected key=value)", raw)
+				}
+				req.Labels[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
+		for _, raw := range taintFlags {
+			t, err := parseTaintSpec(raw)
+			if err != nil {
+				return err
+			}
+			req.Taints = append(req.Taints, t)
+		}
+		created, err := client.CreateK3sNodePool(ctx, projectID, cluster.ID, req)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(created)
+		}
+		fmt.Fprintf(a.Stdout, "Created node pool %s (%s) in cluster %s (desired=%d)\n", created.Name, created.ID, cluster.Name, created.DesiredCount)
+		return nil
+
+	case "scale":
+		fs := a.newFlagSet("lve k3s pool scale")
+		count := fs.Int("count", -1, "New desired node count")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) == 0 {
+			return errors.New("usage: lve k3s pool scale <cluster> <pool-id-or-name> --count N")
+		}
+		poolRef := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if *count < 0 {
+			return errors.New("--count must be >= 0")
+		}
+		pools, err := client.ListK3sNodePools(ctx, projectID, cluster.ID)
+		if err != nil {
+			return err
+		}
+		pool, err := resolveByIDOrName("k3s node pool", poolRef, pools,
+			func(p catalog.K3sNodePool) string { return p.ID },
+			func(p catalog.K3sNodePool) string { return p.Name })
+		if err != nil {
+			return err
+		}
+		updated, err := client.UpdateK3sNodePool(ctx, projectID, cluster.ID, pool.ID, map[string]any{"desired_count": *count})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(updated)
+		}
+		fmt.Fprintf(a.Stdout, "Updated node pool %s desired_count=%d\n", updated.Name, updated.DesiredCount)
+		return nil
+
+	case "delete", "rm":
+		if len(rest) != 1 {
+			return errors.New("usage: lve k3s pool delete <cluster> <pool-id-or-name>")
+		}
+		pools, err := client.ListK3sNodePools(ctx, projectID, cluster.ID)
+		if err != nil {
+			return err
+		}
+		pool, err := resolveByIDOrName("k3s node pool", rest[0], pools,
+			func(p catalog.K3sNodePool) string { return p.ID },
+			func(p catalog.K3sNodePool) string { return p.Name })
+		if err != nil {
+			return err
+		}
+		deleted, err := client.DeleteK3sNodePool(ctx, projectID, cluster.ID, pool.ID)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "Queued deletion for node pool %s (%s)\n", deleted.Name, deleted.ID)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown k3s pool subcommand %q (expected list, create, scale, delete)", sub)
 	}
 }
 

@@ -374,6 +374,54 @@ func (c *Client) ReplaceK3sNode(ctx context.Context, projectID, clusterID, nodeI
 	return resp.Node, err
 }
 
+type K3sNodePoolCreateRequest struct {
+	Name             string                 `json:"name"`
+	OfferingID       string                 `json:"offering_id"`
+	Architecture     string                 `json:"architecture,omitempty"`
+	TemplateID       string                 `json:"template_id,omitempty"`
+	StoragePoolID    string                 `json:"storage_pool_id,omitempty"`
+	DesiredCount     int                    `json:"desired_count"`
+	AutoscaleEnabled bool                   `json:"autoscale_enabled,omitempty"`
+	MinNodes         *int                   `json:"min_nodes,omitempty"`
+	MaxNodes         *int                   `json:"max_nodes,omitempty"`
+	Labels           map[string]string      `json:"labels,omitempty"`
+	Taints           []catalog.K3sNodeTaint `json:"taints,omitempty"`
+}
+
+func (c *Client) ListK3sNodePools(ctx context.Context, projectID, clusterID string) ([]catalog.K3sNodePool, error) {
+	var resp struct {
+		NodePools []catalog.K3sNodePool `json:"node_pools"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/node-pools", nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.NodePools, nil
+}
+
+func (c *Client) CreateK3sNodePool(ctx context.Context, projectID, clusterID string, req K3sNodePoolCreateRequest) (catalog.K3sNodePool, error) {
+	var resp struct {
+		NodePool catalog.K3sNodePool `json:"node_pool"`
+	}
+	err := c.do(ctx, http.MethodPost, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/node-pools", req, nil, &resp)
+	return resp.NodePool, err
+}
+
+func (c *Client) UpdateK3sNodePool(ctx context.Context, projectID, clusterID, poolID string, body map[string]any) (catalog.K3sNodePool, error) {
+	var resp struct {
+		NodePool catalog.K3sNodePool `json:"node_pool"`
+	}
+	err := c.do(ctx, http.MethodPatch, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/node-pools/"+poolID, body, nil, &resp)
+	return resp.NodePool, err
+}
+
+func (c *Client) DeleteK3sNodePool(ctx context.Context, projectID, clusterID, poolID string) (catalog.K3sNodePool, error) {
+	var resp struct {
+		NodePool catalog.K3sNodePool `json:"node_pool"`
+	}
+	err := c.do(ctx, http.MethodDelete, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/node-pools/"+poolID, nil, nil, &resp)
+	return resp.NodePool, err
+}
+
 func (c *Client) GetK3sKubeconfig(ctx context.Context, projectID, clusterID string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.Endpoint+"/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/kubeconfig", nil)
 	if err != nil {
