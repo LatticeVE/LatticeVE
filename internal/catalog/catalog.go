@@ -1070,12 +1070,45 @@ type LoadBalancerSpec struct {
 	Backends  []LoadBalancerBackend
 }
 
+type VPCDNSRecord struct {
+	ID          string    `json:"id"`
+	VPCID       string    `json:"vpc_id"`
+	ProjectID   string    `json:"project_id"`
+	Hostname    string    `json:"hostname"`
+	IPAddresses []string  `json:"ip_addresses"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type VPCDNSRecordSpec struct {
+	ProjectID   string
+	VPCID       string
+	Hostname    string
+	IPAddresses []string
+}
+
+type AutoDNSRecord struct {
+	Hostname    string   `json:"hostname"`
+	IPAddresses []string `json:"ip_addresses"`
+	SourceType  string   `json:"source_type"`
+	SourceID    string   `json:"source_id"`
+	SourceName  string   `json:"source_name"`
+	Overridden  bool     `json:"overridden"`
+}
+
 type VPCDetail struct {
 	VPC           VPC            `json:"vpc"`
 	Subnets       []Network      `json:"subnets"`
 	Routes        []VPCRoute     `json:"routes"`
 	Peerings      []VPCPeering   `json:"peerings"`
 	LoadBalancers []LoadBalancer `json:"load_balancers"`
+	DNSRecords    []VPCDNSRecord `json:"dns_records,omitempty"`
+}
+
+type VPCDNS interface {
+	ListVPCDNSRecords(ctx context.Context, projectID, vpcID string) ([]VPCDNSRecord, []AutoDNSRecord, error)
+	CreateVPCDNSRecord(ctx context.Context, spec VPCDNSRecordSpec) (VPCDNSRecord, error)
+	DeleteVPCDNSRecord(ctx context.Context, projectID, vpcID, recordID string) error
 }
 
 type VPCs interface {

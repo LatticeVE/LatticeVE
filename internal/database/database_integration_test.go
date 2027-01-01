@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 69 {
-		t.Fatalf("LatticeVE schema table count = %d, want 69: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 70 {
+		t.Fatalf("LatticeVE schema table count = %d, want 70: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -6038,8 +6038,8 @@ func testRemainingFeaturesPostgres(
 		t.Fatalf("Migrate(60 -> 61): %v", err)
 	}
 	var postV61Ver int
-	if err := pool.QueryRow(ctx, `SELECT version FROM latticeve.schema_version WHERE singleton = true`).Scan(&postV61Ver); err != nil || postV61Ver != 61 {
-		t.Fatalf("schema_version after v61 backfill = %d err=%v, want 61", postV61Ver, err)
+	if err := pool.QueryRow(ctx, `SELECT version FROM latticeve.schema_version WHERE singleton = true`).Scan(&postV61Ver); err != nil || postV61Ver != schemaVersion {
+		t.Fatalf("schema_version after v61 backfill = %d err=%v, want %d", postV61Ver, err, schemaVersion)
 	}
 	v61NICs, err := catalogStore.ListVMNICs(ctx, cpProj.ID, v61VMID)
 	if err != nil {
@@ -6053,5 +6053,103 @@ func testRemainingFeaturesPostgres(
 		if err := pool.QueryRow(ctx, `SELECT nic_index FROM latticeve.network_ports WHERE id = $1`, id).Scan(&idx); err != nil || idx != i {
 			t.Fatalf("v61 port %s nic_index = %d err=%v, want %d", id, idx, err, i)
 		}
+	}
+
+	// Native OVN internal VPC DNS integration test.
+	dnsVPC, err := catalogStore.CreateVPC(ctx, catalog.VPCSpec{
+		ProjectID: cpProj.ID, ZoneID: w1Zone.ID, Name: "App VPC", CIDR: "10.90.0.0/16",
+	})
+	if err != nil {
+		t.Fatalf("CreateVPC dnsVPC: %v", err)
+	}
+	dnsNet, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID: cpProj.ID, ZoneID: w1Zone.ID, VPCID: dnsVPC.ID, Topology: "routed",
+		Name: "Web Tier", IPv4CIDR: "10.90.1.0/24", IPv4Gateway: "10.90.1.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork dnsNet: %v", err)
+	}
+	dnsVMID, _ := newUUID()
+	dnsPortID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes, host_id, storage_pool_id, state)
+		VALUES ($1, $2, 'web-01', $3, $4, 2, $5, $6, $7, $8, 'running')`,
+		dnsVMID, cpProj.ID, cpUEFITpl.ID, cpSmall.ID, int64(2<<30), int64(20<<30), cpHost.ID, cpPool.ID); err != nil {
+		t.Fatalf("insert dnsVM: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, nic_index)
+		VALUES ($1, $2, $3, 'vm', $4, '02:62:00:00:00:01', 0)`,
+		dnsPortID, cpProj.ID, dnsNet.ID, dnsVMID); err != nil {
+		t.Fatalf("insert dnsPort: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.ip_allocations (network_id, project_id, port_id, address, allocation_type)
+		VALUES ($1, $2, $3, '10.90.1.10'::inet, 'private')`,
+		dnsNet.ID, cpProj.ID, dnsPortID); err != nil {
+		t.Fatalf("insert dns ip allocation: %v", err)
+	}
+	dnsLB, err := catalogStore.CreateLoadBalancer(ctx, catalog.LoadBalancerSpec{
+		ProjectID: cpProj.ID, VPCID: dnsVPC.ID, Name: "API Gateway", VIP: "10.90.1.50", Protocol: "tcp", VIPPort: 443,
+		Backends: []catalog.LoadBalancerBackend{{IP: "10.90.1.10", Port: 8443}},
+	})
+	if err != nil {
+		t.Fatalf("CreateLoadBalancer dnsLB: %v", err)
+	}
+	_ = dnsLB
+	customRec, err := catalogStore.CreateVPCDNSRecord(ctx, catalog.VPCDNSRecordSpec{
+		ProjectID: cpProj.ID, VPCID: dnsVPC.ID, Hostname: "web-01.app-vpc.internal", IPAddresses: []string{"10.90.1.99"},
+	})
+	if err != nil {
+		t.Fatalf("CreateVPCDNSRecord: %v", err)
+	}
+	customList, autoList, err := catalogStore.ListVPCDNSRecords(ctx, cpProj.ID, dnsVPC.ID)
+	if err != nil {
+		t.Fatalf("ListVPCDNSRecords: %v", err)
+	}
+	if len(customList) != 1 || customList[0].ID != customRec.ID {
+		t.Fatalf("unexpected custom DNS records: %+v", customList)
+	}
+	wantAuto := map[string]bool{
+		"web-01.web-tier.internal":       false,
+		"web-01.app-vpc.internal":        true,
+		"api-gateway.app-vpc.internal":   false,
+		"api-gateway.lb.app-vpc.internal": false,
+	}
+	for _, a := range autoList {
+		wantOverridden, ok := wantAuto[a.Hostname]
+		if ok {
+			if a.Overridden != wantOverridden {
+				t.Fatalf("auto DNS %s overridden = %v, want %v", a.Hostname, a.Overridden, wantOverridden)
+			}
+			delete(wantAuto, a.Hostname)
+		}
+	}
+	if len(wantAuto) != 0 {
+		t.Fatalf("missing expected auto DNS hostnames: %v (got %+v)", wantAuto, autoList)
+	}
+	dnsZones, err := catalogStore.ListDNSZonesToReconcile(ctx)
+	if err != nil {
+		t.Fatalf("ListDNSZonesToReconcile: %v", err)
+	}
+	foundVPCZone := false
+	for _, z := range dnsZones {
+		if z.Scope == "vpc:"+dnsVPC.ID {
+			foundVPCZone = true
+			if got := z.Records["web-01.app-vpc.internal"]; len(got) != 1 || got[0] != "10.90.1.99" {
+				t.Fatalf("expected custom record to override auto DNS in zone, got %v", got)
+			}
+			if got := z.Records["api-gateway.lb.app-vpc.internal"]; len(got) != 1 || got[0] != "10.90.1.50" {
+				t.Fatalf("expected LB DNS record in zone, got %v", got)
+			}
+		}
+	}
+	if !foundVPCZone {
+		t.Fatalf("ListDNSZonesToReconcile missing vpc:%s", dnsVPC.ID)
+	}
+	vpcDetail, err := catalogStore.GetVPC(ctx, cpProj.ID, dnsVPC.ID)
+	if err != nil || len(vpcDetail.DNSRecords) != 1 {
+		t.Fatalf("GetVPC DNSRecords = %+v err=%v, want 1", vpcDetail.DNSRecords, err)
+	}
+	if err := catalogStore.DeleteVPCDNSRecord(ctx, cpProj.ID, dnsVPC.ID, customRec.ID); err != nil {
+		t.Fatalf("DeleteVPCDNSRecord: %v", err)
 	}
 }

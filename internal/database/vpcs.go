@@ -112,8 +112,13 @@ func (c *Catalog) GetVPC(ctx context.Context, projectID, vpcID string) (catalog.
 		}
 	}
 
+	dnsRecords, err := c.listVPCCustomDNSRecords(ctx, projectID, vpcID)
+	if err != nil {
+		return catalog.VPCDetail{}, err
+	}
+
 	return catalog.VPCDetail{
-		VPC: vpc, Subnets: subnets, Routes: routes, Peerings: peerings, LoadBalancers: lbs,
+		VPC: vpc, Subnets: subnets, Routes: routes, Peerings: peerings, LoadBalancers: lbs, DNSRecords: dnsRecords,
 	}, nil
 }
 

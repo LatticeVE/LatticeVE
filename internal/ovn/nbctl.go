@@ -481,7 +481,13 @@ func (c *Client) DeleteNetwork(ctx context.Context, net NetworkDesiredState) err
 	if err := c.deleteDHCPOptions(ctx, net.ID, "v4"); err != nil {
 		return err
 	}
-	return c.deleteDHCPOptions(ctx, net.ID, "v6")
+	if err := c.deleteDHCPOptions(ctx, net.ID, "v6"); err != nil {
+		return err
+	}
+	if net.VPCID == "" {
+		return c.DeleteDNSZone(ctx, "network:"+net.ID)
+	}
+	return nil
 }
 
 type fallbackACL struct {
@@ -884,7 +890,10 @@ func (c *Client) DeleteVPC(ctx context.Context, vpc VPCDesiredState) error {
 			return err
 		}
 	}
-	return c.run(ctx, "--if-exists", "lr-del", VPCRouterName(vpc.ID))
+	if err := c.run(ctx, "--if-exists", "lr-del", VPCRouterName(vpc.ID)); err != nil {
+		return err
+	}
+	return c.DeleteDNSZone(ctx, "vpc:"+vpc.ID)
 }
 
 func peeringHostIPs(transitCIDR string) (ipA, ipB string, bits int, err error) {
