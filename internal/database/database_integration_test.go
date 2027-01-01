@@ -5620,4 +5620,369 @@ func testRemainingFeaturesPostgres(
 			t.Fatalf("DeleteVMOffering referenced global type err = %v, want ErrConflict", err)
 		}
 	}
+
+	// Schema v60: Compute Parity integration tests (firmware/vTPM, multi-NIC, resize, clone, template export).
+	cpProj, err := catalogStore.CreateProject(ctx, acctID, "compute-parity-proj", nil)
+	if err != nil {
+		t.Fatalf("CreateProject compute-parity-proj: %v", err)
+	}
+	cpPool, err := catalogStore.CreateStoragePool(ctx, catalog.StoragePoolSpec{
+		ZoneID: w1Zone.ID, Name: "cp-local-pool", Backend: "directory", Shared: false, CapacityBytes: 200 << 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateStoragePool cp-local-pool: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.storage_pools SET state = 'enabled', available_bytes = capacity_bytes WHERE id = $1`, cpPool.ID); err != nil {
+		t.Fatal(err)
+	}
+	cpHost, err := catalogStore.CreateHost(ctx, catalog.HostSpec{
+		ZoneID: w1Zone.ID, Name: "cp-host", ManagementAddress: "192.0.2.231",
+	})
+	if err != nil {
+		t.Fatalf("CreateHost cp-host: %v", err)
+	}
+	cpHostFP := sha256.Sum256([]byte("cp-host-cert"))
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.hosts
+		SET state = 'enabled', cpus = 4, memory_bytes = $2, architecture = 'amd64',
+			kvm_available = true, libvirt_version = '12.5.0', agent_version = '0.4.0', last_heartbeat_at = clock_timestamp()
+		WHERE id = $1`, cpHost.ID, int64(8<<30)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint, host_id, serial_number, not_after, issuer_ca_fingerprint)
+		VALUES (
+			$1, $2, 'cp-host-serial', clock_timestamp() + interval '1 day',
+			COALESCE(
+				(SELECT fingerprint FROM latticeve.installation_ca_certificates WHERE state = 'active' LIMIT 1),
+				(SELECT host_agent_ca_fingerprint FROM latticeve.installation_identity WHERE singleton = true)
+			)
+		)`, cpHostFP[:], cpHost.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.host_storage_pools (host_id, storage_pool_id, local_path, capacity_bytes, available_bytes, state)
+		VALUES ($1, $2, '/var/lib/latticeve/pools/cp-int', $3, $3, 'enabled')`, cpHost.ID, cpPool.ID, int64(200<<30)); err != nil {
+		t.Fatal(err)
+	}
+	cpOtherZone, err := catalogStore.CreateZone(ctx, "cp-other-zone", "")
+	if err != nil {
+		t.Fatalf("CreateZone cp-other-zone: %v", err)
+	}
+	cpNet1, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID: cpProj.ID, ZoneID: w1Zone.ID, Name: "cp-net-1", Topology: "l2", IPv4CIDR: "10.231.1.0/24", IPv4Gateway: "10.231.1.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork cp-net-1: %v", err)
+	}
+	cpNet2, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID: cpProj.ID, ZoneID: w1Zone.ID, Name: "cp-net-2", Topology: "l2", IPv4CIDR: "10.231.2.0/24", IPv4Gateway: "10.231.2.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork cp-net-2: %v", err)
+	}
+	cpNet3, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID: cpProj.ID, ZoneID: w1Zone.ID, Name: "cp-net-3", Topology: "l2", IPv4CIDR: "10.231.3.0/24", IPv4Gateway: "10.231.3.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork cp-net-3: %v", err)
+	}
+	cpNetOtherZone, err := catalogStore.CreateNetwork(ctx, catalog.NetworkSpec{
+		ProjectID: cpProj.ID, ZoneID: cpOtherZone.ID, Name: "cp-net-other-zone", Topology: "l2", IPv4CIDR: "10.232.1.0/24", IPv4Gateway: "10.232.1.1",
+	})
+	if err != nil {
+		t.Fatalf("CreateNetwork cp-net-other-zone: %v", err)
+	}
+	cpSmall, err := catalogStore.CreateVMOffering(ctx, catalog.VMOfferingSpec{
+		ProjectID: cpProj.ID, Name: "cp-small", CPUs: 2, MemoryBytes: 2 << 30, RootDiskBytes: 20 << 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateVMOffering cp-small: %v", err)
+	}
+	cpTooSmall, err := catalogStore.CreateVMOffering(ctx, catalog.VMOfferingSpec{
+		ProjectID: cpProj.ID, Name: "cp-too-small", CPUs: 1, MemoryBytes: 1 << 30, RootDiskBytes: 20 << 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateVMOffering cp-too-small: %v", err)
+	}
+	cpMedium, err := catalogStore.CreateVMOffering(ctx, catalog.VMOfferingSpec{
+		ProjectID: cpProj.ID, Name: "cp-medium", CPUs: 2, MemoryBytes: 4 << 30, RootDiskBytes: 40 << 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateVMOffering cp-medium: %v", err)
+	}
+	cpQuotaExceed, err := catalogStore.CreateVMOffering(ctx, catalog.VMOfferingSpec{
+		ProjectID: cpProj.ID, Name: "cp-quota-exceed", CPUs: 4, MemoryBytes: 6 << 30, RootDiskBytes: 20 << 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateVMOffering cp-quota-exceed: %v", err)
+	}
+	cpHostExceed, err := catalogStore.CreateVMOffering(ctx, catalog.VMOfferingSpec{
+		ProjectID: cpProj.ID, Name: "cp-host-exceed", CPUs: 8, MemoryBytes: 16 << 30, RootDiskBytes: 20 << 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateVMOffering cp-host-exceed: %v", err)
+	}
+
+	// 1. Template & ISO firmware/vTPM persistence + Firecracker rejection.
+	cpUEFITpl, err := catalogStore.CreateTemplate(ctx, catalog.TemplateSpec{
+		ProjectID: cpProj.ID, Name: "cp-uefi-secure", ImageRef: "file:///cp-uefi.qcow2",
+		OSType: "linux", Format: "raw", Architecture: "amd64",
+		Firmware: "uefi_secure", TPMEnabled: true,
+		MinimumCPUs: 2, MinimumMemoryBytes: 2 << 30,
+	})
+	if err != nil {
+		t.Fatalf("CreateTemplate cp-uefi-secure: %v", err)
+	}
+	cpUEFIRawSHA := sha256.Sum256([]byte("cp-uefi-raw"))
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.templates SET state = 'ready', raw_size_bytes = $2, raw_sha256 = $3 WHERE id = $1`,
+		cpUEFITpl.ID, int64(1<<30), cpUEFIRawSHA[:]); err != nil {
+		t.Fatal(err)
+	}
+	cpTplList, err := catalogStore.ListTemplates(ctx)
+	if err != nil {
+		t.Fatalf("ListTemplates: %v", err)
+	}
+	foundCPTpl := false
+	for _, tpl := range cpTplList {
+		if tpl.ID == cpUEFITpl.ID {
+			foundCPTpl = true
+			if tpl.Firmware != "uefi_secure" || !tpl.TPMEnabled {
+				t.Fatalf("ListTemplates firmware/tpm mismatch: %+v", tpl)
+			}
+		}
+	}
+	if !foundCPTpl {
+		t.Fatal("ListTemplates did not return cpUEFITpl")
+	}
+
+	cpISO, err := catalogStore.CreateISO(ctx, catalog.ISOSpec{
+		ProjectID: cpProj.ID, Name: "cp-win-iso", URL: "https://example.com/cp.iso",
+		OSType: "windows", Architecture: "amd64", Firmware: "uefi", TPMEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateISO cp-win-iso: %v", err)
+	}
+	cpISOList, err := catalogStore.ListISOs(ctx, cpProj.ID)
+	if err != nil {
+		t.Fatalf("ListISOs: %v", err)
+	}
+	foundCPISO := false
+	for _, iso := range cpISOList {
+		if iso.ID == cpISO.ID {
+			foundCPISO = true
+			if iso.Firmware != "uefi" || !iso.TPMEnabled {
+				t.Fatalf("ListISOs firmware/tpm mismatch: %+v", iso)
+			}
+		}
+	}
+	if !foundCPISO {
+		t.Fatal("ListISOs did not return cpISO")
+	}
+
+	cpFCTpl, err := catalogStore.CreateTemplate(ctx, catalog.TemplateSpec{
+		ProjectID: cpProj.ID, Name: "cp-fc-tpl", ImageRef: "file:///cp-fc.ext4",
+		OSType: "linux", Format: "firecracker_ext4", Architecture: "amd64",
+		MinimumCPUs: 1, MinimumMemoryBytes: 512 << 20,
+	})
+	if err != nil {
+		t.Fatalf("CreateTemplate cp-fc-tpl: %v", err)
+	}
+	cpFCRawSHA := sha256.Sum256([]byte("cp-fc-raw"))
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.templates SET state = 'ready', raw_size_bytes = $2, raw_sha256 = $3 WHERE id = $1`,
+		cpFCTpl.ID, int64(512<<20), cpFCRawSHA[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := catalogStore.CreateVM(ctx, adminIdentity, cpProj.ID, catalog.VMCreateSpec{
+		Name: "cp-fc-uefi-reject", TemplateID: cpFCTpl.ID, OfferingID: cpSmall.ID,
+		StoragePoolID: cpPool.ID, Firmware: "uefi", IdempotencyKey: "cp-fc-uefi-reject",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("Firecracker UEFI CreateVM err = %v, want ErrInvalidSpecification", err)
+	}
+	if _, _, err := catalogStore.CreateVM(ctx, adminIdentity, cpProj.ID, catalog.VMCreateSpec{
+		Name: "cp-fc-tpm-reject", TemplateID: cpFCTpl.ID, OfferingID: cpSmall.ID,
+		StoragePoolID: cpPool.ID, TPMEnabled: &trueVal, IdempotencyKey: "cp-fc-tpm-reject",
+	}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("Firecracker vTPM CreateVM err = %v, want ErrInvalidSpecification", err)
+	}
+
+	// 2. Multi-NIC CreateVM inheriting UEFI Secure Boot + vTPM, cloud-init config, and ClaimHostVMTask.
+	cpVM, cpCreateJobID, err := catalogStore.CreateVM(ctx, adminIdentity, cpProj.ID, catalog.VMCreateSpec{
+		Name: "cp-vm", TemplateID: cpUEFITpl.ID, OfferingID: cpSmall.ID,
+		StoragePoolID: cpPool.ID, NetworkID: cpNet1.ID,
+		AdditionalNetworkIDs: []string{cpNet2.ID},
+		IdempotencyKey:       "cp-vm-create",
+	})
+	if err != nil {
+		t.Fatalf("CreateVM cp-vm: %v", err)
+	}
+	if cpVM.Firmware != "uefi_secure" || !cpVM.TPMEnabled || cpVM.RootDiskBytes != int64(20<<30) {
+		t.Fatalf("unexpected cpVM fields: %+v", cpVM)
+	}
+	var cpNetCfg string
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_network_config FROM latticeve.virtual_machines WHERE id = $1`, cpVM.ID).Scan(&cpNetCfg); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cpNetCfg, "eth0:") || !strings.Contains(cpNetCfg, "eth1:") || !strings.Contains(cpNetCfg, "via: 10.231.1.1") || strings.Contains(cpNetCfg, "via: 10.231.2.1") {
+		t.Fatalf("unexpected multi-NIC cloud_init_network_config:\n%s", cpNetCfg)
+	}
+	cpTask, cpClaimed, err := catalogStore.ClaimHostVMTask(ctx, cpHost.ID, cpHostFP[:], time.Minute)
+	if err != nil || !cpClaimed {
+		t.Fatalf("ClaimHostVMTask cpHost claimed=%t err=%v", cpClaimed, err)
+	}
+	if cpTask.VMID != cpVM.ID || cpTask.Firmware != "uefi_secure" || !cpTask.TPMEnabled || len(cpTask.Interfaces) != 2 {
+		t.Fatalf("unexpected claimed HostVMTask: %+v", cpTask)
+	}
+	cpRootDiskID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded', lease_owner = NULL, lease_until = NULL WHERE id = $1`, cpCreateJobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'running', root_disk_id = $2 WHERE id = $1`, cpVM.ID, cpRootDiskID); err != nil {
+		t.Fatal(err)
+	}
+	cpNICs, err := catalogStore.ListVMNICs(ctx, cpProj.ID, cpVM.ID)
+	if err != nil {
+		t.Fatalf("ListVMNICs initial: %v", err)
+	}
+	if len(cpNICs) != 2 || cpNICs[0].NetworkID != cpNet1.ID || cpNICs[1].NetworkID != cpNet2.ID {
+		t.Fatalf("unexpected initial NICs order: %+v", cpNICs)
+	}
+
+	// 3. ResizeVM safeguards and success path.
+	if _, err := catalogStore.ResizeVM(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMResizeSpec{OfferingID: cpMedium.ID}); !errors.Is(err, catalog.ErrInvalidState) {
+		t.Fatalf("ResizeVM while running err = %v, want ErrInvalidState", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'stopped' WHERE id = $1`, cpVM.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.ResizeVM(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMResizeSpec{OfferingID: cpTooSmall.ID}); !errors.Is(err, catalog.ErrOfferingUnavailable) {
+		t.Fatalf("ResizeVM below template min err = %v, want ErrOfferingUnavailable", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.project_quotas (project_id, resource, hard_limit)
+		VALUES ($1, 'vcpus', 3), ($1, 'memory_bytes', $2)
+		ON CONFLICT (project_id, resource) DO UPDATE SET hard_limit = EXCLUDED.hard_limit`, cpProj.ID, int64(64<<30)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.ResizeVM(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMResizeSpec{OfferingID: cpQuotaExceed.ID}); !errors.Is(err, catalog.ErrQuotaExceeded) {
+		t.Fatalf("ResizeVM exceeding vcpu quota err = %v, want ErrQuotaExceeded", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.project_quotas SET hard_limit = 16 WHERE project_id = $1 AND resource = 'vcpus'`, cpProj.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.ResizeVM(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMResizeSpec{OfferingID: cpHostExceed.ID}); !errors.Is(err, catalog.ErrOfferingUnavailable) {
+		t.Fatalf("ResizeVM exceeding host capacity err = %v, want ErrOfferingUnavailable", err)
+	}
+	cpK3sNodeID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_nodes (id, cluster_id, project_id, role, ordinal, vm_id, k3s_version, state)
+		VALUES ($1, $2, $3, 'agent', 99, $4, 'v1.32.2+k3s1', 'ready')`, cpK3sNodeID, k3sSGClusterID, bfProj.ID, cpVM.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.ResizeVM(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMResizeSpec{OfferingID: cpMedium.ID}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("ResizeVM on K3s node err = %v, want ErrConflict", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.k3s_nodes WHERE id = $1`, cpK3sNodeID); err != nil {
+		t.Fatal(err)
+	}
+	resizedVM, err := catalogStore.ResizeVM(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMResizeSpec{OfferingID: cpMedium.ID})
+	if err != nil {
+		t.Fatalf("ResizeVM cpMedium: %v", err)
+	}
+	if resizedVM.OfferingID != cpMedium.ID || resizedVM.CPUs != 2 || resizedVM.MemoryBytes != int64(4<<30) || resizedVM.RootDiskBytes != int64(20<<30) {
+		t.Fatalf("unexpected resizedVM fields: %+v", resizedVM)
+	}
+
+	// 4. Day-2 Multi-NIC attach/detach safeguards, 8-NIC cap, floating IP guard, and ListVMs deleting-port filter.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'running' WHERE id = $1`, cpVM.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.AttachVMNIC(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMNICAttachSpec{NetworkID: cpNet3.ID}); !errors.Is(err, catalog.ErrInvalidState) {
+		t.Fatalf("AttachVMNIC while running err = %v, want ErrInvalidState", err)
+	}
+	if err := catalogStore.DetachVMNIC(ctx, adminIdentity, cpProj.ID, cpVM.ID, cpNICs[1].ID); !errors.Is(err, catalog.ErrInvalidState) {
+		t.Fatalf("DetachVMNIC while running err = %v, want ErrInvalidState", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'stopped' WHERE id = $1`, cpVM.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.AttachVMNIC(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMNICAttachSpec{NetworkID: cpNetOtherZone.ID}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("AttachVMNIC wrong zone err = %v, want ErrConflict", err)
+	}
+	cpNIC3, err := catalogStore.AttachVMNIC(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMNICAttachSpec{NetworkID: cpNet3.ID})
+	if err != nil {
+		t.Fatalf("AttachVMNIC cpNet3: %v", err)
+	}
+	cpNICs, err = catalogStore.ListVMNICs(ctx, cpProj.ID, cpVM.ID)
+	if err != nil || len(cpNICs) != 3 {
+		t.Fatalf("ListVMNICs after attach3 = %d err=%v, want 3", len(cpNICs), err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT cloud_init_network_config FROM latticeve.virtual_machines WHERE id = $1`, cpVM.ID).Scan(&cpNetCfg); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cpNetCfg, "eth2:") {
+		t.Fatalf("cloud_init_network_config missing eth2 after attach:\n%s", cpNetCfg)
+	}
+	for i := 4; i <= 8; i++ {
+		if _, err := catalogStore.AttachVMNIC(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMNICAttachSpec{NetworkID: cpNet3.ID}); err != nil {
+			t.Fatalf("AttachVMNIC #%d failed: %v", i, err)
+		}
+	}
+	if _, err := catalogStore.AttachVMNIC(ctx, adminIdentity, cpProj.ID, cpVM.ID, catalog.VMNICAttachSpec{NetworkID: cpNet3.ID}); !errors.Is(err, catalog.ErrInvalidSpecification) {
+		t.Fatalf("9th AttachVMNIC err = %v, want ErrInvalidSpecification", err)
+	}
+	cpFIPID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.floating_ips (id, project_id, zone_id, provider_network_id, network_id, address, port_id, state)
+		VALUES ($1, $2, $3, $4, $5, '192.168.59.150', $6, 'ready')`,
+		cpFIPID, cpProj.ID, w1Zone.ID, bridgePN.ID, cpNet3.ID, cpNIC3.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.DetachVMNIC(ctx, adminIdentity, cpProj.ID, cpVM.ID, cpNIC3.ID); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("DetachVMNIC with floating IP err = %v, want ErrConflict", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.floating_ips WHERE id = $1`, cpFIPID); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalogStore.DetachVMNIC(ctx, adminIdentity, cpProj.ID, cpVM.ID, cpNIC3.ID); err != nil {
+		t.Fatalf("DetachVMNIC cpNIC3: %v", err)
+	}
+	cpNICs, err = catalogStore.ListVMNICs(ctx, cpProj.ID, cpVM.ID)
+	if err != nil || len(cpNICs) != 7 {
+		t.Fatalf("ListVMNICs after detach = %d err=%v, want 7", len(cpNICs), err)
+	}
+	listedCPVMs, err := catalogStore.ListVMs(ctx, cpProj.ID)
+	if err != nil || len(listedCPVMs) != 1 {
+		t.Fatalf("ListVMs cpProj len=%d err=%v", len(listedCPVMs), err)
+	}
+	if len(cpNIC3.IPAddresses) > 0 {
+		for _, ip := range listedCPVMs[0].IPAddresses {
+			if ip == cpNIC3.IPAddresses[0] {
+				t.Fatalf("ListVMs leaked IP %s from deleting port %s", ip, cpNIC3.ID)
+			}
+		}
+	}
+
+	// 5. VM clone and stopped-VM template export preserve firmware & tpm_enabled.
+	cpSnapID, _ := newUUID()
+	cpSnapDisks, _ := json.Marshal([]catalog.VMSnapshotDisk{{
+		Kind: "root", DiskID: cpRootDiskID, Format: "raw", SizeBytes: 20 << 30, StoragePoolID: cpPool.ID,
+	}})
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.vm_snapshots (id, project_id, vm_id, name, include_memory, quiesce, size_bytes, host_id, disks, state)
+		VALUES ($1, $2, $3, 'cp-snap', false, false, $4, $5, $6, 'ready')`,
+		cpSnapID, cpProj.ID, cpVM.ID, int64(20<<30), cpHost.ID, cpSnapDisks); err != nil {
+		t.Fatal(err)
+	}
+	cpClone, err := catalogStore.CloneVMFromSnapshot(ctx, adminIdentity, catalog.VMCloneFromSnapshotSpec{
+		ProjectID: cpProj.ID, SnapshotID: cpSnapID, Name: "cp-vm-clone", NetworkID: cpNet1.ID,
+	})
+	if err != nil {
+		t.Fatalf("CloneVMFromSnapshot cp-vm-clone: %v", err)
+	}
+	if cpClone.Firmware != "uefi_secure" || !cpClone.TPMEnabled {
+		t.Fatalf("cloned VM lost firmware/tpm: %+v", cpClone)
+	}
+	cpExportedTpl, err := catalogStore.CreateTemplateFromVM(ctx, adminIdentity, catalog.CreateTemplateFromVMSpec{
+		ProjectID: cpProj.ID, VMID: cpVM.ID, Name: "cp-exported-tpl", OSType: "linux",
+	})
+	if err != nil {
+		t.Fatalf("CreateTemplateFromVM cp-exported-tpl: %v", err)
+	}
+	if cpExportedTpl.Firmware != "uefi_secure" || !cpExportedTpl.TPMEnabled {
+		t.Fatalf("exported template lost firmware/tpm: %+v", cpExportedTpl)
+	}
 }
