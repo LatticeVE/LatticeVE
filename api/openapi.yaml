@@ -32,6 +32,17 @@ paths:
           description: Database schema is ready.
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /metrics:
+    get:
+      tags: [Health]
+      operationId: prometheusMetrics
+      summary: Expose Prometheus metrics in text exposition format
+      responses:
+        '200':
+          description: Prometheus metrics payload.
+          content:
+            text/plain:
+              schema: { type: string }
   /auth/providers:
     get:
       tags: [Authentication]
@@ -2524,6 +2535,12 @@ paths:
               required: [fencing_token]
               properties:
                 fencing_token: { type: integer, format: int64, minimum: 1 }
+                vm_state: { type: string }
+                backup_result:
+                  type: object
+                  properties:
+                    size_bytes: { type: integer, format: int64 }
+                    sha256: { type: string }
       responses:
         '204': { description: Task completed and VM state updated. }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -3197,6 +3214,12 @@ paths:
       operationId: listProjectNetworks
       summary: List project networks
       security: [{ bearerAuth: [] }]
+      parameters:
+        - name: include_deleting
+          in: query
+          required: false
+          description: Include resources currently in the deleting state.
+          schema: { type: boolean }
       responses:
         '200':
           description: Networks returned.
@@ -3286,6 +3309,12 @@ paths:
       operationId: listVPCs
       summary: List project VPCs
       security: [{ bearerAuth: [] }]
+      parameters:
+        - name: include_deleting
+          in: query
+          required: false
+          description: Include resources currently in the deleting state.
+          schema: { type: boolean }
       responses:
         '200':
           description: VPCs returned.
@@ -3658,6 +3687,12 @@ paths:
       operationId: listLoadBalancers
       summary: List project OVN L4 load balancers
       security: [{ bearerAuth: [] }]
+      parameters:
+        - name: include_deleting
+          in: query
+          required: false
+          description: Include resources currently in the deleting state.
+          schema: { type: boolean }
       responses:
         '200':
           description: Load balancers returned.
@@ -3884,6 +3919,12 @@ paths:
       operationId: listSecurityGroups
       summary: List project security groups
       security: [{ bearerAuth: [] }]
+      parameters:
+        - name: include_deleting
+          in: query
+          required: false
+          description: Include resources currently in the deleting state.
+          schema: { type: boolean }
       responses:
         '200':
           description: Project security groups.
@@ -4110,6 +4151,12 @@ paths:
       operationId: listFloatingIPs
       summary: List project floating IPs
       security: [{ bearerAuth: [] }]
+      parameters:
+        - name: include_deleting
+          in: query
+          required: false
+          description: Include resources currently in the deleting state.
+          schema: { type: boolean }
       responses:
         '200':
           description: Project floating IPs.
@@ -6342,6 +6389,12 @@ paths:
       operationId: listVolumes
       summary: List project data volumes
       security: [{ bearerAuth: [] }]
+      parameters:
+        - name: include_deleting
+          in: query
+          required: false
+          description: Include resources currently in the deleting state.
+          schema: { type: boolean }
       responses:
         '200':
           description: Volumes returned.
@@ -6503,6 +6556,12 @@ paths:
       operationId: listVolumeSnapshots
       summary: List project volume snapshots
       security: [{ bearerAuth: [] }]
+      parameters:
+        - name: include_deleting
+          in: query
+          required: false
+          description: Include resources currently in the deleting state.
+          schema: { type: boolean }
       responses:
         '200':
           description: Volume snapshots returned.
@@ -6566,6 +6625,12 @@ paths:
       operationId: listVMSnapshots
       summary: List project instance snapshots
       security: [{ bearerAuth: [] }]
+      parameters:
+        - name: include_deleting
+          in: query
+          required: false
+          description: Include resources currently in the deleting state.
+          schema: { type: boolean }
       responses:
         '200':
           description: Instance snapshots returned.
@@ -7613,6 +7678,12 @@ paths:
       operationId: listPortForwardingRules
       summary: List project port forwarding rules
       security: [{ bearerAuth: [] }]
+      parameters:
+        - name: include_deleting
+          in: query
+          required: false
+          description: Include resources currently in the deleting state.
+          schema: { type: boolean }
       responses:
         '200':
           description: Rules returned.
@@ -7668,7 +7739,7 @@ paths:
       summary: Delete a port forwarding rule
       security: [{ bearerAuth: [] }]
       responses:
-        '204': { description: Rule deleted. }
+        '202': { description: Rule marked deleting and queued for asynchronous OVN removal. }
   /api/v1/projects/{projectID}/vpn-tunnels:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -8679,11 +8750,13 @@ components:
       required: [job_id, action, vm_id, vm_name, architecture, cpus, memory_bytes, root_disk_bytes, disk_id, storage_pool_id, pool_path, fencing_token, vm_generation, lease_seconds]
       properties:
         job_id: { type: string, format: uuid }
-        action: { type: string, enum: [create, start, stop, delete] }
+        action: { type: string, enum: [create, start, stop, delete, migrate, storage] }
         project_id: { type: string, format: uuid }
         vm_id: { type: string, format: uuid }
         vm_name: { type: string }
         runtime: { type: string, enum: [libvirt, firecracker] }
+        firmware: { type: string, enum: [bios, uefi, uefi_secure] }
+        tpm_enabled: { type: boolean }
         architecture: { type: string, enum: [amd64, arm64] }
         cpus: { type: integer, minimum: 1 }
         memory_bytes: { type: integer, format: int64, minimum: 1 }
@@ -8691,6 +8764,13 @@ components:
         disk_id: { type: string, format: uuid }
         storage_pool_id: { type: string, format: uuid }
         pool_path: { type: string }
+        data_volumes:
+          type: array
+          items: { type: object }
+        migration_live: { type: boolean }
+        migration_target_host_id: { type: string, format: uuid }
+        migration_target_address: { type: string }
+        storage: { type: object }
         template_id: { type: string, format: uuid }
         template_format: { type: string, enum: [raw, firecracker_ext4] }
         raw_size_bytes: { type: integer, format: int64 }
@@ -9976,6 +10056,7 @@ components:
         id: { type: string, format: uuid }
         project_id: { type: string, format: uuid }
         volume_id: { type: string, format: uuid }
+        policy_id: { type: string, format: uuid }
         name: { type: string }
         description: { type: string }
         size_bytes: { type: integer, format: int64 }
@@ -10003,6 +10084,7 @@ components:
         id: { type: string, format: uuid }
         project_id: { type: string, format: uuid }
         vm_id: { type: string, format: uuid }
+        policy_id: { type: string, format: uuid }
         name: { type: string }
         description: { type: string }
         include_memory: { type: boolean }

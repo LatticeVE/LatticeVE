@@ -417,14 +417,14 @@ func TestHardMultiTenancyRoutes(t *testing.T) {
 	}
 	if w := req(http.MethodPost, "/api/v1/projects/"+projID+"/network-profiles", map[string]any{
 		"name": "priv-net-profile", "topology": "routed", "ipv4_enabled": true, "dhcp4_enabled": true,
-	}); w.Code != http.StatusCreated || !bytes.Contains(w.Body.Bytes(), []byte(`"network_profile":`)) || w.Header().Get("Deprecation") != "" {
-		t.Fatalf("create project network-profile status = %d dep=%q: %s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
+	}); w.Code != http.StatusCreated || !bytes.Contains(w.Body.Bytes(), []byte(`"network_profile":`)) || w.Header().Get("Deprecation") != "true" || w.Header().Get("Sunset") == "" {
+		t.Fatalf("create project network-profile status = %d dep=%q sunset=%q: %s", w.Code, w.Header().Get("Deprecation"), w.Header().Get("Sunset"), w.Body.String())
 	}
-	if w := req(http.MethodGet, "/api/v1/projects/"+projID+"/network-profiles", nil); w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"network_profiles":`)) {
-		t.Fatalf("list project network-profiles status = %d: %s", w.Code, w.Body.String())
+	if w := req(http.MethodGet, "/api/v1/projects/"+projID+"/network-profiles", nil); w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"network_profiles":`)) || w.Header().Get("Deprecation") != "true" {
+		t.Fatalf("list project network-profiles status = %d dep=%q: %s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
 	}
-	if w := req(http.MethodDelete, "/api/v1/projects/"+projID+"/network-profiles/00000000-0000-4000-8000-000000000303", nil); w.Code != http.StatusNoContent {
-		t.Fatalf("delete project network-profile status = %d: %s", w.Code, w.Body.String())
+	if w := req(http.MethodDelete, "/api/v1/projects/"+projID+"/network-profiles/00000000-0000-4000-8000-000000000303", nil); w.Code != http.StatusNoContent || w.Header().Get("Deprecation") != "true" {
+		t.Fatalf("delete project network-profile status = %d dep=%q: %s", w.Code, w.Header().Get("Deprecation"), w.Body.String())
 	}
 	if w := req(http.MethodPost, "/api/v1/projects/"+projID+"/network-offerings", map[string]any{
 		"name": "priv-net", "topology": "routed", "ipv4_enabled": true, "dhcp4_enabled": true,

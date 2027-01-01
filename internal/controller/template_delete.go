@@ -26,8 +26,7 @@ func deleteGlobalInstanceType(store any, deprecated bool) http.HandlerFunc {
 		}
 		offeringID := r.PathValue(paramName)
 		if deprecated {
-			w.Header().Set("Deprecation", "true")
-			w.Header().Set("Link", `</api/v1/instance-types/`+offeringID+`>; rel="successor-version"`)
+			writeDeprecatedHeaders(w, "/api/v1/instance-types/"+offeringID)
 		}
 		deleter, ok := store.(VMOfferingDeleter)
 		if !ok {
