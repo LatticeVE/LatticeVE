@@ -802,9 +802,22 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 			LibvirtVersion  string                          `json:"libvirt_version"`
 			StoragePools    []catalog.HostStoragePoolReport `json:"storage_pools"`
 			VMMetrics       []catalog.HostVMMetricReport    `json:"vm_metrics"`
+			RunningVMIDs    *[]string                       `json:"running_vm_ids"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
+		}
+		if input.RunningVMIDs != nil {
+			if len(*input.RunningVMIDs) > 4096 {
+				writeProblem(w, "heartbeat requires valid host capabilities and agent version", http.StatusBadRequest)
+				return
+			}
+			for _, id := range *input.RunningVMIDs {
+				if !catalog.ValidUUID(id) {
+					writeProblem(w, "heartbeat requires valid host capabilities and agent version", http.StatusBadRequest)
+					return
+				}
+			}
 		}
 		if !utf8.ValidString(input.AgentVersion) || strings.TrimSpace(input.AgentVersion) == "" || strings.ContainsRune(input.AgentVersion, '\x00') || len([]rune(input.AgentVersion)) > 128 ||
 			(input.Architecture != "amd64" && input.Architecture != "arm64") || input.CPUs < 1 || input.CPUs > 65536 || input.MemoryBytes < 1 ||
@@ -818,6 +831,10 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 		}
 		fingerprint := sha256.Sum256(certificate.Raw)
 		heartbeat := catalog.HostHeartbeat{AgentVersion: input.AgentVersion, Architecture: input.Architecture, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, CPUPercent: input.CPUPercent, MemoryUsedBytes: input.MemoryUsedBytes, Load1m: input.Load1m, KVMAvailable: input.KVMAvailable, LibvirtVersion: input.LibvirtVersion, StoragePools: input.StoragePools, VMMetrics: input.VMMetrics}
+		if input.RunningVMIDs != nil {
+			heartbeat.RunningVMIDsReported = true
+			heartbeat.RunningVMIDs = *input.RunningVMIDs
+		}
 		host, err := enrollment.Heartbeat(r.Context(), hostID, fingerprint[:], heartbeat)
 		if errors.Is(err, catalog.ErrNotFound) {
 			writeProblem(w, "host certificate is unknown, expired, or revoked", http.StatusUnauthorized)
@@ -838,6 +855,7 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 		resp := struct {
 			Host                 catalog.Host `json:"host"`
 			AssignedVMIDs        []string     `json:"assigned_vm_ids,omitempty"`
+			FencibleVMIDs        *[]string    `json:"fencible_vm_ids,omitempty"`
 			FailoverDelaySeconds int          `json:"failover_delay_seconds,omitempty"`
 		}{Host: host}
 		if provider, ok := enrollment.(AssignedVMProvider); ok {
@@ -846,6 +864,14 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 					ids = []string{}
 				}
 				resp.AssignedVMIDs = ids
+			}
+		}
+		if provider, ok := enrollment.(FencibleVMProvider); ok {
+			if fencible, listErr := provider.ListHostFencibleVMIDs(r.Context(), hostID); listErr == nil {
+				if fencible == nil {
+					fencible = []string{}
+				}
+				resp.FencibleVMIDs = &fencible
 			}
 		}
 		if provider, ok := enrollment.(FailoverDelayProvider); ok {

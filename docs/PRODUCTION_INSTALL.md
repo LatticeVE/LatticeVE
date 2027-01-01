@@ -173,7 +173,9 @@ Run two or more controller nodes with identical configuration and the same Postg
 ### Compute hosts and failover behavior
 
 - Use shared storage (NFSv4/Ceph) mounted at identical paths on all hosts if VMs must be recoverable across host loss. Local storage remains host-bound.
-- Host failures are detected by missed heartbeats and controller reconciliation (`LATTICEVE_HOST_UNREACHABLE_AFTER`, `LATTICEVE_HA_FAILOVER_DELAY`). Jobs are fenced by host certificate fingerprints and leases; controls never SSH to hosts.
+- Host failures are detected by missed heartbeats and controller reconciliation (`LATTICEVE_HOST_UNREACHABLE_AFTER`, default `3m`; `LATTICEVE_HA_FAILOVER_DELAY`, default `5m`). Jobs are fenced by host certificate fingerprints and leases; controls never SSH to hosts.
+- Host agents auto-derive their self-fencing timeout from the controller's `failover_delay_seconds` (minus a 30s safety margin, default `4m30s`) and only fence shared-storage VMs that have another healthy host in the zone (`fencible_vm_ids`). Leave `LATTICEVE_AGENT_SELF_FENCE_AFTER` unset unless overriding it (set `0` to disable).
+- Each heartbeat reports actually running local VM IDs (`running_vm_ids`). After a short grace window, VMs recorded as `running` with no active job or migration that are absent from the enabled host's report transition to `stopped`.
 - Provider/CI reproducibility: packages include systemd units and tmpfiles; no Helm deployment is required.
 
 ## 6. Hardened Compose Reference (single node)

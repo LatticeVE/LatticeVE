@@ -32,6 +32,8 @@ type Catalog struct {
 	controllerCAPEM   string
 	deletedVisibility time.Duration
 	failoverDelay     time.Duration
+	unreachableAfter  time.Duration
+	vmReconcileGrace  time.Duration
 	onAlert           func(catalog.Alert)
 }
 
@@ -39,7 +41,9 @@ func NewCatalog(pool *pgxpool.Pool) *Catalog {
 	return &Catalog{
 		pool:              pool,
 		deletedVisibility: time.Hour,
-		failoverDelay:     90 * time.Second,
+		failoverDelay:     5 * time.Minute,
+		unreachableAfter:  3 * time.Minute,
+		vmReconcileGrace:  20 * time.Second,
 	}
 }
 
@@ -65,9 +69,19 @@ func (c *Catalog) SetFailoverDelay(d time.Duration) {
 	c.failoverDelay = d
 }
 
+func (c *Catalog) SetHostUnreachableAfter(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	c.unreachableAfter = d
+}
+
 func (c *Catalog) FailoverDelay() time.Duration {
 	if c == nil {
-		return 90 * time.Second
+		return 5 * time.Minute
+	}
+	if c.unreachableAfter > c.failoverDelay {
+		return c.unreachableAfter
 	}
 	return c.failoverDelay
 }
@@ -732,6 +746,44 @@ func (c *Catalog) ListHostAssignedVMIDs(ctx context.Context, hostID string) ([]s
 	return ids, rows.Err()
 }
 
+func (c *Catalog) ListHostFencibleVMIDs(ctx context.Context, hostID string) ([]string, error) {
+	if !catalog.ValidUUID(hostID) {
+		return nil, catalog.ErrInvalidSpecification
+	}
+	rows, err := c.pool.Query(ctx, `SELECT vm.id::text
+		FROM latticeve.virtual_machines vm
+		JOIN latticeve.hosts h ON h.id = vm.host_id
+		JOIN latticeve.storage_pools sp ON sp.id = vm.storage_pool_id
+		WHERE vm.host_id = $1::uuid
+			AND vm.state IN ('queued', 'provisioning', 'running', 'migrating')
+			AND sp.shared = true
+			AND sp.state = 'enabled'
+			AND EXISTS (
+				SELECT 1 FROM latticeve.hosts peer
+				JOIN latticeve.host_storage_pools phsp ON phsp.host_id = peer.id
+				WHERE peer.zone_id = h.zone_id
+					AND peer.id <> h.id
+					AND peer.state = 'enabled'
+					AND peer.kvm_available = true
+					AND phsp.storage_pool_id = sp.id
+					AND phsp.state = 'enabled'
+			)
+		ORDER BY vm.id`, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]string, 0)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, fingerprint []byte, heartbeat catalog.HostHeartbeat) (catalog.Host, error) {
 	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || !utf8.ValidString(heartbeat.AgentVersion) || strings.TrimSpace(heartbeat.AgentVersion) == "" || strings.ContainsRune(heartbeat.AgentVersion, '\x00') || len([]rune(heartbeat.AgentVersion)) > 128 ||
 		(heartbeat.Architecture != "amd64" && heartbeat.Architecture != "arm64") || heartbeat.CPUs < 1 || heartbeat.CPUs > 65536 || heartbeat.MemoryBytes < 1 ||
@@ -748,6 +800,16 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 		if !catalog.ValidUUID(report.PoolID) || !filepath.IsAbs(report.LocalPath) || strings.ContainsRune(report.LocalPath, '\x00') || len(report.LocalPath) > 1024 ||
 			report.CapacityBytes <= 0 || report.AvailableBytes < 0 || report.AvailableBytes > report.CapacityBytes {
 			return catalog.Host{}, catalog.ErrInvalidSpecification
+		}
+	}
+	if heartbeat.RunningVMIDsReported {
+		if len(heartbeat.RunningVMIDs) > 4096 {
+			return catalog.Host{}, catalog.ErrInvalidSpecification
+		}
+		for _, id := range heartbeat.RunningVMIDs {
+			if !catalog.ValidUUID(id) {
+				return catalog.Host{}, catalog.ErrInvalidSpecification
+			}
 		}
 	}
 	tx, err := c.pool.Begin(ctx)
@@ -884,7 +946,47 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Host{}, err
 	}
+	if heartbeat.RunningVMIDsReported && host.State == "enabled" {
+		if err := c.reconcileHostRunningVMs(ctx, host.ID, heartbeat.RunningVMIDs); err != nil {
+			return host, err
+		}
+	}
 	return host, nil
+}
+
+func (c *Catalog) reconcileHostRunningVMs(ctx context.Context, hostID string, runningVMIDs []string) error {
+	grace := c.vmReconcileGrace
+	if grace <= 0 {
+		grace = 20 * time.Second
+	}
+	normalized := make([]string, 0, len(runningVMIDs))
+	seen := make(map[string]struct{}, len(runningVMIDs))
+	for _, id := range runningVMIDs {
+		lower := strings.ToLower(strings.TrimSpace(id))
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		normalized = append(normalized, lower)
+	}
+	_, err := c.pool.Exec(ctx, `UPDATE latticeve.virtual_machines vm
+		SET state = 'stopped', updated_at = clock_timestamp()
+		FROM latticeve.hosts h
+		WHERE vm.host_id = $1::uuid
+			AND h.id = vm.host_id
+			AND h.state = 'enabled'
+			AND vm.state = 'running'
+			AND vm.updated_at < clock_timestamp() - ($2::double precision * interval '1 microsecond')
+			AND NOT (vm.id = ANY($3::uuid[]))
+			AND NOT EXISTS (
+				SELECT 1 FROM latticeve.jobs j
+				WHERE j.project_id = vm.project_id AND j.resource_id = vm.id AND j.status IN ('queued', 'running')
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM latticeve.vm_migrations m
+				WHERE m.vm_id = vm.id AND m.state IN ('queued', 'running')
+			)`, hostID, grace.Microseconds(), normalized)
+	return err
 }
 
 func enrollmentTokenHash(token string) ([32]byte, error) {

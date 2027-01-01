@@ -2959,7 +2959,18 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 		t.Fatalf("expected k3s alert resolved, open=%d err=%v", openAlerts, err)
 	}
 
-	// Verify failoverDelay prevents premature failover when host is only 45s stale (< 90s default).
+	// Verify default failoverDelay is 5m, then lower it for the 45s vs 2m failover gating check.
+	if got := catalogStore.FailoverDelay(); got != 5*time.Minute {
+		t.Fatalf("default FailoverDelay() = %s, want 5m", got)
+	}
+	catalogStore.SetFailoverDelay(90 * time.Second)
+	catalogStore.SetHostUnreachableAfter(30 * time.Second)
+	defer func() {
+		catalogStore.SetFailoverDelay(5 * time.Minute)
+		catalogStore.SetHostUnreachableAfter(3 * time.Minute)
+	}()
+
+	// Verify failoverDelay prevents premature failover when host is only 45s stale (< 90s configured).
 	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, state, cpus, memory_bytes, architecture, kvm_available, libvirt_version, agent_version, last_heartbeat_at)
 		VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', $1, 'ha-old', '192.0.2.81', 'enabled', 4, 8589934592, 'amd64', true, '10.0.0', '0.1.0', clock_timestamp() - interval '45 seconds'),
 		       ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', $1, 'ha-new', '192.0.2.82', 'enabled', 4, 8589934592, 'amd64', true, '10.0.0', '0.1.0', clock_timestamp())
@@ -2991,6 +3002,100 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if haHostID != "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" {
 		t.Fatalf("VM failed over prematurely before failoverDelay: host_id=%s", haHostID)
 	}
+	// Verify ListHostFencibleVMIDs returns shared-storage VM with enabled peer, and skips local-storage VMs.
+	localPool, err := catalogStore.CreateStoragePool(ctx, catalog.StoragePoolSpec{
+		ZoneID: zone.ID, Name: "ha-local-pool", Backend: "directory", Shared: false, CapacityBytes: 100 << 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	localVMID := "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines (id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes, host_id, storage_pool_id, state)
+		VALUES ($1, $2, 'local-only-vm', $3, $4, 1, 536870912, 1073741824, 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', $5, 'running')`,
+		localVMID, projectID, vmTemplateID, vmOfferingID, localPool.ID); err != nil {
+		t.Fatal(err)
+	}
+	fencible, err := catalogStore.ListHostFencibleVMIDs(ctx, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+	if err != nil {
+		t.Fatalf("ListHostFencibleVMIDs: %v", err)
+	}
+	if len(fencible) != 1 || fencible[0] != haVMID {
+		t.Fatalf("ListHostFencibleVMIDs = %v, want [%s]", fencible, haVMID)
+	}
+	// Verify heartbeat reconciliation of running VMs: unreported, grace window, active job, and stopped transition.
+	reconFP := sha256.Sum256([]byte("recon-host-cert"))
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint, host_id, serial_number, not_after, issuer_ca_fingerprint)
+		VALUES (
+			$1,
+			'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+			'recon-serial',
+			clock_timestamp() + interval '1 day',
+			COALESCE(
+				(SELECT fingerprint FROM latticeve.installation_ca_certificates WHERE state = 'active' LIMIT 1),
+				(SELECT host_agent_ca_fingerprint FROM latticeve.installation_identity WHERE singleton = true)
+			)
+		)
+		ON CONFLICT DO NOTHING`, reconFP[:]); err != nil {
+		t.Fatal(err)
+	}
+	reconAbsentVM := "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+	reconPresentVM := "ffffffff-ffff-4fff-8fff-ffffffffffff"
+	reconJobVM := "12121212-1212-4121-8121-121212121212"
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines (id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes, host_id, storage_pool_id, state, updated_at)
+		VALUES ($1, $4, 'recon-absent', $5, $6, 1, 536870912, 1073741824, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', $7, 'running', clock_timestamp()),
+		       ($2, $4, 'recon-present', $5, $6, 1, 536870912, 1073741824, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', $7, 'running', clock_timestamp() - interval '1 minute'),
+		       ($3, $4, 'recon-active-job', $5, $6, 1, 536870912, 1073741824, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', $7, 'running', clock_timestamp() - interval '1 minute')`,
+		reconAbsentVM, reconPresentVM, reconJobVM, projectID, vmTemplateID, vmOfferingID, execPool.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.jobs (id, project_id, resource_type, resource_id, action, idempotency_key, request, status, lease_owner, lease_until)
+		VALUES ('34343434-3434-4343-8343-343434343434', $1, 'vm', $2, 'start', 'recon-active-job-key', '{}'::jsonb, 'running', 'test-worker', clock_timestamp() + interval '1 minute')`,
+		projectID, reconJobVM); err != nil {
+		t.Fatal(err)
+	}
+	reconBaseHB := catalog.HostHeartbeat{
+		AgentVersion: "0.4.0", Architecture: "amd64", CPUs: 4, MemoryBytes: 8589934592,
+		KVMAvailable: true, LibvirtVersion: "10.0.0",
+	}
+	// 1) Unreported running_vm_ids leaves absent VM running.
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", reconFP[:], reconBaseHB); err != nil {
+		t.Fatal(err)
+	}
+	// 2) Reported inside 20s grace window still leaves absent VM running.
+	reconHB := reconBaseHB
+	reconHB.RunningVMIDsReported = true
+	reconHB.RunningVMIDs = []string{reconPresentVM}
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", reconFP[:], reconHB); err != nil {
+		t.Fatal(err)
+	}
+	var absentState, presentState, jobState string
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id = $1`, reconAbsentVM).Scan(&absentState); err != nil || absentState != "running" {
+		t.Fatalf("absent VM within grace window state = %q err=%v, want running", absentState, err)
+	}
+	// 3) Past grace window: absent VM transitions to stopped; present VM and active-job VM remain running.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET updated_at = clock_timestamp() - interval '1 minute' WHERE id = $1`, reconAbsentVM); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalogStore.RecordHostHeartbeat(ctx, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", reconFP[:], reconHB); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id = $1`, reconAbsentVM).Scan(&absentState); err != nil || absentState != "stopped" {
+		t.Fatalf("absent VM past grace window state = %q err=%v, want stopped", absentState, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id = $1`, reconPresentVM).Scan(&presentState); err != nil || presentState != "running" {
+		t.Fatalf("present VM state = %q err=%v, want running", presentState, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT state FROM latticeve.virtual_machines WHERE id = $1`, reconJobVM).Scan(&jobState); err != nil || jobState != "running" {
+		t.Fatalf("active-job VM state = %q err=%v, want running", jobState, err)
+	}
+	// Clean up reconciliation test VMs so they don't affect later assertions.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'succeeded', lease_owner = NULL, lease_until = NULL WHERE id = '34343434-3434-4343-8343-343434343434'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM latticeve.virtual_machines WHERE id IN ($1, $2, $3, $4)`, localVMID, reconAbsentVM, reconPresentVM, reconJobVM); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, err := pool.Exec(ctx, `UPDATE latticeve.hosts SET last_heartbeat_at = clock_timestamp() - interval '2 minutes' WHERE id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'`); err != nil {
 		t.Fatal(err)
 	}

@@ -445,6 +445,8 @@ type fakeHostEnrollment struct {
 	heartbeatVersion      string
 	heartbeatFingerprint  []byte
 	heartbeatCapabilities catalog.HostHeartbeat
+	fencibleVMIDs         []string
+	failoverDelay         time.Duration
 }
 
 func (s *fakeHostEnrollment) Register(_ context.Context, spec catalog.HostSpec) (catalog.Host, string, string, error) {
@@ -485,6 +487,12 @@ func (s *fakeHostEnrollment) Heartbeat(_ context.Context, hostID string, fingerp
 		return catalog.Host{}, s.err
 	}
 	return catalog.Host{ID: hostID, State: "enabled", AgentVersion: capabilities.AgentVersion}, nil
+}
+func (s *fakeHostEnrollment) ListHostFencibleVMIDs(context.Context, string) ([]string, error) {
+	return s.fencibleVMIDs, nil
+}
+func (s *fakeHostEnrollment) FailoverDelay() time.Duration {
+	return s.failoverDelay
 }
 func TestHostEnrollmentRequiresAdminAndHTTPSForRedemption(t *testing.T) {
 	store, service := &zoneStore{}, &fakeHostEnrollment{}
@@ -581,6 +589,46 @@ func TestHostHeartbeatRequiresVerifiedHostBoundCertificate(t *testing.T) {
 	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
 	if w.Code != http.StatusOK {
 		t.Fatalf("KVM without libvirt should be accepted as discovered: status=%d body=%s", w.Code, w.Body.String())
+	}
+	if service.heartbeatCapabilities.RunningVMIDsReported {
+		t.Fatal("omitted running_vm_ids should leave RunningVMIDsReported=false")
+	}
+
+	vmID := "11111111-1111-4111-8111-111111111111"
+	service.fencibleVMIDs = []string{vmID}
+	service.failoverDelay = 5 * time.Minute
+	request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(`{"agent_version":"0.4.0","architecture":"amd64","cpus":4,"memory_bytes":1024,"kvm_available":true,"libvirt_version":"libvirt 12","running_vm_ids":[]}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	w = httptest.NewRecorder()
+	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+	if w.Code != http.StatusOK || !service.heartbeatCapabilities.RunningVMIDsReported || len(service.heartbeatCapabilities.RunningVMIDs) != 0 {
+		t.Fatalf("empty running_vm_ids status=%d caps=%#v body=%s", w.Code, service.heartbeatCapabilities, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"fencible_vm_ids":["`+vmID+`"]`) || !strings.Contains(w.Body.String(), `"failover_delay_seconds":300`) {
+		t.Fatalf("heartbeat response missing fencible/failover fields: %s", w.Body.String())
+	}
+
+	service.fencibleVMIDs = nil
+	request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(`{"agent_version":"0.4.0","architecture":"amd64","cpus":4,"memory_bytes":1024,"kvm_available":true,"libvirt_version":"libvirt 12","running_vm_ids":["`+vmID+`"]}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	w = httptest.NewRecorder()
+	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+	if w.Code != http.StatusOK || !service.heartbeatCapabilities.RunningVMIDsReported || len(service.heartbeatCapabilities.RunningVMIDs) != 1 || service.heartbeatCapabilities.RunningVMIDs[0] != vmID {
+		t.Fatalf("valid running_vm_ids status=%d caps=%#v body=%s", w.Code, service.heartbeatCapabilities, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"fencible_vm_ids":[]`) {
+		t.Fatalf("nil fencible slice must serialize as empty array []: %s", w.Body.String())
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "/api/agent/v1/heartbeat", strings.NewReader(`{"agent_version":"0.4.0","architecture":"amd64","cpus":4,"memory_bytes":1024,"kvm_available":true,"libvirt_version":"libvirt 12","running_vm_ids":["not-a-uuid"]}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	w = httptest.NewRecorder()
+	Handler(nil, nil, nil, nil, nil, nil, nil, nil, service).ServeHTTP(w, request)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("invalid running_vm_ids status=%d body=%s", w.Code, w.Body.String())
 	}
 }
 

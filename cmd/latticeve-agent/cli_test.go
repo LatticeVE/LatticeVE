@@ -257,3 +257,22 @@ func TestRunCLIVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestDeriveSelfFenceAfter(t *testing.T) {
+	cases := []struct {
+		delaySecs int
+		want      time.Duration
+	}{
+		{delaySecs: 300, want: 270 * time.Second},
+		{delaySecs: 90, want: 60 * time.Second},
+		{delaySecs: 30, want: 20 * time.Second},
+		{delaySecs: 20, want: 10 * time.Second},
+		{delaySecs: 15, want: 15 * time.Second},
+		{delaySecs: 10, want: 10 * time.Second},
+	}
+	for _, tc := range cases {
+		if got := deriveSelfFenceAfter(tc.delaySecs); got != tc.want {
+			t.Errorf("deriveSelfFenceAfter(%d) = %s, want %s", tc.delaySecs, got, tc.want)
+		}
+	}
+}

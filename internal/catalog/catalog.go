@@ -169,8 +169,10 @@ type HostHeartbeat struct {
 	Load1m          float64
 	KVMAvailable    bool
 	LibvirtVersion  string
-	StoragePools    []HostStoragePoolReport
-	VMMetrics       []HostVMMetricReport
+	StoragePools         []HostStoragePoolReport
+	VMMetrics            []HostVMMetricReport
+	RunningVMIDs         []string
+	RunningVMIDsReported bool
 }
 
 type HostSpec struct {

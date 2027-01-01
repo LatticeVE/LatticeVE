@@ -244,6 +244,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	catalogStore.SetHostUnreachableAfter(unreachableAfter)
 	var ovnReconciler *ovn.Reconciler
 	var ovnPing func(context.Context) error
 	if ovnDB := os.Getenv("LATTICEVE_OVN_NB_DB"); ovnDB != "" {

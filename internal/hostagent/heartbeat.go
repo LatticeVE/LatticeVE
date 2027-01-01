@@ -80,6 +80,7 @@ func (c *HeartbeatClient) httpClient() *http.Client {
 type HeartbeatResponse struct {
 	Host                 catalog.Host `json:"host"`
 	AssignedVMIDs        []string     `json:"assigned_vm_ids,omitempty"`
+	FencibleVMIDs        *[]string    `json:"fencible_vm_ids,omitempty"`
 	FailoverDelaySeconds int          `json:"failover_delay_seconds,omitempty"`
 }
 
@@ -105,7 +106,8 @@ func (c *HeartbeatClient) SendWithResponse(ctx context.Context, version string, 
 		LibvirtVersion  string                          `json:"libvirt_version"`
 		StoragePools    []catalog.HostStoragePoolReport `json:"storage_pools,omitempty"`
 		VMMetrics       []catalog.HostVMMetricReport    `json:"vm_metrics,omitempty"`
-	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.CPUPercent, capabilities.MemoryUsedBytes, capabilities.Load1m, capabilities.KVMAvailable, capabilities.LibvirtVersion, capabilities.StoragePools, capabilities.VMMetrics})
+		RunningVMIDs    *[]string                       `json:"running_vm_ids,omitempty"`
+	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.CPUPercent, capabilities.MemoryUsedBytes, capabilities.Load1m, capabilities.KVMAvailable, capabilities.LibvirtVersion, capabilities.StoragePools, capabilities.VMMetrics, capabilities.RunningVMIDs})
 	if err != nil {
 		return HeartbeatResponse{}, err
 	}
