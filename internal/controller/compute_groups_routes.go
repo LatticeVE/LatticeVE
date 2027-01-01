@@ -204,6 +204,7 @@ func createAutoScaleGroup(store catalog.ComputeGroupsStore) func(http.ResponseWr
 			Name                string `json:"name"`
 			TemplateID          string `json:"template_id"`
 			OfferingID          string `json:"offering_id"`
+			InstanceTypeID      string `json:"instance_type_id"`
 			NetworkID           string `json:"network_id"`
 			StoragePoolID       string `json:"storage_pool_id"`
 			MinMembers          int    `json:"min_members"`
@@ -216,6 +217,12 @@ func createAutoScaleGroup(store catalog.ComputeGroupsStore) func(http.ResponseWr
 		if !decodeJSON(w, r, &input) {
 			return
 		}
+		resolvedOffering, err := resolveOfferingIDAlias(input.OfferingID, input.InstanceTypeID, "offering_id", "instance_type_id")
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		input.OfferingID = resolvedOffering
 		name, ok := validName(input.Name)
 		if !ok {
 			writeProblem(w, "valid autoscale group name is required", http.StatusBadRequest)
@@ -285,14 +292,21 @@ func deleteAutoScaleGroup(store catalog.ComputeGroupsStore) func(http.ResponseWr
 
 func listISOs(store catalog.ComputeGroupsStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := store.ListISOs(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeComputeGroupErr(w, err, "ISO catalog unavailable")
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.ISO) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			ISOs []catalog.ISO `json:"isos"`
-		}{items})
+			ISOs       []catalog.ISO `json:"isos"`
+			NextCursor string        `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 

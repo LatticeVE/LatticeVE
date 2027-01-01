@@ -151,6 +151,16 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			obsStore = store
 		}
 	}
+	idempotencyStore := opts.Idempotency
+	if idempotencyStore == nil {
+		if store, ok := opts.Projects.(IdempotencyStore); ok {
+			idempotencyStore = store
+		} else if store, ok := opts.Storage.(IdempotencyStore); ok {
+			idempotencyStore = store
+		} else if store, ok := opts.Zones.(IdempotencyStore); ok {
+			idempotencyStore = store
+		}
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusNoContent)
@@ -222,9 +232,9 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects", requireAuthenticationWithSessions(authenticator, sessions, listProjects(projects)))
 		mux.Handle("PATCH /api/v1/projects/{projectID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, updateProject(projects)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Admin, deleteProject(projects)))
-		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/create-template", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createTemplateFromVM(projects, opts.TemplateStore, authorizer)))
-		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/create-template", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createTemplateFromSnapshot(projects, opts.TemplateStore, authorizer)))
-		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/clone", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, cloneVM(projects)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/create-template", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, createTemplateFromVM(projects, opts.TemplateStore, authorizer))))
+		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/create-template", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, createTemplateFromSnapshot(projects, opts.TemplateStore, authorizer))))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/clone", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, cloneVM(projects))))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVM(projects)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/actions", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, queueVMAction(projects)))
@@ -242,7 +252,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/pci-devices", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, attachVMPCIDevice(projects)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vms/{vmID}/pci-devices/{deviceID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, detachVMPCIDevice(projects)))
-		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/migrate", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, migrateVM(vmMaturity)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/migrate", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, migrateVM(vmMaturity))))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms/{vmID}/migrations", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listVMMigrations(vmMaturity)(w, r)
 		}))
@@ -275,7 +285,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/load-balancers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listLoadBalancers(opts.VPCs)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/load-balancers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createLoadBalancer(opts.VPCs)))
+		mux.Handle("POST /api/v1/projects/{projectID}/load-balancers", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, createLoadBalancer(opts.VPCs))))
 		mux.Handle("PUT /api/v1/projects/{projectID}/load-balancers/{loadBalancerID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, updateLoadBalancerBackends(opts.VPCs)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/load-balancers/{loadBalancerID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteLoadBalancer(opts.VPCs)))
 		mux.Handle("GET /api/v1/projects/{projectID}/networks/{networkID}/ports", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
@@ -286,7 +296,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listK3sClusters(opts.K3sClusters)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createK3sCluster(opts.K3sClusters)))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, createK3sCluster(opts.K3sClusters))))
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			getK3sCluster(opts.K3sClusters)(w, r)
 		}))
@@ -330,7 +340,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/node-pools", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listK3sNodePools(opts.K3sClusters)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/node-pools", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createK3sNodePool(opts.K3sClusters)))
+		mux.Handle("POST /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/node-pools", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, createK3sNodePool(opts.K3sClusters))))
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/node-pools/{poolID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			getK3sNodePool(opts.K3sClusters)(w, r)
 		}))
@@ -371,7 +381,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/floating-ips", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listFloatingIPs(opts.FloatingIPs)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/floating-ips", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createFloatingIP(opts.FloatingIPs)))
+		mux.Handle("POST /api/v1/projects/{projectID}/floating-ips", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, createFloatingIP(opts.FloatingIPs))))
 		mux.Handle("POST /api/v1/projects/{projectID}/floating-ips/{floatingIPID}/associate", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, associateFloatingIP(opts.FloatingIPs)))
 		mux.Handle("POST /api/v1/projects/{projectID}/floating-ips/{floatingIPID}/disassociate", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, disassociateFloatingIP(opts.FloatingIPs)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/floating-ips/{floatingIPID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteFloatingIP(opts.FloatingIPs)))
@@ -545,7 +555,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/volumes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listVolumes(opts.Storage)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/volumes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVolume(opts.Storage)))
+		mux.Handle("POST /api/v1/projects/{projectID}/volumes", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, createVolume(opts.Storage))))
 		mux.Handle("POST /api/v1/projects/{projectID}/volumes/{volumeID}/attach", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, attachVolume(opts.Storage)))
 		mux.Handle("POST /api/v1/projects/{projectID}/volumes/{volumeID}/detach", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, detachVolume(opts.Storage)))
 		mux.Handle("POST /api/v1/projects/{projectID}/volumes/{volumeID}/resize", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, resizeVolume(opts.Storage)))
@@ -554,15 +564,15 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/volume-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listVolumeSnapshots(opts.Storage)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/volume-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVolumeSnapshot(opts.Storage)))
+		mux.Handle("POST /api/v1/projects/{projectID}/volume-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, createVolumeSnapshot(opts.Storage))))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/volume-snapshots/{snapshotID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVolumeSnapshot(opts.Storage)))
 
 		mux.Handle("GET /api/v1/projects/{projectID}/vm-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listVMSnapshots(opts.Storage)(w, r)
 		}))
-		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVMSnapshot(opts.Storage)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, createVMSnapshot(opts.Storage))))
 		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/revert", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, revertVMSnapshot(opts.Storage)))
-		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/clone", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, cloneVMFromSnapshot(vmMaturity)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/clone", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, cloneVMFromSnapshot(vmMaturity))))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vm-snapshots/{snapshotID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteVMSnapshot(opts.Storage)))
 
 		mux.Handle("GET /api/v1/projects/{projectID}/snapshot-policies", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
@@ -582,9 +592,9 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("POST /api/v1/projects/{projectID}/backup-policies/{policyID}/run", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, runBackupPolicyNow(backupsStore)))
 
 		mux.Handle("GET /api/v1/projects/{projectID}/backups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, listBackups(backupsStore)))
-		mux.Handle("POST /api/v1/projects/{projectID}/backups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createBackup(backupsStore)))
+		mux.Handle("POST /api/v1/projects/{projectID}/backups", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, createBackup(backupsStore))))
 		mux.Handle("GET /api/v1/projects/{projectID}/backups/{backupID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, getBackup(backupsStore)))
-		mux.Handle("POST /api/v1/projects/{projectID}/backups/{backupID}/restore", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, restoreBackup(backupsStore)))
+		mux.Handle("POST /api/v1/projects/{projectID}/backups/{backupID}/restore", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, withOptionalIdempotency(idempotencyStore, restoreBackup(backupsStore))))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/backups/{backupID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, deleteBackup(backupsStore)))
 	}
 	if opts.ComputeGroups != nil && accountAuthorizer != nil {
@@ -1353,14 +1363,21 @@ func createNetworkOffering(store catalog.NetworkOfferings) http.HandlerFunc {
 
 func listNetworks(projects catalog.NetworkCatalog) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := projects.ListNetworks(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeProblem(w, "network catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.Network) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Networks []catalog.Network `json:"networks"`
-		}{items})
+			Networks   []catalog.Network `json:"networks"`
+			NextCursor string            `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -1492,14 +1509,21 @@ func createNetwork(projects catalog.NetworkCatalog) func(http.ResponseWriter, *h
 
 func listTemplates(store catalog.VMConfigurations) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := store.ListTemplates(r.Context())
 		if err != nil {
 			writeProblem(w, "template catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.Template) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Templates []catalog.Template `json:"templates"`
-		}{items})
+			Templates  []catalog.Template `json:"templates"`
+			NextCursor string             `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -1969,6 +1993,11 @@ func joinHost(enrollment HostEnrollment, controllerCASHA256 ...string) http.Hand
 
 func listVMs(projects catalog.Projects) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		ctx := r.Context()
 		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_deleted")), "true") {
 			ctx = catalog.WithIncludeDeleted(ctx, true)
@@ -1978,9 +2007,11 @@ func listVMs(projects catalog.Projects) http.HandlerFunc {
 			writeProblem(w, "VM catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(vms, pageReq, func(it catalog.VM) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			VMs []catalog.VM `json:"vms"`
-		}{vms})
+			VMs        []catalog.VM `json:"vms"`
+			NextCursor string       `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -2013,6 +2044,7 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			TemplateID        string                   `json:"template_id"`
 			ISOID             string                   `json:"iso_id"`
 			OfferingID        string                   `json:"offering_id"`
+			InstanceTypeID    string                   `json:"instance_type_id"`
 			RootDiskBytes     int64                    `json:"root_disk_bytes"`
 			DataDisks            []catalog.VMDataDiskSpec `json:"data_disks"`
 			NetworkID            string                   `json:"network_id"`
@@ -2027,6 +2059,12 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 		if !decodeJSON(w, r, &input) {
 			return
 		}
+		offeringID, err := resolveOfferingIDAlias(input.OfferingID, input.InstanceTypeID, "offering_id", "instance_type_id")
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		input.OfferingID = offeringID
 		name, ok := validName(input.Name)
 		hasTemplate := input.TemplateID != ""
 		hasISO := input.ISOID != ""

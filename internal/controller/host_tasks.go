@@ -73,6 +73,7 @@ type HandlerOptions struct {
 	VMStorageMaturity  catalog.VMStorageMaturityStore
 	BackupTargets      catalog.BackupTargets
 	Backups            catalog.Backups
+	Idempotency        IdempotencyStore
 	BackupTargetTester func(context.Context, catalog.BackupTargetCredentials) (bool, string, int64)
 	ComputeGroups            catalog.ComputeGroupsStore
 	AdvancedNet              catalog.AdvancedNetworkStore

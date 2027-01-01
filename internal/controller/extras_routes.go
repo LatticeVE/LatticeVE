@@ -27,14 +27,21 @@ func listAccounts(accounts catalog.Accounts) http.HandlerFunc {
 
 func listJobs(projects catalog.Projects) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := projects.ListJobs(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeProblem(w, "job catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.Job) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Jobs []catalog.Job `json:"jobs"`
-		}{items})
+			Jobs       []catalog.Job `json:"jobs"`
+			NextCursor string        `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 

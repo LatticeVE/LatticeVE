@@ -229,13 +229,27 @@ func listEvents(ops catalog.OpsStore, projectScoped bool) http.HandlerFunc {
 		if projectScoped {
 			projectID = r.PathValue("projectID")
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		limit := 200
 		if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
 			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 				limit = n
 			}
 		}
-		items, err := ops.ListEvents(r.Context(), projectID, limit)
+		fetchLimit := limit
+		if pageReq.active {
+			if want := pageReq.offset + pageReq.limit + 1; want > fetchLimit {
+				fetchLimit = want
+			}
+			if fetchLimit > maxPageLimit {
+				fetchLimit = maxPageLimit
+			}
+		}
+		items, err := ops.ListEvents(r.Context(), projectID, fetchLimit)
 		if errors.Is(err, catalog.ErrInvalidSpecification) {
 			writeProblem(w, "invalid event query", http.StatusBadRequest)
 			return
@@ -244,9 +258,11 @@ func listEvents(ops catalog.OpsStore, projectScoped bool) http.HandlerFunc {
 			writeProblem(w, "event log unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.Event) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Events []catalog.Event `json:"events"`
-		}{items})
+			Events     []catalog.Event `json:"events"`
+			NextCursor string          `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 

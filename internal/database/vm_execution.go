@@ -217,7 +217,11 @@ func failExpiredJobsTx(ctx context.Context, tx pgx.Tx) error {
 			return err
 		}
 	}
-	return failExpiredStorageJobsTx(ctx, tx)
+	if err := failExpiredStorageJobsTx(ctx, tx); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `DELETE FROM latticeve.api_idempotency_keys WHERE expires_at <= clock_timestamp()`)
+	return err
 }
 
 // ReapExpiredJobs fails expired VM and storage jobs that have exhausted max
@@ -275,7 +279,7 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		JOIN latticeve.virtual_machines vm ON vm.id = j.resource_id AND vm.project_id = j.project_id
 		LEFT JOIN latticeve.vm_root_disk_intents i ON i.vm_id = vm.id
 		WHERE j.resource_type = 'vm'
-			AND j.available_at <= clock_timestamp()
+			AND (j.attempts = 0 OR j.available_at <= clock_timestamp())
 			AND j.attempts < j.max_attempts
 			AND (j.status = 'queued' OR (j.status = 'running' AND j.lease_until <= clock_timestamp()))
 			AND j.vm_generation IS NOT NULL
@@ -376,7 +380,7 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 			SELECT id AS candidate_id
 			FROM latticeve.jobs
 			WHERE resource_type = 'storage' AND host_id = $1::uuid
-				AND available_at <= clock_timestamp() AND attempts < max_attempts
+				AND (attempts = 0 OR available_at <= clock_timestamp()) AND attempts < max_attempts
 				AND (status = 'queued' OR (status = 'running' AND lease_until <= clock_timestamp()))
 			ORDER BY available_at, created_at, id
 			FOR UPDATE SKIP LOCKED LIMIT 1

@@ -21,6 +21,11 @@ func listK3sClusters(clusters catalog.K3sClusters) http.HandlerFunc {
 			writeProblem(w, "k3s lifecycle is not configured", http.StatusServiceUnavailable)
 			return
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		ctx := r.Context()
 		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_deleted")), "true") {
 			ctx = catalog.WithIncludeDeleted(ctx, true)
@@ -30,9 +35,11 @@ func listK3sClusters(clusters catalog.K3sClusters) http.HandlerFunc {
 			writeProblem(w, "k3s cluster catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.K3sCluster) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Clusters []catalog.K3sCluster `json:"clusters"`
-		}{items})
+			Clusters   []catalog.K3sCluster `json:"clusters"`
+			NextCursor string               `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -91,9 +98,11 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 			CNI                    string   `json:"cni"`
 			K3sVersion             string   `json:"k3s_version"`
 			TemplateID             string   `json:"template_id"`
-			ControlPlaneOfferingID string   `json:"control_plane_offering_id"`
-			WorkerOfferingID       string   `json:"worker_offering_id"`
-			ControlPlaneCount      int      `json:"control_plane_count"`
+			ControlPlaneOfferingID     string   `json:"control_plane_offering_id"`
+			ControlPlaneInstanceTypeID string   `json:"control_plane_instance_type_id"`
+			WorkerOfferingID           string   `json:"worker_offering_id"`
+			WorkerInstanceTypeID       string   `json:"worker_instance_type_id"`
+			ControlPlaneCount          int      `json:"control_plane_count"`
 			WorkerCount            int      `json:"worker_count"`
 			AutoscaleEnabled       bool     `json:"autoscale_enabled"`
 			MinWorkers             *int     `json:"min_workers"`
@@ -110,6 +119,18 @@ func createK3sCluster(clusters catalog.K3sClusters) func(http.ResponseWriter, *h
 		if !decodeJSON(w, r, &input) {
 			return
 		}
+		cpOffering, err := resolveOfferingIDAlias(input.ControlPlaneOfferingID, input.ControlPlaneInstanceTypeID, "control_plane_offering_id", "control_plane_instance_type_id")
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		workerOffering, err := resolveOfferingIDAlias(input.WorkerOfferingID, input.WorkerInstanceTypeID, "worker_offering_id", "worker_instance_type_id")
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		input.ControlPlaneOfferingID = cpOffering
+		input.WorkerOfferingID = workerOffering
 		name, ok := validName(input.Name)
 		if !ok {
 			writeProblem(w, "name must be 1-128 non-control characters", http.StatusBadRequest)

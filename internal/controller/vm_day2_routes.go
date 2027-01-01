@@ -38,12 +38,18 @@ func resizeVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			return
 		}
 		var input struct {
-			OfferingID string `json:"offering_id"`
+			OfferingID     string `json:"offering_id"`
+			InstanceTypeID string `json:"instance_type_id"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
 		}
-		input.OfferingID = strings.TrimSpace(input.OfferingID)
+		resolvedOffering, err := resolveOfferingIDAlias(input.OfferingID, input.InstanceTypeID, "offering_id", "instance_type_id")
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		input.OfferingID = resolvedOffering
 		if !catalog.ValidUUID(input.OfferingID) {
 			writeProblem(w, "offering_id must be a valid UUID", http.StatusBadRequest)
 			return

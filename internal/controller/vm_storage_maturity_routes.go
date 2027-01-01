@@ -128,6 +128,7 @@ func cloneVMFromSnapshot(store catalog.VMStorageMaturityStore) func(http.Respons
 		var input struct {
 			Name              string   `json:"name"`
 			OfferingID        string   `json:"offering_id"`
+			InstanceTypeID    string   `json:"instance_type_id"`
 			NetworkID         string   `json:"network_id"`
 			SSHAuthorizedKeys []string `json:"ssh_authorized_keys"`
 			SSHKeyIDs         []string `json:"ssh_key_ids"`
@@ -135,6 +136,12 @@ func cloneVMFromSnapshot(store catalog.VMStorageMaturityStore) func(http.Respons
 		if !decodeJSON(w, r, &input) {
 			return
 		}
+		resolvedOffering, err := resolveOfferingIDAlias(input.OfferingID, input.InstanceTypeID, "offering_id", "instance_type_id")
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		input.OfferingID = resolvedOffering
 		name, ok := validName(input.Name)
 		switch {
 		case !ok:
@@ -203,6 +210,7 @@ func cloneVM(store any) func(http.ResponseWriter, *http.Request, authn.Principal
 		var input struct {
 			Name              string   `json:"name"`
 			OfferingID        string   `json:"offering_id"`
+			InstanceTypeID    string   `json:"instance_type_id"`
 			NetworkID         string   `json:"network_id"`
 			SSHAuthorizedKeys []string `json:"ssh_authorized_keys"`
 			SSHKeyIDs         []string `json:"ssh_key_ids"`
@@ -212,6 +220,12 @@ func cloneVM(store any) func(http.ResponseWriter, *http.Request, authn.Principal
 		if !decodeJSON(w, r, &input) {
 			return
 		}
+		resolvedOffering, err := resolveOfferingIDAlias(input.OfferingID, input.InstanceTypeID, "offering_id", "instance_type_id")
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		input.OfferingID = resolvedOffering
 		name, ok := validName(input.Name)
 		switch {
 		case !ok:
@@ -272,6 +286,11 @@ func listSnapshotPolicies(store catalog.VMStorageMaturityStore) http.HandlerFunc
 			writeProblem(w, "snapshot policies are not configured", http.StatusServiceUnavailable)
 			return
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		projectID := r.PathValue("projectID")
 		if !catalog.ValidUUID(projectID) {
 			writeProblem(w, "projectID must be a UUID", http.StatusBadRequest)
@@ -282,9 +301,11 @@ func listSnapshotPolicies(store catalog.VMStorageMaturityStore) http.HandlerFunc
 			writeMaturityErr(w, err, "failed to list snapshot policies")
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.SnapshotPolicy) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Policies []catalog.SnapshotPolicy `json:"policies"`
-		}{items})
+			Policies   []catalog.SnapshotPolicy `json:"policies"`
+			NextCursor string                   `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 

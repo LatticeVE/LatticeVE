@@ -506,4 +506,68 @@ func TestBackupsAndVMClonePostgres(t *testing.T) {
 	if clonedVolCount != 1 {
 		t.Fatalf("expected 1 cloned data volume attached to %s, got %d", runningClone.ID, clonedVolCount)
 	}
+
+	// 7. Regression check: newly queued job (attempts=0) with slightly future available_at
+	// (simulating backward wall-clock skew) is immediately claimed, while a retry job
+	// (attempts=1) with future available_at waits until available_at passes.
+	skewJobID, _ := newUUID()
+	skewKey, _ := newUUID()
+	skewTaskJSON, _ := json.Marshal(catalog.HostStorageTask{
+		Kind: "backup_delete", ProjectID: project.ID, BackupID: vmBackup.ID,
+		BackupTargetID: nfsTarget.ID, BackupObjectKey: "projects/skew/test",
+	})
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.jobs
+		(id, project_id, resource_type, resource_id, action, idempotency_key, request, host_id, max_attempts, attempts, available_at)
+		VALUES ($1, $2, 'storage', $3, 'backup_delete', $4, $5::jsonb, $6, 5, 1, clock_timestamp() + interval '30 seconds')`,
+		skewJobID, project.ID, vmBackup.ID, "skew-retry-"+skewKey, string(skewTaskJSON), hostA.ID); err != nil {
+		t.Fatal("insert future retry job:", err)
+	}
+	if _, ok, err := store.ClaimHostVMTask(ctx, hostA.ID, fpA[:], time.Minute); err != nil || ok {
+		t.Fatalf("expected future retry job (attempts=1) not to be claimed, got ok=%t err=%v", ok, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET attempts = 0 WHERE id = $1`, skewJobID); err != nil {
+		t.Fatal("set skew job attempts=0:", err)
+	}
+	skewClaimed, ok, err := store.ClaimHostVMTask(ctx, hostA.ID, fpA[:], time.Minute)
+	if err != nil || !ok || skewClaimed.JobID != skewJobID {
+		t.Fatalf("expected newly queued job (attempts=0) to be claimed despite skewed available_at, got (%#v, %t, %v)", skewClaimed, ok, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.jobs SET status = 'failed', lease_owner = NULL, lease_until = NULL WHERE id = $1`, skewJobID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 8. Durable API Idempotency-Key Reserve / Complete / Release / Reap.
+	reqHash := sha256.Sum256([]byte(`{"name":"vol-idem"}`))
+	if _, exists, err := store.ReserveAPIIdempotencyKey(ctx, "POST:/volumes:u1", "idem-1", reqHash[:], time.Minute); err != nil || exists {
+		t.Fatalf("Reserve new key = (%t, %v), want (false, nil)", exists, err)
+	}
+	// In-flight duplicate.
+	if rec, exists, err := store.ReserveAPIIdempotencyKey(ctx, "POST:/volumes:u1", "idem-1", reqHash[:], time.Minute); err != nil || !exists || rec.Completed {
+		t.Fatalf("Reserve in-flight key = (%#v, %t, %v), want exists=true completed=false", rec, exists, err)
+	}
+	// Complete and replay.
+	if err := store.CompleteAPIIdempotencyKey(ctx, "POST:/volumes:u1", "idem-1", 201, []byte(`{"id":"v1"}`)); err != nil {
+		t.Fatal("CompleteAPIIdempotencyKey:", err)
+	}
+	if rec, exists, err := store.ReserveAPIIdempotencyKey(ctx, "POST:/volumes:u1", "idem-1", reqHash[:], time.Minute); err != nil || !exists || !rec.Completed || rec.StatusCode != 201 || string(rec.ResponseBody) != `{"id":"v1"}` {
+		t.Fatalf("Reserve completed key = (%#v, %t, %v)", rec, exists, err)
+	}
+	// Release allows re-reservation.
+	if err := store.ReleaseAPIIdempotencyKey(ctx, "POST:/volumes:u1", "idem-1"); err != nil {
+		t.Fatal("ReleaseAPIIdempotencyKey:", err)
+	}
+	if _, exists, err := store.ReserveAPIIdempotencyKey(ctx, "POST:/volumes:u1", "idem-1", reqHash[:], time.Second); err != nil || exists {
+		t.Fatalf("Reserve after release = (%t, %v), want (false, nil)", exists, err)
+	}
+	// ReapExpiredJobs deletes expired idempotency rows.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.api_idempotency_keys SET expires_at = clock_timestamp() - interval '1 second' WHERE idempotency_key = 'idem-1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReapExpiredJobs(ctx); err != nil {
+		t.Fatal("ReapExpiredJobs:", err)
+	}
+	var idemRemaining int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.api_idempotency_keys WHERE idempotency_key = 'idem-1'`).Scan(&idemRemaining); err != nil || idemRemaining != 0 {
+		t.Fatalf("expected expired idempotency key reaped, remaining=%d err=%v", idemRemaining, err)
+	}
 }

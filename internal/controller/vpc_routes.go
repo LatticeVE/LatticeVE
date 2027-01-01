@@ -53,14 +53,21 @@ func listVPCs(vpcs catalog.VPCs) http.HandlerFunc {
 			writeProblem(w, "VPCs are not configured", http.StatusServiceUnavailable)
 			return
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := vpcs.ListVPCs(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeProblem(w, "VPC catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.VPC) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			VPCs []catalog.VPC `json:"vpcs"`
-		}{items})
+			VPCs       []catalog.VPC `json:"vpcs"`
+			NextCursor string        `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -444,14 +451,21 @@ func listLoadBalancers(vpcs catalog.VPCs) http.HandlerFunc {
 			writeProblem(w, "VPCs are not configured", http.StatusServiceUnavailable)
 			return
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := vpcs.ListLoadBalancers(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeProblem(w, "load balancer catalog unavailable", http.StatusInternalServerError)
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.LoadBalancer) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
 			LoadBalancers []catalog.LoadBalancer `json:"load_balancers"`
-		}{items})
+			NextCursor    string                 `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 

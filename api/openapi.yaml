@@ -3,8 +3,13 @@ info:
   title: LatticeVE API
   version: 0.7.0
   description: >-
-    Initial control-plane API. This contract describes implemented routes only;
-    it does not imply VM, OVN, or Kubernetes lifecycle support.
+    LatticeVE control-plane API. API freeze conventions: offering_id
+    (control_plane_offering_id / worker_offering_id on K3s clusters) is the
+    canonical v1 field name for instance types while instance_type_id aliases
+    are accepted on compute write inputs; collection list endpoints support
+    opt-in limit (1-1000) and cursor query parameters returning next_cursor;
+    expensive asynchronous POST endpoints accept an optional Idempotency-Key
+    header (1-200 printable UTF-8 chars) for safe replay.
 servers:
   - url: http://127.0.0.1:8080
     description: Loopback controller example. Remotely reachable listeners use HTTPS.
@@ -1694,6 +1699,9 @@ paths:
       operationId: listBackupPolicies
       summary: List scheduled backup policies in a project
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
       responses:
         '200':
           description: Backup policies in the project.
@@ -1703,6 +1711,9 @@ paths:
                 type: object
                 required: [backup_policies]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   backup_policies:
                     type: array
                     items: { $ref: '#/components/schemas/BackupPolicy' }
@@ -1823,6 +1834,9 @@ paths:
       operationId: listBackups
       summary: List off-cluster backups in a project
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
       responses:
         '200':
           description: Backups in the project.
@@ -1832,6 +1846,9 @@ paths:
                 type: object
                 required: [backups]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   backups:
                     type: array
                     items: { $ref: '#/components/schemas/Backup' }
@@ -1840,6 +1857,8 @@ paths:
       operationId: createBackup
       summary: Create an on-demand off-cluster backup
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -1928,6 +1947,8 @@ paths:
       operationId: restoreBackup
       summary: Restore a backup into a new VM or volume (supports cross-host and cross-zone targets)
       security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -2198,6 +2219,9 @@ paths:
       summary: List VM templates
       description: Requires system_reader or system_admin. Newly registered images remain preparing until a verified import workflow marks them ready.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
       responses:
         '200':
           description: Templates returned.
@@ -2207,6 +2231,9 @@ paths:
                 type: object
                 required: [templates]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   templates:
                     type: array
                     items: { $ref: '#/components/schemas/Template' }
@@ -2931,6 +2958,8 @@ paths:
       operationId: listProjectVMs
       summary: List project VMs
       parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
         - name: include_deleted
           in: query
           required: false
@@ -2946,6 +2975,9 @@ paths:
                 type: object
                 required: [vms]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   vms:
                     type: array
                     items: { $ref: '#/components/schemas/VM' }
@@ -3003,6 +3035,8 @@ paths:
       summary: Create a reusable template from a stopped VM
       description: Requires project_operator or higher (plus system_admin if global=true). The VM must be stopped; the host agent exports its root disk into Secondary Storage asynchronously.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -3049,6 +3083,8 @@ paths:
       summary: Clone a VM directly into a new VM
       description: Clones a stopped VM (or a running KVM VM with optional filesystem quiescing/pause) onto the same host and storage pool, optionally cloning attached data volumes.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -3215,6 +3251,8 @@ paths:
       summary: List project networks
       security: [{ bearerAuth: [] }]
       parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
         - name: include_deleting
           in: query
           required: false
@@ -3229,6 +3267,9 @@ paths:
                 type: object
                 required: [networks]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   networks:
                     type: array
                     items: { $ref: '#/components/schemas/Network' }
@@ -3310,6 +3351,8 @@ paths:
       summary: List project VPCs
       security: [{ bearerAuth: [] }]
       parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
         - name: include_deleting
           in: query
           required: false
@@ -3324,6 +3367,9 @@ paths:
                 type: object
                 required: [vpcs]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   vpcs:
                     type: array
                     items: { $ref: '#/components/schemas/VPC' }
@@ -3688,6 +3734,8 @@ paths:
       summary: List project OVN L4 load balancers
       security: [{ bearerAuth: [] }]
       parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
         - name: include_deleting
           in: query
           required: false
@@ -3702,6 +3750,9 @@ paths:
                 type: object
                 required: [load_balancers]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   load_balancers:
                     type: array
                     items: { $ref: '#/components/schemas/LoadBalancer' }
@@ -3714,6 +3765,8 @@ paths:
       operationId: createLoadBalancer
       summary: Create an OVN L4 load balancer on a VPC
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -3920,6 +3973,8 @@ paths:
       summary: List project security groups
       security: [{ bearerAuth: [] }]
       parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
         - name: include_deleting
           in: query
           required: false
@@ -3934,6 +3989,9 @@ paths:
                 type: object
                 required: [security_groups]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   security_groups:
                     type: array
                     items: { $ref: '#/components/schemas/SecurityGroup' }
@@ -4152,6 +4210,8 @@ paths:
       summary: List project floating IPs
       security: [{ bearerAuth: [] }]
       parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
         - name: include_deleting
           in: query
           required: false
@@ -4166,6 +4226,9 @@ paths:
                 type: object
                 required: [floating_ips]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   floating_ips:
                     type: array
                     items: { $ref: '#/components/schemas/FloatingIP' }
@@ -4178,6 +4241,8 @@ paths:
       operationId: createFloatingIP
       summary: Allocate a floating IP from an enabled provider network
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -4312,6 +4377,9 @@ paths:
       operationId: listProjectTemplates
       summary: List global and project-private templates
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
       responses:
         '200':
           description: Templates visible to the project.
@@ -4321,6 +4389,9 @@ paths:
                 type: object
                 required: [templates]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   templates:
                     type: array
                     items: { $ref: '#/components/schemas/Template' }
@@ -4749,6 +4820,8 @@ paths:
       operationId: listK3sClusters
       summary: List k3s clusters in a project
       parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
         - name: include_deleted
           in: query
           required: false
@@ -4763,6 +4836,9 @@ paths:
                 type: object
                 required: [clusters]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   clusters:
                     type: array
                     items: { $ref: '#/components/schemas/K3sCluster' }
@@ -4775,6 +4851,8 @@ paths:
       operationId: createK3sCluster
       summary: Create a project k3s cluster
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -4793,7 +4871,9 @@ paths:
                 k3s_version: { type: string, minLength: 8, maxLength: 64 }
                 template_id: { type: string, format: uuid, description: "Optional template override. For Firecracker clusters this defaults to the ready official image matching k3s_version." }
                 control_plane_offering_id: { type: string, format: uuid }
+                control_plane_instance_type_id: { type: string, format: uuid, description: Input alias for control_plane_offering_id. }
                 worker_offering_id: { type: string, format: uuid }
+                worker_instance_type_id: { type: string, format: uuid, description: Input alias for worker_offering_id. }
                 control_plane_count: { type: integer, enum: [1, 3, 5], default: 1 }
                 worker_count: { type: integer, minimum: 0, maximum: 100, default: 0 }
                 autoscale_enabled: { type: boolean, default: false }
@@ -5355,6 +5435,8 @@ paths:
       operationId: createK3sNodePool
       summary: Create a worker node pool in a K3s cluster
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -5794,6 +5876,9 @@ paths:
       operationId: listProjectJobs
       summary: List recent project jobs
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
       responses:
         '200':
           description: Jobs returned.
@@ -5803,6 +5888,9 @@ paths:
                 type: object
                 required: [jobs]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   jobs:
                     type: array
                     items: { $ref: '#/components/schemas/Job' }
@@ -6155,6 +6243,7 @@ paths:
       security:
         - bearerAuth: []
       parameters:
+        - $ref: '#/components/parameters/PageCursor'
         - name: limit
           in: query
           schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
@@ -6167,6 +6256,9 @@ paths:
                 type: object
                 required: [events]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   events:
                     type: array
                     items: { $ref: '#/components/schemas/Event' }
@@ -6183,6 +6275,7 @@ paths:
       security:
         - bearerAuth: []
       parameters:
+        - $ref: '#/components/parameters/PageCursor'
         - name: limit
           in: query
           schema: { type: integer, minimum: 1, maximum: 500, default: 200 }
@@ -6195,6 +6288,9 @@ paths:
                 type: object
                 required: [events]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   events:
                     type: array
                     items: { $ref: '#/components/schemas/Event' }
@@ -6390,6 +6486,8 @@ paths:
       summary: List project data volumes
       security: [{ bearerAuth: [] }]
       parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
         - name: include_deleting
           in: query
           required: false
@@ -6404,6 +6502,9 @@ paths:
                 type: object
                 required: [volumes]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   volumes:
                     type: array
                     items: { $ref: '#/components/schemas/Volume' }
@@ -6415,6 +6516,8 @@ paths:
       summary: Create a standalone data volume
       description: Supply `source_snapshot_id` to clone a ready volume snapshot on the same storage pool; the new volume starts `creating` and becomes `available` after the host agent copies the snapshot. The target size may grow but not shrink.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -6557,6 +6660,8 @@ paths:
       summary: List project volume snapshots
       security: [{ bearerAuth: [] }]
       parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
         - name: include_deleting
           in: query
           required: false
@@ -6571,6 +6676,9 @@ paths:
                 type: object
                 required: [snapshots]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   snapshots:
                     type: array
                     items: { $ref: '#/components/schemas/VolumeSnapshot' }
@@ -6580,6 +6688,8 @@ paths:
       summary: Create a snapshot of a volume
       description: Queues host-side artifact copy and returns immediately with state `creating`. Running KVM and Firecracker VMs are paused during the copy; snapshots are stored in the pool and become `ready` or `error`.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -6626,6 +6736,8 @@ paths:
       summary: List project instance snapshots
       security: [{ bearerAuth: [] }]
       parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
         - name: include_deleting
           in: query
           required: false
@@ -6640,6 +6752,9 @@ paths:
                 type: object
                 required: [snapshots]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   snapshots:
                     type: array
                     items: { $ref: '#/components/schemas/VMSnapshot' }
@@ -6649,6 +6764,8 @@ paths:
       summary: Create a snapshot of an instance
       description: Queues host-side copies of root and attached data volumes and returns state `creating`. Running VMs are paused during the copy; `quiesce` uses guest filesystem freeze on KVM. `include_memory` is unsupported and returns `409`.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -6935,6 +7052,8 @@ paths:
       operationId: migrateVM
       summary: Migrate a VM across compute hosts (live or cold)
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -6989,6 +7108,8 @@ paths:
       operationId: cloneVMFromSnapshot
       summary: Clone a new VM (root and attached data disks) from a ready VM snapshot
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -7022,6 +7143,8 @@ paths:
       summary: Create a reusable template from a ready VM snapshot
       description: Exports a ready snapshot's immutable root disk artifact into Secondary Storage without stopping the live VM. Requires project_operator or higher (plus system_admin if global=true).
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/OptionalIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -7063,6 +7186,9 @@ paths:
       operationId: listSnapshotPolicies
       summary: List scheduled snapshot retention policies
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
       responses:
         '200':
           description: Snapshot policies.
@@ -7478,6 +7604,9 @@ paths:
       operationId: listISOs
       summary: List project and global ISOs
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/PageLimit'
+        - $ref: '#/components/parameters/PageCursor'
       responses:
         '200':
           description: ISOs returned.
@@ -7487,6 +7616,9 @@ paths:
                 type: object
                 required: [isos]
                 properties:
+                  next_cursor:
+                    type: string
+                    description: Opaque cursor to pass as cursor to retrieve the next page.
                   isos:
                     type: array
                     items: { $ref: '#/components/schemas/ISO' }
@@ -8069,6 +8201,24 @@ components:
       in: path
       required: true
       schema: { type: string, format: uuid }
+    PageLimit:
+      name: limit
+      in: query
+      required: false
+      description: Optional maximum number of items to return (1-1000).
+      schema: { type: integer, minimum: 1, maximum: 1000 }
+    PageCursor:
+      name: cursor
+      in: query
+      required: false
+      description: Optional opaque pagination cursor returned as next_cursor by the previous page.
+      schema: { type: string }
+    OptionalIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: Optional idempotency key (1-200 printable UTF-8 characters). Replays the original 2xx response with Idempotency-Replayed true on matching retry, or returns 409 on payload mismatch or in-flight duplicate.
+      schema: { type: string, minLength: 1, maxLength: 200 }
   schemas:
     LocalUser:
       type: object

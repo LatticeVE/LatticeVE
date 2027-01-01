@@ -131,7 +131,7 @@ jobs:
       - name: Shell syntax and shellcheck
         run: |
           bash -n scripts/*.sh packaging/install.sh packaging/scripts/*.sh
-          shellcheck -S warning packaging/install.sh packaging/scripts/*.sh scripts/test-postgres-integration.sh
+          shellcheck -S warning packaging/install.sh packaging/scripts/*.sh scripts/test-postgres-integration.sh scripts/test-lab-v1-smoke.sh
 
       - name: Smoke cross-compile Linux binaries and lve CLI (amd64 & arm64)
         run: |

@@ -202,7 +202,7 @@ func (s *Store) Claim(ctx context.Context, worker string, lease time.Duration) (
 	}
 	job, err := scanJob(tx.QueryRow(ctx, `WITH candidate AS (
 		SELECT id AS candidate_id FROM latticeve.jobs
-		WHERE resource_type = 'vm' AND available_at <= clock_timestamp() AND attempts < max_attempts
+		WHERE resource_type = 'vm' AND (attempts = 0 OR available_at <= clock_timestamp()) AND attempts < max_attempts
 			AND (status = 'queued' OR (status = 'running' AND lease_until <= clock_timestamp()))
 		ORDER BY available_at, created_at, id
 		FOR UPDATE SKIP LOCKED LIMIT 1

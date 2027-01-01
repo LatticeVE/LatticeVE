@@ -35,14 +35,21 @@ func listVolumes(storage catalog.StorageStore) http.HandlerFunc {
 			writeProblem(w, "storage is not configured", http.StatusServiceUnavailable)
 			return
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := storage.ListVolumes(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeStorageErr(w, err, "volume catalog unavailable")
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.Volume) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Volumes []catalog.Volume `json:"volumes"`
-		}{items})
+			Volumes    []catalog.Volume `json:"volumes"`
+			NextCursor string           `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -172,14 +179,21 @@ func listVolumeSnapshots(storage catalog.StorageStore) http.HandlerFunc {
 			writeProblem(w, "storage is not configured", http.StatusServiceUnavailable)
 			return
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := storage.ListVolumeSnapshots(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeStorageErr(w, err, "volume snapshot catalog unavailable")
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.VolumeSnapshot) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Snapshots []catalog.VolumeSnapshot `json:"snapshots"`
-		}{items})
+			Snapshots  []catalog.VolumeSnapshot `json:"snapshots"`
+			NextCursor string                   `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 
@@ -239,14 +253,21 @@ func listVMSnapshots(storage catalog.StorageStore) http.HandlerFunc {
 			writeProblem(w, "storage is not configured", http.StatusServiceUnavailable)
 			return
 		}
+		pageReq, err := parsePagination(r)
+		if err != nil {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		items, err := storage.ListVMSnapshots(r.Context(), r.PathValue("projectID"))
 		if err != nil {
 			writeStorageErr(w, err, "VM snapshot catalog unavailable")
 			return
 		}
+		paged, next := paginateSlice(items, pageReq, func(it catalog.VMSnapshot) string { return it.ID })
 		writeJSON(w, http.StatusOK, struct {
-			Snapshots []catalog.VMSnapshot `json:"snapshots"`
-		}{items})
+			Snapshots  []catalog.VMSnapshot `json:"snapshots"`
+			NextCursor string               `json:"next_cursor,omitempty"`
+		}{paged, next})
 	}
 }
 

@@ -2351,6 +2351,15 @@ type Backups interface {
 	DeleteBackup(ctx context.Context, actor Principal, projectID, backupID string) (Backup, error)
 }
 
+// APIIdempotencyRecord stores the request digest and optional cached response
+// for an API Idempotency-Key header.
+type APIIdempotencyRecord struct {
+	RequestHash  []byte
+	Completed    bool
+	StatusCode   int
+	ResponseBody []byte
+}
+
 // ValidUUID reports whether value is a canonical 36-character hexadecimal UUID string.
 func ValidUUID(value string) bool {
 	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
