@@ -41,7 +41,7 @@ func validateDNSScope(scope string) error {
 func (c *Client) findDNSRows(ctx context.Context, scope string) ([]string, error) {
 	out, err := c.runner.Run(ctx,
 		"--bare", "--columns=_uuid", "find", "DNS",
-		"external_ids:latticeve_dns_scope="+strings.ToLower(scope),
+		fmt.Sprintf("external_ids:latticeve_dns_scope=%q", strings.ToLower(scope)),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("ovn-nbctl find DNS: %w (%s)", err, strings.TrimSpace(string(out)))
@@ -98,7 +98,7 @@ func (c *Client) EnsureDNSZone(ctx context.Context, zone DNSZoneDesiredState) er
 
 	var uuid string
 	if len(uuids) == 0 {
-		if err := c.run(ctx, "create", "DNS", "external_ids:latticeve_dns_scope="+scope); err != nil {
+		if err := c.run(ctx, "create", "DNS", fmt.Sprintf("external_ids:latticeve_dns_scope=%q", scope)); err != nil {
 			return err
 		}
 		uuids, err = c.findDNSRows(ctx, scope)

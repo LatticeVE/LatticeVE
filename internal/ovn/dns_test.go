@@ -23,13 +23,13 @@ func (f *dnsFakeRunner) Run(_ context.Context, args ...string) ([]byte, error) {
 		scope := ""
 		for _, a := range args[4:] {
 			if strings.HasPrefix(a, "external_ids:latticeve_dns_scope=") {
-				scope = strings.TrimPrefix(a, "external_ids:latticeve_dns_scope=")
+				scope = strings.Trim(strings.TrimPrefix(a, "external_ids:latticeve_dns_scope="), "\"")
 			}
 		}
 		return []byte(strings.Join(f.rows[scope], "\n")), nil
 	}
 	if len(args) >= 3 && args[0] == "create" && args[1] == "DNS" {
-		scope := strings.TrimPrefix(args[2], "external_ids:latticeve_dns_scope=")
+		scope := strings.Trim(strings.TrimPrefix(args[2], "external_ids:latticeve_dns_scope="), "\"")
 		f.nextIndex++
 		id := "dns-uuid-" + string(rune('0'+f.nextIndex))
 		f.rows[scope] = append(f.rows[scope], id)
@@ -81,8 +81,11 @@ func TestEnsureAndDeleteDNSZone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureDNSZone create: %v", err)
 	}
-	if !runner.hasCall("create DNS external_ids:latticeve_dns_scope=vpc:" + vpcID) {
-		t.Fatalf("expected DNS row creation, calls=%v", runner.calls)
+	if !runner.hasCall(`create DNS external_ids:latticeve_dns_scope="vpc:` + vpcID + `"`) {
+		t.Fatalf("expected quoted DNS row creation, calls=%v", runner.calls)
+	}
+	if !runner.hasCall(`find DNS external_ids:latticeve_dns_scope="vpc:` + vpcID + `"`) {
+		t.Fatalf("expected quoted find DNS scope, calls=%v", runner.calls)
 	}
 	if !runner.hasCall(`clear DNS dns-uuid-1 records -- set DNS dns-uuid-1 records:"api.app.internal"="10.20.1.10" records:"web.app.internal"="10.20.1.5 10.20.1.6"`) {
 		t.Fatalf("expected atomic clear+set DNS records transaction, calls=%v", runner.calls)
