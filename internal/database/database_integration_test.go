@@ -3024,8 +3024,17 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	// Verify heartbeat reconciliation of running VMs: unreported, grace window, active job, and stopped transition.
 	reconFP := sha256.Sum256([]byte("recon-host-cert"))
-	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint, host_id, serial_number, not_after)
-		VALUES ($1, 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'recon-serial', clock_timestamp() + interval '1 day')
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.host_agent_certificates (fingerprint, host_id, serial_number, not_after, issuer_ca_fingerprint)
+		VALUES (
+			$1,
+			'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+			'recon-serial',
+			clock_timestamp() + interval '1 day',
+			COALESCE(
+				(SELECT fingerprint FROM latticeve.installation_ca_certificates WHERE state = 'active' LIMIT 1),
+				(SELECT host_agent_ca_fingerprint FROM latticeve.installation_identity WHERE singleton = true)
+			)
+		)
 		ON CONFLICT DO NOTHING`, reconFP[:]); err != nil {
 		t.Fatal(err)
 	}
