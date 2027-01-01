@@ -5823,9 +5823,16 @@ func testRemainingFeaturesPostgres(
 	if !strings.Contains(cpNetCfg, "eth0:") || !strings.Contains(cpNetCfg, "eth1:") || !strings.Contains(cpNetCfg, "via: 10.231.1.1") || strings.Contains(cpNetCfg, "via: 10.231.2.1") {
 		t.Fatalf("unexpected multi-NIC cloud_init_network_config:\n%s", cpNetCfg)
 	}
-	cpTask, cpClaimed, err := catalogStore.ClaimHostVMTask(ctx, cpHost.ID, cpHostFP[:], time.Minute)
-	if err != nil || !cpClaimed {
-		t.Fatalf("ClaimHostVMTask cpHost claimed=%t err=%v", cpClaimed, err)
+	var cpTask catalog.HostVMTask
+	for attempt := 0; attempt < 32; attempt++ {
+		task, claimed, claimErr := catalogStore.ClaimHostVMTask(ctx, cpHost.ID, cpHostFP[:], time.Minute)
+		if claimErr != nil || !claimed {
+			t.Fatalf("ClaimHostVMTask cpHost attempt=%d claimed=%t err=%v", attempt, claimed, claimErr)
+		}
+		if task.VMID == cpVM.ID {
+			cpTask = task
+			break
+		}
 	}
 	if cpTask.VMID != cpVM.ID || cpTask.Firmware != "uefi_secure" || !cpTask.TPMEnabled || len(cpTask.Interfaces) != 2 {
 		t.Fatalf("unexpected claimed HostVMTask: %+v", cpTask)
