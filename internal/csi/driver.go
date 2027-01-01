@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -136,6 +137,19 @@ func parseEndpoint(ep string) (string, string, error) {
 		h := strings.TrimPrefix(ep, "tcp://")
 		if h == "" {
 			return "", "", errors.New("tcp endpoint address is empty")
+		}
+		host, _, err := net.SplitHostPort(h)
+		if err != nil {
+			return "", "", fmt.Errorf("invalid tcp endpoint %q: %w", ep, err)
+		}
+		isLoopback := strings.EqualFold(host, "localhost")
+		if !isLoopback {
+			if addr, parseErr := netip.ParseAddr(host); parseErr == nil && addr.Unmap().IsLoopback() {
+				isLoopback = true
+			}
+		}
+		if !isLoopback && !strings.EqualFold(strings.TrimSpace(os.Getenv("LATTICEVE_CSI_ALLOW_INSECURE_TCP")), "true") {
+			return "", "", fmt.Errorf("non-loopback tcp CSI endpoint %q refused (set LATTICEVE_CSI_ALLOW_INSECURE_TCP=true to override)", ep)
 		}
 		return "tcp", h, nil
 	default:

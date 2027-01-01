@@ -418,10 +418,12 @@ func (c *Client) ensureExternalGateway(ctx context.Context, lr string, net Netwo
 		fmt.Sprintf("%s/%d", net.SNATIP, extPrefixBits)); err != nil {
 		return err
 	}
+	desiredChassis := make(map[string]struct{}, len(net.GatewayChassis))
 	for i, chassis := range net.GatewayChassis {
 		if err := validateChassisName(chassis); err != nil {
 			return err
 		}
+		desiredChassis[chassis] = struct{}{}
 		prio := len(net.GatewayChassis) - i
 		if prio < 1 {
 			prio = 1
@@ -429,6 +431,9 @@ func (c *Client) ensureExternalGateway(ctx context.Context, lr string, net Netwo
 		if err := c.run(ctx, "lrp-set-gateway-chassis", lrpExt, chassis, strconv.Itoa(prio)); err != nil {
 			return err
 		}
+	}
+	if err := c.pruneStaleGatewayChassis(ctx, lrpExt, desiredChassis); err != nil {
+		return err
 	}
 	lspExt := SwitchExtPortName(net.ID)
 	if err := c.run(ctx, "--may-exist", "lsp-add", extLS, lspExt); err != nil {
@@ -799,10 +804,12 @@ func (c *Client) EnsureVPC(ctx context.Context, vpc VPCDesiredState) error {
 			fmt.Sprintf("%s/%d", vpc.SNATIP, extPrefixBits)); err != nil {
 			return err
 		}
+		desiredChassis := make(map[string]struct{}, len(vpc.GatewayChassis))
 		for i, chassis := range vpc.GatewayChassis {
 			if err := validateChassisName(chassis); err != nil {
 				return err
 			}
+			desiredChassis[chassis] = struct{}{}
 			prio := len(vpc.GatewayChassis) - i
 			if prio < 1 {
 				prio = 1
@@ -810,6 +817,9 @@ func (c *Client) EnsureVPC(ctx context.Context, vpc VPCDesiredState) error {
 			if err := c.run(ctx, "lrp-set-gateway-chassis", lrpExt, chassis, strconv.Itoa(prio)); err != nil {
 				return err
 			}
+		}
+		if err := c.pruneStaleGatewayChassis(ctx, lrpExt, desiredChassis); err != nil {
+			return err
 		}
 		lspExt := VPCSwitchExtPortName(vpc.ID)
 		if err := c.run(ctx, "--may-exist", "lsp-add", extLS, lspExt); err != nil {
@@ -1087,6 +1097,31 @@ func BuildACLMatch(pgName string, rule SecurityGroupRule) (dir, match, verdict s
 		return "", "", "", fmt.Errorf("unsupported rule action %q", rule.Action)
 	}
 	return dir, strings.Join(clauses, " && "), verdict, nil
+}
+
+func (c *Client) pruneStaleGatewayChassis(ctx context.Context, lrpExt string, desired map[string]struct{}) error {
+	out, err := c.runner.Run(ctx, "--if-exists", "lrp-get-gateway-chassis", lrpExt)
+	if err != nil {
+		return fmt.Errorf("ovn-nbctl lrp-get-gateway-chassis: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	prefix := lrpExt + "_"
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		chassis := strings.TrimPrefix(fields[0], prefix)
+		if chassis == "" {
+			continue
+		}
+		if _, keep := desired[chassis]; keep {
+			continue
+		}
+		if err := c.run(ctx, "--if-exists", "lrp-del-gateway-chassis", lrpExt, chassis); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *Client) run(ctx context.Context, args ...string) error {

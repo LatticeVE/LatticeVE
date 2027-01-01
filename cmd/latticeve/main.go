@@ -512,6 +512,26 @@ func run() error {
 					log.Printf("alert evaluator stopped: %v", err)
 				}
 			}()
+			loops.Add(1)
+			go func() {
+				defer loops.Done()
+				ticker := time.NewTicker(30 * time.Second)
+				defer ticker.Stop()
+				for {
+					reapCtx, reapCancel := context.WithTimeout(leadCtx, 10*time.Second)
+					err := catalogStore.ReapExpiredJobs(reapCtx)
+					reapCancel()
+					controllerMetrics.RecordLoop(leadCtx, "expired_job_reaper", err)
+					if err != nil && leadCtx.Err() == nil {
+						log.Printf("expired job reaper failed: %v", err)
+					}
+					select {
+					case <-leadCtx.Done():
+						return
+					case <-ticker.C:
+					}
+				}
+			}()
 			loops.Wait()
 		}, func(err error) {
 			log.Printf("controller leader election error: %v", err)

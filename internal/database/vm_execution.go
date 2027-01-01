@@ -177,6 +177,71 @@ const markFailedHostVM = `
 		AND vm.state=CASE j.action WHEN 'create' THEN 'queued' WHEN 'delete' THEN 'deleting' WHEN 'migrate' THEN 'migrating' ELSE 'provisioning' END
 `
 
+func failExpiredJobsTx(ctx context.Context, tx pgx.Tx) error {
+	expiredRows, err := tx.Query(ctx, `WITH finished AS (
+		UPDATE latticeve.jobs SET status = 'failed', lease_owner = NULL,
+		lease_until = NULL, last_error = 'lease expired after maximum attempts', updated_at = now()
+		WHERE resource_type = 'vm' AND status = 'running' AND lease_until <= clock_timestamp() AND attempts >= max_attempts
+		RETURNING resource_id, project_id, vm_generation, action, status
+	), marked AS (`+markFailedHostVM+` RETURNING vm.id),
+	failed_migs AS (
+		UPDATE latticeve.vm_migrations m
+		SET state = 'failed', error = 'migration lease expired after maximum attempts', completed_at = clock_timestamp()
+		FROM finished f
+		WHERE f.action = 'migrate' AND m.vm_id = f.resource_id AND m.project_id = f.project_id AND m.state IN ('queued', 'migrating')
+		RETURNING m.id
+	)
+	SELECT resource_id::text FROM finished WHERE status = 'failed' AND action = 'create'`)
+	if err != nil {
+		return err
+	}
+	var expiredCreateVMs []string
+	for expiredRows.Next() {
+		var expiredVMID string
+		if err := expiredRows.Scan(&expiredVMID); err != nil {
+			expiredRows.Close()
+			return err
+		}
+		expiredCreateVMs = append(expiredCreateVMs, expiredVMID)
+	}
+	if err := expiredRows.Err(); err != nil {
+		expiredRows.Close()
+		return err
+	}
+	expiredRows.Close()
+	for _, expiredVMID := range expiredCreateVMs {
+		if err := releaseVMRootDiskReservationTx(ctx, tx, expiredVMID); err != nil {
+			return err
+		}
+		if err := releaseVMPCIDevicesTx(ctx, tx, expiredVMID); err != nil {
+			return err
+		}
+	}
+	return failExpiredStorageJobsTx(ctx, tx)
+}
+
+// ReapExpiredJobs fails expired VM and storage jobs that have exhausted max
+// attempts without waiting for an enabled host to poll for work.
+func (c *Catalog) ReapExpiredJobs(ctx context.Context) error {
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback(context.Background())
+		}
+	}()
+	if err := failExpiredJobsTx(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	tx = nil
+	return nil
+}
+
 func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprint []byte, lease time.Duration) (catalog.HostVMTask, bool, error) {
 	if !catalog.ValidUUID(hostID) || len(fingerprint) != sha256.Size || lease < 5*time.Second || lease > time.Hour {
 		return catalog.HostVMTask{}, false, catalog.ErrInvalidSpecification
@@ -195,46 +260,7 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 	if err != nil {
 		return catalog.HostVMTask{}, false, err
 	}
-	expiredRows, err := tx.Query(ctx, `WITH finished AS (
-		UPDATE latticeve.jobs SET status = 'failed', lease_owner = NULL,
-		lease_until = NULL, last_error = 'lease expired after maximum attempts', updated_at = now()
-		WHERE resource_type = 'vm' AND status = 'running' AND lease_until <= clock_timestamp() AND attempts >= max_attempts
-		RETURNING resource_id, project_id, vm_generation, action, status
-	), marked AS (`+markFailedHostVM+` RETURNING vm.id),
-	failed_migs AS (
-		UPDATE latticeve.vm_migrations m
-		SET state = 'failed', error = 'migration lease expired after maximum attempts', completed_at = clock_timestamp()
-		FROM finished f
-		WHERE f.action = 'migrate' AND m.vm_id = f.resource_id AND m.project_id = f.project_id AND m.state IN ('queued', 'migrating')
-		RETURNING m.id
-	)
-	SELECT resource_id::text FROM finished WHERE status = 'failed' AND action = 'create'`)
-	if err != nil {
-		return catalog.HostVMTask{}, false, err
-	}
-	var expiredCreateVMs []string
-	for expiredRows.Next() {
-		var expiredVMID string
-		if err := expiredRows.Scan(&expiredVMID); err != nil {
-			expiredRows.Close()
-			return catalog.HostVMTask{}, false, err
-		}
-		expiredCreateVMs = append(expiredCreateVMs, expiredVMID)
-	}
-	if err := expiredRows.Err(); err != nil {
-		expiredRows.Close()
-		return catalog.HostVMTask{}, false, err
-	}
-	expiredRows.Close()
-	for _, expiredVMID := range expiredCreateVMs {
-		if err := releaseVMRootDiskReservationTx(ctx, tx, expiredVMID); err != nil {
-			return catalog.HostVMTask{}, false, err
-		}
-		if err := releaseVMPCIDevicesTx(ctx, tx, expiredVMID); err != nil {
-			return catalog.HostVMTask{}, false, err
-		}
-	}
-	if err := failExpiredStorageJobsTx(ctx, tx); err != nil {
+	if err := failExpiredJobsTx(ctx, tx); err != nil {
 		return catalog.HostVMTask{}, false, err
 	}
 

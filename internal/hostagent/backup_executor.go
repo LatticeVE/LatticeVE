@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/latticeve/latticeve/internal/backup"
 	"github.com/latticeve/latticeve/internal/catalog"
@@ -73,10 +74,36 @@ func (e *VMExecutor) backupRestoreDestPath(poolPath string, task catalog.HostSto
 	}
 }
 
+const (
+	defaultBackupTransferTimeout = 2 * time.Hour
+	minBackupTransferTimeout     = 10 * time.Second
+)
+
+func backupTransferTimeout() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("LATTICEVE_BACKUP_TRANSFER_TIMEOUT"))
+	if raw == "" {
+		return defaultBackupTransferTimeout
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < minBackupTransferTimeout {
+		return defaultBackupTransferTimeout
+	}
+	return d
+}
+
+func ensureBackupContextTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	if _, ok := ctx.Deadline(); ok {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, backupTransferTimeout())
+}
+
 func (e *VMExecutor) storageBackupCreate(ctx context.Context, task catalog.HostStorageTask) (*catalog.HostBackupResult, error) {
 	if !catalog.ValidUUID(task.BackupID) || strings.TrimSpace(task.BackupObjectKey) == "" {
 		return nil, errors.New("invalid backup_create task")
 	}
+	ctx, cancel := ensureBackupContextTimeout(ctx)
+	defer cancel()
 	_, poolPath, err := e.storagePool(task.StoragePoolID, task.PoolPath)
 	if err != nil {
 		return nil, err
@@ -114,6 +141,9 @@ func (e *VMExecutor) storageBackupCreate(ctx context.Context, task catalog.HostS
 		"sha256":      digest,
 	})
 	if _, _, err := repo.PutBytes(ctx, task.BackupObjectKey+"/manifest.json", meta, "application/json"); err != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = repo.Delete(cleanupCtx, task.BackupObjectKey+"/disk.img")
+		cleanupCancel()
 		return nil, fmt.Errorf("upload backup manifest: %w", err)
 	}
 	return &catalog.HostBackupResult{SizeBytes: size, SHA256: digest}, nil
@@ -123,6 +153,8 @@ func (e *VMExecutor) storageBackupRestore(ctx context.Context, task catalog.Host
 	if !catalog.ValidUUID(task.BackupID) || strings.TrimSpace(task.BackupObjectKey) == "" {
 		return errors.New("invalid backup_restore task")
 	}
+	ctx, cancel := ensureBackupContextTimeout(ctx)
+	defer cancel()
 	pool, poolPath, err := e.storagePool(task.StoragePoolID, task.PoolPath)
 	if err != nil {
 		return err

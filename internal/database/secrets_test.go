@@ -37,3 +37,51 @@ func TestScopedSecretEncryptionDomainAndAADBinding(t *testing.T) {
 		t.Fatal("cross-domain text decryption unexpectedly succeeded")
 	}
 }
+
+func TestScopedSecretFailClosedAndKeyRotation(t *testing.T) {
+	t.Setenv("LATTICEVE_SECRET_KEY", "key-old")
+	t.Setenv("LATTICEVE_SECRET_KEYS", "")
+
+	// Fail closed on missing version prefix when legacy passthrough is disabled.
+	if _, err := decryptScopedText("backup_target", "t-1", "plaintext-without-prefix", false); err == nil {
+		t.Fatal("expected fail-closed error for unprefixed secret when allowLegacyV1=false")
+	}
+	if got, err := decryptScopedText("vm.cloud_init", "vm-1", "#cloud-config\nhostname: legacy\n", true); err != nil || got != "#cloud-config\nhostname: legacy\n" {
+		t.Fatalf("expected legacy plaintext passthrough when allowLegacyV1=true, got (%q, %v)", got, err)
+	}
+
+	oldBlob, err := encryptScopedBlob("oidc.client_secret", "prov-1", "old-blob-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldText, err := encryptScopedText("backup_target", "t-1", "old-text-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Rotate primary key to key-new while keeping key-old as a fallback.
+	t.Setenv("LATTICEVE_SECRET_KEY", "key-new")
+	t.Setenv("LATTICEVE_SECRET_KEYS", "key-old")
+
+	if got, err := decryptScopedBlob("oidc.client_secret", "prov-1", oldBlob); err != nil || got != "old-blob-secret" {
+		t.Fatalf("rotated blob decrypt = (%q, %v)", got, err)
+	}
+	if got, err := decryptScopedText("backup_target", "t-1", oldText, false); err != nil || got != "old-text-secret" {
+		t.Fatalf("rotated text decrypt = (%q, %v)", got, err)
+	}
+
+	// New encrypts must use key-new (not key-old).
+	newText, err := encryptScopedText("backup_target", "t-1", "new-text-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LATTICEVE_SECRET_KEY", "key-old")
+	t.Setenv("LATTICEVE_SECRET_KEYS", "")
+	if _, err := decryptScopedText("backup_target", "t-1", newText, false); err == nil {
+		t.Fatal("expected new ciphertext to fail decryption with only key-old")
+	}
+	t.Setenv("LATTICEVE_SECRET_KEY", "key-new")
+	if got, err := decryptScopedText("backup_target", "t-1", newText, false); err != nil || got != "new-text-secret" {
+		t.Fatalf("decrypt new ciphertext with key-new = (%q, %v)", got, err)
+	}
+}
