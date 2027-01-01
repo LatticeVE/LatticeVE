@@ -40,9 +40,13 @@ jobs:
 
   postgres-integration:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres_version: ["16", "19"]
     services:
       postgres:
-        image: postgres:19
+        image: postgres:${{ matrix.postgres_version }}
         env:
           POSTGRES_DB: latticeve_disposable_test
           POSTGRES_USER: latticeve_test
@@ -61,16 +65,20 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Create local-access test database
+      - name: Create disposable test databases
         run: |
           PGHOST=127.0.0.1 PGUSER=latticeve_test createdb latticeve_local_access_disposable_test
+          PGHOST=127.0.0.1 PGUSER=latticeve_test createdb latticeve_upgrade_disposable_test
+          PGHOST=127.0.0.1 PGUSER=latticeve_test createdb latticeve_backups_disposable_test
 
       - name: Run PostgreSQL integration tests
         env:
           LATTICEVE_TEST_DATABASE_URL: postgres://latticeve_test@127.0.0.1:5432/latticeve_disposable_test?sslmode=disable
           LATTICEVE_TEST_LOCAL_ACCESS_DATABASE_URL: postgres://latticeve_test@127.0.0.1:5432/latticeve_local_access_disposable_test?sslmode=disable
+          LATTICEVE_TEST_UPGRADE_DATABASE_URL: postgres://latticeve_test@127.0.0.1:5432/latticeve_upgrade_disposable_test?sslmode=disable
+          LATTICEVE_TEST_BACKUPS_DATABASE_URL: postgres://latticeve_test@127.0.0.1:5432/latticeve_backups_disposable_test?sslmode=disable
         run: |
-          go test -count=1 ./internal/database -run '^(TestMigrateAndReadyPostgres|TestLocalAccessPostgres)$'
+          go test -count=1 ./internal/database -run '^(TestMigrateAndReadyPostgres|TestLocalAccessPostgres|TestIncrementalMigrationUpgradesPostgres|TestBackupsAndVMClonePostgres)$'
 
   ui:
     runs-on: ubuntu-latest
@@ -123,7 +131,7 @@ jobs:
       - name: Shell syntax and shellcheck
         run: |
           bash -n scripts/*.sh packaging/install.sh packaging/scripts/*.sh
-          shellcheck -S warning packaging/install.sh scripts/test-postgres-integration.sh
+          shellcheck -S warning packaging/install.sh packaging/scripts/*.sh scripts/test-postgres-integration.sh
 
       - name: Smoke cross-compile Linux binaries and lve CLI (amd64 & arm64)
         run: |
@@ -131,3 +139,69 @@ jobs:
           make SKIP_UI=1 VERSION=0.0.0-ci ARCH=arm64 build
           make VERSION=0.0.0-ci CLI_GOOS=darwin ARCH=amd64 build-cli
           make VERSION=0.0.0-ci CLI_GOOS=darwin ARCH=arm64 build-cli
+
+  packaging-upgrade:
+    needs: ui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427 # v4
+        with:
+          name: ui-build
+          path: ui/build
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install nFPM
+        run: go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.45.0
+
+      - name: Build sequential RPM and DEB packages
+        run: |
+          mkdir -p dist/v1 dist/v2
+          make SKIP_UI=1 VERSION=0.0.1 ARCH=amd64 packages
+          mv dist/packages/* dist/v1/
+          make SKIP_UI=1 VERSION=0.0.2 ARCH=amd64 packages
+          mv dist/packages/* dist/v2/
+
+      - name: Verify RPM upgrade in rockylinux:9
+        run: |
+          docker run --rm -v "$PWD/dist:/pkgs:ro" rockylinux:9 bash -euo pipefail -c '
+            rpm -ivh --nodeps /pkgs/v1/latticeve-0.0.1-1.x86_64.rpm /pkgs/v1/latticeve-agent-0.0.1-1.x86_64.rpm 2>/dev/null || \
+              rpm -ivh --nodeps /pkgs/v1/latticeve*.rpm
+            echo "SENTINEL_CTRL=keep-me" >> /etc/latticeve/controller.env
+            echo "SENTINEL_AGENT=keep-me" >> /etc/latticeve/agent.env
+            rpm -Uvh --nodeps /pkgs/v2/latticeve*.rpm
+            grep -q "SENTINEL_CTRL=keep-me" /etc/latticeve/controller.env
+            grep -q "SENTINEL_AGENT=keep-me" /etc/latticeve/agent.env
+            mode="$(stat -c %a /var/lib/latticeve)"
+            test "$mode" = "751"
+            test -f /usr/lib/systemd/system/latticeve.service
+            test -f /usr/lib/systemd/system/latticeve-agent.service
+            latticeve --version | grep -q "0.0.2"
+            latticeve-agent --version | grep -q "0.0.2"
+            # Verify .rpmsave recovery when controller.env is moved aside before upgrade
+            mv /etc/latticeve/controller.env /etc/latticeve/controller.env.rpmsave
+            rpm -Uvh --force --nodeps /pkgs/v2/latticeve*.rpm
+            test -f /etc/latticeve/controller.env
+            grep -q "SENTINEL_CTRL=keep-me" /etc/latticeve/controller.env
+          '
+
+      - name: Verify DEB upgrade in ubuntu:24.04
+        run: |
+          docker run --rm -v "$PWD/dist:/pkgs:ro" ubuntu:24.04 bash -euo pipefail -c '
+            dpkg --force-depends -i /pkgs/v1/latticeve*.deb
+            echo "SENTINEL_CTRL=keep-me" >> /etc/latticeve/controller.env
+            echo "SENTINEL_AGENT=keep-me" >> /etc/latticeve/agent.env
+            dpkg --force-depends --force-confold -i /pkgs/v2/latticeve*.deb
+            grep -q "SENTINEL_CTRL=keep-me" /etc/latticeve/controller.env
+            grep -q "SENTINEL_AGENT=keep-me" /etc/latticeve/agent.env
+            mode="$(stat -c %a /var/lib/latticeve)"
+            test "$mode" = "751"
+            test -f /usr/lib/systemd/system/latticeve.service
+            test -f /usr/lib/systemd/system/latticeve-agent.service
+            latticeve --version | grep -q "0.0.2"
+            latticeve-agent --version | grep -q "0.0.2"
+          '

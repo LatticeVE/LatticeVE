@@ -14,6 +14,13 @@ const schemaVersion = 68
 // Migrate initializes only LatticeVE's namespace and serializes competing
 // migrations. Existing or unknown schema versions are never overwritten.
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	return migrateTo(ctx, pool, schemaVersion)
+}
+
+func migrateTo(ctx context.Context, pool *pgxpool.Pool, targetVersion int) error {
+	if targetVersion < 1 || targetVersion > schemaVersion {
+		return fmt.Errorf("invalid migration target version %d", targetVersion)
+	}
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return err
@@ -64,7 +71,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	if err = initTx.Commit(ctx); err != nil {
 		return err
 	}
-	for version < schemaVersion {
+	for version < targetVersion {
 		if err := func() error {
 			tx, err := conn.BeginTx(ctx, pgx.TxOptions{})
 			if err != nil {
