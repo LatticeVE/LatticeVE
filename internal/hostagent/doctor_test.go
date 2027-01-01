@@ -132,6 +132,7 @@ func newDoctorTestFixture(t *testing.T) *doctorTestFixture {
 			LookPath:          genericPath,
 			RunCommand:        runCommand,
 			KVMProbe:          func() error { return nil },
+			IOMMUProbe:        func() bool { return true },
 		},
 	}
 }

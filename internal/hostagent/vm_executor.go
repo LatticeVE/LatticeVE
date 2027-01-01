@@ -244,6 +244,10 @@ func (e *VMExecutor) buildDomainSpec(ctx context.Context, diskPath, poolPath str
 			return DomainSpec{}, err
 		}
 	}
+	pciDevs := make([]DomainPCIDevice, 0, len(task.PCIDevices))
+	for _, dev := range task.PCIDevices {
+		pciDevs = append(pciDevs, DomainPCIDevice{Address: dev.PCIAddress})
+	}
 	return DomainSpec{
 		VMID:         task.VMID,
 		Name:         task.VMName,
@@ -258,6 +262,7 @@ func (e *VMExecutor) buildDomainSpec(ctx context.Context, diskPath, poolPath str
 		CloudInitISO: isoPath,
 		DataDisks:    dataDisks,
 		Interfaces:   ifaces,
+		PCIDevices:   pciDevs,
 	}, nil
 }
 

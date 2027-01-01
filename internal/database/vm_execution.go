@@ -308,6 +308,9 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 							JOIN latticeve.virtual_machines pvm ON pvm.id = peer.vm_id AND pvm.state <> 'deleted'
 							WHERE agm.vm_id = vm.id AND ag.type = 'host_affinity' AND pvm.host_id IS NOT NULL AND pvm.host_id <> $1::uuid
 						) AND NOT EXISTS (
+							SELECT 1 FROM latticeve.host_pci_devices pd
+							WHERE pd.attached_vm_id = vm.id AND pd.host_id <> $1::uuid
+						) AND NOT EXISTS (
 							SELECT 1 FROM latticeve.volumes v
 							WHERE v.attached_vm_id = vm.id AND v.state = 'attached'
 								AND (v.zone_id <> $2::uuid
@@ -585,6 +588,29 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 			vRows.Close()
 		}
 
+		if action == "create" || action == "start" {
+			pciRows, err := tx.Query(ctx, `SELECT id::text, pci_address, vendor_id, device_id, device_type, iommu_group
+				FROM latticeve.host_pci_devices
+				WHERE attached_vm_id = $1::uuid
+				ORDER BY pci_address ASC`, vmID)
+			if err != nil {
+				return catalog.HostVMTask{}, false, err
+			}
+			for pciRows.Next() {
+				var dev catalog.HostVMPCIDevice
+				if err := pciRows.Scan(&dev.ID, &dev.PCIAddress, &dev.VendorID, &dev.DeviceID, &dev.DeviceType, &dev.IOMMUGroup); err != nil {
+					pciRows.Close()
+					return catalog.HostVMTask{}, false, err
+				}
+				task.PCIDevices = append(task.PCIDevices, dev)
+			}
+			if err := pciRows.Err(); err != nil {
+				pciRows.Close()
+				return catalog.HostVMTask{}, false, err
+			}
+			pciRows.Close()
+		}
+
 		if err := tx.Commit(ctx); err != nil {
 			return catalog.HostVMTask{}, false, err
 		}
@@ -615,6 +641,9 @@ func handleCreatePrepareFailureTx(ctx context.Context, tx pgx.Tx, jobID string, 
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'error', updated_at = now()
 		WHERE id = $1 AND project_id = $2 AND desired_generation = $3 AND observed_generation < $3 AND state = 'queued'`,
 		vmID, projectID, vmGen); err != nil {
+		return err
+	}
+	if err := releaseVMPCIDevicesTx(ctx, tx, vmID); err != nil {
 		return err
 	}
 	return releaseVMRootDiskReservationTx(ctx, tx, vmID)
@@ -1019,6 +1048,9 @@ func (c *Catalog) CompleteHostVMTaskWithResult(ctx context.Context, hostID strin
 			WHERE attached_vm_id = $1 AND (project_id = $2 OR project_id IS NULL)`, vmID, projectID); err != nil {
 			return err
 		}
+		if err := releaseVMPCIDevicesTx(ctx, tx, vmID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -1093,6 +1125,9 @@ func (c *Catalog) FailHostVMTask(ctx context.Context, hostID string, fingerprint
 					return err
 				}
 				if action == "create" {
+					if err := releaseVMPCIDevicesTx(ctx, tx, resourceID); err != nil {
+						return err
+					}
 					if err := releaseVMRootDiskReservationTx(ctx, tx, resourceID); err != nil {
 						return err
 					}

@@ -186,6 +186,13 @@ func (c *Catalog) MigrateVM(ctx context.Context, actor catalog.Principal, spec c
 	if affinityViolation {
 		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: target host violates VM affinity or anti-affinity group rules", catalog.ErrConflict)
 	}
+	var attachedPCICount int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM latticeve.host_pci_devices WHERE attached_vm_id = $1::uuid`, vm.ID).Scan(&attachedPCICount); err != nil {
+		return catalog.VM{}, catalog.VMMigration{}, err
+	}
+	if attachedPCICount > 0 {
+		return catalog.VM{}, catalog.VMMigration{}, fmt.Errorf("%w: detach all PCI/GPU passthrough devices before migrating this VM", catalog.ErrConflict)
+	}
 
 	migID, err := newUUID()
 	if err != nil {

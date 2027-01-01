@@ -155,6 +155,8 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createHost(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/join", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, joinHost(enrollment, opts.ControllerCASHA256)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/hosts/{hostID}/enrollment", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, issueHostEnrollment(enrollment)))
+		mux.Handle("GET /api/v1/zones/{zoneID}/hosts/{hostID}/pci-devices", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listHostPCIDevices(zones)))
+		mux.Handle("PATCH /api/v1/zones/{zoneID}/hosts/{hostID}/pci-devices/{deviceID}", requireSystemPrincipalWithSessions(authenticator, sessions, authorizer, authz.Admin, updateHostPCIDevice(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/storage-pools", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listStoragePools(zones)))
 		mux.Handle("POST /api/v1/zones/{zoneID}/storage-pools", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createStoragePool(zones)))
 		mux.Handle("GET /api/v1/zones/{zoneID}/provider-networks", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listProviderNetworks(zones)))
@@ -203,6 +205,14 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		}))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/nics", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, attachVMNIC(projects)))
 		mux.Handle("DELETE /api/v1/projects/{projectID}/vms/{vmID}/nics/{portID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, detachVMNIC(projects)))
+		mux.Handle("GET /api/v1/projects/{projectID}/pci-devices", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listProjectPCIDevices(projects)(w, r)
+		}))
+		mux.Handle("GET /api/v1/projects/{projectID}/vms/{vmID}/pci-devices", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listVMPCIDevices(projects)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/pci-devices", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, attachVMPCIDevice(projects)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/vms/{vmID}/pci-devices/{deviceID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, detachVMPCIDevice(projects)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/migrate", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, migrateVM(vmMaturity)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms/{vmID}/migrations", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listVMMigrations(vmMaturity)(w, r)
@@ -804,10 +814,12 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 			MemoryUsedBytes int64                           `json:"memory_used_bytes"`
 			Load1m          float64                         `json:"load_1m"`
 			KVMAvailable    bool                            `json:"kvm_available"`
+			IOMMUEnabled    bool                            `json:"iommu_enabled"`
 			LibvirtVersion  string                          `json:"libvirt_version"`
 			StoragePools    []catalog.HostStoragePoolReport `json:"storage_pools"`
 			VMMetrics       []catalog.HostVMMetricReport    `json:"vm_metrics"`
 			RunningVMIDs    *[]string                       `json:"running_vm_ids"`
+			PCIDevices      *[]catalog.HostPCIDeviceReport  `json:"pci_devices"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -835,10 +847,18 @@ func hostAgentHeartbeat(enrollment HostEnrollment) http.HandlerFunc {
 			return
 		}
 		fingerprint := sha256.Sum256(certificate.Raw)
-		heartbeat := catalog.HostHeartbeat{AgentVersion: input.AgentVersion, Architecture: input.Architecture, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, CPUPercent: input.CPUPercent, MemoryUsedBytes: input.MemoryUsedBytes, Load1m: input.Load1m, KVMAvailable: input.KVMAvailable, LibvirtVersion: input.LibvirtVersion, StoragePools: input.StoragePools, VMMetrics: input.VMMetrics}
+		heartbeat := catalog.HostHeartbeat{AgentVersion: input.AgentVersion, Architecture: input.Architecture, CPUs: input.CPUs, MemoryBytes: input.MemoryBytes, CPUPercent: input.CPUPercent, MemoryUsedBytes: input.MemoryUsedBytes, Load1m: input.Load1m, KVMAvailable: input.KVMAvailable, IOMMUEnabled: input.IOMMUEnabled, LibvirtVersion: input.LibvirtVersion, StoragePools: input.StoragePools, VMMetrics: input.VMMetrics}
 		if input.RunningVMIDs != nil {
 			heartbeat.RunningVMIDsReported = true
 			heartbeat.RunningVMIDs = *input.RunningVMIDs
+		}
+		if input.PCIDevices != nil {
+			if len(*input.PCIDevices) > 256 {
+				writeProblem(w, "heartbeat pci_devices cannot exceed 256 entries", http.StatusBadRequest)
+				return
+			}
+			heartbeat.PCIDevicesReported = true
+			heartbeat.PCIDevices = *input.PCIDevices
 		}
 		host, err := enrollment.Heartbeat(r.Context(), hostID, fingerprint[:], heartbeat)
 		if errors.Is(err, catalog.ErrNotFound) {
@@ -1933,6 +1953,7 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			DataDisks            []catalog.VMDataDiskSpec `json:"data_disks"`
 			NetworkID            string                   `json:"network_id"`
 			AdditionalNetworkIDs []string                 `json:"additional_network_ids"`
+			PCIDeviceIDs         []string                 `json:"pci_device_ids"`
 			StoragePoolID        string                   `json:"storage_pool_id"`
 			Firmware             string                   `json:"firmware"`
 			TPMEnabled           *bool                    `json:"tpm_enabled"`
@@ -1979,6 +2000,9 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 		case len(input.AdditionalNetworkIDs) > 0 && input.NetworkID == "":
 			writeProblem(w, "network_id is required when specifying additional_network_ids", http.StatusBadRequest)
 			return
+		case len(input.PCIDeviceIDs) > 8:
+			writeProblem(w, "at most 8 pci_device_ids are allowed per VM", http.StatusBadRequest)
+			return
 		case strings.TrimSpace(input.Firmware) != "" && strings.ToLower(strings.TrimSpace(input.Firmware)) != "bios" && strings.ToLower(strings.TrimSpace(input.Firmware)) != "uefi" && strings.ToLower(strings.TrimSpace(input.Firmware)) != "uefi_secure":
 			writeProblem(w, "firmware must be bios, uefi, or uefi_secure", http.StatusBadRequest)
 			return
@@ -2022,6 +2046,7 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 				DataDisks:            input.DataDisks,
 				NetworkID:            input.NetworkID,
 				AdditionalNetworkIDs: input.AdditionalNetworkIDs,
+				PCIDeviceIDs:         input.PCIDeviceIDs,
 				StoragePoolID:        input.StoragePoolID,
 				Firmware:             strings.ToLower(strings.TrimSpace(input.Firmware)),
 				TPMEnabled:           input.TPMEnabled,
@@ -2408,6 +2433,32 @@ func requireSystemWithSessions(authenticator TokenAuthenticator, sessions Sessio
 			return
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+func requireSystemPrincipalWithSessions(authenticator TokenAuthenticator, sessions SessionStore, authorizer SystemAuthorizer, permission authz.Permission, next func(http.ResponseWriter, *http.Request, authn.Principal)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if authorizer == nil {
+			writeProblem(w, "authentication is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		principal, _, ok := authenticateHTTPRequest(w, r.WithContext(ctx), authenticator, sessions)
+		if !ok {
+			return
+		}
+		allowed, err := authorizer.SystemAccess(ctx, principal.Issuer, principal.Subject, permission)
+		if err != nil {
+			writeProblem(w, "authorization service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !allowed {
+			writeProblem(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next(w, r, principal)
 	})
 }
 

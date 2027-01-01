@@ -240,6 +240,10 @@ func (c *Catalog) failoverSingleVM(ctx context.Context, vmID, projectID, zoneID,
 			AND ($4 = '' OR h.architecture = $4)
 			AND hsp.storage_pool_id = $3 AND hsp.state = 'enabled'
 			AND NOT EXISTS (
+				SELECT 1 FROM latticeve.host_pci_devices pd
+				WHERE pd.attached_vm_id = $6
+			)
+			AND NOT EXISTS (
 				SELECT 1 FROM latticeve.volumes v
 				WHERE v.project_id = $5 AND v.attached_vm_id = $6 AND v.state IN ('attached', 'attaching', 'detaching', 'resizing')
 					AND v.storage_pool_id IS NOT NULL
@@ -437,7 +441,7 @@ func (c *Catalog) ListHosts(ctx context.Context, zoneID string) ([]catalog.Host,
 	if !zoneExists {
 		return nil, catalog.ErrNotFound
 	}
-	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, cpu_percent, memory_used_bytes, load_1m, architecture, kvm_available, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at
+	rows, err := c.pool.Query(ctx, `SELECT id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, cpu_percent, memory_used_bytes, load_1m, architecture, kvm_available, iommu_enabled, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at
 		FROM latticeve.hosts WHERE zone_id = $1::uuid ORDER BY name, id`, zoneID)
 	if err != nil {
 		return nil, err
@@ -446,7 +450,7 @@ func (c *Catalog) ListHosts(ctx context.Context, zoneID string) ([]catalog.Host,
 	hosts := make([]catalog.Host, 0)
 	for rows.Next() {
 		var host catalog.Host
-		if err := rows.Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.CPUPercent, &host.MemoryUsedBytes, &host.Load1m, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt); err != nil {
+		if err := rows.Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.CPUPercent, &host.MemoryUsedBytes, &host.Load1m, &host.Architecture, &host.KVMAvailable, &host.IOMMUEnabled, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt); err != nil {
 			return nil, err
 		}
 		hosts = append(hosts, host)
@@ -493,9 +497,9 @@ func (c *Catalog) CreateHost(ctx context.Context, spec catalog.HostSpec) (catalo
 	var host catalog.Host
 	err = c.pool.QueryRow(ctx, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, cpus, memory_bytes)
 		SELECT $1, z.id, $3, $4::inet, 0, 0 FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
-		RETURNING id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, cpu_percent, memory_used_bytes, load_1m, architecture, kvm_available, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at`,
+		RETURNING id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, cpu_percent, memory_used_bytes, load_1m, architecture, kvm_available, iommu_enabled, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at`,
 		id, spec.ZoneID, spec.Name, address.String()).
-		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.CPUPercent, &host.MemoryUsedBytes, &host.Load1m, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
+		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.CPUPercent, &host.MemoryUsedBytes, &host.Load1m, &host.Architecture, &host.KVMAvailable, &host.IOMMUEnabled, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.Host{}, catalog.ErrNotFound
@@ -540,9 +544,9 @@ func (c *Catalog) CreateHostAndEnrollment(ctx context.Context, spec catalog.Host
 	var host catalog.Host
 	err = tx.QueryRow(ctx, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, cpus, memory_bytes)
 		SELECT $1, z.id, $3, $4::inet, 0, 0 FROM latticeve.zones z WHERE z.id = $2::uuid AND z.state = 'enabled'
-		RETURNING id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, cpu_percent, memory_used_bytes, load_1m, architecture, kvm_available, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at`,
+		RETURNING id::text, zone_id::text, name, host(management_address), state, cpus, memory_bytes, cpu_percent, memory_used_bytes, load_1m, architecture, kvm_available, iommu_enabled, libvirt_version, agent_version, last_heartbeat_at, created_at, updated_at`,
 		hostID, spec.ZoneID, spec.Name, address.String()).
-		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.CPUPercent, &host.MemoryUsedBytes, &host.Load1m, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
+		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.CPUPercent, &host.MemoryUsedBytes, &host.Load1m, &host.Architecture, &host.KVMAvailable, &host.IOMMUEnabled, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Host{}, "", "", catalog.ErrNotFound
 	}
@@ -758,6 +762,10 @@ func (c *Catalog) ListHostFencibleVMIDs(ctx context.Context, hostID string) ([]s
 			AND vm.state IN ('queued', 'provisioning', 'running', 'migrating')
 			AND sp.shared = true
 			AND sp.state = 'enabled'
+			AND NOT EXISTS (
+				SELECT 1 FROM latticeve.host_pci_devices pd
+				WHERE pd.attached_vm_id = vm.id
+			)
 			AND EXISTS (
 				SELECT 1 FROM latticeve.hosts peer
 				JOIN latticeve.host_storage_pools phsp ON phsp.host_id = peer.id
@@ -812,6 +820,16 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 			}
 		}
 	}
+	if heartbeat.PCIDevicesReported {
+		if len(heartbeat.PCIDevices) > 256 {
+			return catalog.Host{}, catalog.ErrInvalidSpecification
+		}
+		for _, dev := range heartbeat.PCIDevices {
+			if !validatePCIDeviceReport(dev) {
+				return catalog.Host{}, catalog.ErrInvalidSpecification
+			}
+		}
+	}
 	tx, err := c.pool.Begin(ctx)
 	if err != nil {
 		return catalog.Host{}, err
@@ -856,11 +874,11 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 	} else {
 		newState = "discovered"
 	}
-	err = tx.QueryRow(ctx, `UPDATE latticeve.hosts SET state=$2,cpus=$3,memory_bytes=$4,cpu_percent=$5,memory_used_bytes=$6,load_1m=$7,architecture=$8,kvm_available=$9,libvirt_version=$10,agent_version=$11,last_heartbeat_at=clock_timestamp(),updated_at=clock_timestamp()
+	err = tx.QueryRow(ctx, `UPDATE latticeve.hosts SET state=$2,cpus=$3,memory_bytes=$4,cpu_percent=$5,memory_used_bytes=$6,load_1m=$7,architecture=$8,kvm_available=$9,iommu_enabled=$10,libvirt_version=$11,agent_version=$12,last_heartbeat_at=clock_timestamp(),updated_at=clock_timestamp()
 		WHERE id=$1 AND state IN ('discovered','enabled','unreachable')
-		RETURNING id::text,zone_id::text,name,host(management_address),state,cpus,memory_bytes,cpu_percent,memory_used_bytes,load_1m,architecture,kvm_available,libvirt_version,agent_version,last_heartbeat_at,created_at,updated_at`,
-		hostID, newState, heartbeat.CPUs, heartbeat.MemoryBytes, heartbeat.CPUPercent, heartbeat.MemoryUsedBytes, heartbeat.Load1m, heartbeat.Architecture, heartbeat.KVMAvailable, heartbeat.LibvirtVersion, heartbeat.AgentVersion).
-		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.CPUPercent, &host.MemoryUsedBytes, &host.Load1m, &host.Architecture, &host.KVMAvailable, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
+		RETURNING id::text,zone_id::text,name,host(management_address),state,cpus,memory_bytes,cpu_percent,memory_used_bytes,load_1m,architecture,kvm_available,iommu_enabled,libvirt_version,agent_version,last_heartbeat_at,created_at,updated_at`,
+		hostID, newState, heartbeat.CPUs, heartbeat.MemoryBytes, heartbeat.CPUPercent, heartbeat.MemoryUsedBytes, heartbeat.Load1m, heartbeat.Architecture, heartbeat.KVMAvailable, heartbeat.IOMMUEnabled, heartbeat.LibvirtVersion, heartbeat.AgentVersion).
+		Scan(&host.ID, &host.ZoneID, &host.Name, &host.ManagementAddress, &host.State, &host.CPUs, &host.MemoryBytes, &host.CPUPercent, &host.MemoryUsedBytes, &host.Load1m, &host.Architecture, &host.KVMAvailable, &host.IOMMUEnabled, &host.LibvirtVersion, &host.AgentVersion, &host.LastHeartbeatAt, &host.CreatedAt, &host.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Host{}, catalog.ErrConflict
 	}
@@ -875,6 +893,52 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 		WHERE host_id=$1 AND fingerprint<>$2 AND revoked_at IS NULL AND created_at < $3`,
 		hostID, fingerprint, certificateCreatedAt); err != nil {
 		return catalog.Host{}, err
+	}
+	if heartbeat.PCIDevicesReported {
+		reportedAddrs := make([]string, 0, len(heartbeat.PCIDevices))
+		sortedPCI := append([]catalog.HostPCIDeviceReport(nil), heartbeat.PCIDevices...)
+		sort.Slice(sortedPCI, func(i, j int) bool { return sortedPCI[i].PCIAddress < sortedPCI[j].PCIAddress })
+		for _, dev := range sortedPCI {
+			reportedAddrs = append(reportedAddrs, dev.PCIAddress)
+			devID, idErr := newUUID()
+			if idErr != nil {
+				return catalog.Host{}, idErr
+			}
+			initialEnable := dev.VFIOBound && dev.IOMMUGroup >= 0
+			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_pci_devices
+				(id, host_id, pci_address, vendor_id, device_id, pci_class, device_type, vendor_name, device_name, iommu_group, driver, vfio_bound, passthrough_enabled, present, last_seen_at, updated_at)
+				VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true, clock_timestamp(), clock_timestamp())
+				ON CONFLICT (host_id, pci_address) DO UPDATE SET
+					vendor_id = EXCLUDED.vendor_id,
+					device_id = EXCLUDED.device_id,
+					pci_class = EXCLUDED.pci_class,
+					device_type = EXCLUDED.device_type,
+					vendor_name = EXCLUDED.vendor_name,
+					device_name = EXCLUDED.device_name,
+					iommu_group = EXCLUDED.iommu_group,
+					driver = EXCLUDED.driver,
+					vfio_bound = EXCLUDED.vfio_bound,
+					present = true,
+					last_seen_at = clock_timestamp(),
+					updated_at = clock_timestamp()`,
+				devID, host.ID, dev.PCIAddress, dev.VendorID, dev.DeviceID, dev.PCIClass, dev.DeviceType,
+				dev.VendorName, dev.DeviceName, dev.IOMMUGroup, dev.Driver, dev.VFIOBound, initialEnable); err != nil {
+				return catalog.Host{}, err
+			}
+		}
+		if len(reportedAddrs) == 0 {
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.host_pci_devices
+				SET present = false, updated_at = clock_timestamp()
+				WHERE host_id = $1::uuid AND present = true`, host.ID); err != nil {
+				return catalog.Host{}, err
+			}
+		} else {
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.host_pci_devices
+				SET present = false, updated_at = clock_timestamp()
+				WHERE host_id = $1::uuid AND present = true AND NOT (pci_address = ANY($2::text[]))`, host.ID, reportedAddrs); err != nil {
+				return catalog.Host{}, err
+			}
+		}
 	}
 	sortedPools := append([]catalog.HostStoragePoolReport(nil), heartbeat.StoragePools...)
 	sort.Slice(sortedPools, func(i, j int) bool { return sortedPools[i].PoolID < sortedPools[j].PoolID })

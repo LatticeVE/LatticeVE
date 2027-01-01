@@ -48,6 +48,7 @@ type DoctorOptions struct {
 	LookPath   func(string) (string, error)
 	RunCommand func(context.Context, string, ...string) ([]byte, error)
 	KVMProbe   func() error
+	IOMMUProbe func() bool
 	Stat       func(string) (os.FileInfo, error)
 	ReadFile   func(string) ([]byte, error)
 	WriteProbe func(string) error
@@ -77,6 +78,10 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) []DoctorCheck {
 	if kvmProbe == nil {
 		kvmProbe = defaultKVMProbe
 	}
+	iommuProbe := opts.IOMMUProbe
+	if iommuProbe == nil {
+		iommuProbe = func() bool { return hasIOMMUGroups("/sys") }
+	}
 	stat := opts.Stat
 	if stat == nil {
 		stat = os.Stat
@@ -105,6 +110,12 @@ func RunDoctor(ctx context.Context, opts DoctorOptions) []DoctorCheck {
 		add("kvm", DoctorStatusFail, fmt.Sprintf("/dev/kvm is not accessible: %v", err))
 	} else {
 		add("kvm", DoctorStatusOK, "/dev/kvm is accessible")
+	}
+
+	if iommuProbe() {
+		add("iommu", DoctorStatusOK, "IOMMU groups detected for PCIe/GPU passthrough")
+	} else {
+		add("iommu", DoctorStatusWarn, "IOMMU groups not detected; enable intel_iommu=on or amd_iommu=on for GPU/PCIe passthrough")
 	}
 
 	if _, err := runCommand(ctx, "virsh", "-c", "qemu:///system", "version"); err != nil {

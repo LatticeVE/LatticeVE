@@ -39,6 +39,10 @@ type DomainDataDisk struct {
 	Format     string
 }
 
+type DomainPCIDevice struct {
+	Address string
+}
+
 type DomainSpec struct {
 	VMID         string
 	Name         string
@@ -53,6 +57,7 @@ type DomainSpec struct {
 	CloudInitISO string
 	DataDisks    []DomainDataDisk
 	Interfaces   []DomainInterface
+	PCIDevices   []DomainPCIDevice
 }
 
 type LibvirtManager struct {
@@ -203,6 +208,21 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 		Model   string     `xml:"model,attr"`
 		Backend tpmBackend `xml:"backend"`
 	}
+	type hostdevAddress struct {
+		Domain   string `xml:"domain,attr"`
+		Bus      string `xml:"bus,attr"`
+		Slot     string `xml:"slot,attr"`
+		Function string `xml:"function,attr"`
+	}
+	type hostdevSource struct {
+		Address hostdevAddress `xml:"address"`
+	}
+	type hostdev struct {
+		Mode    string        `xml:"mode,attr"`
+		Type    string        `xml:"type,attr"`
+		Managed string        `xml:"managed,attr"`
+		Source  hostdevSource `xml:"source"`
+	}
 	type devices struct {
 		Disks      []disk            `xml:"disk"`
 		Interfaces []domainInterface `xml:"interface"`
@@ -212,6 +232,7 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 		Videos     []video           `xml:"video"`
 		RNGs       []rng             `xml:"rng"`
 		TPMs       []tpmDevice       `xml:"tpm,omitempty"`
+		HostDevs   []hostdev         `xml:"hostdev,omitempty"`
 	}
 	type domainCPU struct {
 		Mode string `xml:"mode,attr"`
@@ -357,6 +378,25 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 			Model:   "tpm-crb",
 			Backend: tpmBackend{Type: "emulator", Version: "2.0"},
 		}}
+	}
+	for _, dev := range spec.PCIDevices {
+		dom, bus, slot, fn, err := ParsePCIAddress(dev.Address)
+		if err != nil {
+			return nil, fmt.Errorf("invalid libvirt PCI passthrough device: %w", err)
+		}
+		doc.Devices.HostDevs = append(doc.Devices.HostDevs, hostdev{
+			Mode:    "subsystem",
+			Type:    "pci",
+			Managed: "yes",
+			Source: hostdevSource{
+				Address: hostdevAddress{
+					Domain:   dom,
+					Bus:      bus,
+					Slot:     slot,
+					Function: fn,
+				},
+			},
+		})
 	}
 	if spec.BootISOPath != "" && spec.BootFromISO {
 		doc.OS.Boot = []osBoot{{Dev: "cdrom"}, {Dev: "hd"}}

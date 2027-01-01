@@ -36,6 +36,9 @@ func probeCapabilities(ctx context.Context) (Capabilities, error) {
 		caps.Load1m = load1m
 	}
 	caps.KVMAvailable = probeKVM()
+	iommuEnabled, pciDevices := ProbePCIDevices()
+	caps.IOMMUEnabled = iommuEnabled
+	caps.PCIDevices = &pciDevices
 	probeCtx, cancel := context.WithTimeout(ctx, getLibvirtProbeTimeout())
 	defer cancel()
 	output, err := exec.CommandContext(probeCtx, "virsh", "-c", "qemu:///system", "version").Output()

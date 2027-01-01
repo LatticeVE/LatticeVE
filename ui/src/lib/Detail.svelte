@@ -14,6 +14,8 @@
   import VmResizeModal from './detail/VmResizeModal.svelte';
   import VmNetworkTab from './detail/VmNetworkTab.svelte';
   import VpcDnsTab from './detail/VpcDnsTab.svelte';
+  import HostPciTab from './detail/HostPciTab.svelte';
+  import VmPciTab from './detail/VmPciTab.svelte';
   import VmSecurityGroups from './VmSecurityGroups.svelte';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
@@ -130,7 +132,8 @@
   };
   const tabs = $derived([
     ...(kind === 'vpcs' ? ['Topology'] : ['Details']),
-    ...(kind === 'vms' ? ['Networking', 'Security groups', 'Storage', 'Snapshots', 'Events / Jobs', consoleTabLabel]
+    ...(kind === 'vms' ? ['Networking', 'PCI / GPU', 'Security groups', 'Storage', 'Snapshots', 'Events / Jobs', consoleTabLabel]
+      : kind === 'hosts' ? ['PCI / GPU']
       : kind === 'clusters' ? ['Nodes', 'Pods', 'Workloads', 'Services', 'Backups', 'Events']
       : kind === 'instance-groups' || kind === 'affinity-groups' ? ['Instances']
       : kind === 'security-groups' ? ['Rules', 'Ports']
@@ -2081,6 +2084,28 @@
                   {/await}
                 </section>
               </div>
+            {:else if label === 'PCI / GPU' && kind === 'hosts'}
+              <HostPciTab
+                zoneID={row.zone_id}
+                hostID={row.id}
+                iommuEnabled={!!row.iommu_enabled}
+                refreshTick={refreshTick + localTick}
+                {mutationBlocked}
+                {client}
+                {notify}
+              />
+            {:else if label === 'PCI / GPU' && kind === 'vms'}
+              <VmPciTab
+                projectID={row.project_id}
+                vmID={row.id}
+                vmState={row.state}
+                vmHostID={row.host_id ?? ''}
+                isFirecracker={row.runtime === 'firecracker'}
+                refreshTick={refreshTick + localTick}
+                {mutationBlocked}
+                {client}
+                {notify}
+              />
             {:else if label === 'Networking'}
               <VmNetworkTab
                 projectID={row.project_id}

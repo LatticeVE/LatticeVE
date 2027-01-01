@@ -103,11 +103,13 @@ func (c *HeartbeatClient) SendWithResponse(ctx context.Context, version string, 
 		MemoryUsedBytes int64                           `json:"memory_used_bytes,omitempty"`
 		Load1m          float64                         `json:"load_1m,omitempty"`
 		KVMAvailable    bool                            `json:"kvm_available"`
+		IOMMUEnabled    bool                            `json:"iommu_enabled,omitempty"`
 		LibvirtVersion  string                          `json:"libvirt_version"`
 		StoragePools    []catalog.HostStoragePoolReport `json:"storage_pools,omitempty"`
 		VMMetrics       []catalog.HostVMMetricReport    `json:"vm_metrics,omitempty"`
 		RunningVMIDs    *[]string                       `json:"running_vm_ids,omitempty"`
-	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.CPUPercent, capabilities.MemoryUsedBytes, capabilities.Load1m, capabilities.KVMAvailable, capabilities.LibvirtVersion, capabilities.StoragePools, capabilities.VMMetrics, capabilities.RunningVMIDs})
+		PCIDevices      *[]catalog.HostPCIDeviceReport  `json:"pci_devices,omitempty"`
+	}{version, capabilities.Architecture, capabilities.CPUs, capabilities.MemoryBytes, capabilities.CPUPercent, capabilities.MemoryUsedBytes, capabilities.Load1m, capabilities.KVMAvailable, capabilities.IOMMUEnabled, capabilities.LibvirtVersion, capabilities.StoragePools, capabilities.VMMetrics, capabilities.RunningVMIDs, capabilities.PCIDevices})
 	if err != nil {
 		return HeartbeatResponse{}, err
 	}

@@ -88,10 +88,12 @@ type Capabilities struct {
 	MemoryUsedBytes int64
 	Load1m          float64
 	KVMAvailable    bool
+	IOMMUEnabled    bool
 	LibvirtVersion  string
 	StoragePools    []catalog.HostStoragePoolReport
 	VMMetrics       []catalog.HostVMMetricReport
 	RunningVMIDs    *[]string
+	PCIDevices      *[]catalog.HostPCIDeviceReport
 }
 
 func ProbeCapabilities(ctx context.Context) (Capabilities, error) {
