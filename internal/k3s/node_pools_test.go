@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,6 +27,20 @@ func TestNodePoolValidationAndFormatting(t *testing.T) {
 	}
 	if err := ValidateNodeLabels(map[string]string{"bad key": "v"}); err == nil {
 		t.Fatal("expected invalid label key error")
+	}
+	if err := ValidateNodePoolLabels(map[string]string{NodePoolLabelKey: "user"}); err == nil {
+		t.Fatal("expected managed node pool label key to be rejected")
+	}
+	tooMany := map[string]string{}
+	for i := 0; i < 32; i++ {
+		tooMany[fmt.Sprintf("label-%d", i)] = "v"
+	}
+	if err := ValidateNodePoolLabels(tooMany); err == nil {
+		t.Fatal("expected 32 custom labels to exceed pool limit after reserving managed label")
+	}
+	delete(tooMany, "label-31")
+	if err := ValidateNodePoolLabels(tooMany); err != nil {
+		t.Fatalf("expected 31 custom labels to be accepted: %v", err)
 	}
 
 	taints := []catalog.K3sNodeTaint{
@@ -167,6 +182,92 @@ func TestReconcileNodePoolScaleReplaceAndDelete(t *testing.T) {
 	}
 	if len(store.deleted) != 2 {
 		t.Fatalf("expected pool delete to remove one node per tick, got %+v", store.deleted)
+	}
+}
+
+func TestEnsureNodeLabelsAndTaintsRemovesStaleManagedMetadata(t *testing.T) {
+	prev := kubeconfigAllowLoopbackForTest
+	kubeconfigAllowLoopbackForTest = true
+	defer func() { kubeconfigAllowLoopbackForTest = prev }()
+
+	var gotPatch map[string]any
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "k3s-gpu-0"},
+					"status": map[string]any{
+						"addresses":  []map[string]any{{"type": "InternalIP", "address": "10.0.0.30"}},
+						"conditions": []map[string]any{{"type": "Ready", "status": "True"}},
+					},
+				}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/k3s-gpu-0":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{
+					"labels": map[string]string{
+						"existing":               "yes",
+						"latticeve.io/node-pool": "old-pool",
+						"old-label":              "stale",
+					},
+					"annotations": map[string]string{
+						"latticeve.io/managed-labels": `["latticeve.io/node-pool","old-label"]`,
+						"latticeve.io/managed-taints": `["old-taint\u0000NoSchedule"]`,
+					},
+				},
+				"spec": map[string]any{
+					"taints": []map[string]string{
+						{"key": "node.cilium.io/agent-not-ready", "effect": "NoExecute"},
+						{"key": "old-taint", "effect": "NoSchedule"},
+					},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/k3s-gpu-0":
+			_ = json.NewDecoder(r.Body).Decode(&gotPatch)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	caPEM := base64.StdEncoding.EncodeToString(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}))
+	kc := "apiVersion: v1\nclusters:\n- cluster:\n    server: " + srv.URL + "\n    certificate-authority-data: " + caPEM + "\nusers:\n- user:\n    token: test\n"
+
+	err := (HTTPUpgradeClient{}).EnsureNodeLabelsAndTaints(
+		context.Background(), kc, "10.0.0.30", "k3s-gpu-0",
+		map[string]string{"latticeve.io/node-pool": "new-pool"},
+		[]catalog.K3sNodeTaint{{Key: "new-taint", Value: "v", Effect: "NoSchedule"}},
+	)
+	if err != nil {
+		t.Fatalf("EnsureNodeLabelsAndTaints: %v", err)
+	}
+	metadata := gotPatch["metadata"].(map[string]any)
+	labelsPatch := metadata["labels"].(map[string]any)
+	if labelsPatch["latticeve.io/node-pool"] != "new-pool" {
+		t.Fatalf("new pool label not patched: %+v", labelsPatch)
+	}
+	if _, ok := labelsPatch["old-label"]; !ok || labelsPatch["old-label"] != nil {
+		t.Fatalf("stale managed label was not removed: %+v", labelsPatch)
+	}
+	if _, ok := labelsPatch["existing"]; ok {
+		t.Fatalf("unmanaged label should be preserved, got patch: %+v", labelsPatch)
+	}
+	annotations := metadata["annotations"].(map[string]any)
+	if annotations["latticeve.io/managed-labels"] != `["latticeve.io/node-pool"]` {
+		t.Fatalf("managed labels annotation = %v", annotations["latticeve.io/managed-labels"])
+	}
+	taints := gotPatch["spec"].(map[string]any)["taints"].([]any)
+	if len(taints) != 2 {
+		t.Fatalf("expected system taint plus new pool taint, got %+v", taints)
+	}
+	for _, raw := range taints {
+		taint := raw.(map[string]any)
+		if taint["key"] == "old-taint" {
+			t.Fatalf("stale managed taint was not removed: %+v", taints)
+		}
 	}
 }
 

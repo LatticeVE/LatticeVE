@@ -1117,6 +1117,12 @@ func (a *App) cmdK3sPool(ctx context.Context, client *Client, projectID string, 
 		if err := fs.Parse(rest[1:]); err != nil {
 			return err
 		}
+		maxSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "max" {
+				maxSet = true
+			}
+		})
 		if strings.TrimSpace(*offRef) == "" {
 			return errors.New("--instance-type is required")
 		}
@@ -1132,7 +1138,9 @@ func (a *App) cmdK3sPool(ctx context.Context, client *Client, projectID string, 
 			DesiredCount:     *count,
 			AutoscaleEnabled: *autoscale,
 			MinNodes:         minNodes,
-			MaxNodes:         maxNodes,
+		}
+		if maxSet {
+			req.MaxNodes = maxNodes
 		}
 		if *tplRef != "" {
 			tpl, err := client.ResolveTemplate(ctx, projectID, *tplRef)
@@ -1219,6 +1227,9 @@ func (a *App) cmdK3sPool(ctx context.Context, client *Client, projectID string, 
 		deleted, err := client.DeleteK3sNodePool(ctx, projectID, cluster.ID, pool.ID)
 		if err != nil {
 			return err
+		}
+		if opts.JSON {
+			return a.printJSON(deleted)
 		}
 		fmt.Fprintf(a.Stdout, "Queued deletion for node pool %s (%s)\n", deleted.Name, deleted.ID)
 		return nil

@@ -875,7 +875,9 @@ func (r *Reconciler) reconcileNodePool(ctx context.Context, cluster ClusterState
 		effectiveLabels := EffectivePoolLabels(pool.Name, pool.Labels)
 		for _, n := range active {
 			if n.VMState == "running" && !n.ReplaceRequested {
-				_ = labeler.EnsureNodeLabelsAndTaints(ctx, cluster.KubeconfigYAML, n.NodeIP, n.NodeName, effectiveLabels, pool.Taints)
+				if err := labeler.EnsureNodeLabelsAndTaints(ctx, cluster.KubeconfigYAML, n.NodeIP, n.NodeName, effectiveLabels, pool.Taints); err != nil {
+					return fmt.Errorf("reconcile labels/taints for node pool %s node %s: %w", pool.Name, n.ID, err)
+				}
 			}
 		}
 	}
