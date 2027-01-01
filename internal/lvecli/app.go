@@ -216,7 +216,8 @@ Commands:
   login       Authenticate and save a named controller context
   context     Manage saved controller contexts
   project     List accessible projects
-  vm          Manage virtual machines (list, get, create, start, stop, delete, console, ssh)
+  vm          Manage virtual machines (list, get, create, clone, create-template, start, stop, delete, console, ssh)
+  snapshot    Manage VM snapshots (list, clone, create-template)
   k3s         Manage K3s clusters (list, kubeconfig, replace-node, pool, csi-manifest)
   template    Manage templates (list, upload)
   dns         Manage VPC internal DNS records (list, add, delete)
@@ -259,6 +260,8 @@ func (a *App) Run(ctx context.Context, args []string) (err error) {
 		return a.cmdProject(ctx, g, subArgs)
 	case "vm", "vms":
 		return a.cmdVM(ctx, g, subArgs)
+	case "snapshot", "snapshots":
+		return a.cmdSnapshot(ctx, g, subArgs)
 	case "k3s":
 		return a.cmdK3s(ctx, g, subArgs)
 	case "template", "templates":
@@ -872,8 +875,236 @@ func (a *App) cmdVM(ctx context.Context, g GlobalFlags, args []string) error {
 		}
 		return a.ExecSSH(ctx, sshArgs)
 
+	case "clone":
+		fs := a.newFlagSet("lve vm clone")
+		name := fs.String("name", "", "Name for cloned VM (required)")
+		offRef := fs.String("instance-type", "", "Instance type ID or name (optional)")
+		netRef := fs.String("network", "", "Network ID or name (optional)")
+		includeVols := fs.Bool("include-volumes", false, "Clone attached data volumes")
+		quiesce := fs.Bool("quiesce", false, "Freeze guest filesystem on KVM")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) == 0 {
+			return errors.New("usage: lve vm clone <vm-id-or-name> --name <new-name> [flags]")
+		}
+		vmRef := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*name) == "" {
+			return errors.New("--name is required")
+		}
+		vm, err := client.ResolveVM(ctx, projectID, vmRef)
+		if err != nil {
+			return err
+		}
+		payload := map[string]any{
+			"name":            strings.TrimSpace(*name),
+			"include_volumes": *includeVols,
+			"quiesce":         *quiesce,
+		}
+		if strings.TrimSpace(*offRef) != "" {
+			off, oErr := client.ResolveOffering(ctx, projectID, *offRef)
+			if oErr != nil {
+				return oErr
+			}
+			payload["offering_id"] = off.ID
+		}
+		if strings.TrimSpace(*netRef) != "" {
+			net, nErr := client.ResolveNetwork(ctx, projectID, *netRef)
+			if nErr != nil {
+				return nErr
+			}
+			payload["network_id"] = net.ID
+		}
+		cloned, err := client.CloneVM(ctx, projectID, vm.ID, payload)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(cloned)
+		}
+		fmt.Fprintf(a.Stdout, "Cloning VM %s (%s) from %s (state=%s)\n", cloned.Name, cloned.ID, vm.Name, cloned.State)
+		return nil
+
+	case "create-template":
+		fs := a.newFlagSet("lve vm create-template")
+		name := fs.String("name", "", "Template name (required)")
+		osType := fs.String("os", "linux", "OS type")
+		minCPUs := fs.Int("min-cpus", 0, "Minimum vCPUs")
+		minMemMB := fs.Int64("min-memory-mb", 0, "Minimum memory in MiB")
+		global := fs.Bool("global", false, "Create a global template (requires system_admin)")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) == 0 {
+			return errors.New("usage: lve vm create-template <vm-id-or-name> --name <tpl-name> [flags]")
+		}
+		vmRef := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*name) == "" {
+			return errors.New("--name is required")
+		}
+		vm, err := client.ResolveVM(ctx, projectID, vmRef)
+		if err != nil {
+			return err
+		}
+		payload := map[string]any{
+			"name":    strings.TrimSpace(*name),
+			"os_type": strings.TrimSpace(*osType),
+			"global":  *global,
+		}
+		if *minCPUs > 0 {
+			payload["minimum_cpus"] = *minCPUs
+		}
+		if *minMemMB > 0 {
+			payload["minimum_memory_bytes"] = *minMemMB << 20
+		}
+		tpl, err := client.CreateTemplateFromVM(ctx, projectID, vm.ID, payload)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(tpl)
+		}
+		fmt.Fprintf(a.Stdout, "Queued template %s (%s, state=%s) from VM %s\n", tpl.Name, tpl.ID, tpl.State, vm.Name)
+		return nil
+
 	default:
 		return fmt.Errorf("unknown vm subcommand %q", sub)
+	}
+}
+
+func (a *App) cmdSnapshot(ctx context.Context, g GlobalFlags, args []string) error {
+	if len(args) == 0 || hasHelpFlag(args) {
+		fmt.Fprintln(a.Stderr, "usage: lve snapshot <list|clone|create-template> [flags]")
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+	_, opts, client, err := a.loadClient(g)
+	if err != nil {
+		return err
+	}
+	projectID, err := client.ResolveProjectID(ctx, opts.Project)
+	if err != nil {
+		return err
+	}
+	resolveSnap := func(ref string) (catalog.VMSnapshot, error) {
+		items, err := client.ListVMSnapshots(ctx, projectID)
+		if err != nil {
+			return catalog.VMSnapshot{}, err
+		}
+		return resolveByIDOrName("VM snapshot", ref, items,
+			func(s catalog.VMSnapshot) string { return s.ID },
+			func(s catalog.VMSnapshot) string { return s.Name })
+	}
+
+	switch sub {
+	case "list", "ls":
+		items, err := client.ListVMSnapshots(ctx, projectID)
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(items)
+		}
+		tw := a.newTabWriter()
+		fmt.Fprintln(tw, "ID\tNAME\tVM\tSIZE\tSTATE")
+		for _, s := range items {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n", shortID(s.ID), s.Name, shortID(s.VMID), s.SizeBytes, s.State)
+		}
+		return tw.Flush()
+
+	case "clone":
+		fs := a.newFlagSet("lve snapshot clone")
+		name := fs.String("name", "", "Name for cloned VM (required)")
+		offRef := fs.String("instance-type", "", "Instance type ID or name (optional)")
+		netRef := fs.String("network", "", "Network ID or name (optional)")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) == 0 {
+			return errors.New("usage: lve snapshot clone <snapshot-id-or-name> --name <new-vm-name> [flags]")
+		}
+		ref := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*name) == "" {
+			return errors.New("--name is required")
+		}
+		snap, err := resolveSnap(ref)
+		if err != nil {
+			return err
+		}
+		payload := map[string]any{"name": strings.TrimSpace(*name)}
+		if strings.TrimSpace(*offRef) != "" {
+			off, oErr := client.ResolveOffering(ctx, projectID, *offRef)
+			if oErr != nil {
+				return oErr
+			}
+			payload["offering_id"] = off.ID
+		}
+		if strings.TrimSpace(*netRef) != "" {
+			net, nErr := client.ResolveNetwork(ctx, projectID, *netRef)
+			if nErr != nil {
+				return nErr
+			}
+			payload["network_id"] = net.ID
+		}
+		vm, err := client.CloneVMFromSnapshot(ctx, projectID, snap.ID, payload)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(vm)
+		}
+		fmt.Fprintf(a.Stdout, "Cloning VM %s (%s) from snapshot %s (state=%s)\n", vm.Name, vm.ID, snap.Name, vm.State)
+		return nil
+
+	case "create-template":
+		fs := a.newFlagSet("lve snapshot create-template")
+		name := fs.String("name", "", "Template name (required)")
+		osType := fs.String("os", "linux", "OS type")
+		minCPUs := fs.Int("min-cpus", 0, "Minimum vCPUs")
+		minMemMB := fs.Int64("min-memory-mb", 0, "Minimum memory in MiB")
+		global := fs.Bool("global", false, "Create a global template (requires system_admin)")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) == 0 {
+			return errors.New("usage: lve snapshot create-template <snapshot-id-or-name> --name <tpl-name> [flags]")
+		}
+		ref := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(*name) == "" {
+			return errors.New("--name is required")
+		}
+		snap, err := resolveSnap(ref)
+		if err != nil {
+			return err
+		}
+		payload := map[string]any{
+			"name":    strings.TrimSpace(*name),
+			"os_type": strings.TrimSpace(*osType),
+			"global":  *global,
+		}
+		if *minCPUs > 0 {
+			payload["minimum_cpus"] = *minCPUs
+		}
+		if *minMemMB > 0 {
+			payload["minimum_memory_bytes"] = *minMemMB << 20
+		}
+		tpl, err := client.CreateTemplateFromSnapshot(ctx, projectID, snap.ID, payload)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(tpl)
+		}
+		fmt.Fprintf(a.Stdout, "Queued template %s (%s, state=%s) from snapshot %s\n", tpl.Name, tpl.ID, tpl.State, snap.Name)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown snapshot subcommand %q (expected list, clone, create-template)", sub)
 	}
 }
 

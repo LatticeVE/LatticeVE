@@ -33,6 +33,10 @@ type vmTemplateExporter interface {
 	CreateTemplateFromVM(ctx context.Context, actor catalog.Principal, spec catalog.CreateTemplateFromVMSpec) (catalog.Template, error)
 }
 
+type vmSnapshotTemplateExporter interface {
+	CreateTemplateFromSnapshot(ctx context.Context, actor catalog.Principal, spec catalog.CreateTemplateFromSnapshotSpec) (catalog.Template, error)
+}
+
 type hostISODownloadAuthorizer interface {
 	HostCanDownloadISO(ctx context.Context, hostID string, fingerprint []byte, isoID string) error
 }
@@ -282,6 +286,86 @@ func createTemplateFromVM(projects catalog.Projects, store TemplateContentStore,
 			return
 		}
 		w.Header().Set("Location", "/api/v1/projects/"+r.PathValue("projectID")+"/templates/"+item.ID)
+		writeJSON(w, http.StatusAccepted, struct {
+			Template catalog.Template `json:"template"`
+		}{item})
+	}
+}
+
+func createTemplateFromSnapshot(projects catalog.Projects, store TemplateContentStore, authorizer SystemAuthorizer) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
+		exporter, ok := projects.(vmSnapshotTemplateExporter)
+		if !ok || exporter == nil || store == nil {
+			writeProblem(w, "template export requires configured secondary storage", http.StatusServiceUnavailable)
+			return
+		}
+		projectID := r.PathValue("projectID")
+		snapshotID := r.PathValue("snapshotID")
+		if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(snapshotID) {
+			writeProblem(w, "projectID and snapshotID must be UUIDs", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			Name               string `json:"name"`
+			OSType             string `json:"os_type"`
+			Architecture       string `json:"architecture"`
+			MinimumCPUs        int    `json:"minimum_cpus"`
+			MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
+			Global             bool   `json:"global"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		name, ok := validName(input.Name)
+		if !ok {
+			writeProblem(w, "valid template name is required", http.StatusBadRequest)
+			return
+		}
+		if input.Global {
+			if authorizer == nil {
+				writeProblem(w, "global template creation requires system_admin", http.StatusForbidden)
+				return
+			}
+			allowed, err := authorizer.SystemAccess(r.Context(), actor.Issuer, actor.Subject, authz.Admin)
+			if err != nil {
+				writeProblem(w, "authorization check failed", http.StatusInternalServerError)
+				return
+			}
+			if !allowed {
+				writeProblem(w, "global template creation requires system_admin", http.StatusForbidden)
+				return
+			}
+		}
+		item, err := exporter.CreateTemplateFromSnapshot(r.Context(), catalog.Principal{
+			Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type,
+		}, catalog.CreateTemplateFromSnapshotSpec{
+			ProjectID:          projectID,
+			SnapshotID:         snapshotID,
+			Name:               name,
+			OSType:             input.OSType,
+			Architecture:       input.Architecture,
+			MinimumCPUs:        input.MinimumCPUs,
+			MinimumMemoryBytes: input.MinimumMemoryBytes,
+			Global:             input.Global,
+		})
+		switch {
+		case errors.Is(err, catalog.ErrInvalidSpecification):
+			writeProblem(w, problemDetail(err, catalog.ErrInvalidSpecification, "invalid template export specification"), http.StatusBadRequest)
+			return
+		case errors.Is(err, catalog.ErrNotFound):
+			writeProblem(w, problemDetail(err, catalog.ErrNotFound, "VM snapshot not found"), http.StatusNotFound)
+			return
+		case errors.Is(err, catalog.ErrQuotaExceeded):
+			writeProblem(w, problemDetail(err, catalog.ErrQuotaExceeded, "project template storage quota would be exceeded"), http.StatusConflict)
+			return
+		case errors.Is(err, catalog.ErrConflict):
+			writeProblem(w, problemDetail(err, catalog.ErrConflict, "snapshot must be ready and template name must be unique"), http.StatusConflict)
+			return
+		case err != nil:
+			writeProblem(w, "template export could not be scheduled", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+projectID+"/templates/"+item.ID)
 		writeJSON(w, http.StatusAccepted, struct {
 			Template catalog.Template `json:"template"`
 		}{item})

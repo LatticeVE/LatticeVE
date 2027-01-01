@@ -15,9 +15,11 @@ import (
 
 type fakeCustomVMAndExportProjects struct {
 	vmStore
-	lastSpec       catalog.VMCreateSpec
-	lastExportSpec catalog.CreateTemplateFromVMSpec
-	exportErr      error
+	lastSpec               catalog.VMCreateSpec
+	lastExportSpec         catalog.CreateTemplateFromVMSpec
+	lastSnapshotExportSpec catalog.CreateTemplateFromSnapshotSpec
+	lastCloneSpec          catalog.VMCloneSpec
+	exportErr              error
 }
 
 func (f *fakeCustomVMAndExportProjects) CreateVM(_ context.Context, _ catalog.Principal, projectID string, spec catalog.VMCreateSpec) (catalog.VM, string, error) {
@@ -54,6 +56,33 @@ func (f *fakeCustomVMAndExportProjects) CreateTemplateFromVM(_ context.Context, 
 		Format:     "raw",
 		State:      "preparing",
 		SourceVMID: spec.VMID,
+	}, nil
+}
+
+func (f *fakeCustomVMAndExportProjects) CreateTemplateFromSnapshot(_ context.Context, _ catalog.Principal, spec catalog.CreateTemplateFromSnapshotSpec) (catalog.Template, error) {
+	f.lastSnapshotExportSpec = spec
+	if f.exportErr != nil {
+		return catalog.Template{}, f.exportErr
+	}
+	return catalog.Template{
+		ID:         "44444444-4444-4444-8444-444444444444",
+		ProjectID:  spec.ProjectID,
+		Name:       spec.Name,
+		OSType:     spec.OSType,
+		Format:     "raw",
+		State:      "preparing",
+		SourceVMID: "11111111-1111-4111-8111-111111111111",
+	}, nil
+}
+
+func (f *fakeCustomVMAndExportProjects) CloneVM(_ context.Context, _ catalog.Principal, spec catalog.VMCloneSpec) (catalog.VM, error) {
+	f.lastCloneSpec = spec
+	return catalog.VM{
+		ID:        "55555555-5555-4555-8555-555555555555",
+		ProjectID: spec.ProjectID,
+		Name:      spec.Name,
+		Runtime:   "libvirt",
+		State:     "provisioning",
 	}, nil
 }
 
@@ -151,5 +180,28 @@ func TestCreateVMWithCustomRootDiskAndISOAndCreateTemplateFromVM(t *testing.T) {
 	}
 	if !strings.Contains(w.Body.String(), `"importing":true`) || !strings.Contains(w.Body.String(), `"source_vm_id":"`+vmID+`"`) {
 		t.Fatalf("expected importing=true and source_vm_id in response: %s", w.Body.String())
+	}
+
+	// 5. Direct VM clone.
+	w = do(http.MethodPost, "/api/v1/projects/"+projID+"/vms/"+vmID+"/clone", map[string]any{
+		"name": "win11-clone", "include_volumes": true, "quiesce": true,
+	}, "")
+	if w.Code != http.StatusCreated {
+		t.Fatalf("clone VM: got %d want 201: %s", w.Code, w.Body.String())
+	}
+	if projects.lastCloneSpec.SourceVMID != vmID || projects.lastCloneSpec.Name != "win11-clone" || !projects.lastCloneSpec.IncludeVolumes || !projects.lastCloneSpec.Quiesce {
+		t.Fatalf("unexpected clone spec: %+v", projects.lastCloneSpec)
+	}
+
+	// 6. Create template from ready VM snapshot.
+	snapID := "66666666-6666-4666-8666-666666666666"
+	w = do(http.MethodPost, "/api/v1/projects/"+projID+"/vm-snapshots/"+snapID+"/create-template", map[string]any{
+		"name": "snap-golden", "os_type": "windows", "minimum_cpus": 2, "minimum_memory_bytes": int64(2) << 30,
+	}, "")
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("snapshot create-template: got %d want 202: %s", w.Code, w.Body.String())
+	}
+	if projects.lastSnapshotExportSpec.SnapshotID != snapID || projects.lastSnapshotExportSpec.Name != "snap-golden" {
+		t.Fatalf("unexpected snapshot export spec: %+v", projects.lastSnapshotExportSpec)
 	}
 }

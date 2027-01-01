@@ -729,6 +729,7 @@ type HostStorageDisk struct {
 type HostStorageTask struct {
 	Kind             string            `json:"kind"`
 	ProjectID        string            `json:"project_id"`
+	SourceVMID       string            `json:"source_vm_id,omitempty"`
 	VMID             string            `json:"vm_id,omitempty"`
 	VMName           string            `json:"vm_name,omitempty"`
 	Runtime          string            `json:"runtime,omitempty"`
@@ -1672,6 +1673,29 @@ type ISOImport struct {
 type CreateTemplateFromVMSpec struct {
 	ProjectID          string
 	VMID               string
+	Name               string
+	OSType             string
+	Architecture       string
+	MinimumCPUs        int
+	MinimumMemoryBytes int64
+	Global             bool
+}
+
+type VMCloneSpec struct {
+	ProjectID         string
+	SourceVMID        string
+	Name              string
+	OfferingID        string
+	NetworkID         string
+	SSHAuthorizedKeys []string
+	SSHKeyIDs         []string
+	IncludeVolumes    bool
+	Quiesce           bool
+}
+
+type CreateTemplateFromSnapshotSpec struct {
+	ProjectID          string
+	SnapshotID         string
 	Name               string
 	OSType             string
 	Architecture       string

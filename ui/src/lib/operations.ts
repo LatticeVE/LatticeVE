@@ -148,6 +148,18 @@ export async function submit(ctx: Submission): Promise<Receipt | string> {
       return { title: 'Template ready', description: 'The controller verified and stored the image.', fields: { 'SHA-256': result.raw_sha256, Size: bytes(result.raw_size_bytes) } };
     }
     case 'create-template': {
+      if (kind === 'vm-snapshots') {
+        const res = await unwrap(client.POST('/api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/create-template', {
+          params: { path: { projectID: row.project_id ?? projectID, snapshotID: row.id } },
+          body: body('createTemplateFromSnapshot', values)
+        }));
+        return {
+          title: 'Template export queued',
+          description: 'The compute host is exporting the snapshot root disk into Secondary Storage without stopping the live instance.',
+          fields: { Template: res.template.name, 'Template ID': res.template.id, State: res.template.state },
+          link: { label: 'View template', href: scopedHref(`/templates/${encodeURIComponent(res.template.id)}`, scope) }
+        };
+      }
       const res = await unwrap(client.POST('/api/v1/projects/{projectID}/vms/{vmID}/create-template', {
         params: { path: { projectID: row.project_id ?? projectID, vmID: row.id } },
         body: body('createTemplateFromVM', values)

@@ -892,3 +892,62 @@ func TestBackupAndPolicyCommands(t *testing.T) {
 	run("backup", "delete", "nightly-1")
 	run("backup", "policy", "delete", "nightly")
 }
+
+func TestVMCloneAndSnapshotTemplateCommands(t *testing.T) {
+	const (
+		projID = "11111111-1111-4111-8111-111111111111"
+		vmID   = "22222222-2222-4222-8222-222222222222"
+		snapID = "33333333-3333-4333-8333-333333333333"
+		tplID  = "44444444-4444-4444-8444-444444444444"
+	)
+	var gotVMClone, gotVMTpl, gotSnapClone, gotSnapTpl bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		base := "/api/v1/projects/" + projID
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == base+"/vms":
+			_ = json.NewEncoder(w).Encode(map[string]any{"vms": []catalog.VM{{ID: vmID, Name: "web-01", State: "stopped"}}})
+		case r.Method == http.MethodPost && r.URL.Path == base+"/vms/"+vmID+"/clone":
+			gotVMClone = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"vm": catalog.VM{ID: "55555555-5555-4555-8555-555555555555", Name: "web-02", State: "provisioning"}})
+		case r.Method == http.MethodPost && r.URL.Path == base+"/vms/"+vmID+"/create-template":
+			gotVMTpl = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"template": catalog.Template{ID: tplID, Name: "web-gold", State: "preparing"}})
+		case r.Method == http.MethodGet && r.URL.Path == base+"/vm-snapshots":
+			_ = json.NewEncoder(w).Encode(map[string]any{"snapshots": []catalog.VMSnapshot{{ID: snapID, VMID: vmID, Name: "snap-1", State: "ready", SizeBytes: 4096}}})
+		case r.Method == http.MethodPost && r.URL.Path == base+"/vm-snapshots/"+snapID+"/clone":
+			gotSnapClone = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"vm": catalog.VM{ID: "66666666-6666-4666-8666-666666666666", Name: "web-from-snap", State: "provisioning"}})
+		case r.Method == http.MethodPost && r.URL.Path == base+"/vm-snapshots/"+snapID+"/create-template":
+			gotSnapTpl = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"template": catalog.Template{ID: tplID, Name: "snap-gold", State: "preparing"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	run := func(args ...string) string {
+		var out, errBuf bytes.Buffer
+		app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }}
+		base := []string{"--endpoint", server.URL, "--api-key", "lve_ak_test", "--project", projID}
+		if err := app.Run(context.Background(), append(base, args...)); err != nil {
+			t.Fatalf("args %v: %v", args, err)
+		}
+		return out.String()
+	}
+	if !strings.Contains(run("vm", "clone", "web-01", "--name", "web-02", "--include-volumes", "--quiesce"), "Cloning VM web-02") || !gotVMClone {
+		t.Fatal("expected vm clone call")
+	}
+	if !strings.Contains(run("vm", "create-template", "web-01", "--name", "web-gold"), "Queued template web-gold") || !gotVMTpl {
+		t.Fatal("expected vm create-template call")
+	}
+	if !strings.Contains(run("snapshot", "list"), "snap-1") {
+		t.Fatal("expected snapshot list output")
+	}
+	if !strings.Contains(run("snapshot", "clone", "snap-1", "--name", "web-from-snap"), "Cloning VM web-from-snap") || !gotSnapClone {
+		t.Fatal("expected snapshot clone call")
+	}
+	if !strings.Contains(run("snapshot", "create-template", "snap-1", "--name", "snap-gold"), "Queued template snap-gold") || !gotSnapTpl {
+		t.Fatal("expected snapshot create-template call")
+	}
+}

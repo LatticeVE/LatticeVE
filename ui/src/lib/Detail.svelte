@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { Tabs } from 'bits-ui';
+  import { Dialog, Tabs } from 'bits-ui';
   import { untrack } from 'svelte';
   import VmConsole from './VmConsole.svelte';
   import type { ConsoleClient } from './consoleClient';
   import { consoleUnavailable } from './consoleAvailability';
   import {
     ArrowLeft, ArrowRight, ArrowUpCircle, ArrowUpRight, Boxes, Cable, ChevronDown, ChevronRight, Disc, Disc3, Download, FileText, Info, KeyRound, Link2, Pencil,
-    Play, Plus, RefreshCw, RotateCw, Server, Share2, Shield, Square, SquareTerminal, Trash2, Unlink, Upload, Braces, Waypoints
+    Play, Plus, RefreshCw, RotateCw, Server, Share2, Shield, Square, SquareTerminal, Trash2, Unlink, Upload, Braces, Waypoints, X
   } from '@lucide/svelte';
   import K3sPodLogsModal from './K3sPodLogsModal.svelte';
   import K3sUpgradeModal from './K3sUpgradeModal.svelte';
@@ -107,6 +107,17 @@
   let cloneSnapID = $state('');
   let cloneName = $state('');
   let cloneBusy = $state(false);
+  let snapTplID = $state('');
+  let snapTplName = $state('');
+  let snapTplBusy = $state(false);
+  let cloneModalOpen = $state(false);
+  let vmCloneName = $state('');
+  let vmCloneOfferingID = $state('');
+  let vmCloneNetworkID = $state('');
+  let vmCloneIncludeVolumes = $state(false);
+  let vmCloneQuiesce = $state(false);
+  let vmCloneBusy = $state(false);
+  let vmCloneError = $state('');
   const emptyNodePods: Promise<Record<string, PodsResponse | { error: string }>> = Promise.resolve({});
   let podNamespace = $state('');
   let podNode = $state('');
@@ -1142,6 +1153,21 @@
             <button
               class="btn"
               type="button"
+              disabled={isFirecracker && row.state === 'running'}
+              title={isFirecracker && row.state === 'running' ? 'Stop this Firecracker microVM before cloning' : 'Clone this instance into a new VM'}
+              onclick={() => {
+                vmCloneError = '';
+                vmCloneName = `${row.name}-clone`;
+                vmCloneOfferingID = row.offering_id ?? '';
+                vmCloneNetworkID = '';
+                vmCloneIncludeVolumes = false;
+                vmCloneQuiesce = false;
+                cloneModalOpen = true;
+              }}
+            ><Plus size={14}/>Clone</button>
+            <button
+              class="btn"
+              type="button"
               disabled={row.state !== 'stopped' || !!row.k3s_cluster_id}
               title={row.k3s_cluster_id ? 'Managed K3s node instance types cannot be resized directly' : row.state !== 'stopped' ? 'Stop the instance before resizing its instance type' : 'Change vCPU and memory instance type'}
               onclick={() => resizeModalOpen = true}
@@ -1221,6 +1247,9 @@
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'vm-snapshots' && row.state !== 'deleting'}
         <button class="btn primary" type="button" onclick={() => request('revert', [row])}>Revert instance</button>
+        {#if row.state === 'ready'}
+          <button class="btn" type="button" onclick={() => request('create-template', [row])}><Disc3 size={14}/>Create template</button>
+        {/if}
         <button class="btn danger-outline" type="button" onclick={() => request('delete', [row])}><Trash2 size={14}/>Delete</button>
       {:else if kind === 'instance-groups' || kind === 'affinity-groups'}
         <button class="btn primary" type="button" onclick={() => request('attach', [row])}><Plus size={14}/>Add instance</button>
@@ -1845,7 +1874,8 @@
                         <td class="mono text-xs muted">{time(snap.created_at)}</td>
                         <td class="text-right row justify-end">
                           {#if snap.state === 'ready'}
-                            <button class="btn small" type="button" onclick={() => { cloneSnapID = snap.id; cloneName = `${row.name}-clone`; }}>Clone VM</button>
+                            <button class="btn small" type="button" onclick={() => { snapTplID = ''; cloneSnapID = snap.id; cloneName = `${row.name}-clone`; }}>Clone VM</button>
+                            <button class="btn small" type="button" onclick={() => { cloneSnapID = ''; snapTplID = snap.id; snapTplName = `${snap.name}-template`; }}>Create template</button>
                           {/if}
                           <button
                             class="btn small"
@@ -1885,6 +1915,42 @@
                               <input class="input small" type="text" required placeholder="Cloned VM name" bind:value={cloneName} disabled={cloneBusy}/>
                               <button class="btn small primary" type="submit" disabled={cloneBusy || !cloneName.trim()}>{cloneBusy ? 'Cloning…' : 'Create Cloned VM'}</button>
                               <button class="btn small" type="button" disabled={cloneBusy} onclick={() => { cloneSnapID = ''; }}>Cancel</button>
+                            </form>
+                          </td>
+                        </tr>
+                      {/if}
+                      {#if snapTplID === snap.id}
+                        <tr>
+                          <td colspan={isFirecracker ? 5 : 6}>
+                            <form
+                              class="row flex-wrap gap-2 py-1"
+                              onsubmit={async (e) => {
+                                e.preventDefault();
+                                if (!snapTplName.trim() || snapTplBusy) return;
+                                snapTplBusy = true;
+                                try {
+                                  await unwrap(client.POST('/api/v1/projects/{projectID}/vm-snapshots/{snapshotID}/create-template', {
+                                    params: { path: { projectID: row.project_id, snapshotID: snap.id } },
+                                    body: {
+                                      name: snapTplName.trim(),
+                                      minimum_cpus: Math.max(1, Number(row.cpus ?? 1)),
+                                      minimum_memory_bytes: Math.max(1, Number(row.memory_bytes ?? 536870912))
+                                    }
+                                  }));
+                                  notify(`Queued template ${snapTplName.trim()} from snapshot ${snap.name}.`);
+                                  snapTplID = '';
+                                  snapTplName = '';
+                                  refreshAll();
+                                } catch (err) {
+                                  notify(message(err));
+                                } finally {
+                                  snapTplBusy = false;
+                                }
+                              }}
+                            >
+                              <input class="input small" type="text" required placeholder="Template name" bind:value={snapTplName} disabled={snapTplBusy}/>
+                              <button class="btn small primary" type="submit" disabled={snapTplBusy || !snapTplName.trim()}>{snapTplBusy ? 'Exporting…' : 'Export Template'}</button>
+                              <button class="btn small" type="button" disabled={snapTplBusy} onclick={() => { snapTplID = ''; }}>Cancel</button>
                             </form>
                           </td>
                         </tr>
@@ -3321,6 +3387,84 @@
     onClose={() => migrateModalOpen = false}
     onMigrated={() => { notify(`Migration started for ${row.name}.`); refreshAll(); }}
   />
+  <Dialog.Root bind:open={cloneModalOpen}>
+    <Dialog.Portal>
+      <Dialog.Overlay class="fixed inset-0 bg-black/40 z-40" />
+      <Dialog.Content class="dialog-panel z-50">
+        <div class="row justify-between mb-3">
+          <Dialog.Title class="font-semibold">Clone {row.name}</Dialog.Title>
+          <Dialog.Close class="btn icon"><X size={16} /></Dialog.Close>
+        </div>
+        {#if vmCloneError}<div class="error mb-3" role="alert">{vmCloneError}</div>{/if}
+        <p class="text-xs muted mb-3">Create a new instance from {row.name}'s root disk{row.state === 'running' ? ' (pauses briefly while copying)' : ''} on the same host and storage pool.</p>
+        <form
+          class="stack gap-3"
+          onsubmit={async (e) => {
+            e.preventDefault();
+            if (!vmCloneName.trim() || vmCloneBusy) return;
+            vmCloneBusy = true;
+            vmCloneError = '';
+            try {
+              await unwrap(client.POST('/api/v1/projects/{projectID}/vms/{vmID}/clone', {
+                params: { path: { projectID: row.project_id, vmID: row.id } },
+                body: {
+                  name: vmCloneName.trim(),
+                  ...(vmCloneOfferingID ? { offering_id: vmCloneOfferingID } : {}),
+                  ...(vmCloneNetworkID ? { network_id: vmCloneNetworkID } : {}),
+                  include_volumes: vmCloneIncludeVolumes,
+                  quiesce: !isFirecracker && row.state === 'running' && vmCloneQuiesce
+                }
+              }));
+              cloneModalOpen = false;
+              notify(`Cloning ${row.name} into ${vmCloneName.trim()}.`);
+              refreshAll();
+            } catch (err) {
+              vmCloneError = message(err);
+            } finally {
+              vmCloneBusy = false;
+            }
+          }}
+        >
+          <label class="stack gap-1 text-xs">
+            <span>New instance name</span>
+            <input class="input" required maxlength="128" bind:value={vmCloneName} />
+          </label>
+          <div class="row gap-3">
+            <label class="stack gap-1 text-xs flex-1">
+              <span>Instance type (optional)</span>
+              <select class="input" bind:value={vmCloneOfferingID}>
+                <option value="">Same as source</option>
+                {#each catalog.data['instance-types'] as t (t.id)}
+                  <option value={t.id}>{t.name}</option>
+                {/each}
+              </select>
+            </label>
+            <label class="stack gap-1 text-xs flex-1">
+              <span>Network (optional)</span>
+              <select class="input" bind:value={vmCloneNetworkID}>
+                <option value="">Same as source</option>
+                {#each catalog.data.networks as n (n.id)}
+                  <option value={n.id}>{n.name}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
+          <div class="row gap-4 text-xs">
+            <label class="row gap-2"><input type="checkbox" bind:checked={vmCloneIncludeVolumes} /> Include attached data volumes</label>
+            {#if !isFirecracker && row.state === 'running'}
+              <label class="row gap-2"><input type="checkbox" bind:checked={vmCloneQuiesce} /> Quiesce guest filesystem</label>
+            {/if}
+          </div>
+          <div class="row justify-end gap-2 mt-2">
+            <Dialog.Close class="btn">Cancel</Dialog.Close>
+            <button class="btn primary" type="submit" disabled={vmCloneBusy || !vmCloneName.trim()}>
+              {vmCloneBusy ? 'Cloning…' : 'Clone instance'}
+            </button>
+          </div>
+        </form>
+      </Dialog.Content>
+    </Dialog.Portal>
+  </Dialog.Root>
 {/if}
 {#if kind === 'clusters'}
   <K3sPodLogsModal

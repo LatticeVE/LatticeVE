@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -9,6 +10,10 @@ import (
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/catalog"
 )
+
+type vmCloner interface {
+	CloneVM(ctx context.Context, actor catalog.Principal, spec catalog.VMCloneSpec) (catalog.VM, error)
+}
 
 func writeMaturityErr(w http.ResponseWriter, err error, fallback string) {
 	switch {
@@ -173,6 +178,85 @@ func cloneVMFromSnapshot(store catalog.VMStorageMaturityStore) func(http.Respons
 			})
 		if err != nil {
 			writeMaturityErr(w, err, "VM clone from snapshot failed")
+			return
+		}
+		w.Header().Set("Location", "/api/v1/projects/"+vm.ProjectID+"/vms/"+vm.ID)
+		writeJSON(w, http.StatusCreated, struct {
+			VM catalog.VM `json:"vm"`
+		}{vm})
+	}
+}
+
+func cloneVM(store any) func(http.ResponseWriter, *http.Request, authn.Principal) {
+	return func(w http.ResponseWriter, r *http.Request, actor authn.Principal) {
+		cloner, ok := store.(vmCloner)
+		if !ok || cloner == nil {
+			writeProblem(w, "VM cloning is not configured", http.StatusServiceUnavailable)
+			return
+		}
+		projectID := r.PathValue("projectID")
+		vmID := r.PathValue("vmID")
+		if !catalog.ValidUUID(projectID) || !catalog.ValidUUID(vmID) {
+			writeProblem(w, "projectID and vmID must be UUIDs", http.StatusBadRequest)
+			return
+		}
+		var input struct {
+			Name              string   `json:"name"`
+			OfferingID        string   `json:"offering_id"`
+			NetworkID         string   `json:"network_id"`
+			SSHAuthorizedKeys []string `json:"ssh_authorized_keys"`
+			SSHKeyIDs         []string `json:"ssh_key_ids"`
+			IncludeVolumes    bool     `json:"include_volumes"`
+			Quiesce           bool     `json:"quiesce"`
+		}
+		if !decodeJSON(w, r, &input) {
+			return
+		}
+		name, ok := validName(input.Name)
+		switch {
+		case !ok:
+			writeProblem(w, "name must be 1-128 non-control characters", http.StatusBadRequest)
+			return
+		case input.OfferingID != "" && !catalog.ValidUUID(input.OfferingID):
+			writeProblem(w, "offering_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case input.NetworkID != "" && !catalog.ValidUUID(input.NetworkID):
+			writeProblem(w, "network_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case len(input.SSHAuthorizedKeys) > 16:
+			writeProblem(w, "ssh_authorized_keys cannot exceed 16 entries", http.StatusBadRequest)
+			return
+		case len(input.SSHKeyIDs) > 16:
+			writeProblem(w, "ssh_key_ids cannot exceed 16 entries", http.StatusBadRequest)
+			return
+		}
+		for _, id := range input.SSHKeyIDs {
+			if !catalog.ValidUUID(id) {
+				writeProblem(w, "ssh_key_ids must contain valid UUIDs", http.StatusBadRequest)
+				return
+			}
+		}
+		for _, key := range input.SSHAuthorizedKeys {
+			if strings.TrimSpace(key) == "" || len(key) > 2048 || !utf8.ValidString(key) || strings.ContainsAny(key, "\r\n\x00") {
+				writeProblem(w, "invalid SSH authorized key", http.StatusBadRequest)
+				return
+			}
+		}
+		vm, err := cloner.CloneVM(r.Context(),
+			catalog.Principal{Issuer: actor.Issuer, Subject: actor.Subject, Type: actor.Type},
+			catalog.VMCloneSpec{
+				ProjectID:         projectID,
+				SourceVMID:        vmID,
+				Name:              name,
+				OfferingID:        strings.TrimSpace(input.OfferingID),
+				NetworkID:         strings.TrimSpace(input.NetworkID),
+				SSHAuthorizedKeys: input.SSHAuthorizedKeys,
+				SSHKeyIDs:         input.SSHKeyIDs,
+				IncludeVolumes:    input.IncludeVolumes,
+				Quiesce:           input.Quiesce,
+			})
+		if err != nil {
+			writeMaturityErr(w, err, "VM clone failed")
 			return
 		}
 		w.Header().Set("Location", "/api/v1/projects/"+vm.ProjectID+"/vms/"+vm.ID)
