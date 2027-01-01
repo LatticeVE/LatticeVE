@@ -17,40 +17,53 @@ WITH create_jobs AS (
 	WHERE j.resource_type = 'vm' AND j.action = 'create'
 	ORDER BY j.project_id, j.resource_id, j.created_at ASC
 ),
-known AS (
+requested_slots AS (
+	SELECT cj.project_id,
+		cj.resource_id AS owner_id,
+		lower(slot.net_id) AS network_id,
+		slot.idx,
+		row_number() OVER (
+			PARTITION BY cj.project_id, cj.resource_id, lower(slot.net_id)
+			ORDER BY slot.idx ASC
+		) AS occ
+	FROM create_jobs cj
+	CROSS JOIN LATERAL (
+		SELECT cj.request->>'network_id' AS net_id, 0 AS idx
+		WHERE coalesce(cj.request->>'network_id', '') <> ''
+		UNION ALL
+		SELECT ord.net_id, ord.ordinality::integer AS idx
+		FROM jsonb_array_elements_text(
+			CASE
+				WHEN jsonb_typeof(cj.request->'additional_network_ids') = 'array'
+				THEN cj.request->'additional_network_ids'
+				ELSE '[]'::jsonb
+			END
+		) WITH ORDINALITY AS ord(net_id, ordinality)
+		WHERE coalesce(ord.net_id, '') <> ''
+	) AS slot
+),
+vm_ports_ranked AS (
 	SELECT p.id,
-		CASE
-			WHEN lower(coalesce(cj.request->>'network_id', '')) = lower(p.network_id::text) THEN 0
-			ELSE (
-				SELECT ord.ordinality::integer
-				FROM jsonb_array_elements_text(
-					CASE
-						WHEN jsonb_typeof(cj.request->'additional_network_ids') = 'array'
-						THEN cj.request->'additional_network_ids'
-						ELSE '[]'::jsonb
-					END
-				) WITH ORDINALITY AS ord(net_id, ordinality)
-				WHERE lower(ord.net_id) = lower(p.network_id::text)
-				LIMIT 1
-			)
-		END AS idx
+		p.project_id,
+		p.owner_type,
+		p.owner_id,
+		lower(p.network_id::text) AS network_id,
+		p.created_at,
+		row_number() OVER (
+			PARTITION BY p.project_id, p.owner_id, p.network_id
+			ORDER BY p.created_at ASC, p.id ASC
+		) AS occ
 	FROM latticeve.network_ports p
-	JOIN create_jobs cj ON cj.project_id = p.project_id AND cj.resource_id = p.owner_id
 	WHERE p.owner_type = 'vm'
-		AND (
-			lower(coalesce(cj.request->>'network_id', '')) = lower(p.network_id::text)
-			OR EXISTS (
-				SELECT 1
-				FROM jsonb_array_elements_text(
-					CASE
-						WHEN jsonb_typeof(cj.request->'additional_network_ids') = 'array'
-						THEN cj.request->'additional_network_ids'
-						ELSE '[]'::jsonb
-					END
-				) AS extra(net_id)
-				WHERE lower(extra.net_id) = lower(p.network_id::text)
-			)
-		)
+),
+known AS (
+	SELECT vp.id, rs.idx
+	FROM vm_ports_ranked vp
+	JOIN requested_slots rs
+		ON rs.project_id = vp.project_id
+		AND rs.owner_id = vp.owner_id
+		AND rs.network_id = vp.network_id
+		AND rs.occ = vp.occ
 ),
 maxima AS (
 	SELECT p.project_id,
