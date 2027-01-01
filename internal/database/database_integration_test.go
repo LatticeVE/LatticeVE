@@ -5736,21 +5736,21 @@ func testRemainingFeaturesPostgres(
 		cpUEFITpl.ID, int64(1<<30), cpUEFIRawSHA[:]); err != nil {
 		t.Fatal(err)
 	}
-	cpTplList, err := catalogStore.ListTemplates(ctx)
+	cpTplList, err := catalogStore.ListProjectTemplates(ctx, cpProj.ID)
 	if err != nil {
-		t.Fatalf("ListTemplates: %v", err)
+		t.Fatalf("ListProjectTemplates: %v", err)
 	}
 	foundCPTpl := false
 	for _, tpl := range cpTplList {
 		if tpl.ID == cpUEFITpl.ID {
 			foundCPTpl = true
 			if tpl.Firmware != "uefi_secure" || !tpl.TPMEnabled {
-				t.Fatalf("ListTemplates firmware/tpm mismatch: %+v", tpl)
+				t.Fatalf("ListProjectTemplates firmware/tpm mismatch: %+v", tpl)
 			}
 		}
 	}
 	if !foundCPTpl {
-		t.Fatal("ListTemplates did not return cpUEFITpl")
+		t.Fatal("ListProjectTemplates did not return cpUEFITpl")
 	}
 
 	cpISO, err := catalogStore.CreateISO(ctx, catalog.ISOSpec{
