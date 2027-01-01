@@ -2103,6 +2103,93 @@ type LocalUsers interface {
 	ChangeLocalUserPassword(ctx context.Context, username, currentPassword, newPassword string, keepSessionHash []byte) error
 }
 
+type BackupTarget struct {
+	ID                   string     `json:"id"`
+	Name                 string     `json:"name"`
+	Description          string     `json:"description,omitempty"`
+	Kind                 string     `json:"kind"`
+	Enabled              bool       `json:"enabled"`
+	IsDefault            bool       `json:"is_default"`
+	S3Endpoint           string     `json:"s3_endpoint,omitempty"`
+	S3Region             string     `json:"s3_region,omitempty"`
+	S3Bucket             string     `json:"s3_bucket,omitempty"`
+	S3Prefix             string     `json:"s3_prefix,omitempty"`
+	S3AccessKeyID        string     `json:"s3_access_key_id,omitempty"`
+	HasSecretKey         bool       `json:"has_secret_key"`
+	S3ForcePathStyle     bool       `json:"s3_force_path_style"`
+	S3InsecureSkipVerify bool       `json:"s3_insecure_skip_verify"`
+	HasCACert            bool       `json:"has_ca_cert"`
+	NFSServer            string     `json:"nfs_server,omitempty"`
+	NFSExportPath        string     `json:"nfs_export_path,omitempty"`
+	NFSMountOptions      string     `json:"nfs_mount_options,omitempty"`
+	NFSLocalPath         string     `json:"nfs_local_path,omitempty"`
+	LastTestedAt         *time.Time `json:"last_tested_at,omitempty"`
+	LastTestOK           *bool      `json:"last_test_ok,omitempty"`
+	LastTestMessage      string     `json:"last_test_message,omitempty"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at"`
+}
+
+type BackupTargetSpec struct {
+	Name                 string
+	Description          string
+	Kind                 string
+	Enabled              *bool
+	IsDefault            bool
+	S3Endpoint           string
+	S3Region             string
+	S3Bucket             string
+	S3Prefix             string
+	S3AccessKeyID        string
+	S3SecretAccessKey    string
+	S3ForcePathStyle     *bool
+	S3InsecureSkipVerify bool
+	S3CACertPEM          string
+	NFSServer            string
+	NFSExportPath        string
+	NFSMountOptions      string
+	NFSLocalPath         string
+}
+
+type BackupTargetUpdateSpec struct {
+	Name                 *string
+	Description          *string
+	Enabled              *bool
+	IsDefault            *bool
+	S3Endpoint           *string
+	S3Region             *string
+	S3Bucket             *string
+	S3Prefix             *string
+	S3AccessKeyID        *string
+	S3SecretAccessKey    *string
+	S3ForcePathStyle     *bool
+	S3InsecureSkipVerify *bool
+	S3CACertPEM          *string
+	S3CACertSet          bool
+	NFSServer            *string
+	NFSExportPath        *string
+	NFSMountOptions      *string
+	NFSLocalPath         *string
+}
+
+// BackupTargetCredentials carries decrypted target secrets for internal
+// connectivity probes and backup/restore workers. Never serialize to HTTP JSON.
+type BackupTargetCredentials struct {
+	Target            BackupTarget
+	S3SecretAccessKey string
+	S3CACertPEM       string
+}
+
+type BackupTargets interface {
+	ListBackupTargets(ctx context.Context) ([]BackupTarget, error)
+	GetBackupTarget(ctx context.Context, targetID string) (BackupTarget, error)
+	GetBackupTargetCredentials(ctx context.Context, targetID string) (BackupTargetCredentials, error)
+	CreateBackupTarget(ctx context.Context, spec BackupTargetSpec) (BackupTarget, error)
+	UpdateBackupTarget(ctx context.Context, targetID string, spec BackupTargetUpdateSpec) (BackupTarget, error)
+	DeleteBackupTarget(ctx context.Context, targetID string) error
+	RecordBackupTargetTest(ctx context.Context, targetID string, ok bool, message string) (BackupTarget, error)
+}
+
 // ValidUUID reports whether value is a canonical 36-character hexadecimal UUID string.
 func ValidUUID(value string) bool {
 	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {

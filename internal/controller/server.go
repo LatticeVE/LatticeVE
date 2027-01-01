@@ -16,6 +16,7 @@ import (
 
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
+	"github.com/latticeve/latticeve/internal/backup"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/jobs"
@@ -126,6 +127,18 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			vmMaturity = store
 		}
 	}
+	backupTargets := opts.BackupTargets
+	if backupTargets == nil {
+		if store, ok := opts.Storage.(catalog.BackupTargets); ok {
+			backupTargets = store
+		} else if store, ok := opts.Zones.(catalog.BackupTargets); ok {
+			backupTargets = store
+		}
+	}
+	backupTargetTester := opts.BackupTargetTester
+	if backupTargetTester == nil {
+		backupTargetTester = backup.TestTarget
+	}
 	obsStore := opts.Observability
 	if obsStore == nil {
 		if store, ok := opts.Ops.(catalog.ObservabilityStore); ok {
@@ -190,6 +203,14 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("PATCH /api/v1/cluster/oidc-providers/{providerID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateOIDCProvider(opts.OIDCProviders, opts.OnOIDCChange)))
 		mux.Handle("DELETE /api/v1/cluster/oidc-providers/{providerID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteOIDCProvider(opts.OIDCProviders, opts.OnOIDCChange)))
 		mux.Handle("POST /api/v1/cluster/oidc-providers/test", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, testOIDCDiscovery(nil)))
+	}
+	if backupTargets != nil {
+		mux.Handle("GET /api/v1/backup-targets", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, listBackupTargets(backupTargets)))
+		mux.Handle("POST /api/v1/backup-targets", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, createBackupTarget(backupTargets)))
+		mux.Handle("GET /api/v1/backup-targets/{targetID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.View, getBackupTarget(backupTargets)))
+		mux.Handle("PATCH /api/v1/backup-targets/{targetID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateBackupTarget(backupTargets)))
+		mux.Handle("DELETE /api/v1/backup-targets/{targetID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteBackupTarget(backupTargets)))
+		mux.Handle("POST /api/v1/backup-targets/{targetID}/test", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, testBackupTarget(backupTargets, backupTargetTester)))
 	}
 	if projects != nil {
 		mux.Handle("GET /api/v1/projects", requireAuthenticationWithSessions(authenticator, sessions, listProjects(projects)))

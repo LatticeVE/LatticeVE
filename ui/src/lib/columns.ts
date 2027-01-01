@@ -10,7 +10,7 @@ type Resources = {
   'security-groups': 'SecurityGroup'; 'floating-ips': 'FloatingIP';
   'port-forwarding': 'PortForwardingRule'; 'vpn-tunnels': 'VPNTunnel'; 'bgp-peers': 'BGPPeer'; usage: 'UsageRecord';
   'provider-networks': 'ProviderNetwork';
-  'network-profiles': 'NetworkProfile'; 'storage-pools': 'StoragePool';
+  'network-profiles': 'NetworkProfile'; 'storage-pools': 'StoragePool'; 'backup-targets': 'BackupTarget';
   accounts: 'Account'; projects: 'Project';
   members: 'Member'; invites: 'Invite'; roles: 'Member'; 'api-keys': 'APIKey'; 'oidc-providers': 'OIDCProvider'; 'local-users': 'LocalUser'; smtp: 'SMTPSettings';
   zones: 'Zone'; 'agent-ca': 'AgentCARecord'; jobs: 'Job'; events: 'Event'; alerts: 'Alert';
@@ -169,6 +169,10 @@ export const columns: Record<Kind, Field[]> = {
     { key: 'capacity_bytes', label: 'Capacity', format: 'bytes' }, { key: 'available_bytes', label: 'Available', format: 'bytes' },
     { key: 'reserved_bytes', label: 'Reserved', format: 'bytes', defaultHidden: true }, { key: 'shared', label: 'Shared', format: 'boolean' },
     { key: 'last_reported_at', label: 'Last report', format: 'date', defaultHidden: true }],
+  'backup-targets': [name, { key: 'kind', label: 'Kind', format: 'enum' },
+    { key: 'is_default', label: 'Default', format: 'boolean' },
+    { key: 'enabled', label: 'Enabled', format: 'boolean' },
+    { key: 'last_test_ok', label: 'Last test', format: 'boolean' }, updated],
   accounts: [name, state, { key: 'id', label: 'Account ID', format: 'id', defaultHidden: true }, created],
   projects: [name, state, { key: 'account_id', label: 'Account', format: 'id', reference: 'accounts' }, created],
   members: [{ key: 'subject', label: 'Subject' }, { key: 'role', label: 'Role', format: 'role' },

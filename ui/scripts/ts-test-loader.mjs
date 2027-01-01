@@ -3,7 +3,7 @@ import { registerHooks } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const lucideStub = `export default new Proxy({}, { get: () => () => null });
-export const Activity = () => null, ArrowLeftRight = () => null, Bell = () => null, Boxes = () => null,
+export const Activity = () => null, Archive = () => null, ArrowLeftRight = () => null, Bell = () => null, Boxes = () => null,
   Building2 = () => null, Cable = () => null, Camera = () => null, CircuitBoard = () => null,
   Cloud = () => null, Disc = () => null, Disc3 = () => null, FolderKanban = () => null,
   Gauge = () => null, GitBranch = () => null, Globe = () => null, HardDrive = () => null,

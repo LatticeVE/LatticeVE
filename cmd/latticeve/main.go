@@ -535,6 +535,7 @@ func run() error {
 		Extras:            catalogStore,
 		Ops:               catalogStore,
 		Storage:           catalogStore,
+		BackupTargets:     catalogStore,
 		ComputeGroups:     catalogStore,
 		AdvancedNet:       catalogStore,
 		Console:           consoleHub,
