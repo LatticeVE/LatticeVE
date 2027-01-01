@@ -221,9 +221,10 @@ func findK8sNode(ctx context.Context, server string, client *http.Client, token,
 		return item.Metadata.Name, isReady, item.Status.NodeInfo.KubeletVersion, true
 	}
 
+	candidates := nodeNameSet(nodeName, "")
 	if nodeName != "" {
 		for _, item := range list.Items {
-			if strings.EqualFold(item.Metadata.Name, nodeName) {
+			if _, ok := candidates[strings.ToLower(item.Metadata.Name)]; ok {
 				n, r, v, ok := match(item)
 				return n, r, v, ok, nil
 			}
@@ -235,7 +236,9 @@ func findK8sNode(ctx context.Context, server string, client *http.Client, token,
 			item := &list.Items[i]
 			// When we know the expected k3s node name, do not let a stale deleted
 			// k3s-* node sharing a recycled IP shadow the expected node.
-			if nodeName != "" && strings.HasPrefix(strings.ToLower(item.Metadata.Name), "k3s-") && !strings.EqualFold(item.Metadata.Name, nodeName) {
+			candidateName := strings.ToLower(item.Metadata.Name)
+			_, expected := candidates[candidateName]
+			if nodeName != "" && strings.HasPrefix(candidateName, "k3s-") && !expected {
 				continue
 			}
 			for _, addr := range item.Status.Addresses {

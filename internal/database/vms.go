@@ -450,8 +450,8 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	}
 	if spec.NetworkID != "" {
 		var nicEntries []cloudInitNICEntry
-		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address)
-			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, portID, projectID, spec.NetworkID, vmID, portMAC); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, nic_index)
+			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr, 0)`, portID, projectID, spec.NetworkID, vmID, portMAC); err != nil {
 			return catalog.VM{}, "", mapConflict(err)
 		}
 		if err := ensureProjectDefaultSecurityGroupForPortTx(ctx, tx, projectID, portID); err != nil {
@@ -468,8 +468,8 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 				return catalog.VM{}, "", err
 			}
 			extraMAC := deterministicPortMAC(fmt.Sprintf("latticeve-vm-%s-nic-%d", vmID, idx+1))
-			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address)
-				VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, extraPortID, projectID, extraNetID, vmID, extraMAC); err != nil {
+			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, nic_index)
+				VALUES ($1, $2, $3, 'vm', $4, $5::macaddr, $6)`, extraPortID, projectID, extraNetID, vmID, extraMAC, idx+1); err != nil {
 				return catalog.VM{}, "", mapConflict(err)
 			}
 			if err := ensureProjectDefaultSecurityGroupForPortTx(ctx, tx, projectID, extraPortID); err != nil {

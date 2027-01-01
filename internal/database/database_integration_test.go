@@ -5992,4 +5992,66 @@ func testRemainingFeaturesPostgres(
 	if cpExportedTpl.Firmware != "uefi_secure" || !cpExportedTpl.TPMEnabled {
 		t.Fatalf("exported template lost firmware/tpm: %+v", cpExportedTpl)
 	}
+
+	// Schema v61: nic_index backfill preserves primary/secondary order and ranks duplicate-network Day-2 ports after max_idx.
+	var cpNIC0Idx, cpNIC1Idx int
+	if err := pool.QueryRow(ctx, `SELECT nic_index FROM latticeve.network_ports WHERE id = $1`, cpNICs[0].ID).Scan(&cpNIC0Idx); err != nil || cpNIC0Idx != 0 {
+		t.Fatalf("cpVM primary port nic_index = %d err=%v, want 0", cpNIC0Idx, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT nic_index FROM latticeve.network_ports WHERE id = $1`, cpNICs[1].ID).Scan(&cpNIC1Idx); err != nil || cpNIC1Idx != 1 {
+		t.Fatalf("cpVM secondary port nic_index = %d err=%v, want 1", cpNIC1Idx, err)
+	}
+
+	v61VMID, _ := newUUID()
+	v61JobID, _ := newUUID()
+	v61PortPrimary := "99999999-9999-4999-8999-999999999991"
+	v61PortSecondary := "11111111-1111-4111-8111-111111111112"
+	v61PortDay2 := "55555555-5555-4555-8555-555555555553"
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes, host_id, storage_pool_id, state)
+		VALUES ($1, $2, 'v61-backfill-vm', $3, $4, 2, $5, $6, $7, $8, 'stopped')`,
+		v61VMID, cpProj.ID, cpUEFITpl.ID, cpSmall.ID, int64(2<<30), int64(20<<30), cpHost.ID, cpPool.ID); err != nil {
+		t.Fatalf("insert v61-backfill-vm: %v", err)
+	}
+	v61Req, _ := json.Marshal(map[string]any{
+		"network_id":             cpNet1.ID,
+		"additional_network_ids": []string{cpNet2.ID},
+	})
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.jobs (id, project_id, resource_type, resource_id, action, idempotency_key, request, status)
+		VALUES ($1, $2, 'vm', $3, 'create', 'v61-backfill-create', $4, 'succeeded')`,
+		v61JobID, cpProj.ID, v61VMID, v61Req); err != nil {
+		t.Fatalf("insert v61 create job: %v", err)
+	}
+	v61BaseTime := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, nic_index, created_at)
+		VALUES
+			($1, $4, $5, 'vm', $7, '02:61:00:00:00:01', 0, $8),
+			($2, $4, $6, 'vm', $7, '02:61:00:00:00:02', 0, $8),
+			($3, $4, $5, 'vm', $7, '02:61:00:00:00:03', 0, $8 + interval '1 minute')`,
+		v61PortPrimary, v61PortSecondary, v61PortDay2, cpProj.ID, cpNet1.ID, cpNet2.ID, v61VMID, v61BaseTime); err != nil {
+		t.Fatalf("insert v61 ports: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.schema_version SET version = 60 WHERE singleton = true`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate(60 -> 61): %v", err)
+	}
+	var postV61Ver int
+	if err := pool.QueryRow(ctx, `SELECT version FROM latticeve.schema_version WHERE singleton = true`).Scan(&postV61Ver); err != nil || postV61Ver != 61 {
+		t.Fatalf("schema_version after v61 backfill = %d err=%v, want 61", postV61Ver, err)
+	}
+	v61NICs, err := catalogStore.ListVMNICs(ctx, cpProj.ID, v61VMID)
+	if err != nil {
+		t.Fatalf("ListVMNICs v61: %v", err)
+	}
+	if len(v61NICs) != 3 || v61NICs[0].ID != v61PortPrimary || v61NICs[1].ID != v61PortSecondary || v61NICs[2].ID != v61PortDay2 {
+		t.Fatalf("v61 backfilled NIC order = %+v, want [%s %s %s]", v61NICs, v61PortPrimary, v61PortSecondary, v61PortDay2)
+	}
+	for i, id := range []string{v61PortPrimary, v61PortSecondary, v61PortDay2} {
+		var idx int
+		if err := pool.QueryRow(ctx, `SELECT nic_index FROM latticeve.network_ports WHERE id = $1`, id).Scan(&idx); err != nil || idx != i {
+			t.Fatalf("v61 port %s nic_index = %d err=%v, want %d", id, idx, err, i)
+		}
+	}
 }

@@ -474,7 +474,7 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 			(owner_type = 'vm' AND owner_id = $1)
 			OR id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $1 AND port_id IS NOT NULL)
 		)
-		ORDER BY created_at, id`, vmID, projectID)
+		ORDER BY nic_index, created_at, id`, vmID, projectID)
 		if err != nil {
 			return catalog.HostVMTask{}, false, err
 		}

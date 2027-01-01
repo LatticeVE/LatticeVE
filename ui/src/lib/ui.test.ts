@@ -3,7 +3,7 @@ import test from 'node:test';
 import { columns, referencedName, references } from './columns';
 import { kinds, sectionOf, sections, systemOnlyKinds, teamAccessKinds, templateState, tone, type Data, type Row, type Scope } from './model';
 import { k3sNodeDisplayState, matchLiveK3sNode, orphanedLiveK3sNodes } from './k3sNodes';
-import { initialValues, workflow } from './operationFields';
+import { initialValues, networkDHCP4Default, workflow } from './operationFields';
 import { choices, preview, validationError, vpcCIDROverlapWarning, type InputContext } from './operationInput';
 import { countUsedProviderIPs, ipv4PoolSize, otherPoolIPUsages } from './providerIPs';
 import { GiB, effectiveRootDisk, isCustomRootDisk, rootDiskDefaults } from './rootDisk';
@@ -352,6 +352,25 @@ test('K3s node matching prioritizes node_name over recycled IP and computes real
   const clusterFields = clusterCreate.steps.flatMap(s => s.fields);
   assert.equal(clusterFields.find(f => f.key === 'control_plane_offering_id')?.label, 'Control plane instance type');
   assert.equal(clusterFields.find(f => f.key === 'worker_offering_id')?.label, 'Worker instance type');
+});
+
+test('network create defaults DHCPv4 on unless using a provider bridge or prefilled', () => {
+  assert.equal(networkDHCP4Default(undefined, undefined), 'true');
+  assert.equal(networkDHCP4Default('', ''), 'true');
+  assert.equal(networkDHCP4Default(undefined, 'provider-network-id'), 'false');
+  assert.equal(networkDHCP4Default('false', ''), 'false');
+  assert.equal(networkDHCP4Default('true', 'provider-network-id'), 'true');
+});
+
+test('K3s node matching handles Firecracker sanitized hostnames', () => {
+  const longName = 'k3s-A-Very-Long-Cluster-Name-With-Strong-Characters-Agent-0-0500aee1';
+  const sanitized = longName.trim().toLowerCase().slice(0, 63).replace(/-+$/, '');
+  const liveNodes = [
+    { name: sanitized, internal_ip: '192.168.1.201', ready: true, unschedulable: false, roles: ['worker'] }
+  ];
+  const catalogNode = { node_name: longName, node_ip: '192.168.1.201', state: 'ready' as const, vm_state: 'running' as const };
+  assert.equal(matchLiveK3sNode(liveNodes, catalogNode)?.name, sanitized);
+  assert.deepEqual(orphanedLiveK3sNodes(liveNodes, [catalogNode]), []);
 });
 
 test('template and ISO creation workflows expose firmware and vTPM options', () => {

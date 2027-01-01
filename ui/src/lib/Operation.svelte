@@ -4,7 +4,7 @@
   import { ArrowLeft, ArrowRight, Check, CircleCheck, Download, LoaderCircle, TriangleAlert, X } from '@lucide/svelte';
   import { bytes, keyOf, nameOf, projectKinds, templateState, views, zoneKinds, type Action, type Data, type Kind, type Row, type Scope } from './model';
   import type { Client } from './api';
-  import { allNetworkRuleWarning, initialValues, storagePoolFieldVisible, workflow } from './operationFields';
+  import { allNetworkRuleWarning, initialValues, networkDHCP4Default, storagePoolFieldVisible, workflow } from './operationFields';
   import { preview, validationError, vpcCIDROverlapWarning, type InputContext } from './operationInput';
   import { queueVMAction, submit, type Receipt, type Track } from './operations';
   import { scopedHref } from './scopeLinks';
@@ -44,9 +44,9 @@
       } else if (!init.topology) {
         init.topology = 'routed';
       }
-      if (!init.dhcp4_enabled) init.dhcp4_enabled = init.provider_network_id ? 'false' : 'true';
-      if (!init.dhcp6_enabled) init.dhcp6_enabled = 'false';
-      if (!init.ra_enabled) init.ra_enabled = 'false';
+      init.dhcp4_enabled = networkDHCP4Default(prefill?.dhcp4_enabled, init.provider_network_id);
+      if (init.dhcp6_enabled === undefined || init.dhcp6_enabled === '') init.dhcp6_enabled = 'false';
+      if (init.ra_enabled === undefined || init.ra_enabled === '') init.ra_enabled = 'false';
     }
     if (kind === 'storage-pools' && action === 'create' && !init.shared) {
       const backend = init.backend || 'directory';

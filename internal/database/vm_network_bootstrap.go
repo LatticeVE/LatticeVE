@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/latticeve/latticeve/internal/catalog"
+	"github.com/latticeve/latticeve/internal/k3s"
 	"github.com/latticeve/latticeve/internal/ovn"
 )
 
@@ -368,30 +369,5 @@ func deterministicPortMAC(seed string) string {
 }
 
 func sanitizeCloudInitHostname(name, fallbackID string) string {
-	var b strings.Builder
-	lastHyphen := false
-	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
-			b.WriteRune(r)
-			lastHyphen = false
-		case r == '-' || r == '_' || r == ' ' || r == '.':
-			if b.Len() > 0 && !lastHyphen {
-				b.WriteByte('-')
-				lastHyphen = true
-			}
-		}
-		if b.Len() >= 63 {
-			break
-		}
-	}
-	out := strings.Trim(b.String(), "-")
-	if out == "" {
-		prefix := strings.ToLower(fallbackID)
-		if len(prefix) > 8 {
-			prefix = prefix[:8]
-		}
-		return "vm-" + prefix
-	}
-	return out
+	return k3s.SanitizeHostname(name, fallbackID)
 }
