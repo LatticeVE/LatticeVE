@@ -174,7 +174,9 @@ func (c *Catalog) computeVPCAutoDNSRecords(ctx context.Context, vpcID, vpcName s
 		FROM latticeve.ip_allocations a
 		JOIN latticeve.network_ports p ON p.id = a.port_id
 		JOIN latticeve.networks n ON n.id = a.network_id
-		JOIN latticeve.virtual_machines vm ON vm.id = p.owner_id AND vm.project_id = p.project_id
+		LEFT JOIN latticeve.k3s_nodes kn ON p.owner_type = 'k3s_node' AND kn.id = p.owner_id
+		JOIN latticeve.virtual_machines vm ON vm.id = CASE WHEN p.owner_type = 'k3s_node' THEN kn.vm_id ELSE p.owner_id END
+			AND vm.project_id = p.project_id
 		WHERE n.vpc_id = $1
 			AND n.state <> 'deleting'
 			AND p.state <> 'deleting'
@@ -456,7 +458,9 @@ func (c *Catalog) ListDNSZonesToReconcile(ctx context.Context) ([]ovn.DNSZoneDes
 			vmRows, err := c.pool.Query(ctx, `SELECT vm.name, host(a.address)
 				FROM latticeve.ip_allocations a
 				JOIN latticeve.network_ports p ON p.id = a.port_id
-				JOIN latticeve.virtual_machines vm ON vm.id = p.owner_id AND vm.project_id = p.project_id
+				LEFT JOIN latticeve.k3s_nodes kn ON p.owner_type = 'k3s_node' AND kn.id = p.owner_id
+				JOIN latticeve.virtual_machines vm ON vm.id = CASE WHEN p.owner_type = 'k3s_node' THEN kn.vm_id ELSE p.owner_id END
+					AND vm.project_id = p.project_id
 				WHERE a.network_id = $1
 					AND p.state <> 'deleting'
 					AND p.owner_type IN ('vm', 'k3s_node')

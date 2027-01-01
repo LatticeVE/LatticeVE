@@ -6077,6 +6077,38 @@ func testRemainingFeaturesPostgres(
 		dnsVMID, cpProj.ID, cpUEFITpl.ID, cpSmall.ID, int64(2<<30), int64(20<<30), cpHost.ID, cpPool.ID); err != nil {
 		t.Fatalf("insert dnsVM: %v", err)
 	}
+	dnsK3sClusterID, _ := newUUID()
+	dnsK3sNodeID, _ := newUUID()
+	dnsK3sVMID, _ := newUUID()
+	dnsK3sPortID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_clusters
+		(id, project_id, network_id, name, k3s_version, template_id, control_plane_offering_id, worker_offering_id, join_token_hash, state)
+		VALUES ($1, $2, $3, 'dns-cluster', 'v1.31.0+k3s1', $4, $5, $5, decode('0000000000000000000000000000000000000000000000000000000000000000', 'hex'), 'ready')`,
+		dnsK3sClusterID, cpProj.ID, dnsNet.ID, cpUEFITpl.ID, cpSmall.ID); err != nil {
+		t.Fatalf("insert dns K3s cluster: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.virtual_machines
+		(id, project_id, name, template_id, offering_id, cpus, memory_bytes, root_disk_bytes, host_id, storage_pool_id, state)
+		VALUES ($1, $2, 'k3s-dns-worker-0-aaaaaaaa', $3, $4, 2, $5, $6, $7, $8, 'running')`,
+		dnsK3sVMID, cpProj.ID, cpUEFITpl.ID, cpSmall.ID, int64(2<<30), int64(20<<30), cpHost.ID, cpPool.ID); err != nil {
+		t.Fatalf("insert dns K3s VM: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, nic_index)
+		VALUES ($1, $2, $3, 'k3s_node', $4, '02:62:00:00:00:02', 0)`,
+		dnsK3sPortID, cpProj.ID, dnsNet.ID, dnsK3sNodeID); err != nil {
+		t.Fatalf("insert dns K3s port: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.ip_allocations (network_id, project_id, port_id, address, allocation_type)
+		VALUES ($1, $2, $3, '10.90.1.11'::inet, 'private')`,
+		dnsNet.ID, cpProj.ID, dnsK3sPortID); err != nil {
+		t.Fatalf("insert dns K3s ip allocation: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_nodes
+		(id, cluster_id, project_id, role, ordinal, vm_id, port_id, node_ip, k3s_version, state)
+		VALUES ($1, $2, $3, 'agent', 0, $4, $5, '10.90.1.11'::inet, 'v1.31.0+k3s1', 'ready')`,
+		dnsK3sNodeID, dnsK3sClusterID, cpProj.ID, dnsK3sVMID, dnsK3sPortID); err != nil {
+		t.Fatalf("insert dns K3s node: %v", err)
+	}
 	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, nic_index)
 		VALUES ($1, $2, $3, 'vm', $4, '02:62:00:00:00:01', 0)`,
 		dnsPortID, cpProj.ID, dnsNet.ID, dnsVMID); err != nil {
@@ -6109,10 +6141,12 @@ func testRemainingFeaturesPostgres(
 		t.Fatalf("unexpected custom DNS records: %+v", customList)
 	}
 	wantAuto := map[string]bool{
-		"web-01.web-tier.internal":       false,
-		"web-01.app-vpc.internal":        true,
-		"api-gateway.app-vpc.internal":   false,
-		"api-gateway.lb.app-vpc.internal": false,
+		"web-01.web-tier.internal":                    false,
+		"web-01.app-vpc.internal":                     true,
+		"api-gateway.app-vpc.internal":                false,
+		"api-gateway.lb.app-vpc.internal":             false,
+		"k3s-dns-worker-0-aaaaaaaa.web-tier.internal": false,
+		"k3s-dns-worker-0-aaaaaaaa.app-vpc.internal":  false,
 	}
 	for _, a := range autoList {
 		wantOverridden, ok := wantAuto[a.Hostname]
@@ -6139,6 +6173,9 @@ func testRemainingFeaturesPostgres(
 			}
 			if got := z.Records["api-gateway.lb.app-vpc.internal"]; len(got) != 1 || got[0] != "10.90.1.50" {
 				t.Fatalf("expected LB DNS record in zone, got %v", got)
+			}
+			if got := z.Records["k3s-dns-worker-0-aaaaaaaa.app-vpc.internal"]; len(got) != 1 || got[0] != "10.90.1.11" {
+				t.Fatalf("expected K3s node DNS record in zone, got %v", got)
 			}
 		}
 	}
