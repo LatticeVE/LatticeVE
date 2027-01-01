@@ -40,7 +40,11 @@ func (c *Catalog) DeleteTemplate(ctx context.Context, projectID, templateID stri
 	if err := tx.QueryRow(ctx, `SELECT
 		EXISTS (SELECT 1 FROM latticeve.virtual_machines WHERE template_id = $1 AND state <> 'deleted')
 		OR EXISTS (SELECT 1 FROM latticeve.k3s_clusters WHERE template_id = $1 AND state <> 'deleted')
-		OR EXISTS (SELECT 1 FROM latticeve.k3s_node_pools WHERE template_id = $1 AND state <> 'deleted')
+		OR EXISTS (
+			SELECT 1 FROM latticeve.k3s_node_pools p
+			JOIN latticeve.k3s_clusters c ON c.id = p.cluster_id
+			WHERE p.template_id = $1 AND p.state <> 'deleted' AND c.state <> 'deleted'
+		)
 		OR EXISTS (SELECT 1 FROM latticeve.autoscale_groups WHERE template_id = $1 AND state <> 'deleted')
 		OR EXISTS (SELECT 1 FROM latticeve.vm_root_disk_intents WHERE template_id = $1 AND released_at IS NULL)`, templateID).Scan(&referenced); err != nil {
 		return err
@@ -52,6 +56,8 @@ func (c *Catalog) DeleteTemplate(ctx context.Context, projectID, templateID stri
 	for _, stmt := range []string{
 		`DELETE FROM latticeve.vm_root_disk_intents WHERE template_id = $1 AND released_at IS NOT NULL`,
 		`DELETE FROM latticeve.k3s_nodes WHERE cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE template_id = $1 AND state = 'deleted')`,
+		`DELETE FROM latticeve.k3s_nodes WHERE (state = 'deleted' OR cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE state = 'deleted')) AND node_pool_id IN (SELECT id FROM latticeve.k3s_node_pools WHERE template_id = $1 AND (state = 'deleted' OR cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE state = 'deleted')))`,
+		`DELETE FROM latticeve.k3s_node_pools WHERE template_id = $1 AND (state = 'deleted' OR cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE state = 'deleted'))`,
 		`DELETE FROM latticeve.k3s_node_pools WHERE cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE template_id = $1 AND state = 'deleted')`,
 		`DELETE FROM latticeve.k3s_clusters WHERE template_id = $1 AND state = 'deleted'`,
 		`DELETE FROM latticeve.autoscale_groups WHERE template_id = $1 AND state = 'deleted'`,
@@ -95,7 +101,11 @@ func (c *Catalog) DeleteVMOffering(ctx context.Context, projectID, offeringID st
 	if err := tx.QueryRow(ctx, `SELECT
 		EXISTS (SELECT 1 FROM latticeve.virtual_machines WHERE offering_id = $1 AND state <> 'deleted')
 		OR EXISTS (SELECT 1 FROM latticeve.k3s_clusters WHERE (control_plane_offering_id = $1 OR worker_offering_id = $1) AND state <> 'deleted')
-		OR EXISTS (SELECT 1 FROM latticeve.k3s_node_pools WHERE offering_id = $1 AND state <> 'deleted')
+		OR EXISTS (
+			SELECT 1 FROM latticeve.k3s_node_pools p
+			JOIN latticeve.k3s_clusters c ON c.id = p.cluster_id
+			WHERE p.offering_id = $1 AND p.state <> 'deleted' AND c.state <> 'deleted'
+		)
 		OR EXISTS (SELECT 1 FROM latticeve.autoscale_groups WHERE offering_id = $1 AND state <> 'deleted')`, offeringID).Scan(&referenced); err != nil {
 		return err
 	}
@@ -104,6 +114,8 @@ func (c *Catalog) DeleteVMOffering(ctx context.Context, projectID, offeringID st
 	}
 	for _, stmt := range []string{
 		`DELETE FROM latticeve.k3s_nodes WHERE cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE (control_plane_offering_id = $1 OR worker_offering_id = $1) AND state = 'deleted')`,
+		`DELETE FROM latticeve.k3s_nodes WHERE (state = 'deleted' OR cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE state = 'deleted')) AND node_pool_id IN (SELECT id FROM latticeve.k3s_node_pools WHERE offering_id = $1 AND (state = 'deleted' OR cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE state = 'deleted')))`,
+		`DELETE FROM latticeve.k3s_node_pools WHERE offering_id = $1 AND (state = 'deleted' OR cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE state = 'deleted'))`,
 		`DELETE FROM latticeve.k3s_node_pools WHERE cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE (control_plane_offering_id = $1 OR worker_offering_id = $1) AND state = 'deleted')`,
 		`DELETE FROM latticeve.k3s_clusters WHERE (control_plane_offering_id = $1 OR worker_offering_id = $1) AND state = 'deleted'`,
 		`DELETE FROM latticeve.autoscale_groups WHERE offering_id = $1 AND state = 'deleted'`,

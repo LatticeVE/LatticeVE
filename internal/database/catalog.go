@@ -1793,6 +1793,7 @@ func (c *Catalog) DeleteProject(ctx context.Context, projectID string) error {
 
 	for _, stmt := range []string{
 		`DELETE FROM latticeve.k3s_nodes WHERE project_id = $1::uuid AND state = 'deleted'`,
+		`DELETE FROM latticeve.k3s_node_pools WHERE project_id = $1::uuid AND state = 'deleted'`,
 		`DELETE FROM latticeve.k3s_node_pools WHERE project_id = $1::uuid AND cluster_id IN (SELECT id FROM latticeve.k3s_clusters WHERE project_id = $1::uuid AND state = 'deleted')`,
 		`DELETE FROM latticeve.k3s_clusters WHERE project_id = $1::uuid AND state = 'deleted'`,
 		`DELETE FROM latticeve.vm_snapshots WHERE project_id = $1::uuid AND state = 'deleted'`,

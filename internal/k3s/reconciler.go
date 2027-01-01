@@ -870,16 +870,24 @@ func (r *Reconciler) reconcileNodePool(ctx context.Context, cluster ClusterState
 		return nil
 	}
 
-	// Best-effort reconciliation of labels and taints on running pool nodes.
+	// Reconcile labels and taints on running pool nodes without blocking scaling/replacement.
+	var labelErrs []error
 	if labeler, ok := r.upgradeClient.(NodeLabeler); ok && cluster.KubeconfigYAML != "" {
 		effectiveLabels := EffectivePoolLabels(pool.Name, pool.Labels)
 		for _, n := range active {
 			if n.VMState == "running" && !n.ReplaceRequested {
-				_ = labeler.EnsureNodeLabelsAndTaints(ctx, cluster.KubeconfigYAML, n.NodeIP, n.NodeName, effectiveLabels, pool.Taints)
+				if err := labeler.EnsureNodeLabelsAndTaints(ctx, cluster.KubeconfigYAML, n.NodeIP, n.NodeName, effectiveLabels, pool.Taints); err != nil {
+					labelErrs = append(labelErrs, fmt.Errorf("reconcile labels/taints for node pool %s node %s: %w", pool.Name, n.ID, err))
+				}
 			}
 		}
 	}
 
+	workErr := r.reconcileNodePoolWork(ctx, cluster, pool, active, deleting)
+	return errors.Join(append(labelErrs, workErr)...)
+}
+
+func (r *Reconciler) reconcileNodePoolWork(ctx context.Context, cluster ClusterState, pool NodePoolState, active, deleting []NodeState) error {
 	var outdated, updated []NodeState
 	for _, n := range active {
 		if n.ReplaceRequested || (cluster.K3sVersion != "" && n.K3sVersion != "" && n.K3sVersion != cluster.K3sVersion) {

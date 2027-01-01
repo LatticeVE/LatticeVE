@@ -53,6 +53,7 @@
   let newLabels = $state('');
   let newTaints = $state('');
   let scaleDrafts = $state<Record<string, number>>({});
+  let scaleDirty = $state<Record<string, boolean>>({});
 
   const wantFormat = $derived(clusterRuntime === 'firecracker' ? 'firecracker_ext4' : 'raw');
   const compatibleTemplates = $derived(
@@ -72,10 +73,19 @@
       if (seq !== loadSeq) return;
       pools = res.node_pools ?? [];
       const nextDrafts: Record<string, number> = { ...scaleDrafts };
+      const nextDirty: Record<string, boolean> = { ...scaleDirty };
+      const liveIDs = new Set(pools.map(p => p.id));
+      for (const id of Object.keys(nextDrafts)) {
+        if (!liveIDs.has(id)) {
+          delete nextDrafts[id];
+          delete nextDirty[id];
+        }
+      }
       for (const p of pools) {
-        if (nextDrafts[p.id] === undefined) nextDrafts[p.id] = p.desired_count;
+        if (!nextDirty[p.id]) nextDrafts[p.id] = p.desired_count;
       }
       scaleDrafts = nextDrafts;
+      scaleDirty = nextDirty;
     } catch (err) {
       if (seq === loadSeq) error = message(err);
     } finally {
@@ -178,6 +188,8 @@
         params: { path: { projectID, clusterID, poolID: pool.id } },
         body: { desired_count: next }
       }));
+      delete scaleDirty[pool.id];
+      delete scaleDrafts[pool.id];
       notify(`Updated node pool ${pool.name} desired count to ${next}.`);
       await loadPools();
       onChanged?.();
@@ -329,6 +341,7 @@
                   max="100"
                   aria-label={`Desired nodes for ${pool.name}`}
                   bind:value={scaleDrafts[pool.id]}
+                  oninput={() => (scaleDirty[pool.id] = Number(scaleDrafts[pool.id]) !== pool.desired_count)}
                   disabled={busy || !!mutationBlocked || pool.state === 'deleting'}
                 />
                 {#if scaleDrafts[pool.id] !== undefined && Number(scaleDrafts[pool.id]) !== pool.desired_count}

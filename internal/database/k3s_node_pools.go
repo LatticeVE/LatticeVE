@@ -173,7 +173,7 @@ func (c *Catalog) CreateK3sNodePool(ctx context.Context, actor catalog.Principal
 	if arch != "" && arch != "amd64" && arch != "arm64" {
 		return catalog.K3sNodePool{}, fmt.Errorf("%w: architecture must be amd64 or arm64", catalog.ErrInvalidSpecification)
 	}
-	if err := k3s.ValidateNodeLabels(spec.Labels); err != nil {
+	if err := k3s.ValidateNodePoolLabels(spec.Labels); err != nil {
 		return catalog.K3sNodePool{}, fmt.Errorf("%w: %v", catalog.ErrInvalidSpecification, err)
 	}
 	if err := k3s.ValidateNodeTaints(spec.Taints); err != nil {
@@ -393,7 +393,7 @@ func (c *Catalog) UpdateK3sNodePool(ctx context.Context, actor catalog.Principal
 		return catalog.K3sNodePool{}, fmt.Errorf("%w: at least one node pool field must be provided", catalog.ErrInvalidSpecification)
 	}
 	if spec.LabelsSet {
-		if err := k3s.ValidateNodeLabels(spec.Labels); err != nil {
+		if err := k3s.ValidateNodePoolLabels(spec.Labels); err != nil {
 			return catalog.K3sNodePool{}, fmt.Errorf("%w: %v", catalog.ErrInvalidSpecification, err)
 		}
 	}
