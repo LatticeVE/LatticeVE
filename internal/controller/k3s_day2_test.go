@@ -16,13 +16,17 @@ import (
 )
 
 type fakeK3sDay2Store struct {
-	cluster    catalog.K3sCluster
-	nodes      []catalog.K3sNode
-	kubeconfig string
-	snapshots  []catalog.K3sEtcdSnapshot
-	lbs        []catalog.LoadBalancer
-	restoreErr error
-	pruned     bool
+	cluster      catalog.K3sCluster
+	nodes        []catalog.K3sNode
+	kubeconfig   string
+	snapshots    []catalog.K3sEtcdSnapshot
+	lbs          []catalog.LoadBalancer
+	restoreErr   error
+	replaceErr   error
+	lastScale    catalog.K3sClusterScaleSpec
+	replacedNode string
+	replaceWhy   string
+	pruned       bool
 }
 
 func (f *fakeK3sDay2Store) ListK3sClusters(context.Context, string) ([]catalog.K3sCluster, error) {
@@ -37,8 +41,29 @@ func (f *fakeK3sDay2Store) CreateK3sCluster(context.Context, catalog.Principal, 
 	return f.cluster, "", nil
 }
 
-func (f *fakeK3sDay2Store) ScaleOrUpgradeK3sCluster(context.Context, catalog.Principal, string, string, catalog.K3sClusterScaleSpec) (catalog.K3sCluster, error) {
+func (f *fakeK3sDay2Store) ScaleOrUpgradeK3sCluster(_ context.Context, _ catalog.Principal, _, _ string, spec catalog.K3sClusterScaleSpec) (catalog.K3sCluster, error) {
+	f.lastScale = spec
+	if spec.AutoHealEnabled != nil {
+		f.cluster.AutoHealEnabled = *spec.AutoHealEnabled
+	}
 	return f.cluster, nil
+}
+
+func (f *fakeK3sDay2Store) ReplaceK3sNode(_ context.Context, _ catalog.Principal, _, _, nodeID, reason string) (catalog.K3sNode, error) {
+	if f.replaceErr != nil {
+		return catalog.K3sNode{}, f.replaceErr
+	}
+	f.replacedNode = nodeID
+	f.replaceWhy = reason
+	now := time.Now().UTC()
+	for i := range f.nodes {
+		if f.nodes[i].ID == nodeID {
+			f.nodes[i].ReplaceRequestedAt = &now
+			f.nodes[i].ReplaceReason = reason
+			return f.nodes[i], nil
+		}
+	}
+	return catalog.K3sNode{}, catalog.ErrNotFound
 }
 
 func (f *fakeK3sDay2Store) DeleteK3sCluster(context.Context, catalog.Principal, string, string) (catalog.K3sCluster, error) {
@@ -292,5 +317,70 @@ func TestK3sDay2EndpointsAndRBAC(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("DELETE etcd-snapshots = %d, body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 7. One-click node replace RBAC, empty body, reason validation, and conflict handling.
+	nodeID := "77777777-7777-4777-8777-777777777777"
+	store.nodes = []catalog.K3sNode{{
+		ID: nodeID, ClusterID: clusterID, ProjectID: projectID, Role: "agent", Ordinal: 0,
+		NodeName: "k3s-wrk-0", K3sVersion: "v1.31.4+k3s1", State: "ready",
+	}}
+	replaceURL := "/api/v1/projects/" + projectID + "/k3s-clusters/" + clusterID + "/nodes/" + nodeID + "/replace"
+
+	perm = authz.View
+	req = httptest.NewRequest(http.MethodPost, replaceURL, nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("View POST replace node = %d, want 403", rec.Code)
+	}
+
+	perm = authz.Operate
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/nodes/not-a-uuid/replace", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid nodeID POST replace = %d, want 400", rec.Code)
+	}
+
+	longReason := strings.Repeat("a", 257)
+	req = httptest.NewRequest(http.MethodPost, replaceURL, strings.NewReader(`{"reason":"`+longReason+`"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("oversized reason POST replace = %d, want 400", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, replaceURL, strings.NewReader(`{"reason":"disk fault"}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted || store.replacedNode != nodeID || store.replaceWhy != "disk fault" {
+		t.Fatalf("Operate POST replace = %d node=%q reason=%q body=%s", rec.Code, store.replacedNode, store.replaceWhy, rec.Body.String())
+	}
+
+	store.replaceErr = catalog.ErrConflict
+	req = httptest.NewRequest(http.MethodPost, replaceURL, nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate replace POST = %d, want 409", rec.Code)
+	}
+	store.replaceErr = nil
+
+	// 8. Scale endpoint accepts auto_heal_enabled alone.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/scale", strings.NewReader(`{"auto_heal_enabled":true}`))
+	req.Header.Set("Authorization", "Bearer good")
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || store.lastScale.AutoHealEnabled == nil || !*store.lastScale.AutoHealEnabled {
+		t.Fatalf("POST scale auto_heal_enabled = %d body=%s", rec.Code, rec.Body.String())
 	}
 }

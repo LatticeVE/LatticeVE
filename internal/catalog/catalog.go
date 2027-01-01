@@ -812,6 +812,8 @@ type K3sCluster struct {
 	AutoUpgradeEnabled     bool       `json:"auto_upgrade_enabled"`
 	UpgradeChannel         string     `json:"upgrade_channel"`
 	LastUpgradedAt         *time.Time `json:"last_upgraded_at,omitempty"`
+	AutoHealEnabled        bool       `json:"auto_heal_enabled"`
+	LastHealedAt           *time.Time `json:"last_healed_at,omitempty"`
 	APIEndpoint            string     `json:"api_endpoint,omitempty"`
 	KubeconfigReady        bool       `json:"kubeconfig_ready"`
 	State                  string     `json:"state"`
@@ -833,10 +835,12 @@ type K3sNode struct {
 	PortID     string    `json:"port_id,omitempty"`
 	NodeIP     string    `json:"node_ip,omitempty"`
 	K3sVersion string    `json:"k3s_version"`
-	State      string    `json:"state"`
-	VMState    string    `json:"vm_state,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	State              string     `json:"state"`
+	VMState            string     `json:"vm_state,omitempty"`
+	ReplaceRequestedAt *time.Time `json:"replace_requested_at,omitempty"`
+	ReplaceReason      string     `json:"replace_reason,omitempty"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
 type K3sClusterCreateSpec struct {
@@ -861,6 +865,7 @@ type K3sClusterCreateSpec struct {
 	CooldownSeconds        *int
 	AutoUpgradeEnabled     bool
 	UpgradeChannel         string
+	AutoHealEnabled        bool
 	SSHAuthorizedKeys      []string
 	SSHKeyIDs              []string
 }
@@ -878,6 +883,11 @@ type K3sClusterScaleSpec struct {
 	CooldownSeconds     *int
 	AutoUpgradeEnabled  *bool
 	UpgradeChannel      string
+	AutoHealEnabled     *bool
+}
+
+type K3sNodeReplacer interface {
+	ReplaceK3sNode(ctx context.Context, actor Principal, projectID, clusterID, nodeID, reason string) (K3sNode, error)
 }
 
 type K3sClusters interface {

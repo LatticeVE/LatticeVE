@@ -362,7 +362,7 @@ export function parseBackends(raw: string): { ip: string; port: number }[] {
 }
 
 type Inputs = keyof typeof schemas;
-type Body<K extends Inputs> = operations[K]['requestBody']['content']['application/json'];
+type Body<K extends Inputs> = NonNullable<operations[K]['requestBody']>['content']['application/json'];
 
 // The same generated rules drive rendering, validation and serialization. Path IDs,
 // confirmation text and display-unit selectors never enter the JSON body.

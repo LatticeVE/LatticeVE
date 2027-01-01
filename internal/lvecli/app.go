@@ -85,15 +85,19 @@ func shortID(id string) string {
 func parseGlobalFlags(args []string) (GlobalFlags, []string, error) {
 	var g GlobalFlags
 	var rest []string
+	seenCommand := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
 			rest = append(rest, args[i:]...)
 			break
 		}
-		if !strings.HasPrefix(arg, "-") {
-			rest = append(rest, args[i:]...)
-			break
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			if !seenCommand {
+				seenCommand = true
+			}
+			rest = append(rest, arg)
+			continue
 		}
 		key := arg
 		val := ""
@@ -121,6 +125,10 @@ func parseGlobalFlags(args []string) (GlobalFlags, []string, error) {
 			}
 			g.ConfigPath = v
 		case "--context", "-c":
+			if key == "-c" && seenCommand {
+				rest = append(rest, arg)
+				continue
+			}
 			v, err := next()
 			if err != nil {
 				return g, nil, err
@@ -139,6 +147,10 @@ func parseGlobalFlags(args []string) (GlobalFlags, []string, error) {
 			}
 			g.APIKey = v
 		case "--project", "-p":
+			if key == "-p" && seenCommand {
+				rest = append(rest, arg)
+				continue
+			}
 			v, err := next()
 			if err != nil {
 				return g, nil, err
@@ -157,14 +169,30 @@ func parseGlobalFlags(args []string) (GlobalFlags, []string, error) {
 			} else {
 				g.Insecure = true
 			}
+		case "--allow-http":
+			g.AllowHTTP = true
+			if hasEq {
+				g.AllowHTTP = val == "true" || val == "1"
+			}
 		case "--json":
 			g.JSON = true
 		default:
-			rest = append(rest, args[i:]...)
-			return g, rest, nil
+			rest = append(rest, arg)
 		}
 	}
 	return g, rest, nil
+}
+
+func hasHelpFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			return false
+		}
+		if arg == "-h" || arg == "--help" {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) printRootUsage() {
@@ -181,6 +209,7 @@ Global flags:
   --project, -p REF   Override project ID or name (env: LVE_PROJECT)
   --ca-file PATH      Custom CA PEM bundle (env: LVE_CA_FILE)
   --insecure          Skip TLS certificate verification
+  --allow-http        Allow plaintext HTTP to non-loopback controllers (env: LVE_ALLOW_HTTP)
   --json              Emit machine-readable JSON output
 
 Commands:
@@ -188,7 +217,7 @@ Commands:
   context     Manage saved controller contexts
   project     List accessible projects
   vm          Manage virtual machines (list, get, create, start, stop, delete, console, ssh)
-  k3s         Manage K3s clusters (list, kubeconfig)
+  k3s         Manage K3s clusters (list, kubeconfig, replace-node)
   template    Manage templates (list, upload)
   dns         Manage VPC internal DNS records (list, add, delete)
   pci         Inspect passthrough-enabled PCI/GPU devices
@@ -198,7 +227,12 @@ Commands:
 }
 
 // Run executes the CLI command line and returns an error on failure.
-func (a *App) Run(ctx context.Context, args []string) error {
+func (a *App) Run(ctx context.Context, args []string) (err error) {
+	defer func() {
+		if errors.Is(err, flag.ErrHelp) {
+			err = nil
+		}
+	}()
 	g, rest, err := parseGlobalFlags(args)
 	if err != nil {
 		return err
@@ -247,7 +281,7 @@ func (a *App) loadClient(g GlobalFlags) (*Config, EffectiveOptions, *Client, err
 		return nil, EffectiveOptions{}, nil, err
 	}
 	opts := ResolveOptions(cfg, g)
-	client, err := NewClient(opts.Endpoint, opts.APIKey, opts.CAFile, opts.Insecure)
+	client, err := NewClient(opts.Endpoint, opts.APIKey, opts.CAFile, opts.Insecure, opts.AllowHTTP)
 	if err != nil {
 		return nil, opts, nil, err
 	}
@@ -286,6 +320,7 @@ func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) error 
 	project := fs.String("project", g.Project, "Default project ID or name")
 	caFile := fs.String("ca-file", g.CAFile, "PEM CA bundle file for verifying the controller")
 	insecure := fs.Bool("insecure", g.Insecure, "Skip TLS certificate verification")
+	allowHTTP := fs.Bool("allow-http", g.AllowHTTP, "Allow plaintext HTTP to non-loopback controllers")
 	asJSON := fs.Bool("json", g.JSON, "Emit JSON output")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -332,7 +367,7 @@ func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) error 
 		key = strings.TrimSpace(string(raw))
 	}
 
-	client, err := NewClient(ep, key, *caFile, *insecure)
+	client, err := NewClient(ep, key, *caFile, *insecure, *allowHTTP)
 	if err != nil {
 		return err
 	}
@@ -357,6 +392,7 @@ func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) error 
 		ProjectID: projectID,
 		CAFile:    strings.TrimSpace(*caFile),
 		Insecure:  *insecure,
+		AllowHTTP: *allowHTTP,
 	}
 	cfg.CurrentContext = name
 	if err := SaveConfig(cfgPath, cfg); err != nil {
@@ -364,12 +400,12 @@ func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) error 
 	}
 	if *asJSON {
 		return a.printJSON(map[string]any{
-			"context":     name,
-			"endpoint":    ep,
-			"project_id":  projectID,
-			"subject":     me.Subject,
-			"system_role": me.SystemRole,
-			"config_path": cfgPath,
+			"context":      name,
+			"endpoint":     ep,
+			"project_id":   projectID,
+			"subject":      me.Subject,
+			"capabilities": me.Capabilities,
+			"config_path":  cfgPath,
 		})
 	}
 	fmt.Fprintf(a.Stdout, "Logged in as %s on context %q (%s)\n", me.Subject, name, ep)
@@ -381,6 +417,10 @@ func (a *App) cmdLogin(ctx context.Context, g GlobalFlags, args []string) error 
 }
 
 func (a *App) cmdContext(g GlobalFlags, args []string) error {
+	if hasHelpFlag(args) {
+		fmt.Fprintln(a.Stderr, "usage: lve context [list|current|use|set-project|delete] ...")
+		return nil
+	}
 	sub := "list"
 	if len(args) > 0 {
 		sub = args[0]
@@ -399,7 +439,32 @@ func (a *App) cmdContext(g GlobalFlags, args []string) error {
 	case "list", "ls":
 		names := cfg.SortedContextNames()
 		if g.JSON {
-			return a.printJSON(cfg)
+			type contextSummary struct {
+				Endpoint         string `json:"endpoint"`
+				ProjectID        string `json:"project_id,omitempty"`
+				CAFile           string `json:"ca_file,omitempty"`
+				Insecure         bool   `json:"insecure,omitempty"`
+				AllowHTTP        bool   `json:"allow_http,omitempty"`
+				APIKeyConfigured bool   `json:"api_key_configured"`
+			}
+			summaries := make(map[string]contextSummary, len(cfg.Contexts))
+			for name, c := range cfg.Contexts {
+				if c == nil {
+					continue
+				}
+				summaries[name] = contextSummary{
+					Endpoint:         c.Endpoint,
+					ProjectID:        c.ProjectID,
+					CAFile:           c.CAFile,
+					Insecure:         c.Insecure,
+					AllowHTTP:        c.AllowHTTP,
+					APIKeyConfigured: c.APIKey != "",
+				}
+			}
+			return a.printJSON(map[string]any{
+				"current_context": cfg.CurrentContext,
+				"contexts":        summaries,
+			})
 		}
 		if len(names) == 0 {
 			fmt.Fprintln(a.Stdout, "No contexts configured. Run `lve login --endpoint <url>` to add one.")
@@ -452,7 +517,8 @@ func (a *App) cmdContext(g GlobalFlags, args []string) error {
 		if !ok {
 			return fmt.Errorf("context %q not found", name)
 		}
-		client, err := NewClient(saved.Endpoint, saved.APIKey, saved.CAFile, saved.Insecure)
+		allowHTTP := saved.AllowHTTP || g.AllowHTTP || firstEnv("LVE_ALLOW_HTTP", "LATTICEVE_ALLOW_HTTP") == "true"
+		client, err := NewClient(saved.Endpoint, saved.APIKey, saved.CAFile, saved.Insecure, allowHTTP)
 		if err != nil {
 			return err
 		}
@@ -494,6 +560,10 @@ func (a *App) cmdContext(g GlobalFlags, args []string) error {
 }
 
 func (a *App) cmdProject(ctx context.Context, g GlobalFlags, args []string) error {
+	if hasHelpFlag(args) {
+		fmt.Fprintln(a.Stderr, "usage: lve project [list]")
+		return nil
+	}
 	sub := "list"
 	if len(args) > 0 {
 		sub = args[0]
@@ -521,6 +591,10 @@ func (a *App) cmdProject(ctx context.Context, g GlobalFlags, args []string) erro
 }
 
 func (a *App) cmdVM(ctx context.Context, g GlobalFlags, args []string) error {
+	if hasHelpFlag(args) {
+		fmt.Fprintln(a.Stderr, "usage: lve vm <list|get|create|start|stop|delete|console|ssh> ...")
+		return nil
+	}
 	if len(args) == 0 {
 		return errors.New("usage: lve vm <list|get|create|start|stop|delete|console|ssh> ...")
 	}
@@ -801,8 +875,12 @@ func (a *App) cmdVM(ctx context.Context, g GlobalFlags, args []string) error {
 }
 
 func (a *App) cmdK3s(ctx context.Context, g GlobalFlags, args []string) error {
+	if hasHelpFlag(args) {
+		fmt.Fprintln(a.Stderr, "usage: lve k3s <list|kubeconfig|replace-node> ...")
+		return nil
+	}
 	if len(args) == 0 {
-		return errors.New("usage: lve k3s <list|kubeconfig> ...")
+		return errors.New("usage: lve k3s <list|kubeconfig|replace-node> ...")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -890,12 +968,52 @@ func (a *App) cmdK3s(ctx context.Context, g GlobalFlags, args []string) error {
 		_, err = a.Stdout.Write(incoming)
 		return err
 
+	case "replace-node":
+		fs := a.newFlagSet("lve k3s replace-node")
+		reason := fs.String("reason", "", "Reason for replacing the node")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) < 2 {
+			return errors.New("usage: lve k3s replace-node <cluster-id-or-name> <node-id-or-name> [--reason TEXT]")
+		}
+		clusterRef := rest[0]
+		nodeRef := rest[1]
+		if err := fs.Parse(rest[2:]); err != nil {
+			return err
+		}
+		cluster, err := client.ResolveCluster(ctx, projectID, clusterRef)
+		if err != nil {
+			return err
+		}
+		_, nodes, err := client.GetK3sCluster(ctx, projectID, cluster.ID)
+		if err != nil {
+			return err
+		}
+		node, err := resolveByIDOrName("k3s node", nodeRef, nodes,
+			func(n catalog.K3sNode) string { return n.ID },
+			func(n catalog.K3sNode) string { return n.NodeName })
+		if err != nil {
+			return err
+		}
+		replaced, err := client.ReplaceK3sNode(ctx, projectID, cluster.ID, node.ID, *reason)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(replaced)
+		}
+		fmt.Fprintf(a.Stdout, "Queued replacement for %s node %s (%s) in cluster %s\n", replaced.Role, replaced.NodeName, replaced.ID, cluster.Name)
+		return nil
+
 	default:
-		return fmt.Errorf("unknown k3s subcommand %q (expected list, kubeconfig)", sub)
+		return fmt.Errorf("unknown k3s subcommand %q (expected list, kubeconfig, replace-node)", sub)
 	}
 }
 
 func (a *App) cmdTemplate(ctx context.Context, g GlobalFlags, args []string) error {
+	if hasHelpFlag(args) {
+		fmt.Fprintln(a.Stderr, "usage: lve template <list|upload> ...")
+		return nil
+	}
 	if len(args) == 0 {
 		return errors.New("usage: lve template <list|upload> ...")
 	}
@@ -905,13 +1023,13 @@ func (a *App) cmdTemplate(ctx context.Context, g GlobalFlags, args []string) err
 	if err != nil {
 		return err
 	}
-	projectID, err := client.ResolveProjectID(ctx, opts.Project)
-	if err != nil {
-		return err
-	}
 
 	switch sub {
 	case "list", "ls":
+		projectID, err := client.ResolveProjectID(ctx, opts.Project)
+		if err != nil {
+			return err
+		}
 		items, err := client.ListTemplates(ctx, projectID)
 		if err != nil {
 			return err
@@ -949,6 +1067,13 @@ func (a *App) cmdTemplate(ctx context.Context, g GlobalFlags, args []string) err
 		}
 		if strings.TrimSpace(*name) == "" {
 			return errors.New("--name is required")
+		}
+		projectID := ""
+		if !*global {
+			projectID, err = client.ResolveProjectID(ctx, opts.Project)
+			if err != nil {
+				return err
+			}
 		}
 		f, err := os.Open(filePath)
 		if err != nil {
@@ -998,6 +1123,10 @@ func (a *App) cmdTemplate(ctx context.Context, g GlobalFlags, args []string) err
 }
 
 func (a *App) cmdDNS(ctx context.Context, g GlobalFlags, args []string) error {
+	if hasHelpFlag(args) {
+		fmt.Fprintln(a.Stderr, "usage: lve dns <list|add|delete> <vpc> ...")
+		return nil
+	}
 	if len(args) == 0 {
 		return errors.New("usage: lve dns <list|add|delete> <vpc> ...")
 	}
@@ -1090,6 +1219,10 @@ func (a *App) cmdDNS(ctx context.Context, g GlobalFlags, args []string) error {
 }
 
 func (a *App) cmdPCI(ctx context.Context, g GlobalFlags, args []string) error {
+	if hasHelpFlag(args) {
+		fmt.Fprintln(a.Stderr, "usage: lve pci [list] [--host UUID] [--type TYPE] [--available]")
+		return nil
+	}
 	sub := "list"
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {

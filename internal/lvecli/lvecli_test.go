@@ -31,7 +31,8 @@ func TestConfigSaveLoadPermissionsAndContexts(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"issuer": "local", "subject": "admin", "principal_type": "user", "system_role": "system_admin",
+				"issuer": "local", "subject": "admin", "principal_type": "user",
+				"capabilities": map[string]any{"system_view": true, "system_admin": true},
 			})
 		case "/api/v1/projects":
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -62,6 +63,13 @@ func TestConfigSaveLoadPermissionsAndContexts(t *testing.T) {
 	}
 	if cfg.CurrentContext != "lab" || cfg.Contexts["lab"].ProjectID != "11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("unexpected saved config: %+v", cfg)
+	}
+	out.Reset()
+	if err := app.Run(context.Background(), []string{"--config", cfgPath, "login", "--endpoint", server.URL, "--api-key", "lve_ak_test", "--context", "lab", "--json"}); err != nil {
+		t.Fatalf("login --json: %v", err)
+	}
+	if !strings.Contains(out.String(), `"system_admin": true`) || strings.Contains(out.String(), `"system_role"`) {
+		t.Fatalf("unexpected login JSON: %s", out.String())
 	}
 
 	out.Reset()
@@ -402,3 +410,245 @@ func TestVMLifecycleSSHConsoleTemplateDNSAndPCI(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestContextListJSONRedactsAPIKey(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg := &Config{
+		CurrentContext: "lab",
+		Contexts: map[string]*ContextConfig{
+			"lab": {Endpoint: "https://controller.example", APIKey: "lve_ak_super_secret", ProjectID: "p1"},
+		},
+	}
+	if err := SaveConfig(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }}
+	if err := app.Run(context.Background(), []string{"--config", cfgPath, "context", "list", "--json"}); err != nil {
+		t.Fatalf("context list --json: %v", err)
+	}
+	if strings.Contains(out.String(), "lve_ak_super_secret") || strings.Contains(out.String(), `"api_key"`) {
+		t.Fatalf("context JSON leaked API key: %s", out.String())
+	}
+	if !strings.Contains(out.String(), `"api_key_configured": true`) || !strings.Contains(out.String(), `"current_context": "lab"`) {
+		t.Fatalf("unexpected redacted context JSON: %s", out.String())
+	}
+}
+
+func TestMergeKubeconfigPreservesExecPluginAndNestedFields(t *testing.T) {
+	existing := []byte(`apiVersion: v1
+kind: Config
+current-context: eks
+clusters:
+- name: eks
+  cluster:
+    server: https://eks.example.com
+contexts:
+- name: eks
+  context:
+    cluster: eks
+    user: eks
+users:
+- name: eks
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1beta1
+      command: aws
+      args:
+      - eks
+      - get-token
+      - --cluster-name
+      - prod
+      env:
+      - name: AWS_PROFILE
+        value: prod
+`)
+	incoming := []byte(`apiVersion: v1
+kind: Config
+clusters:
+- name: default
+  cluster:
+    server: https://10.0.0.1:6443
+users:
+- name: default
+  user:
+    token: abc
+contexts:
+- name: default
+  context:
+    cluster: default
+    user: default
+`)
+	merged, err := MergeKubeconfig(existing, incoming, "lve-test", true)
+	if err != nil {
+		t.Fatalf("MergeKubeconfig: %v", err)
+	}
+	text := string(merged)
+	for _, want := range []string{
+		"exec:", "apiVersion: client.authentication.k8s.io/v1beta1", "command: aws",
+		"args:", "- eks", "- get-token", "--cluster-name", "- prod",
+		"env:", "- name: AWS_PROFILE", "value: prod",
+		"name: lve-test",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("merged kubeconfig missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "name: \"\"") {
+		t.Fatalf("merged kubeconfig contains unnamed entries:\n%s", text)
+	}
+}
+
+func TestTemplateGlobalUploadDoesNotRequireProject(t *testing.T) {
+	const tplID = "44444444-4444-4444-8444-444444444444"
+	var globalCreate, globalImport bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/templates":
+			globalCreate = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"template": catalog.Template{ID: tplID, Name: "global-img", State: "preparing"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/templates/"+tplID+"/import":
+			globalImport = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"template_id": tplID, "raw_size_bytes": 4, "raw_sha256": "abcd", "state": "ready"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects":
+			_ = json.NewEncoder(w).Encode(map[string]any{"projects": []any{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	img := filepath.Join(t.TempDir(), "global.raw")
+	if err := os.WriteFile(img, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }}
+	if err := app.Run(context.Background(), []string{"--endpoint", server.URL, "--api-key", "lve_ak_test", "template", "upload", img, "--global", "--name", "global-img"}); err != nil {
+		t.Fatalf("global template upload: %v", err)
+	}
+	if !globalCreate || !globalImport {
+		t.Fatalf("expected global create/import, got create=%v import=%v", globalCreate, globalImport)
+	}
+}
+
+func TestSubcommandHelpDoesNotRequireCredentials(t *testing.T) {
+	for _, args := range [][]string{{"vm", "--help"}, {"template", "upload", "--help"}, {"k3s", "kubeconfig", "--help"}} {
+		var out, errBuf bytes.Buffer
+		app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }}
+		if err := app.Run(context.Background(), args); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if !strings.Contains(errBuf.String(), "usage: lve") {
+			t.Fatalf("%v missing usage: %q", args, errBuf.String())
+		}
+	}
+}
+
+func TestBuildSSHArgsSeparatesOptionsFromRemoteCommand(t *testing.T) {
+	got := BuildSSHArgs("203.0.113.25", "ubuntu", "/tmp/key", 22, []string{"-L", "8080:localhost:80", "uptime"})
+	want := []string{"-i", "/tmp/key", "-L", "8080:localhost:80", "ubuntu@203.0.113.25", "uptime"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ssh args = %v, want %v", got, want)
+	}
+}
+
+func TestURLOnlyConsoleDoesNotIssueTicket(t *testing.T) {
+	client := &Client{Endpoint: "https://controller.example"}
+	var out bytes.Buffer
+	err := RunConsole(context.Background(), client, "p", catalog.VM{ID: "vm-id", Runtime: "libvirt"}, ConsoleOptions{
+		URLOnly: true, Stdout: &out, Stderr: io.Discard, IsTTY: func() bool { return false },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "https://controller.example/#/vms/vm-id/console") {
+		t.Fatalf("unexpected URL output: %q", out.String())
+	}
+}
+
+func TestNewClientRejectsRemotePlaintextHTTP(t *testing.T) {
+	if _, err := NewClient("http://controller.example", "key", "", false, false); err == nil {
+		t.Fatal("expected remote plaintext HTTP rejection")
+	}
+	if _, err := NewClient("http://127.0.0.1:8443", "key", "", false, false); err != nil {
+		t.Fatalf("loopback HTTP should be allowed: %v", err)
+	}
+	if _, err := NewClient("http://controller.example", "key", "", false, true); err != nil {
+		t.Fatalf("explicit allow-http should be allowed: %v", err)
+	}
+}
+
+func TestK3sReplaceNodeCommand(t *testing.T) {
+	const (
+		projID    = "11111111-1111-4111-8111-111111111111"
+		clusterID = "22222222-2222-4222-8222-222222222222"
+		nodeID    = "33333333-3333-4333-8333-333333333333"
+	)
+	var gotReason string
+	var gotList, gotDetail, gotReplace bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters":
+			gotList = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"clusters": []catalog.K3sCluster{{ID: clusterID, ProjectID: projID, Name: "prod-k3s", State: "ready"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters/"+clusterID:
+			gotDetail = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"cluster": catalog.K3sCluster{ID: clusterID, ProjectID: projID, Name: "prod-k3s", State: "ready"},
+				"nodes": []catalog.K3sNode{{
+					ID: nodeID, ClusterID: clusterID, ProjectID: projID, Role: "agent", Ordinal: 0,
+					NodeName: "k3s-prod-agent-0", State: "ready",
+				}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters/"+clusterID+"/nodes/"+nodeID+"/replace":
+			gotReplace = true
+			var body struct {
+				Reason string `json:"reason"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode replace body: %v", err)
+			}
+			gotReason = body.Reason
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"node": catalog.K3sNode{
+					ID: nodeID, ClusterID: clusterID, ProjectID: projID, Role: "agent", Ordinal: 0,
+					NodeName: "k3s-prod-agent-0", State: "ready", ReplaceReason: body.Reason,
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	var out, errBuf bytes.Buffer
+	app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }}
+	base := []string{"--endpoint", server.URL, "--api-key", "lve_ak_test", "--project", projID}
+	if err := app.Run(context.Background(), append(base, "k3s", "replace-node", "prod-k3s", "k3s-prod-agent-0", "--reason", "kernel upgrade")); err != nil {
+		t.Fatalf("k3s replace-node: %v", err)
+	}
+	if !gotList || !gotDetail || !gotReplace {
+		t.Fatalf("expected list/detail/replace requests, got list=%v detail=%v replace=%v", gotList, gotDetail, gotReplace)
+	}
+	if gotReason != "kernel upgrade" {
+		t.Fatalf("reason = %q, want %q", gotReason, "kernel upgrade")
+	}
+	if !strings.Contains(out.String(), "Queued replacement for agent node k3s-prod-agent-0") {
+		t.Fatalf("unexpected stdout: %q", out.String())
+	}
+
+	out.Reset()
+	if err := app.Run(context.Background(), append(base, "k3s", "replace-node", "prod-k3s", "k3s-prod-agent-0", "--reason", "json check", "--json")); err != nil {
+		t.Fatalf("k3s replace-node --json: %v", err)
+	}
+	var gotNode catalog.K3sNode
+	if err := json.Unmarshal(out.Bytes(), &gotNode); err != nil {
+		t.Fatalf("decode --json output: %v\n%s", err, out.String())
+	}
+	if gotNode.ID != nodeID || gotNode.ReplaceReason != "json check" {
+		t.Fatalf("unexpected --json node: %+v", gotNode)
+	}
+}

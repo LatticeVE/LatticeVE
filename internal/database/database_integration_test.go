@@ -6287,4 +6287,61 @@ func testRemainingFeaturesPostgres(
 	if err := catalogStore.DetachVMPCIDevice(ctx, adminIdentity, cpProj.ID, pciVM1ID, gpuDev.ID); err != nil {
 		t.Fatalf("DetachVMPCIDevice gpu: %v", err)
 	}
+
+	// K3s one-click node replacement and auto-heal integration assertions.
+	ahTrue := true
+	if _, err := catalogStore.ScaleOrUpgradeK3sCluster(ctx, adminIdentity, cpProj.ID, dnsK3sClusterID, catalog.K3sClusterScaleSpec{
+		AutoHealEnabled: &ahTrue,
+	}); err != nil {
+		t.Fatalf("ScaleOrUpgradeK3sCluster auto_heal_enabled: %v", err)
+	}
+	ahCluster, err := catalogStore.GetK3sCluster(ctx, cpProj.ID, dnsK3sClusterID)
+	if err != nil || !ahCluster.AutoHealEnabled {
+		t.Fatalf("expected auto_heal_enabled=true, cluster=%+v err=%v", ahCluster, err)
+	}
+	replacedNode, err := catalogStore.ReplaceK3sNode(ctx, adminIdentity, cpProj.ID, dnsK3sClusterID, dnsK3sNodeID, "kernel panic")
+	if err != nil || replacedNode.ReplaceRequestedAt == nil || replacedNode.ReplaceReason != "kernel panic" {
+		t.Fatalf("ReplaceK3sNode: node=%+v err=%v", replacedNode, err)
+	}
+	if _, err := catalogStore.ReplaceK3sNode(ctx, adminIdentity, cpProj.ID, dnsK3sClusterID, dnsK3sNodeID, "dup"); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate ReplaceK3sNode, got %v", err)
+	}
+	reconcileList, err := catalogStore.ListK3sClustersToReconcile(ctx)
+	if err != nil {
+		t.Fatalf("ListK3sClustersToReconcile: %v", err)
+	}
+	foundReplacing := false
+	for _, rc := range reconcileList {
+		if rc.ID == dnsK3sClusterID {
+			for _, rn := range rc.Nodes {
+				if rn.ID == dnsK3sNodeID && rn.ReplaceRequested {
+					foundReplacing = true
+				}
+			}
+		}
+	}
+	if !foundReplacing {
+		t.Fatalf("expected node %s to report ReplaceRequested=true in ListK3sClustersToReconcile", dnsK3sNodeID)
+	}
+	if err := catalogStore.SyncK3sClusterState(ctx, dnsK3sClusterID); err != nil {
+		t.Fatalf("SyncK3sClusterState with replacing node: %v", err)
+	}
+	ahCluster, err = catalogStore.GetK3sCluster(ctx, cpProj.ID, dnsK3sClusterID)
+	if err != nil || ahCluster.State != "reconciling" {
+		t.Fatalf("expected cluster to stay reconciling while node is replacing, got state=%q err=%v", ahCluster.State, err)
+	}
+	// Reset node and verify TriggerK3sNodeAutoHeal marks node and sets last_healed_at.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_nodes SET replace_requested_at = NULL, replace_reason = '' WHERE id = $1`, dnsK3sNodeID); err != nil {
+		t.Fatalf("reset replace_requested_at: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_clusters SET state = 'degraded', last_healed_at = NULL WHERE id = $1`, dnsK3sClusterID); err != nil {
+		t.Fatalf("set cluster degraded: %v", err)
+	}
+	if err := catalogStore.TriggerK3sNodeAutoHeal(ctx, dnsK3sClusterID, dnsK3sNodeID, "NotReady"); err != nil {
+		t.Fatalf("TriggerK3sNodeAutoHeal: %v", err)
+	}
+	ahCluster, err = catalogStore.GetK3sCluster(ctx, cpProj.ID, dnsK3sClusterID)
+	if err != nil || ahCluster.State != "reconciling" || ahCluster.LastHealedAt == nil {
+		t.Fatalf("expected auto-heal to set state=reconciling and last_healed_at, got %+v err=%v", ahCluster, err)
+	}
 }

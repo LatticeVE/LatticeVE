@@ -99,6 +99,96 @@ func releaseVMPCIDevicesTx(ctx context.Context, tx pgx.Tx, vmID string) error {
 	return err
 }
 
+func lockPCIIOMMUGroupTx(ctx context.Context, tx pgx.Tx, hostID string, iommuGroup int) error {
+	if iommuGroup < 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text
+		FROM latticeve.host_pci_devices
+		WHERE host_id = $1::uuid AND iommu_group = $2
+		ORDER BY id::text
+		FOR UPDATE`, hostID, iommuGroup)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func lockPCIDeviceRowsTx(ctx context.Context, tx pgx.Tx, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `SELECT id::text
+		FROM latticeve.host_pci_devices
+		WHERE id = ANY($1::uuid[])
+		ORDER BY id::text
+		FOR UPDATE`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func lockPCIDeviceGroupsForIDsTx(ctx context.Context, tx pgx.Tx, ids []string) error {
+	type groupKey struct {
+		hostID string
+		group  int
+	}
+	rows, err := tx.Query(ctx, `SELECT host_id::text, iommu_group
+		FROM latticeve.host_pci_devices
+		WHERE id = ANY($1::uuid[])`, ids)
+	if err != nil {
+		return err
+	}
+	groups := map[groupKey]struct{}{}
+	for rows.Next() {
+		var hostID string
+		var group int
+		if err := rows.Scan(&hostID, &group); err != nil {
+			rows.Close()
+			return err
+		}
+		if group >= 0 {
+			groups[groupKey{hostID: hostID, group: group}] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	keys := make([]groupKey, 0, len(groups))
+	for key := range groups {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].hostID != keys[j].hostID {
+			return keys[i].hostID < keys[j].hostID
+		}
+		return keys[i].group < keys[j].group
+	})
+	for _, key := range keys {
+		if err := lockPCIIOMMUGroupTx(ctx, tx, key.hostID, key.group); err != nil {
+			return err
+		}
+	}
+	return lockPCIDeviceRowsTx(ctx, tx, ids)
+}
+
 func (c *Catalog) ListHostPCIDevices(ctx context.Context, zoneID, hostID string) ([]catalog.HostPCIDevice, error) {
 	if !catalog.ValidUUID(zoneID) || !catalog.ValidUUID(hostID) {
 		return nil, catalog.ErrInvalidSpecification
@@ -311,6 +401,13 @@ func (c *Catalog) AttachVMPCIDevice(ctx context.Context, actor catalog.Principal
 	if active {
 		return catalog.HostPCIDevice{}, fmt.Errorf("%w: VM already has an active operation in progress", catalog.ErrConflict)
 	}
+	var isK3sNode bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.k3s_nodes WHERE vm_id = $1::uuid AND state <> 'deleted')`, vmID).Scan(&isK3sNode); err != nil {
+		return catalog.HostPCIDevice{}, err
+	}
+	if isK3sNode {
+		return catalog.HostPCIDevice{}, fmt.Errorf("%w: cannot modify PCI/GPU devices on a K3s cluster node directly", catalog.ErrConflict)
+	}
 	var currentCount int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM latticeve.host_pci_devices WHERE attached_vm_id = $1::uuid`, vmID).Scan(&currentCount); err != nil {
 		return catalog.HostPCIDevice{}, err
@@ -319,6 +416,19 @@ func (c *Catalog) AttachVMPCIDevice(ctx context.Context, actor catalog.Principal
 		return catalog.HostPCIDevice{}, fmt.Errorf("%w: VM already has the maximum of %d PCI/GPU devices attached", catalog.ErrConflict, maxVMPCIDevices)
 	}
 
+	var lookHostID string
+	var lookGroup int
+	err = tx.QueryRow(ctx, `SELECT host_id::text, iommu_group
+		FROM latticeve.host_pci_devices WHERE id = $1::uuid`, pciDeviceID).Scan(&lookHostID, &lookGroup)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.HostPCIDevice{}, fmt.Errorf("%w: PCI device not found", catalog.ErrNotFound)
+	}
+	if err != nil {
+		return catalog.HostPCIDevice{}, err
+	}
+	if err := lockPCIIOMMUGroupTx(ctx, tx, lookHostID, lookGroup); err != nil {
+		return catalog.HostPCIDevice{}, err
+	}
 	var devHostID, pciAddr, attachedVM string
 	var present, passthrough bool
 	var iommuGroup int
@@ -342,6 +452,11 @@ func (c *Catalog) AttachVMPCIDevice(ctx context.Context, actor catalog.Principal
 	}
 	if iommuGroup < 0 {
 		return catalog.HostPCIDevice{}, fmt.Errorf("%w: PCI device %s has no IOMMU group", catalog.ErrConflict, pciAddr)
+	}
+	if iommuGroup != lookGroup || !strings.EqualFold(devHostID, lookHostID) {
+		if err := lockPCIIOMMUGroupTx(ctx, tx, devHostID, iommuGroup); err != nil {
+			return catalog.HostPCIDevice{}, err
+		}
 	}
 	if attachedVM != "" {
 		return catalog.HostPCIDevice{}, fmt.Errorf("%w: PCI device %s is already attached to another VM", catalog.ErrConflict, pciAddr)
@@ -417,6 +532,13 @@ func (c *Catalog) DetachVMPCIDevice(ctx context.Context, actor catalog.Principal
 	}
 	if active {
 		return fmt.Errorf("%w: VM already has an active operation in progress", catalog.ErrConflict)
+	}
+	var isK3sNode bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.k3s_nodes WHERE vm_id = $1::uuid AND state <> 'deleted')`, vmID).Scan(&isK3sNode); err != nil {
+		return err
+	}
+	if isK3sNode {
+		return fmt.Errorf("%w: cannot modify PCI/GPU devices on a K3s cluster node directly", catalog.ErrConflict)
 	}
 
 	var pciAddr string

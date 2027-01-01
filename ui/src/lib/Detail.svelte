@@ -533,6 +533,24 @@
     finally { k8sActionBusy = false; }
   }
 
+  async function replaceK3sNode(node: components['schemas']['K3sNode']) {
+    if (mutationBlocked || k8sActionBusy || node.replace_requested_at || node.state === 'deleting') return;
+    const label = node.node_name || `${node.role}-${node.ordinal}`;
+    if (!window.confirm(`Replace ${node.role} node ${label}? A replacement VM will be provisioned and become ready before this node is drained and removed.`)) return;
+    k8sActionBusy = true;
+    try {
+      await unwrap(client.POST('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/nodes/{nodeID}/replace', {
+        params: { path: { projectID: row.project_id, clusterID: row.id, nodeID: node.id } },
+        body: { reason: 'operator requested replacement from UI' }
+      }));
+      nodesForceSeq++;
+      localTick++;
+      refreshAll();
+      notify(`Queued replacement for ${node.role} node ${label}`);
+    } catch (e) { notify(message(e)); }
+    finally { k8sActionBusy = false; }
+  }
+
   async function deleteK8sPod(pod: LivePod) {
     if (mutationBlocked || k8sActionBusy) return;
     if (!window.confirm(`Delete pod ${pod.namespace}/${pod.name}?`)) return;
@@ -2213,6 +2231,7 @@
                           <td>
                             <div class="row gap-1 flex-wrap">
                               <Badge value={nodeStatus}/>
+                              {#if node.replace_requested_at}<span title={node.replace_reason || 'Replacement requested'}><Badge value="replacing"/></span>{/if}
                               {#if liveNode?.unschedulable}<Badge value="cordoned"/>{/if}
                             </div>
                           </td>
@@ -2238,8 +2257,8 @@
                           <td class="mono">{node.node_ip || '—'}</td>
                           <td class="mono text-xs">{#if node.vm_id}<a class="link" href={resourceHref('vms', node.vm_id)}>{node.vm_id}</a>{:else}<span class="muted">—</span>{/if}</td>
                           <td>
-                            {#if liveNode}
-                              <div class="row gap-1">
+                            <div class="row gap-1 flex-wrap">
+                              {#if liveNode}
                                 <button
                                   class="btn small"
                                   type="button"
@@ -2254,8 +2273,15 @@
                                   title={mutationBlocked || 'Drain node'}
                                   onclick={() => void runNodeAction(liveNode.name, 'drain')}
                                 >Drain</button>
-                              </div>
-                            {:else}<span class="muted">—</span>{/if}
+                              {/if}
+                              <button
+                                class="btn small"
+                                type="button"
+                                disabled={k8sActionBusy || !!mutationBlocked || !!node.replace_requested_at || node.state === 'deleting'}
+                                title={mutationBlocked || (node.replace_requested_at ? 'Replacement already in progress' : node.state === 'deleting' ? 'Node is deleting' : 'Replace node with zero-downtime surge and drain')}
+                                onclick={() => void replaceK3sNode(node)}
+                              >Replace</button>
+                            </div>
                           </td>
                         </tr>
                         {#if liveNode && expandedNodes[liveNode.name]}
@@ -3270,6 +3296,7 @@
     currentVersion={row.k3s_version}
     clusterRuntime={row.runtime}
     clusterArchitecture={row.architecture}
+    autoHealEnabled={!!row.auto_heal_enabled}
     templates={catalog.data.templates}
     {client}
     {notify}

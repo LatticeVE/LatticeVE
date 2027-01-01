@@ -10,16 +10,17 @@ import (
 )
 
 type NodeState struct {
-	ID         string
-	ClusterID  string
-	Role       string
-	Ordinal    int
-	VMID       string
-	VMState    string
-	NodeName   string
-	NodeIP     string
-	K3sVersion string
-	State      string
+	ID               string
+	ClusterID        string
+	Role             string
+	Ordinal          int
+	VMID             string
+	VMState          string
+	NodeName         string
+	NodeIP           string
+	K3sVersion       string
+	State            string
+	ReplaceRequested bool
 }
 
 type ClusterState struct {
@@ -54,6 +55,8 @@ type Reconciler struct {
 	autoscaleStore         AutoscaleStore
 	autoUpgradeStore       AutoUpgradeStore
 	healthStore            HealthStore
+	autoHealStore          AutoHealStore
+	autoHealCooldown       time.Duration
 	loadBalancerStore      LoadBalancerStore
 	loadBalancerClient     LoadBalancerClient
 	healthFailureThreshold int
@@ -74,6 +77,7 @@ func NewReconciler(store Store) (*Reconciler, error) {
 		store:                  store,
 		healthFailureThreshold: 3,
 		nodeHealthGracePeriod:  5 * time.Minute,
+		autoHealCooldown:       15 * time.Minute,
 		healthFailures:         make(map[string]int),
 		upgradeClient:          HTTPUpgradeClient{},
 		loadBalancerClient:     HTTPLoadBalancerClient{},
@@ -93,6 +97,9 @@ func NewReconciler(store Store) (*Reconciler, error) {
 	if hs, ok := store.(HealthStore); ok {
 		r.healthStore = hs
 	}
+	if ah, ok := store.(AutoHealStore); ok {
+		r.autoHealStore = ah
+	}
 	if lbs, ok := store.(LoadBalancerStore); ok {
 		r.loadBalancerStore = lbs
 	}
@@ -109,6 +116,16 @@ func (r *Reconciler) SetAutoUpgradeStore(au AutoUpgradeStore) {
 
 func (r *Reconciler) SetHealthStore(hs HealthStore) {
 	r.healthStore = hs
+}
+
+func (r *Reconciler) SetAutoHealStore(ah AutoHealStore) {
+	r.autoHealStore = ah
+}
+
+func (r *Reconciler) SetAutoHealCooldown(d time.Duration) {
+	if d >= 0 {
+		r.autoHealCooldown = d
+	}
 }
 
 func (r *Reconciler) SetLoadBalancerStore(lbs LoadBalancerStore) {
@@ -215,13 +232,14 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		ready, probeErr := r.upgradeClient.IsServerAPIReady(probeCtx, c.KubeconfigYAML, "")
 		var unhealthyReason string
+		var unhealthyNodes []UnhealthyNode
 		switch {
 		case probeErr != nil:
 			unhealthyReason = probeErr.Error()
 		case !ready:
 			unhealthyReason = "Kubernetes API server /readyz check failed"
 		case len(c.Nodes) > 0:
-			unhealthyReason = evaluateK3sNodeHealth(probeCtx, c, nodeLister, hasNodeLister, nodeDeleter, hasNodeDeleter, now, grace)
+			unhealthyReason, unhealthyNodes = evaluateK3sNodeHealth(probeCtx, c, nodeLister, hasNodeLister, nodeDeleter, hasNodeDeleter, now, grace)
 		}
 		cancel()
 
@@ -239,13 +257,54 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 			if err := r.healthStore.ReportK3sClusterHealth(ctx, c.ID, false, unhealthyReason); err != nil {
 				return err
 			}
+			if c.AutoHealEnabled && r.autoHealStore != nil && probeErr == nil && ready && len(unhealthyNodes) > 0 {
+				cooldown := r.autoHealCooldown
+				if cooldown == 0 {
+					cooldown = 15 * time.Minute
+				}
+				inCooldown := c.LastHealedAt != nil && now.Sub(*c.LastHealedAt) < cooldown
+				replaceInFlight := false
+				for _, n := range c.Nodes {
+					if n.ReplaceRequested || n.State == "deleting" {
+						replaceInFlight = true
+						break
+					}
+				}
+				if !inCooldown && !replaceInFlight {
+					if target, ok := pickAutoHealTarget(unhealthyNodes, c.ControlPlaneCount); ok {
+						if err := r.autoHealStore.TriggerK3sNodeAutoHeal(ctx, c.ID, target.NodeID, target.Reason); err != nil {
+							return err
+						}
+						r.healthFailures[c.ID] = 0
+					}
+				}
+			}
 		}
 	}
 	return nil
 }
 
-func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister NodeHealthLister, hasLister bool, deleter NodeDeleter, hasDeleter bool, now time.Time, grace time.Duration) string {
+func pickAutoHealTarget(unhealthy []UnhealthyNode, cpCount int) (UnhealthyNode, bool) {
+	// Prefer replacing unhealthy workers first.
+	for _, u := range unhealthy {
+		if u.Role != "server" {
+			return u, true
+		}
+	}
+	// Never auto-replace a control-plane server in a 1-server cluster.
+	if cpCount >= 3 {
+		for _, u := range unhealthy {
+			if u.Role == "server" {
+				return u, true
+			}
+		}
+	}
+	return UnhealthyNode{}, false
+}
+
+func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister NodeHealthLister, hasLister bool, deleter NodeDeleter, hasDeleter bool, now time.Time, grace time.Duration) (string, []UnhealthyNode) {
 	var problems []string
+	var unhealthy []UnhealthyNode
 	var checkK8s []HealthNodeState
 	activeNames := make(map[string]struct{}, len(c.Nodes))
 	for _, n := range c.Nodes {
@@ -258,6 +317,7 @@ func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister Nod
 		}
 		if n.State == "error" || n.VMState == "error" {
 			problems = append(problems, fmt.Sprintf("%s (VM error)", label))
+			unhealthy = append(unhealthy, UnhealthyNode{NodeID: n.ID, NodeName: label, Role: n.Role, Reason: "VM error"})
 			continue
 		}
 		if !n.CreatedAt.IsZero() && now.Sub(n.CreatedAt) < grace {
@@ -265,6 +325,7 @@ func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister Nod
 		}
 		if n.VMState == "stopped" {
 			problems = append(problems, fmt.Sprintf("%s (VM stopped)", label))
+			unhealthy = append(unhealthy, UnhealthyNode{NodeID: n.ID, NodeName: label, Role: n.Role, Reason: "VM stopped"})
 			continue
 		}
 		checkK8s = append(checkK8s, n)
@@ -274,7 +335,7 @@ func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister Nod
 		liveNodes, err := lister.ListNodeHealth(ctx, c.KubeconfigYAML)
 		if err != nil {
 			if len(checkK8s) > 0 {
-				return fmt.Sprintf("failed to list Kubernetes nodes: %v", err)
+				return fmt.Sprintf("failed to list Kubernetes nodes: %v", err), nil
 			}
 			liveNodes = nil
 		}
@@ -346,16 +407,18 @@ func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister Nod
 			switch {
 			case !found:
 				problems = append(problems, fmt.Sprintf("%s (not joined)", label))
+				unhealthy = append(unhealthy, UnhealthyNode{NodeID: n.ID, NodeName: label, Role: n.Role, Reason: "not joined"})
 			case !ln.Ready:
 				problems = append(problems, fmt.Sprintf("%s (NotReady)", label))
+				unhealthy = append(unhealthy, UnhealthyNode{NodeID: n.ID, NodeName: label, Role: n.Role, Reason: "NotReady"})
 			}
 		}
 	}
 
 	if len(problems) == 0 {
-		return ""
+		return "", nil
 	}
-	return fmt.Sprintf("%d of %d K3s node(s) unhealthy: %s", len(problems), len(c.Nodes), strings.Join(problems, ", "))
+	return fmt.Sprintf("%d of %d K3s node(s) unhealthy: %s", len(problems), len(c.Nodes), strings.Join(problems, ", ")), unhealthy
 }
 
 func (r *Reconciler) reconcileAutoUpgrade(ctx context.Context) error {
@@ -480,7 +543,7 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 
 	// Auto-start stopped node VMs so existing and surged replacement nodes boot.
 	for _, node := range cluster.Nodes {
-		if node.State != "deleted" && node.State != "deleting" && node.VMState == "stopped" {
+		if node.State != "deleted" && node.State != "deleting" && !node.ReplaceRequested && node.VMState == "stopped" {
 			if err := r.store.StartK3sNodeVM(ctx, node.ID); err != nil {
 				return err
 			}
@@ -512,7 +575,7 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 
 	var outdatedServers, updatedServers []NodeState
 	for _, n := range activeServers {
-		if cluster.K3sVersion != "" && n.K3sVersion != "" && n.K3sVersion != cluster.K3sVersion {
+		if n.ReplaceRequested || (cluster.K3sVersion != "" && n.K3sVersion != "" && n.K3sVersion != cluster.K3sVersion) {
 			outdatedServers = append(outdatedServers, n)
 		} else {
 			updatedServers = append(updatedServers, n)
@@ -520,7 +583,7 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 	}
 	var outdatedAgents, updatedAgents []NodeState
 	for _, n := range activeAgents {
-		if cluster.K3sVersion != "" && n.K3sVersion != "" && n.K3sVersion != cluster.K3sVersion {
+		if n.ReplaceRequested || (cluster.K3sVersion != "" && n.K3sVersion != "" && n.K3sVersion != cluster.K3sVersion) {
 			outdatedAgents = append(outdatedAgents, n)
 		} else {
 			updatedAgents = append(updatedAgents, n)
