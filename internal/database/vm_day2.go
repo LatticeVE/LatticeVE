@@ -191,7 +191,7 @@ func (c *Catalog) ListVMNICs(ctx context.Context, projectID, vmID string) ([]cat
 			OR p.id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $2::uuid AND port_id IS NOT NULL)
 		)
 		GROUP BY p.id
-		ORDER BY p.created_at ASC, p.id ASC`, projectID, vmID)
+		ORDER BY p.nic_index ASC, p.created_at ASC, p.id ASC`, projectID, vmID)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +227,7 @@ func vmZoneIDInTx(ctx context.Context, tx pgx.Tx, vm catalog.VM) (string, error)
 		FROM latticeve.network_ports p
 		JOIN latticeve.networks n ON n.id = p.network_id
 		WHERE p.project_id = $1 AND p.owner_type = 'vm' AND p.owner_id = $2::uuid AND p.state <> 'deleting'
-		ORDER BY p.created_at ASC, p.id ASC LIMIT 1`, vm.ProjectID, vm.ID).Scan(&zoneID); err == nil && zoneID.Valid && zoneID.String != "" {
+		ORDER BY p.nic_index ASC, p.created_at ASC, p.id ASC LIMIT 1`, vm.ProjectID, vm.ID).Scan(&zoneID); err == nil && zoneID.Valid && zoneID.String != "" {
 		return zoneID.String, nil
 	}
 	return "", nil
@@ -243,7 +243,7 @@ func refreshVMCloudInitNetworkConfigTx(ctx context.Context, tx pgx.Tx, projectID
 			(p.owner_type = 'vm' AND p.owner_id = $2::uuid)
 			OR p.id IN (SELECT port_id FROM latticeve.k3s_nodes WHERE vm_id = $2::uuid AND port_id IS NOT NULL)
 		)
-		ORDER BY p.created_at ASC, p.id ASC`, projectID, vmID)
+		ORDER BY p.nic_index ASC, p.created_at ASC, p.id ASC`, projectID, vmID)
 	if err != nil {
 		return err
 	}
@@ -385,12 +385,19 @@ func (c *Catalog) AttachVMNIC(ctx context.Context, actor catalog.Principal, proj
 	if err != nil {
 		return catalog.Port{}, err
 	}
+	var nextNICIndex int
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(nic_index), -1) + 1
+		FROM latticeve.network_ports
+		WHERE project_id = $1 AND owner_type = 'vm' AND owner_id = $2::uuid AND state <> 'deleting'`,
+		projectID, vmID).Scan(&nextNICIndex); err != nil {
+		return catalog.Port{}, err
+	}
 	mac := deterministicPortMAC("latticeve-vm-" + vmID + "-port-" + portID)
 	var port catalog.Port
-	err = tx.QueryRow(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address)
-		VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)
+	err = tx.QueryRow(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address, nic_index)
+		VALUES ($1, $2, $3, 'vm', $4, $5::macaddr, $6)
 		RETURNING id::text, project_id::text, network_id::text, owner_type, owner_id::text, mac_address::text, state, desired_generation, created_at`,
-		portID, projectID, spec.NetworkID, vmID, mac).
+		portID, projectID, spec.NetworkID, vmID, mac, nextNICIndex).
 		Scan(&port.ID, &port.ProjectID, &port.NetworkID, &port.OwnerType, &port.OwnerID, &port.MAC, &port.State, &port.Generation, &port.CreatedAt)
 	if err != nil {
 		return catalog.Port{}, mapConflict(err)
