@@ -16,6 +16,7 @@
   import VpcDnsTab from './detail/VpcDnsTab.svelte';
   import HostPciTab from './detail/HostPciTab.svelte';
   import VmPciTab from './detail/VmPciTab.svelte';
+  import K3sNodePoolsTab from './detail/K3sNodePoolsTab.svelte';
   import VmSecurityGroups from './VmSecurityGroups.svelte';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
@@ -134,7 +135,7 @@
     ...(kind === 'vpcs' ? ['Topology'] : ['Details']),
     ...(kind === 'vms' ? ['Networking', 'PCI / GPU', 'Security groups', 'Storage', 'Snapshots', 'Events / Jobs', consoleTabLabel]
       : kind === 'hosts' ? ['PCI / GPU']
-      : kind === 'clusters' ? ['Nodes', 'Pods', 'Workloads', 'Services', 'Backups', 'Events']
+      : kind === 'clusters' ? ['Nodes', 'Node Pools', 'Pods', 'Workloads', 'Services', 'Backups', 'Events']
       : kind === 'instance-groups' || kind === 'affinity-groups' ? ['Instances']
       : kind === 'security-groups' ? ['Rules', 'Ports']
       : kind === 'networks' ? ['Ports']
@@ -2225,7 +2226,12 @@
                         {const liveNode = $derived(matchLiveK3sNode(liveSnap?.nodes, node))}
                         {const nodeStatus = $derived(k3sNodeDisplayState(node, liveNode, !!liveSnap))}
                         <tr>
-                          <td class="font-medium">{title(node.role)}</td>
+                          <td class="font-medium">
+                            <div class="row gap-1 flex-wrap">
+                              <span>{title(node.role)}</span>
+                              {#if node.node_pool_name}<span class="pill mono text-xs">{node.node_pool_name}</span>{/if}
+                            </div>
+                          </td>
                           <td class="mono">{node.ordinal}</td>
                           <td class="mono">{liveNode?.kubelet_version || node.k3s_version || '—'}</td>
                           <td>
@@ -2372,6 +2378,20 @@
                   </table>
                 {:else}<p class="muted">No nodes reported.</p>{/if}
               {:catch error}<p class="error">{message(error)}</p>{/await}
+            {:else if label === 'Node Pools'}
+              <K3sNodePoolsTab
+                projectID={row.project_id}
+                clusterID={row.id}
+                clusterRuntime={row.runtime}
+                clusterArchitecture={row.architecture}
+                offerings={catalog.data['instance-types']}
+                templates={catalog.data.templates}
+                refreshTick={localTick}
+                {mutationBlocked}
+                {client}
+                onChanged={() => { localTick++; refreshAll(); }}
+                {notify}
+              />
             {:else if label === 'Pods'}
               {#if !row.kubeconfig_ready}
                 <p class="muted">Kubeconfig is not ready yet; live pods will appear once the control plane initializes.</p>
@@ -3302,6 +3322,7 @@
     {notify}
     onClose={() => upgradeModalOpen = false}
     onUpgraded={() => { notify(`Rolling upgrade started for ${row.name}.`); localTick++; refreshAll(); }}
+    onChanged={() => { localTick++; refreshAll(); }}
   />
 {/if}
 

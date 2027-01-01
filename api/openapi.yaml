@@ -4379,6 +4379,9 @@ paths:
                   nodes:
                     type: array
                     items: { $ref: '#/components/schemas/K3sNode' }
+                  node_pools:
+                    type: array
+                    items: { $ref: '#/components/schemas/K3sNodePool' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
@@ -4836,6 +4839,139 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
         '502': { $ref: '#/components/responses/K3sBadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/node-pools:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: listK3sNodePools
+      summary: List worker node pools for a K3s cluster
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Cluster worker node pools.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node_pools]
+                properties:
+                  node_pools:
+                    type: array
+                    items: { $ref: '#/components/schemas/K3sNodePool' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Tenancy]
+      operationId: createK3sNodePool
+      summary: Create a worker node pool in a K3s cluster
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateK3sNodePoolInput' }
+      responses:
+        '201':
+          description: Node pool created.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node_pool]
+                properties:
+                  node_pool: { $ref: '#/components/schemas/K3sNodePool' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/node-pools/{poolID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: clusterID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: poolID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Tenancy]
+      operationId: getK3sNodePool
+      summary: Get a K3s worker node pool
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Node pool details.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node_pool]
+                properties:
+                  node_pool: { $ref: '#/components/schemas/K3sNodePool' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    patch:
+      tags: [Tenancy]
+      operationId: updateK3sNodePool
+      summary: Update scaling, labels, or taints for a K3s worker node pool
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateK3sNodePoolInput' }
+      responses:
+        '200':
+          description: Node pool updated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node_pool]
+                properties:
+                  node_pool: { $ref: '#/components/schemas/K3sNodePool' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      tags: [Tenancy]
+      operationId: deleteK3sNodePool
+      summary: Delete a K3s worker node pool
+      security: [{ bearerAuth: [] }]
+      responses:
+        '202':
+          description: Node pool deletion queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node_pool]
+                properties:
+                  node_pool: { $ref: '#/components/schemas/K3sNodePool' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/nodes/{nodeID}/replace:
     parameters:
@@ -7685,10 +7821,84 @@ components:
         k3s_version: { type: string }
         state: { type: string, enum: [pending, provisioning, joining, ready, deleting, deleted, error] }
         vm_state: { type: string, enum: [queued, provisioning, running, stopped, error, deleting, deleted] }
+        node_pool_id: { type: string, format: uuid }
+        node_pool_name: { type: string }
         replace_requested_at: { type: string, format: date-time }
         replace_reason: { type: string }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    K3sNodeTaint:
+      type: object
+      additionalProperties: false
+      required: [key, effect]
+      properties:
+        key: { type: string, minLength: 1, maxLength: 317 }
+        value: { type: string, maxLength: 63 }
+        effect: { type: string, enum: [NoSchedule, PreferNoSchedule, NoExecute] }
+    K3sNodePool:
+      type: object
+      required: [id, cluster_id, project_id, name, offering_id, architecture, desired_count, ready_count, autoscale_enabled, min_nodes, max_nodes, state, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        cluster_id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        offering_id: { type: string, format: uuid }
+        architecture: { type: string, enum: [amd64, arm64] }
+        template_id: { type: string, format: uuid }
+        storage_pool_id: { type: string, format: uuid }
+        desired_count: { type: integer }
+        ready_count: { type: integer }
+        autoscale_enabled: { type: boolean }
+        min_nodes: { type: integer }
+        max_nodes: { type: integer }
+        last_scaled_at: { type: string, format: date-time }
+        last_scale_reason: { type: string }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+        taints:
+          type: array
+          items: { $ref: '#/components/schemas/K3sNodeTaint' }
+        state: { type: string, enum: [reconciling, ready, deleting, deleted, error] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    CreateK3sNodePoolInput:
+      type: object
+      additionalProperties: false
+      required: [name, offering_id]
+      properties:
+        name: { type: string, pattern: '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$' }
+        offering_id: { type: string, format: uuid }
+        architecture: { type: string, enum: [amd64, arm64] }
+        template_id: { type: string, format: uuid }
+        storage_pool_id: { type: string, format: uuid }
+        desired_count: { type: integer, minimum: 0, maximum: 100, default: 0 }
+        autoscale_enabled: { type: boolean, default: false }
+        min_nodes: { type: integer, minimum: 0, maximum: 100, default: 0 }
+        max_nodes: { type: integer, minimum: 0, maximum: 100, default: 5 }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+        taints:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/K3sNodeTaint' }
+    UpdateK3sNodePoolInput:
+      type: object
+      additionalProperties: false
+      properties:
+        desired_count: { type: integer, minimum: 0, maximum: 100 }
+        autoscale_enabled: { type: boolean }
+        min_nodes: { type: integer, minimum: 0, maximum: 100 }
+        max_nodes: { type: integer, minimum: 0, maximum: 100 }
+        labels:
+          type: object
+          additionalProperties: { type: string }
+        taints:
+          type: array
+          maxItems: 16
+          items: { $ref: '#/components/schemas/K3sNodeTaint' }
     VM:
       type: object
       required: [id, project_id, name, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes, desired_generation, observed_generation, created_at]

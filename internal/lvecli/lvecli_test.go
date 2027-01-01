@@ -652,3 +652,89 @@ func TestK3sReplaceNodeCommand(t *testing.T) {
 		t.Fatalf("unexpected --json node: %+v", gotNode)
 	}
 }
+
+func TestK3sNodePoolCommands(t *testing.T) {
+	const (
+		projID    = "11111111-1111-4111-8111-111111111111"
+		clusterID = "22222222-2222-4222-8222-222222222222"
+		offID     = "33333333-3333-4333-8333-333333333333"
+		poolID    = "44444444-4444-4444-8444-444444444444"
+	)
+	var pools []catalog.K3sNodePool
+	var createdReq K3sNodePoolCreateRequest
+	var patchedCount int
+	var deleted bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"clusters": []catalog.K3sCluster{{ID: clusterID, ProjectID: projID, Name: "prod-k3s", State: "ready"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/"+projID+"/instance-types":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"instance_types": []catalog.VMOffering{{ID: offID, Name: "large"}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters/"+clusterID+"/node-pools":
+			_ = json.NewEncoder(w).Encode(map[string]any{"node_pools": pools})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters/"+clusterID+"/node-pools":
+			_ = json.NewDecoder(r.Body).Decode(&createdReq)
+			p := catalog.K3sNodePool{
+				ID: poolID, ClusterID: clusterID, ProjectID: projID, Name: createdReq.Name,
+				OfferingID: createdReq.OfferingID, Architecture: createdReq.Architecture,
+				DesiredCount: createdReq.DesiredCount, Labels: createdReq.Labels, Taints: createdReq.Taints, State: "reconciling",
+			}
+			pools = []catalog.K3sNodePool{p}
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"node_pool": p})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters/"+clusterID+"/node-pools/"+poolID:
+			var body struct {
+				DesiredCount int `json:"desired_count"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			patchedCount = body.DesiredCount
+			pools[0].DesiredCount = body.DesiredCount
+			_ = json.NewEncoder(w).Encode(map[string]any{"node_pool": pools[0]})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/projects/"+projID+"/k3s-clusters/"+clusterID+"/node-pools/"+poolID:
+			deleted = true
+			pools[0].State = "deleting"
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"node_pool": pools[0]})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	var out, errBuf bytes.Buffer
+	app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }}
+	base := []string{"--endpoint", server.URL, "--api-key", "lve_ak_test", "--project", projID}
+
+	if err := app.Run(context.Background(), append(base, "k3s", "pool", "create", "prod-k3s", "gpu", "--instance-type", "large", "--arch", "arm64", "--count", "2", "--label", "workload=gpu", "--taint", "nvidia.com/gpu=true:NoSchedule")); err != nil {
+		t.Fatalf("k3s pool create: %v", err)
+	}
+	if createdReq.Name != "gpu" || createdReq.Architecture != "arm64" || createdReq.Labels["workload"] != "gpu" || len(createdReq.Taints) != 1 {
+		t.Fatalf("unexpected create request: %+v", createdReq)
+	}
+
+	out.Reset()
+	if err := app.Run(context.Background(), append(base, "k3s", "pool", "list", "prod-k3s")); err != nil {
+		t.Fatalf("k3s pool list: %v", err)
+	}
+	if !strings.Contains(out.String(), "gpu") || !strings.Contains(out.String(), "arm64") {
+		t.Fatalf("unexpected pool list output: %s", out.String())
+	}
+
+	if err := app.Run(context.Background(), append(base, "k3s", "pool", "scale", "prod-k3s", "gpu", "--count", "4")); err != nil {
+		t.Fatalf("k3s pool scale: %v", err)
+	}
+	if patchedCount != 4 {
+		t.Fatalf("patched desired_count = %d, want 4", patchedCount)
+	}
+
+	if err := app.Run(context.Background(), append(base, "k3s", "pool", "delete", "prod-k3s", "gpu")); err != nil {
+		t.Fatalf("k3s pool delete: %v", err)
+	}
+	if !deleted {
+		t.Fatal("expected pool delete request")
+	}
+}

@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 71 {
-		t.Fatalf("LatticeVE schema table count = %d, want 71: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 72 {
+		t.Fatalf("LatticeVE schema table count = %d, want 72: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -6343,5 +6343,67 @@ func testRemainingFeaturesPostgres(
 	ahCluster, err = catalogStore.GetK3sCluster(ctx, cpProj.ID, dnsK3sClusterID)
 	if err != nil || ahCluster.State != "reconciling" || ahCluster.LastHealedAt == nil {
 		t.Fatalf("expected auto-heal to set state=reconciling and last_healed_at, got %+v err=%v", ahCluster, err)
+	}
+
+	// K3s worker node pools CRUD, ordinal uniqueness across pools, sync, and delete.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_nodes SET replace_requested_at = NULL, replace_reason = '' WHERE id = $1`, dnsK3sNodeID); err != nil {
+		t.Fatalf("reset node before pool test: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_clusters SET state = 'ready', runtime = 'libvirt', architecture = 'amd64', callback_token = 'tok', join_token = 'jtok' WHERE id = $1`, dnsK3sClusterID); err != nil {
+		t.Fatalf("prepare cluster for pool test: %v", err)
+	}
+	pool1, err := catalogStore.CreateK3sNodePool(ctx, adminIdentity, cpProj.ID, dnsK3sClusterID, catalog.K3sNodePoolCreateSpec{
+		Name:         "gpu-pool",
+		OfferingID:   cpSmall.ID,
+		Architecture: "amd64",
+		DesiredCount: 1,
+		Labels:       map[string]string{"workload": "gpu"},
+		Taints:       []catalog.K3sNodeTaint{{Key: "nvidia.com/gpu", Value: "true", Effect: "NoSchedule"}},
+	})
+	if err != nil || pool1.Name != "gpu-pool" || pool1.State != "reconciling" {
+		t.Fatalf("CreateK3sNodePool pool1: %+v err=%v", pool1, err)
+	}
+	pool2, err := catalogStore.CreateK3sNodePool(ctx, adminIdentity, cpProj.ID, dnsK3sClusterID, catalog.K3sNodePoolCreateSpec{
+		Name:         "batch-pool",
+		OfferingID:   cpSmall.ID,
+		Architecture: "amd64",
+		DesiredCount: 1,
+	})
+	if err != nil || pool2.Name != "batch-pool" {
+		t.Fatalf("CreateK3sNodePool pool2: %+v err=%v", pool2, err)
+	}
+	// Verify ordinal 0 can coexist across distinct pools in the same cluster.
+	p1NodeID, _ := newUUID()
+	p2NodeID, _ := newUUID()
+	if _, err := pool.Exec(ctx, `INSERT INTO latticeve.k3s_nodes (id, cluster_id, project_id, node_pool_id, role, ordinal, k3s_version, state)
+		VALUES ($1, $2, $3, $4, 'agent', 0, 'v1.31.0+k3s1', 'ready'),
+		       ($5, $2, $3, $6, 'agent', 0, 'v1.31.0+k3s1', 'ready')`,
+		p1NodeID, dnsK3sClusterID, cpProj.ID, pool1.ID, p2NodeID, pool2.ID); err != nil {
+		t.Fatalf("expected ordinal 0 unique per pool: %v", err)
+	}
+	newDesired := 2
+	updatedPool, err := catalogStore.UpdateK3sNodePool(ctx, adminIdentity, cpProj.ID, dnsK3sClusterID, pool1.ID, catalog.K3sNodePoolUpdateSpec{
+		DesiredCount: &newDesired,
+	})
+	if err != nil || updatedPool.DesiredCount != 2 {
+		t.Fatalf("UpdateK3sNodePool: %+v err=%v", updatedPool, err)
+	}
+	poolsList, err := catalogStore.ListK3sNodePools(ctx, cpProj.ID, dnsK3sClusterID)
+	if err != nil || len(poolsList) != 2 {
+		t.Fatalf("ListK3sNodePools: len=%d err=%v", len(poolsList), err)
+	}
+	// Clean up synthetic pool nodes and verify DeleteK3sNodePool transitions to deleting.
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.k3s_nodes SET state = 'deleted' WHERE id IN ($1, $2)`, p1NodeID, p2NodeID); err != nil {
+		t.Fatalf("mark synthetic pool nodes deleted: %v", err)
+	}
+	delPool, err := catalogStore.DeleteK3sNodePool(ctx, adminIdentity, cpProj.ID, dnsK3sClusterID, pool2.ID)
+	if err != nil || delPool.State != "deleting" {
+		t.Fatalf("DeleteK3sNodePool: %+v err=%v", delPool, err)
+	}
+	if err := catalogStore.SyncK3sClusterState(ctx, dnsK3sClusterID); err != nil {
+		t.Fatalf("SyncK3sClusterState after pool delete: %v", err)
+	}
+	if _, err := catalogStore.GetK3sNodePool(ctx, cpProj.ID, dnsK3sClusterID, pool2.ID); !errors.Is(err, catalog.ErrNotFound) {
+		t.Fatalf("expected deleted pool2 to be NotFound after sync, got %v", err)
 	}
 }

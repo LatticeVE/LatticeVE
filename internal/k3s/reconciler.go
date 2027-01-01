@@ -7,11 +7,14 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/catalog"
 )
 
 type NodeState struct {
 	ID               string
 	ClusterID        string
+	NodePoolID       string
 	Role             string
 	Ordinal          int
 	VMID             string
@@ -21,6 +24,17 @@ type NodeState struct {
 	K3sVersion       string
 	State            string
 	ReplaceRequested bool
+}
+
+type NodePoolState struct {
+	ID           string
+	ClusterID    string
+	Name         string
+	Architecture string
+	DesiredCount int
+	State        string
+	Labels       map[string]string
+	Taints       []catalog.K3sNodeTaint
 }
 
 type ClusterState struct {
@@ -35,6 +49,11 @@ type ClusterState struct {
 	DesiredGeneration int64
 	KubeconfigYAML    string
 	Nodes             []NodeState
+	NodePools         []NodePoolState
+}
+
+type NodePoolStore interface {
+	ProvisionK3sPoolNode(ctx context.Context, clusterID, poolID string, ordinal int) (NodeState, error)
 }
 
 type Store interface {
@@ -45,6 +64,13 @@ type Store interface {
 	SyncK3sClusterState(ctx context.Context, clusterID string) error
 }
 
+// ReplaceCancelStore clears a replacement request when a zero-downtime surge
+// cannot be provisioned safely (for example quota exhaustion on a sole control
+// plane).
+type ReplaceCancelStore interface {
+	CancelK3sNodeReplace(ctx context.Context, clusterID, nodeID, reason string) error
+}
+
 type ReconcileErrorStore interface {
 	RecordK3sReconcileError(ctx context.Context, clusterID, message string) error
 }
@@ -53,6 +79,8 @@ type Reconciler struct {
 	store                  Store
 	reconcileErrorStore    ReconcileErrorStore
 	autoscaleStore         AutoscaleStore
+	nodePoolAutoscaleStore NodePoolAutoscaleStore
+	nodePoolStore          NodePoolStore
 	autoUpgradeStore       AutoUpgradeStore
 	healthStore            HealthStore
 	autoHealStore          AutoHealStore
@@ -91,6 +119,12 @@ func NewReconciler(store Store) (*Reconciler, error) {
 	if as, ok := store.(AutoscaleStore); ok {
 		r.autoscaleStore = as
 	}
+	if npa, ok := store.(NodePoolAutoscaleStore); ok {
+		r.nodePoolAutoscaleStore = npa
+	}
+	if nps, ok := store.(NodePoolStore); ok {
+		r.nodePoolStore = nps
+	}
 	if au, ok := store.(AutoUpgradeStore); ok {
 		r.autoUpgradeStore = au
 	}
@@ -108,6 +142,14 @@ func NewReconciler(store Store) (*Reconciler, error) {
 
 func (r *Reconciler) SetAutoscaleStore(as AutoscaleStore) {
 	r.autoscaleStore = as
+}
+
+func (r *Reconciler) SetNodePoolStore(nps NodePoolStore) {
+	r.nodePoolStore = nps
+}
+
+func (r *Reconciler) SetNodePoolAutoscaleStore(npa NodePoolAutoscaleStore) {
+	r.nodePoolAutoscaleStore = npa
 }
 
 func (r *Reconciler) SetAutoUpgradeStore(au AutoUpgradeStore) {
@@ -164,7 +206,7 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 			_ = r.reconcileErrorStore.RecordK3sReconcileError(ctx, cluster.ID, "")
 		}
 	}
-	if r.autoscaleStore != nil {
+	if r.autoscaleStore != nil || r.nodePoolAutoscaleStore != nil {
 		if err := r.reconcileAutoscaling(ctx); err != nil {
 			errs = append(errs, err)
 		}
@@ -442,10 +484,6 @@ func (r *Reconciler) reconcileAutoUpgrade(ctx context.Context) error {
 }
 
 func (r *Reconciler) reconcileAutoscaling(ctx context.Context) error {
-	clusters, err := r.autoscaleStore.ListK3sClustersForAutoscaling(ctx)
-	if err != nil {
-		return err
-	}
 	nowFn := r.now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -456,18 +494,46 @@ func (r *Reconciler) reconcileAutoscaling(ctx context.Context) error {
 		probe = CountUnschedulablePendingPods
 	}
 	var errs []error
-	for _, c := range clusters {
-		if c.KubeconfigYAML == "" {
-			continue
-		}
-		pending, err := probe(ctx, c.KubeconfigYAML)
+	if r.autoscaleStore != nil {
+		clusters, err := r.autoscaleStore.ListK3sClustersForAutoscaling(ctx)
 		if err != nil {
-			// Pending pod state is unknown; do not evaluate scaling decisions.
-			continue
+			errs = append(errs, err)
+		} else {
+			for _, c := range clusters {
+				if c.KubeconfigYAML == "" {
+					continue
+				}
+				pending, err := probe(ctx, c.KubeconfigYAML)
+				if err != nil {
+					// Pending pod state is unknown; do not evaluate scaling decisions.
+					continue
+				}
+				if nextWorkers, reason, shouldScale := EvaluateAutoscale(c, pending, now); shouldScale {
+					if err := r.autoscaleStore.ApplyK3sAutoscaleDecision(ctx, c.ID, nextWorkers, reason); err != nil {
+						errs = append(errs, fmt.Errorf("autoscale cluster %s: %w", c.ID, err))
+					}
+				}
+			}
 		}
-		if nextWorkers, reason, shouldScale := EvaluateAutoscale(c, pending, now); shouldScale {
-			if err := r.autoscaleStore.ApplyK3sAutoscaleDecision(ctx, c.ID, nextWorkers, reason); err != nil {
-				errs = append(errs, fmt.Errorf("autoscale cluster %s: %w", c.ID, err))
+	}
+	if r.nodePoolAutoscaleStore != nil {
+		pools, err := r.nodePoolAutoscaleStore.ListK3sNodePoolsForAutoscaling(ctx)
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			for _, p := range pools {
+				if p.Cluster.KubeconfigYAML == "" {
+					continue
+				}
+				pending, err := probe(ctx, p.Cluster.KubeconfigYAML)
+				if err != nil {
+					continue
+				}
+				if nextCount, reason, shouldScale := EvaluateAutoscale(p.Cluster, pending, now); shouldScale {
+					if err := r.nodePoolAutoscaleStore.ApplyK3sNodePoolAutoscaleDecision(ctx, p.PoolID, nextCount, reason); err != nil {
+						errs = append(errs, fmt.Errorf("autoscale node pool %s (%s): %w", p.PoolName, p.PoolID, err))
+					}
+				}
 			}
 		}
 	}
@@ -552,6 +618,8 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 
 	var activeServers, deletingServers []NodeState
 	var activeAgents, deletingAgents []NodeState
+	poolActive := make(map[string][]NodeState)
+	poolDeleting := make(map[string][]NodeState)
 	for _, n := range cluster.Nodes {
 		if n.State == "deleted" {
 			continue
@@ -561,6 +629,12 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 				deletingServers = append(deletingServers, n)
 			} else {
 				activeServers = append(activeServers, n)
+			}
+		} else if n.NodePoolID != "" {
+			if n.State == "deleting" {
+				poolDeleting[n.NodePoolID] = append(poolDeleting[n.NodePoolID], n)
+			} else {
+				poolActive[n.NodePoolID] = append(poolActive[n.NodePoolID], n)
 			}
 		} else {
 			if n.State == "deleting" {
@@ -601,7 +675,14 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 		if len(activeServers) <= cluster.ControlPlaneCount {
 			nextOrd := nextSurgeOrdinal(activeServers, deletingServers)
 			if _, err := r.store.ProvisionK3sNode(ctx, cluster.ID, "server", nextOrd); err != nil {
-				return err
+				if !errors.Is(err, catalog.ErrQuotaExceeded) {
+					return err
+				}
+				target := outdatedServers[len(outdatedServers)-1]
+				if err := r.fallbackQuotaBlockedReplacement(ctx, cluster, target, activeServers); err != nil {
+					return err
+				}
+				return r.store.SyncK3sClusterState(ctx, cluster.ID)
 			}
 			return r.store.SyncK3sClusterState(ctx, cluster.ID)
 		}
@@ -674,7 +755,14 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 		if len(activeAgents) <= cluster.WorkerCount {
 			nextOrd := nextSurgeOrdinal(activeAgents, deletingAgents)
 			if _, err := r.store.ProvisionK3sNode(ctx, cluster.ID, "agent", nextOrd); err != nil {
-				return err
+				if !errors.Is(err, catalog.ErrQuotaExceeded) {
+					return err
+				}
+				target := outdatedAgents[len(outdatedAgents)-1]
+				if err := r.fallbackQuotaBlockedReplacement(ctx, cluster, target, activeServers); err != nil {
+					return err
+				}
+				return r.store.SyncK3sClusterState(ctx, cluster.ID)
 			}
 			return r.store.SyncK3sClusterState(ctx, cluster.ID)
 		}
@@ -743,7 +831,138 @@ func (r *Reconciler) reconcileCluster(ctx context.Context, cluster ClusterState)
 		return r.store.SyncK3sClusterState(ctx, cluster.ID)
 	}
 
+	// Phase 3: Reconcile custom worker node pools independently.
+	if len(cluster.NodePools) > 0 && r.nodePoolStore != nil {
+		serversReady := len(activeServers) > 0
+		for _, srv := range activeServers {
+			if srv.VMState != "running" {
+				serversReady = false
+				break
+			}
+		}
+		if serversReady {
+			for _, pool := range cluster.NodePools {
+				if err := r.reconcileNodePool(ctx, cluster, pool, poolActive[pool.ID], poolDeleting[pool.ID]); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
 	return r.store.SyncK3sClusterState(ctx, cluster.ID)
+}
+
+func (r *Reconciler) reconcileNodePool(ctx context.Context, cluster ClusterState, pool NodePoolState, active, deleting []NodeState) error {
+	sort.Slice(active, func(i, j int) bool { return active[i].Ordinal < active[j].Ordinal })
+	if pool.State == "deleting" {
+		if len(deleting) == 0 && len(active) > 0 {
+			return r.drainAndDelete(ctx, cluster, active[len(active)-1], "")
+		}
+		return nil
+	}
+
+	// Best-effort reconciliation of labels and taints on running pool nodes.
+	if labeler, ok := r.upgradeClient.(NodeLabeler); ok && cluster.KubeconfigYAML != "" {
+		effectiveLabels := EffectivePoolLabels(pool.Name, pool.Labels)
+		for _, n := range active {
+			if n.VMState == "running" && !n.ReplaceRequested {
+				_ = labeler.EnsureNodeLabelsAndTaints(ctx, cluster.KubeconfigYAML, n.NodeIP, n.NodeName, effectiveLabels, pool.Taints)
+			}
+		}
+	}
+
+	var outdated, updated []NodeState
+	for _, n := range active {
+		if n.ReplaceRequested || (cluster.K3sVersion != "" && n.K3sVersion != "" && n.K3sVersion != cluster.K3sVersion) {
+			outdated = append(outdated, n)
+		} else {
+			updated = append(updated, n)
+		}
+	}
+
+	// Zero-downtime rolling replacement/upgrade within the pool (maxSurge=1, maxUnavailable=0).
+	if len(outdated) > 0 {
+		if err := r.requireUpgradeVerification(cluster); err != nil {
+			return err
+		}
+		if len(deleting) > 0 {
+			return nil
+		}
+		if len(active) <= pool.DesiredCount {
+			nextOrd := nextSurgeOrdinal(active, deleting)
+			if _, err := r.nodePoolStore.ProvisionK3sPoolNode(ctx, cluster.ID, pool.ID, nextOrd); err != nil {
+				return err
+			}
+			return nil
+		}
+		if len(updated) == 0 {
+			if len(active) > 0 {
+				return r.drainAndDelete(ctx, cluster, outdated[len(outdated)-1], "")
+			}
+			return nil
+		}
+		allUpdatedReady := true
+		for _, ag := range updated {
+			ready, err := r.isReplacementReady(ctx, cluster, ag)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				allUpdatedReady = false
+				break
+			}
+		}
+		if allUpdatedReady {
+			return r.drainAndDelete(ctx, cluster, outdated[0], "")
+		}
+		return nil
+	}
+
+	// Scale up to desired_count.
+	for count := len(active); count < pool.DesiredCount; count++ {
+		ord := lowestFreeOrdinal(active, deleting)
+		created, err := r.nodePoolStore.ProvisionK3sPoolNode(ctx, cluster.ID, pool.ID, ord)
+		if err != nil {
+			return err
+		}
+		active = append(active, created)
+	}
+
+	// Scale down one node per reconcile tick (highest ordinal first).
+	if len(deleting) == 0 && len(active) > pool.DesiredCount {
+		return r.drainAndDelete(ctx, cluster, active[len(active)-1], "")
+	}
+	return nil
+}
+
+func (r *Reconciler) fallbackQuotaBlockedReplacement(ctx context.Context, cluster ClusterState, target NodeState, activeServers []NodeState) error {
+	if target.Role != "server" {
+		return r.drainAndDelete(ctx, cluster, target, "")
+	}
+	survivingIP := ""
+	for _, srv := range activeServers {
+		if srv.ID != target.ID && srv.VMState == "running" && srv.NodeIP != "" {
+			survivingIP = srv.NodeIP
+			break
+		}
+	}
+	if survivingIP == "" {
+		for _, srv := range activeServers {
+			if srv.ID != target.ID && srv.NodeIP != "" {
+				survivingIP = srv.NodeIP
+				break
+			}
+		}
+	}
+	if len(activeServers) > 1 && survivingIP != "" {
+		return r.drainAndDelete(ctx, cluster, target, survivingIP)
+	}
+	if canceler, ok := r.store.(ReplaceCancelStore); ok {
+		if err := canceler.CancelK3sNodeReplace(ctx, cluster.ID, target.ID, "quota exceeded while surging replacement"); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("%w: cannot surge replacement for sole control-plane node %s", catalog.ErrQuotaExceeded, target.ID)
 }
 
 func nextSurgeOrdinal(active, deleting []NodeState) int {

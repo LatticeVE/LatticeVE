@@ -48,6 +48,17 @@ type AutoscaleStore interface {
 	ApplyK3sAutoscaleDecision(ctx context.Context, clusterID string, newWorkerCount int, reason string) error
 }
 
+type NodePoolAutoscaleState struct {
+	PoolID   string
+	PoolName string
+	Cluster  AutoscaleClusterState
+}
+
+type NodePoolAutoscaleStore interface {
+	ListK3sNodePoolsForAutoscaling(ctx context.Context) ([]NodePoolAutoscaleState, error)
+	ApplyK3sNodePoolAutoscaleDecision(ctx context.Context, poolID string, newDesiredCount int, reason string) error
+}
+
 // ParseKubeconfigClient extracts the server URL and TLS/token credentials from a k3s YAML kubeconfig.
 func ParseKubeconfigClient(kubeconfigYAML string) (string, *http.Client, string, error) {
 	var server, caB64, certB64, keyB64, token string

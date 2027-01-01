@@ -837,6 +837,8 @@ type K3sNode struct {
 	K3sVersion string    `json:"k3s_version"`
 	State              string     `json:"state"`
 	VMState            string     `json:"vm_state,omitempty"`
+	NodePoolID         string     `json:"node_pool_id,omitempty"`
+	NodePoolName       string     `json:"node_pool_name,omitempty"`
 	ReplaceRequestedAt *time.Time `json:"replace_requested_at,omitempty"`
 	ReplaceReason      string     `json:"replace_reason,omitempty"`
 	CreatedAt          time.Time  `json:"created_at"`
@@ -888,6 +890,68 @@ type K3sClusterScaleSpec struct {
 
 type K3sNodeReplacer interface {
 	ReplaceK3sNode(ctx context.Context, actor Principal, projectID, clusterID, nodeID, reason string) (K3sNode, error)
+}
+
+type K3sNodeTaint struct {
+	Key    string `json:"key"`
+	Value  string `json:"value,omitempty"`
+	Effect string `json:"effect"`
+}
+
+type K3sNodePool struct {
+	ID               string            `json:"id"`
+	ClusterID        string            `json:"cluster_id"`
+	ProjectID        string            `json:"project_id"`
+	Name             string            `json:"name"`
+	OfferingID       string            `json:"offering_id"`
+	Architecture     string            `json:"architecture"`
+	TemplateID       string            `json:"template_id,omitempty"`
+	StoragePoolID    string            `json:"storage_pool_id,omitempty"`
+	DesiredCount     int               `json:"desired_count"`
+	ReadyCount       int               `json:"ready_count"`
+	AutoscaleEnabled bool              `json:"autoscale_enabled"`
+	MinNodes         int               `json:"min_nodes"`
+	MaxNodes         int               `json:"max_nodes"`
+	LastScaledAt     *time.Time        `json:"last_scaled_at,omitempty"`
+	LastScaleReason  string            `json:"last_scale_reason,omitempty"`
+	Labels           map[string]string `json:"labels,omitempty"`
+	Taints           []K3sNodeTaint    `json:"taints,omitempty"`
+	State            string            `json:"state"`
+	CreatedAt        time.Time         `json:"created_at"`
+	UpdatedAt        time.Time         `json:"updated_at"`
+}
+
+type K3sNodePoolCreateSpec struct {
+	Name             string
+	OfferingID       string
+	Architecture     string
+	TemplateID       string
+	StoragePoolID    string
+	DesiredCount     int
+	AutoscaleEnabled bool
+	MinNodes         *int
+	MaxNodes         *int
+	Labels           map[string]string
+	Taints           []K3sNodeTaint
+}
+
+type K3sNodePoolUpdateSpec struct {
+	DesiredCount     *int
+	AutoscaleEnabled *bool
+	MinNodes         *int
+	MaxNodes         *int
+	Labels           map[string]string
+	LabelsSet        bool
+	Taints           []K3sNodeTaint
+	TaintsSet        bool
+}
+
+type K3sNodePools interface {
+	ListK3sNodePools(ctx context.Context, projectID, clusterID string) ([]K3sNodePool, error)
+	GetK3sNodePool(ctx context.Context, projectID, clusterID, poolID string) (K3sNodePool, error)
+	CreateK3sNodePool(ctx context.Context, actor Principal, projectID, clusterID string, spec K3sNodePoolCreateSpec) (K3sNodePool, error)
+	UpdateK3sNodePool(ctx context.Context, actor Principal, projectID, clusterID, poolID string, spec K3sNodePoolUpdateSpec) (K3sNodePool, error)
+	DeleteK3sNodePool(ctx context.Context, actor Principal, projectID, clusterID, poolID string) (K3sNodePool, error)
 }
 
 type K3sClusters interface {

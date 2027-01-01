@@ -9,7 +9,15 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/latticeve/latticeve/internal/catalog"
 )
+
+// NodeLabeler is optionally implemented by UpgradeClient implementations that
+// can reconcile node labels and taints on live Kubernetes nodes.
+type NodeLabeler interface {
+	EnsureNodeLabelsAndTaints(ctx context.Context, kubeconfigYAML, nodeIP, nodeName string, labels map[string]string, taints []catalog.K3sNodeTaint) error
+}
 
 // UpgradeClient inspects Kubernetes node readiness/version and performs
 // graceful cordon + PDB-respecting pod eviction before node removal.
@@ -355,6 +363,102 @@ func k8sDeleteNode(ctx context.Context, server string, client *http.Client, toke
 	}
 	if code != http.StatusOK && code != http.StatusAccepted && code != http.StatusNotFound {
 		return fmt.Errorf("delete node %s returned HTTP %d", nodeName, code)
+	}
+	return nil
+}
+
+type k8sTaintPatch struct {
+	Key    string `json:"key"`
+	Value  string `json:"value,omitempty"`
+	Effect string `json:"effect"`
+}
+
+func (HTTPUpgradeClient) EnsureNodeLabelsAndTaints(ctx context.Context, kubeconfigYAML, nodeIP, nodeName string, labels map[string]string, taints []catalog.K3sNodeTaint) error {
+	if len(labels) == 0 && len(taints) == 0 {
+		return nil
+	}
+	server, client, token, err := ParseKubeconfigClient(kubeconfigYAML)
+	if err != nil {
+		return err
+	}
+	k8sName, _, _, found, err := findK8sNode(ctx, server, client, token, nodeIP, nodeName)
+	if err != nil || !found {
+		return err
+	}
+	target := server + "/api/v1/nodes/" + url.PathEscape(k8sName)
+	code, data, err := k8sRequest(ctx, client, http.MethodGet, target, token, "", nil)
+	if err != nil {
+		return err
+	}
+	if code == http.StatusNotFound {
+		return nil
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("get node %s returned HTTP %d", k8sName, code)
+	}
+	var current struct {
+		Metadata struct {
+			Labels map[string]string `json:"labels"`
+		} `json:"metadata"`
+		Spec struct {
+			Taints []k8sTaintPatch `json:"taints"`
+		} `json:"spec"`
+	}
+	if err := json.Unmarshal(data, &current); err != nil {
+		return err
+	}
+
+	labelPatch := make(map[string]string)
+	for k, v := range labels {
+		if curV, ok := current.Metadata.Labels[k]; !ok || curV != v {
+			labelPatch[k] = v
+		}
+	}
+
+	existingTaints := make(map[string]string, len(current.Spec.Taints))
+	mergedTaints := make([]k8sTaintPatch, 0, len(current.Spec.Taints)+len(taints))
+	for _, t := range current.Spec.Taints {
+		existingTaints[t.Key+"\x00"+t.Effect] = t.Value
+		mergedTaints = append(mergedTaints, t)
+	}
+	taintsChanged := false
+	for _, want := range taints {
+		dk := want.Key + "\x00" + want.Effect
+		curVal, ok := existingTaints[dk]
+		if !ok {
+			mergedTaints = append(mergedTaints, k8sTaintPatch{Key: want.Key, Value: want.Value, Effect: want.Effect})
+			taintsChanged = true
+		} else if curVal != want.Value {
+			for i := range mergedTaints {
+				if mergedTaints[i].Key == want.Key && mergedTaints[i].Effect == want.Effect {
+					mergedTaints[i].Value = want.Value
+					break
+				}
+			}
+			taintsChanged = true
+		}
+	}
+
+	if len(labelPatch) == 0 && !taintsChanged {
+		return nil
+	}
+	patch := make(map[string]any)
+	if len(labelPatch) > 0 {
+		patch["metadata"] = map[string]any{"labels": labelPatch}
+	}
+	if taintsChanged {
+		patch["spec"] = map[string]any{"taints": mergedTaints}
+	}
+	body, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	pCode, _, err := k8sRequest(ctx, client, http.MethodPatch, target, token, "application/strategic-merge-patch+json", body)
+	if err != nil {
+		return err
+	}
+	if pCode != http.StatusOK && pCode != http.StatusNotFound {
+		return fmt.Errorf("patch node %s labels/taints returned HTTP %d", k8sName, pCode)
 	}
 	return nil
 }

@@ -23,7 +23,8 @@
     client,
     notify,
     onClose,
-    onUpgraded
+    onUpgraded,
+    onChanged
   }: {
     open: boolean;
     projectID: string;
@@ -38,6 +39,7 @@
     notify?: (msg: string) => void;
     onClose: () => void;
     onUpgraded: () => void;
+    onChanged?: () => void;
   } = $props();
 
   let targetVersion = $state('');
@@ -176,7 +178,7 @@
         body: { auto_heal_enabled: autoHeal }
       }));
       notify?.(`Auto-heal ${autoHeal ? 'enabled' : 'disabled'} for ${clusterName}.`);
-      onUpgraded();
+      onChanged?.();
     } catch (err) {
       error = message(err);
     } finally {
