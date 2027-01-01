@@ -42,6 +42,10 @@ fi
 port=$(docker port "$container" 5432/tcp)
 port=${port##*:}
 docker exec "$container" createdb -U latticeve_test latticeve_local_access_disposable_test
+docker exec "$container" createdb -U latticeve_test latticeve_upgrade_disposable_test
+docker exec "$container" createdb -U latticeve_test latticeve_backups_disposable_test
 LATTICEVE_TEST_DATABASE_URL="postgres://latticeve_test@127.0.0.1:${port}/latticeve_disposable_test?sslmode=disable" \
 LATTICEVE_TEST_LOCAL_ACCESS_DATABASE_URL="postgres://latticeve_test@127.0.0.1:${port}/latticeve_local_access_disposable_test?sslmode=disable" \
-	go test ./internal/database -run '^(TestMigrateAndReadyPostgres|TestLocalAccessPostgres)$' -count=1
+LATTICEVE_TEST_UPGRADE_DATABASE_URL="postgres://latticeve_test@127.0.0.1:${port}/latticeve_upgrade_disposable_test?sslmode=disable" \
+LATTICEVE_TEST_BACKUPS_DATABASE_URL="postgres://latticeve_test@127.0.0.1:${port}/latticeve_backups_disposable_test?sslmode=disable" \
+	go test ./internal/database -run '^(TestMigrateAndReadyPostgres|TestLocalAccessPostgres|TestIncrementalMigrationUpgradesPostgres|TestBackupsAndVMClonePostgres)$' -count=1
