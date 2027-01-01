@@ -388,20 +388,21 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 		}
 
 		var vmPoolID, preferredPoolID, vmDiskID pgtype.Text
-		var vmRuntime, tplFormat, tplKernelVersion, tplKernelSHA256, cloudInitUserData, cloudInitNetCfg, mmdsJSON, bootArgs string
+		var vmRuntime, vmFirmware, tplFormat, tplKernelVersion, tplKernelSHA256, cloudInitUserData, cloudInitNetCfg, mmdsJSON, bootArgs string
+		var vmTPMEnabled bool
 		var bootISOID, bootISOSHA256 string
 		var bootISOSizeBytes int64
 		var bootISOBootable bool
 		var cloudInitEncrypted bool
 		if err := tx.QueryRow(ctx, `SELECT vm.name, coalesce(vm.template_id::text, ''), coalesce(t.format, 'raw'), coalesce(t.kernel_version, ''), coalesce(t.kernel_sha256, ''),
-			vm.runtime, vm.cpus, vm.memory_bytes, vm.root_disk_bytes,
+			vm.runtime, vm.firmware, vm.tpm_enabled, vm.cpus, vm.memory_bytes, vm.root_disk_bytes,
 			vm.storage_pool_id::text, vm.preferred_storage_pool_id::text, vm.root_disk_id::text, vm.cloud_init_user_data, vm.cloud_init_network_config, vm.mmds_json, vm.boot_args, vm.cloud_init_encrypted,
 			coalesce(iso.id::text, ''), coalesce(encode(iso.raw_sha256, 'hex'), ''), coalesce(iso.size_bytes, 0), coalesce(iso.bootable, false)
 		FROM latticeve.virtual_machines vm
 		LEFT JOIN latticeve.templates t ON t.id = vm.template_id
 		LEFT JOIN latticeve.isos iso ON iso.id = vm.iso_id AND iso.state = 'ready' AND iso.raw_sha256 IS NOT NULL
 		WHERE vm.id = $1 AND vm.project_id = $2 FOR UPDATE OF vm`,
-			vmID, projectID).Scan(&vmName, &templateID, &tplFormat, &tplKernelVersion, &tplKernelSHA256, &vmRuntime, &cpus, &memoryBytes, &rootDiskBytes, &vmPoolID, &preferredPoolID, &vmDiskID, &cloudInitUserData, &cloudInitNetCfg, &mmdsJSON, &bootArgs, &cloudInitEncrypted,
+			vmID, projectID).Scan(&vmName, &templateID, &tplFormat, &tplKernelVersion, &tplKernelSHA256, &vmRuntime, &vmFirmware, &vmTPMEnabled, &cpus, &memoryBytes, &rootDiskBytes, &vmPoolID, &preferredPoolID, &vmDiskID, &cloudInitUserData, &cloudInitNetCfg, &mmdsJSON, &bootArgs, &cloudInitEncrypted,
 			&bootISOID, &bootISOSHA256, &bootISOSizeBytes, &bootISOBootable); err != nil {
 			return catalog.HostVMTask{}, false, err
 		}
@@ -428,6 +429,8 @@ func (c *Catalog) ClaimHostVMTask(ctx context.Context, hostID string, fingerprin
 			VMName:           vmName,
 			Runtime:          vmRuntime,
 			Architecture:     arch,
+			Firmware:         vmFirmware,
+			TPMEnabled:       vmTPMEnabled,
 			CPUs:             cpus,
 			MemoryBytes:      memoryBytes,
 			RootDiskBytes:    rootDiskBytes,

@@ -197,6 +197,12 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("GET /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) { listVMs(projects)(w, r) }))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, createVM(projects)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/actions", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, queueVMAction(projects)))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/resize", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, resizeVM(projects)))
+		mux.Handle("GET /api/v1/projects/{projectID}/vms/{vmID}/nics", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+			listVMNICs(projects)(w, r)
+		}))
+		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/nics", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, attachVMNIC(projects)))
+		mux.Handle("DELETE /api/v1/projects/{projectID}/vms/{vmID}/nics/{portID}", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, detachVMNIC(projects)))
 		mux.Handle("POST /api/v1/projects/{projectID}/vms/{vmID}/migrate", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.Operate, migrateVM(vmMaturity)))
 		mux.Handle("GET /api/v1/projects/{projectID}/vms/{vmID}/migrations", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listVMMigrations(vmMaturity)(w, r)
@@ -1387,6 +1393,8 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 		OSType             string `json:"os_type"`
 		Format             string `json:"format"`
 		Architecture       string `json:"architecture"`
+		Firmware           string `json:"firmware"`
+		TPMEnabled         bool   `json:"tpm_enabled"`
 		K3sVersion         string `json:"k3s_version"`
 		MinimumCPUs        int    `json:"minimum_cpus"`
 		MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
@@ -1407,7 +1415,17 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 		if input.Architecture == "" {
 			input.Architecture = "amd64"
 		}
+		input.Firmware = strings.ToLower(strings.TrimSpace(input.Firmware))
+		if input.Firmware == "" {
+			input.Firmware = "bios"
+		}
 		switch {
+		case input.Firmware != "bios" && input.Firmware != "uefi" && input.Firmware != "uefi_secure":
+			writeProblem(w, "firmware must be bios, uefi, or uefi_secure", http.StatusBadRequest)
+			return
+		case input.Format == "firecracker_ext4" && (input.Firmware != "bios" || input.TPMEnabled):
+			writeProblem(w, "UEFI firmware and vTPM are only supported for KVM (raw) templates, not Firecracker", http.StatusBadRequest)
+			return
 		case !validText(input.Name, 128, true):
 			writeProblem(w, "name must be 1-128 characters", http.StatusBadRequest)
 			return
@@ -1449,7 +1467,7 @@ func createTemplate(store catalog.VMConfigurations, importAvailable bool) http.H
 				return
 			}
 		}
-		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, Format: input.Format, Architecture: input.Architecture, K3sVersion: strings.TrimSpace(input.K3sVersion), MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes, SourceURL: input.SourceURL, SourceSHA256: sourceSHA})
+		item, err := store.CreateTemplate(r.Context(), catalog.TemplateSpec{Name: input.Name, ImageRef: input.ImageRef, OSType: input.OSType, Format: input.Format, Architecture: input.Architecture, Firmware: input.Firmware, TPMEnabled: input.TPMEnabled, K3sVersion: strings.TrimSpace(input.K3sVersion), MinimumCPUs: input.MinimumCPUs, MinimumMemoryBytes: input.MinimumMemoryBytes, SourceURL: input.SourceURL, SourceSHA256: sourceSHA})
 		if errors.Is(err, catalog.ErrConflict) {
 			writeProblem(w, "template name already exists", http.StatusConflict)
 			return
@@ -1881,11 +1899,14 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			ISOID             string                   `json:"iso_id"`
 			OfferingID        string                   `json:"offering_id"`
 			RootDiskBytes     int64                    `json:"root_disk_bytes"`
-			DataDisks         []catalog.VMDataDiskSpec `json:"data_disks"`
-			NetworkID         string                   `json:"network_id"`
-			StoragePoolID     string                   `json:"storage_pool_id"`
-			CloudInitUserData string                   `json:"cloud_init_user_data"`
-			SSHKeyIDs         []string                 `json:"ssh_key_ids"`
+			DataDisks            []catalog.VMDataDiskSpec `json:"data_disks"`
+			NetworkID            string                   `json:"network_id"`
+			AdditionalNetworkIDs []string                 `json:"additional_network_ids"`
+			StoragePoolID        string                   `json:"storage_pool_id"`
+			Firmware             string                   `json:"firmware"`
+			TPMEnabled           *bool                    `json:"tpm_enabled"`
+			CloudInitUserData    string                   `json:"cloud_init_user_data"`
+			SSHKeyIDs            []string                 `json:"ssh_key_ids"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -1920,6 +1941,15 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 			return
 		case input.NetworkID != "" && !catalog.ValidUUID(input.NetworkID):
 			writeProblem(w, "network_id must be a valid UUID", http.StatusBadRequest)
+			return
+		case len(input.AdditionalNetworkIDs) > 7:
+			writeProblem(w, "at most 7 additional_network_ids are allowed per VM (8 total NICs)", http.StatusBadRequest)
+			return
+		case len(input.AdditionalNetworkIDs) > 0 && input.NetworkID == "":
+			writeProblem(w, "network_id is required when specifying additional_network_ids", http.StatusBadRequest)
+			return
+		case strings.TrimSpace(input.Firmware) != "" && strings.ToLower(strings.TrimSpace(input.Firmware)) != "bios" && strings.ToLower(strings.TrimSpace(input.Firmware)) != "uefi" && strings.ToLower(strings.TrimSpace(input.Firmware)) != "uefi_secure":
+			writeProblem(w, "firmware must be bios, uefi, or uefi_secure", http.StatusBadRequest)
 			return
 		case input.StoragePoolID != "" && !catalog.ValidUUID(input.StoragePoolID):
 			writeProblem(w, "storage_pool_id must be a valid UUID", http.StatusBadRequest)
@@ -1958,10 +1988,13 @@ func createVM(projects catalog.Projects) func(http.ResponseWriter, *http.Request
 				ISOID:             input.ISOID,
 				OfferingID:        input.OfferingID,
 				RootDiskBytes:     input.RootDiskBytes,
-				DataDisks:         input.DataDisks,
-				NetworkID:         input.NetworkID,
-				StoragePoolID:     input.StoragePoolID,
-				CloudInitUserData: input.CloudInitUserData,
+				DataDisks:            input.DataDisks,
+				NetworkID:            input.NetworkID,
+				AdditionalNetworkIDs: input.AdditionalNetworkIDs,
+				StoragePoolID:        input.StoragePoolID,
+				Firmware:             strings.ToLower(strings.TrimSpace(input.Firmware)),
+				TPMEnabled:           input.TPMEnabled,
+				CloudInitUserData:    input.CloudInitUserData,
 				SSHKeyIDs:         input.SSHKeyIDs,
 				IdempotencyKey:    key,
 			})

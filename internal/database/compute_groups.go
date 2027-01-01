@@ -840,13 +840,16 @@ func (c *Catalog) queueAutoScaleVMAction(ctx context.Context, projectID, vmID, a
 	return tx.Commit(ctx)
 }
 
-const isoSelectColumns = `i.id::text, COALESCE(i.project_id::text, ''), i.name, i.url, i.os_type, i.architecture, i.bootable, i.size_bytes,
+const isoSelectColumns = `i.id::text, COALESCE(i.project_id::text, ''), i.name, i.url, i.os_type, i.architecture, i.firmware, i.tpm_enabled, i.bootable, i.size_bytes,
 	COALESCE(encode(i.raw_sha256, 'hex'), ''), i.import_error, i.state,
 	COALESCE(i.attached_vm_id::text, ''), i.created_at, i.updated_at, i.source_url, i.source_sha256`
 
+const isoReturningColumns = `id::text, COALESCE(project_id::text, ''), name, url, os_type, architecture, firmware, tpm_enabled, bootable, size_bytes,
+			COALESCE(encode(raw_sha256, 'hex'), ''), import_error, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at, source_url, source_sha256`
+
 func scanISO(row interface{ Scan(...any) error }) (catalog.ISO, error) {
 	var item catalog.ISO
-	err := row.Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Architecture, &item.Bootable,
+	err := row.Scan(&item.ID, &item.ProjectID, &item.Name, &item.URL, &item.OSType, &item.Architecture, &item.Firmware, &item.TPMEnabled, &item.Bootable,
 		&item.SizeBytes, &item.RawSHA256, &item.ImportError, &item.State, &item.AttachedVMID,
 		&item.CreatedAt, &item.UpdatedAt, &item.SourceURL, &item.SourceSHA256)
 	if err == nil {
@@ -860,7 +863,7 @@ func (c *Catalog) ListISOs(ctx context.Context, projectID string) ([]catalog.ISO
 	if !catalog.ValidUUID(projectID) {
 		return nil, catalog.ErrInvalidSpecification
 	}
-	rows, err := c.pool.Query(ctx, `SELECT i.id::text, COALESCE(i.project_id::text, ''), i.name, i.url, i.os_type, i.architecture, i.bootable, i.size_bytes,
+	rows, err := c.pool.Query(ctx, `SELECT i.id::text, COALESCE(i.project_id::text, ''), i.name, i.url, i.os_type, i.architecture, i.firmware, i.tpm_enabled, i.bootable, i.size_bytes,
 			COALESCE(encode(i.raw_sha256, 'hex'), ''), i.import_error, i.state,
 			CASE WHEN vm.project_id = $1 THEN COALESCE(i.attached_vm_id::text, '') ELSE '' END,
 			i.created_at, i.updated_at, i.source_url, i.source_sha256
@@ -930,6 +933,13 @@ func (c *Catalog) CreateISO(ctx context.Context, spec catalog.ISOSpec) (catalog.
 	if arch != "amd64" && arch != "arm64" {
 		return catalog.ISO{}, catalog.ErrInvalidSpecification
 	}
+	firmware := strings.ToLower(strings.TrimSpace(spec.Firmware))
+	if firmware == "" {
+		firmware = "bios"
+	}
+	if firmware != "bios" && firmware != "uefi" && firmware != "uefi_secure" {
+		return catalog.ISO{}, fmt.Errorf("%w: firmware must be bios, uefi, or uefi_secure", catalog.ErrInvalidSpecification)
+	}
 	bootable := true
 	if spec.Bootable != nil {
 		bootable = *spec.Bootable
@@ -943,11 +953,10 @@ func (c *Catalog) CreateISO(ctx context.Context, spec catalog.ISOSpec) (catalog.
 		return catalog.ISO{}, err
 	}
 	item, err := scanISO(c.pool.QueryRow(ctx, `INSERT INTO latticeve.isos
-		(id, project_id, name, url, source_url, source_sha256, os_type, architecture, bootable, size_bytes, state)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		RETURNING id::text, COALESCE(project_id::text, ''), name, url, os_type, architecture, bootable, size_bytes,
-			COALESCE(encode(raw_sha256, 'hex'), ''), import_error, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at, source_url, source_sha256`,
-		id, spec.ProjectID, name, rawURL, sourceURL, sourceSHA256, osType, arch, bootable, spec.SizeBytes, state))
+		(id, project_id, name, url, source_url, source_sha256, os_type, architecture, firmware, tpm_enabled, bootable, size_bytes, state)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+		RETURNING `+isoReturningColumns,
+		id, spec.ProjectID, name, rawURL, sourceURL, sourceSHA256, osType, arch, firmware, spec.TPMEnabled, bootable, spec.SizeBytes, state))
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -984,8 +993,7 @@ func (c *Catalog) AttachISO(ctx context.Context, projectID, isoID, vmID string) 
 		SET attached_vm_id = $3, updated_at = now()
 		WHERE id = $1 AND (project_id = $2 OR project_id IS NULL) AND state = 'ready'
 			AND raw_sha256 IS NOT NULL AND (attached_vm_id IS NULL OR attached_vm_id = $3)
-		RETURNING id::text, COALESCE(project_id::text, ''), name, url, os_type, architecture, bootable, size_bytes,
-			COALESCE(encode(raw_sha256, 'hex'), ''), import_error, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at, source_url, source_sha256`,
+		RETURNING `+isoReturningColumns,
 		isoID, projectID, vmID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.ISO{}, fmt.Errorf("%w: ISO must be ready in secondary storage and not already attached to another VM", catalog.ErrConflict)
@@ -1049,8 +1057,7 @@ func (c *Catalog) DetachISO(ctx context.Context, projectID, isoID string) (catal
 	item, err := scanISO(tx.QueryRow(ctx, `UPDATE latticeve.isos
 		SET attached_vm_id = NULL, updated_at = now()
 		WHERE id = $1
-		RETURNING id::text, COALESCE(project_id::text, ''), name, url, os_type, architecture, bootable, size_bytes,
-			COALESCE(encode(raw_sha256, 'hex'), ''), import_error, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at, source_url, source_sha256`,
+		RETURNING `+isoReturningColumns,
 		isoID))
 	if err != nil {
 		return catalog.ISO{}, err

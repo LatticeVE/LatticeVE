@@ -241,6 +241,8 @@ type Template struct {
 	OSType             string    `json:"os_type"`
 	Format             string    `json:"format"`
 	Architecture       string    `json:"architecture"`
+	Firmware           string    `json:"firmware,omitempty"`
+	TPMEnabled         bool      `json:"tpm_enabled,omitempty"`
 	MinimumCPUs        int       `json:"minimum_cpus"`
 	MinimumMemoryBytes int64     `json:"minimum_memory_bytes"`
 	RawSizeBytes       int64     `json:"raw_size_bytes,omitempty"`
@@ -277,6 +279,8 @@ type TemplateSpec struct {
 	OSType             string
 	Format             string
 	Architecture       string
+	Firmware           string
+	TPMEnabled         bool
 	K3sVersion         string
 	MinimumCPUs        int
 	MinimumMemoryBytes int64
@@ -521,17 +525,35 @@ type VMDataDiskSpec struct {
 }
 
 type VMCreateSpec struct {
-	Name              string
-	TemplateID        string
-	ISOID             string
-	OfferingID        string
-	RootDiskBytes     int64
-	DataDisks         []VMDataDiskSpec
-	NetworkID         string
-	StoragePoolID     string
-	CloudInitUserData string
-	SSHKeyIDs         []string
-	IdempotencyKey    string
+	Name                 string
+	TemplateID           string
+	ISOID                string
+	OfferingID           string
+	RootDiskBytes        int64
+	DataDisks            []VMDataDiskSpec
+	NetworkID            string
+	AdditionalNetworkIDs []string
+	StoragePoolID        string
+	Firmware             string
+	TPMEnabled           *bool
+	CloudInitUserData    string
+	SSHKeyIDs            []string
+	IdempotencyKey       string
+}
+
+type VMResizeSpec struct {
+	OfferingID string
+}
+
+type VMNICAttachSpec struct {
+	NetworkID string
+}
+
+type VMDay2Store interface {
+	ResizeVM(ctx context.Context, actor Principal, projectID, vmID string, spec VMResizeSpec) (VM, error)
+	ListVMNICs(ctx context.Context, projectID, vmID string) ([]Port, error)
+	AttachVMNIC(ctx context.Context, actor Principal, projectID, vmID string, spec VMNICAttachSpec) (Port, error)
+	DetachVMNIC(ctx context.Context, actor Principal, projectID, vmID, portID string) error
 }
 
 type VM struct {
@@ -542,6 +564,8 @@ type VM struct {
 	ISOID                  string    `json:"iso_id,omitempty"`
 	OfferingID             string    `json:"offering_id"`
 	Runtime                string    `json:"runtime"`
+	Firmware               string    `json:"firmware,omitempty"`
+	TPMEnabled             bool      `json:"tpm_enabled,omitempty"`
 	State                  string    `json:"state"`
 	CPUs                   int       `json:"cpus"`
 	MemoryBytes            int64     `json:"memory_bytes"`
@@ -593,6 +617,8 @@ type HostVMTask struct {
 	VMName         string            `json:"vm_name"`
 	Runtime        string            `json:"runtime,omitempty"`
 	Architecture   string            `json:"architecture"`
+	Firmware       string            `json:"firmware,omitempty"`
+	TPMEnabled     bool              `json:"tpm_enabled,omitempty"`
 	CPUs           int               `json:"cpus"`
 	MemoryBytes    int64             `json:"memory_bytes"`
 	RootDiskBytes  int64             `json:"root_disk_bytes"`
@@ -1394,6 +1420,8 @@ type ISO struct {
 	URL          string    `json:"url,omitempty"`
 	OSType       string    `json:"os_type"`
 	Architecture string    `json:"architecture,omitempty"`
+	Firmware     string    `json:"firmware,omitempty"`
+	TPMEnabled   bool      `json:"tpm_enabled,omitempty"`
 	Bootable     bool      `json:"bootable"`
 	SizeBytes    int64     `json:"size_bytes"`
 	RawSHA256    string    `json:"raw_sha256,omitempty"`
@@ -1424,6 +1452,8 @@ type ISOSpec struct {
 	SourceSHA256  string
 	OSType        string
 	Architecture  string
+	Firmware      string
+	TPMEnabled    bool
 	Bootable      *bool
 	SizeBytes     int64
 	UploadPending bool

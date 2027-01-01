@@ -179,3 +179,84 @@ func TestLibvirtManagerLifecycle(t *testing.T) {
 		t.Fatalf("unexpected migrate calls: %v", runner.calls)
 	}
 }
+
+type nvramLibvirtRunner struct {
+	calls [][]string
+}
+
+func (r *nvramLibvirtRunner) Run(_ context.Context, args ...string) ([]byte, error) {
+	r.calls = append(r.calls, append([]string(nil), args...))
+	if len(args) > 0 && args[0] == "domstate" {
+		return []byte("shut off\n"), nil
+	}
+	if len(args) == 2 && args[0] == "undefine" {
+		return []byte("error: Requested operation is not valid: cannot undefine domain with nvram"), errors.New("exit 1")
+	}
+	return nil, nil
+}
+
+func TestRenderDomainXMLUEFISecureBootAndTPM(t *testing.T) {
+	uefiXML, err := RenderDomainXML(DomainSpec{
+		VMID:         "00000000-0000-4000-8000-000000000010",
+		Name:         "win11",
+		Architecture: "amd64",
+		Firmware:     "uefi_secure",
+		TPMEnabled:   true,
+		CPUs:         4,
+		MemoryBytes:  4 << 30,
+		DiskPath:     "/var/lib/latticeve/pools/p1/d10/root.qcow2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(uefiXML)
+	for _, want := range []string{
+		`<os firmware="efi">`,
+		`<feature enabled="yes" name="enrolled-keys"></feature>`,
+		`<feature enabled="yes" name="secure-boot"></feature>`,
+		`<smm state="on"></smm>`,
+		`<tpm model="tpm-crb">`,
+		`<backend type="emulator" version="2.0"></backend>`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %s in UEFI Secure Boot XML:\n%s", want, s)
+		}
+	}
+
+	plainUEFI, err := RenderDomainXML(DomainSpec{
+		VMID:         "00000000-0000-4000-8000-000000000011",
+		Name:         "linux-uefi",
+		Architecture: "arm64",
+		Firmware:     "uefi",
+		CPUs:         2,
+		MemoryBytes:  2 << 30,
+		DiskPath:     "/var/lib/latticeve/pools/p1/d11/root.qcow2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(plainUEFI), `<os firmware="efi">`) || strings.Contains(string(plainUEFI), `secure-boot`) || strings.Contains(string(plainUEFI), `<tpm`) {
+		t.Fatalf("unexpected plain UEFI XML:\n%s", plainUEFI)
+	}
+
+	if _, err := RenderDomainXML(DomainSpec{
+		VMID:         "00000000-0000-4000-8000-000000000012",
+		Name:         "bad-fw",
+		Architecture: "amd64",
+		Firmware:     "coreboot",
+		CPUs:         1,
+		MemoryBytes:  1 << 30,
+		DiskPath:     "/var/lib/latticeve/pools/p1/d12/root.qcow2",
+	}); err == nil {
+		t.Fatal("expected unsupported firmware to be rejected")
+	}
+
+	runner := &nvramLibvirtRunner{}
+	mgr := NewLibvirtManager(runner)
+	if err := mgr.UndefineDomain(context.Background(), "00000000-0000-4000-8000-000000000010"); err != nil {
+		t.Fatalf("UndefineDomain with nvram retry failed: %v", err)
+	}
+	if len(runner.calls) != 3 || strings.Join(runner.calls[2], " ") != "undefine 00000000-0000-4000-8000-000000000010 --nvram" {
+		t.Fatalf("expected --nvram retry, got %v", runner.calls)
+	}
+}

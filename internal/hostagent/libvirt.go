@@ -43,6 +43,8 @@ type DomainSpec struct {
 	VMID         string
 	Name         string
 	Architecture string
+	Firmware     string
+	TPMEnabled   bool
 	CPUs         int
 	MemoryBytes  int64
 	DiskPath     string
@@ -87,6 +89,13 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 			!validUUID(iface.OVNPort) {
 			return nil, errors.New("invalid libvirt OVS interface specification")
 		}
+	}
+	firmware := strings.ToLower(strings.TrimSpace(spec.Firmware))
+	if firmware == "" {
+		firmware = "bios"
+	}
+	if firmware != "bios" && firmware != "uefi" && firmware != "uefi_secure" {
+		return nil, fmt.Errorf("unsupported domain firmware %q", spec.Firmware)
 	}
 	arch, machine, videoModelType := "x86_64", "q35", "vga"
 	switch spec.Architecture {
@@ -186,6 +195,14 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 	type video struct {
 		Model videoModel `xml:"model"`
 	}
+	type tpmBackend struct {
+		Type    string `xml:"type,attr"`
+		Version string `xml:"version,attr"`
+	}
+	type tpmDevice struct {
+		Model   string     `xml:"model,attr"`
+		Backend tpmBackend `xml:"backend"`
+	}
 	type devices struct {
 		Disks      []disk            `xml:"disk"`
 		Interfaces []domainInterface `xml:"interface"`
@@ -194,12 +211,23 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 		Graphics   []graphics        `xml:"graphics"`
 		Videos     []video           `xml:"video"`
 		RNGs       []rng             `xml:"rng"`
+		TPMs       []tpmDevice       `xml:"tpm,omitempty"`
 	}
 	type domainCPU struct {
 		Mode string `xml:"mode,attr"`
 	}
 	type osBoot struct {
 		Dev string `xml:"dev,attr"`
+	}
+	type osFirmwareFeature struct {
+		Enabled string `xml:"enabled,attr"`
+		Name    string `xml:"name,attr"`
+	}
+	type osFirmware struct {
+		Features []osFirmwareFeature `xml:"feature"`
+	}
+	type smmFeature struct {
+		State string `xml:"state,attr"`
 	}
 	type domain struct {
 		XMLName xml.Name  `xml:"domain"`
@@ -210,12 +238,15 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 		VCPU    int       `xml:"vcpu"`
 		CPU     domainCPU `xml:"cpu"`
 		OS      struct {
-			Type osType   `xml:"type"`
-			Boot []osBoot `xml:"boot"`
+			FirmwareAttr string      `xml:"firmware,attr,omitempty"`
+			Type         osType      `xml:"type"`
+			Firmware     *osFirmware `xml:"firmware,omitempty"`
+			Boot         []osBoot    `xml:"boot"`
 		} `xml:"os"`
 		Features struct {
-			ACPI *struct{} `xml:"acpi"`
-			APIC *struct{} `xml:"apic"`
+			ACPI *struct{}   `xml:"acpi"`
+			APIC *struct{}   `xml:"apic"`
+			SMM  *smmFeature `xml:"smm,omitempty"`
 		} `xml:"features"`
 		Devices devices `xml:"devices"`
 	}
@@ -307,6 +338,26 @@ func RenderDomainXML(spec DomainSpec) ([]byte, error) {
 		},
 	}
 	doc.OS.Type = osType{Arch: arch, Machine: machine, Value: "hvm"}
+	if firmware == "uefi" || firmware == "uefi_secure" {
+		doc.OS.FirmwareAttr = "efi"
+		if firmware == "uefi_secure" {
+			doc.OS.Firmware = &osFirmware{
+				Features: []osFirmwareFeature{
+					{Enabled: "yes", Name: "enrolled-keys"},
+					{Enabled: "yes", Name: "secure-boot"},
+				},
+			}
+			if arch == "x86_64" {
+				doc.Features.SMM = &smmFeature{State: "on"}
+			}
+		}
+	}
+	if spec.TPMEnabled {
+		doc.Devices.TPMs = []tpmDevice{{
+			Model:   "tpm-crb",
+			Backend: tpmBackend{Type: "emulator", Version: "2.0"},
+		}}
+	}
 	if spec.BootISOPath != "" && spec.BootFromISO {
 		doc.OS.Boot = []osBoot{{Dev: "cdrom"}, {Dev: "hd"}}
 	} else {
@@ -545,6 +596,17 @@ func (m *LibvirtManager) UndefineDomain(ctx context.Context, vmID string) error 
 		}
 	}
 	if out, err := m.runner.Run(ctx, "undefine", id); err != nil {
+		if strings.Contains(strings.ToLower(string(out)), "nvram") {
+			if out2, err2 := m.runner.Run(ctx, "undefine", id, "--nvram"); err2 == nil {
+				return nil
+			} else {
+				s2, err3 := m.DomainState(ctx, id)
+				if err3 == nil && s2 == "missing" {
+					return nil
+				}
+				return fmt.Errorf("virsh undefine --nvram: %w (%s)", err2, strings.TrimSpace(string(out2)))
+			}
+		}
 		s2, err2 := m.DomainState(ctx, id)
 		if err2 == nil && s2 == "missing" {
 			return nil

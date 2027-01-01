@@ -460,6 +460,8 @@ func createProjectTemplate(pc catalog.ProjectCatalog, importAvailable bool) func
 			OSType             string `json:"os_type"`
 			Format             string `json:"format"`
 			Architecture       string `json:"architecture"`
+			Firmware           string `json:"firmware"`
+			TPMEnabled         bool   `json:"tpm_enabled"`
 			K3sVersion         string `json:"k3s_version"`
 			MinimumCPUs        int    `json:"minimum_cpus"`
 			MinimumMemoryBytes int64  `json:"minimum_memory_bytes"`
@@ -477,6 +479,18 @@ func createProjectTemplate(pc catalog.ProjectCatalog, importAvailable bool) func
 		input.Architecture = strings.TrimSpace(input.Architecture)
 		if input.Architecture == "" {
 			input.Architecture = "amd64"
+		}
+		input.Firmware = strings.ToLower(strings.TrimSpace(input.Firmware))
+		if input.Firmware == "" {
+			input.Firmware = "bios"
+		}
+		if input.Firmware != "bios" && input.Firmware != "uefi" && input.Firmware != "uefi_secure" {
+			writeProblem(w, "firmware must be bios, uefi, or uefi_secure", http.StatusBadRequest)
+			return
+		}
+		if input.Format == "firecracker_ext4" && (input.Firmware != "bios" || input.TPMEnabled) {
+			writeProblem(w, "UEFI firmware and vTPM are only supported for KVM (raw) templates, not Firecracker", http.StatusBadRequest)
+			return
 		}
 		if !validText(input.Name, 128, true) || !utf8.ValidString(input.ImageRef) || strings.ContainsRune(input.ImageRef, '\x00') || len(input.ImageRef) < 1 || len(input.ImageRef) > 2048 || !validText(input.OSType, 128, true) || (input.Format != "raw" && input.Format != "firecracker_ext4") || (input.Architecture != "amd64" && input.Architecture != "arm64") || input.MinimumCPUs <= 0 || input.MinimumMemoryBytes <= 0 {
 			writeProblem(w, "valid name, image_ref, os_type, format, architecture, minimum_cpus, and minimum_memory_bytes are required", http.StatusBadRequest)
@@ -510,6 +524,8 @@ func createProjectTemplate(pc catalog.ProjectCatalog, importAvailable bool) func
 			OSType:             input.OSType,
 			Format:             input.Format,
 			Architecture:       input.Architecture,
+			Firmware:           input.Firmware,
+			TPMEnabled:         input.TPMEnabled,
 			K3sVersion:         input.K3sVersion,
 			MinimumCPUs:        input.MinimumCPUs,
 			MinimumMemoryBytes: input.MinimumMemoryBytes,

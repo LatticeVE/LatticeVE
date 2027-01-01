@@ -11,6 +11,8 @@
   import K3sPodLogsModal from './K3sPodLogsModal.svelte';
   import K3sUpgradeModal from './K3sUpgradeModal.svelte';
   import VmMigrateModal from './VmMigrateModal.svelte';
+  import VmResizeModal from './detail/VmResizeModal.svelte';
+  import VmNetworkTab from './detail/VmNetworkTab.svelte';
   import VmSecurityGroups from './VmSecurityGroups.svelte';
   import type { Catalog } from './catalog.svelte';
   import { message } from './catalog.svelte';
@@ -91,6 +93,7 @@
   let etcdSnapBusy = $state(false);
   let lbSyncBusy = $state(false);
   let migrateModalOpen = $state(false);
+  let resizeModalOpen = $state(false);
   let snapshotPolicies = $state<Promise<SnapshotPolicyListResponse | { error: string }> | undefined>(undefined);
   let policyName = $state('');
   let policyInterval = $state(1440);
@@ -1021,7 +1024,9 @@
       <div class="property">
         <dt>{displayName ? rawLabel.replace(/ ID$/, '') : rawLabel}</dt>
         <dd>
-          {#if key === 'state' || key === 'status'}<Badge value={String(value)}/>
+          {#if key === 'firmware'}
+            {value === 'uefi_secure' ? 'UEFI + Secure Boot' : value === 'uefi' ? 'UEFI' : 'BIOS'}
+          {:else if key === 'state' || key === 'status'}<Badge value={String(value)}/>
           {:else if value == null || value === ''}<span class="muted">—</span>
           {:else if typeof value === 'boolean'}{value ? 'Yes' : 'No'}
           {:else if key.endsWith('_bytes')}<span class="mono" title={String(value)}>{bytes(Number(value))}</span>
@@ -1088,6 +1093,13 @@
             <button class="btn" type="button" onclick={() => request('eject-iso', [row])}><Disc size={14}/>Eject ISO</button>
           {/if}
           {#if row.state === 'stopped' || row.state === 'running'}
+            <button
+              class="btn"
+              type="button"
+              disabled={row.state !== 'stopped' || !!row.k3s_cluster_id}
+              title={row.k3s_cluster_id ? 'Managed K3s node instance types cannot be resized directly' : row.state !== 'stopped' ? 'Stop the instance before resizing its instance type' : 'Change vCPU and memory instance type'}
+              onclick={() => resizeModalOpen = true}
+            ><ArrowUpCircle size={14}/>Resize</button>
             <button
               class="btn"
               type="button"
@@ -2068,36 +2080,21 @@
                 </section>
               </div>
             {:else if label === 'Networking'}
-              {#if vmPortsError}
-                <p class="error">{vmPortsError}</p>
-              {:else if vmPortsLoading}
-                <p class="muted">Loading ports…</p>
-              {:else if vmPortsData?.length}
-                <table class="sub-table">
-                  <thead><tr><th>MAC address</th><th>State</th><th>IP addresses</th><th>Floating IP</th><th>Security groups</th><th></th></tr></thead>
-                  <tbody>
-                    {#each vmPortsData as port (port.id)}
-                      {const portSGs = $derived(vmSGByPortID[port.id] ?? [])}
-                      <tr>
-                        <td class="mono">{port.mac_address}</td>
-                        <td><Badge value={port.state}/></td>
-                        <td class="mono">{port.ip_addresses?.join(', ') || '—'}</td>
-                        <td class="mono">{port.floating_ip || '—'}</td>
-                        <td>
-                          {#if portSGs.length}
-                            <button type="button" class="link text-xs" onclick={() => tab = 'Security groups'}>
-                              {portSGs.map(s => s.name).join(', ')}
-                            </button>
-                          {:else}
-                            <button type="button" class="muted hover:text-ink text-xs" onclick={() => tab = 'Security groups'}>None</button>
-                          {/if}
-                        </td>
-                        <td class="text-right"><a class="link" href={resourceHref('ports', port.id, port)}>Inspect</a></td>
-                      </tr>
-                    {/each}
-                  </tbody>
-                </table>
-              {:else}<p class="muted">No VM ports found in project networks.</p>{/if}
+              <VmNetworkTab
+                projectID={row.project_id}
+                vmID={row.id}
+                vmState={row.state}
+                vmZoneID={row.host_id ? catalog.data.hosts.find(h => h.id === row.host_id)?.zone_id : undefined}
+                isK3sNode={!!row.k3s_cluster_id}
+                refreshTick={refreshTick + localTick}
+                {catalog}
+                {client}
+                sgByPortID={vmSGByPortID}
+                {resourceHref}
+                onOpenSecurityGroups={() => tab = 'Security groups'}
+                onChanged={() => refreshAll()}
+                {notify}
+              />
             {:else if label === 'Instances'}
               {const memberIDs = $derived((row.vm_ids ?? []) as string[])}
               <div class="row mb-4">
@@ -3188,6 +3185,22 @@
 </div>
 
 {#if kind === 'vms'}
+  <VmResizeModal
+    open={resizeModalOpen}
+    projectID={row.project_id}
+    vmID={row.id}
+    vmName={row.name}
+    vmState={row.state}
+    templateID={row.template_id}
+    currentOfferingID={row.offering_id}
+    currentCPUs={row.cpus}
+    currentMemoryBytes={row.memory_bytes}
+    currentRootDiskBytes={row.root_disk_bytes}
+    {catalog}
+    {client}
+    onClose={() => resizeModalOpen = false}
+    onResized={(name) => { notify(`Resized ${row.name} to ${name}.`); refreshAll(); }}
+  />
   <VmMigrateModal
     open={migrateModalOpen}
     projectID={row.project_id}

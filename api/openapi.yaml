@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: LatticeVE API
-  version: 0.3.0
+  version: 0.4.0
   description: >-
     Initial control-plane API. This contract describes implemented routes only;
     it does not imply VM, OVN, or Kubernetes lifecycle support.
@@ -5790,6 +5790,115 @@ paths:
                 properties:
                   snapshot: { $ref: '#/components/schemas/VMSnapshot' }
         '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/vms/{vmID}/resize:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Compute]
+      operationId: resizeVM
+      summary: Resize a stopped VM's instance type (vCPU and memory)
+      description: Changes offering_id, cpus, and memory_bytes on a stopped non-K3s VM while preserving root_disk_bytes. Enforces template minimums, project quota deltas, and current host capacity.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VMResizeInput' }
+      responses:
+        '200':
+          description: VM resized.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [vm]
+                properties:
+                  vm: { $ref: '#/components/schemas/VM' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422':
+          description: Target instance type does not meet template minimums or current host capacity.
+          content:
+            application/problem+json:
+              schema: { $ref: '#/components/schemas/Problem' }
+  /api/v1/projects/{projectID}/vms/{vmID}/nics:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Compute]
+      operationId: listVMNICs
+      summary: List network interfaces attached to a VM
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Attached network interfaces (primary NIC first).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VMNICListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [Compute]
+      operationId: attachVMNIC
+      summary: Attach an additional network interface to a stopped VM
+      description: Attaches a new port on the specified project network (up to 8 NICs total) in the same zone as the VM and refreshes cloud-init multi-NIC network configuration.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VMNICAttachInput' }
+      responses:
+        '201':
+          description: Network interface attached.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nic]
+                properties:
+                  nic: { $ref: '#/components/schemas/Port' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+  /api/v1/projects/{projectID}/vms/{vmID}/nics/{portID}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectID'
+      - name: vmID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: portID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Compute]
+      operationId: detachVMNIC
+      summary: Detach a network interface from a stopped VM
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Network interface detached and queued for OVN cleanup. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /api/v1/projects/{projectID}/vms/{vmID}/migrate:
     parameters:
       - $ref: '#/components/parameters/ProjectID'
@@ -6332,6 +6441,8 @@ paths:
                 source_sha256: { type: string, pattern: '^[0-9a-fA-F]{64}$', description: Optional SHA-256 checksum verified before marking the ISO ready. }
                 os_type: { type: string, default: linux }
                 architecture: { type: string, enum: [amd64, arm64], default: amd64 }
+                firmware: { type: string, enum: [bios, uefi, uefi_secure], default: bios, description: Default guest firmware mode inherited by VMs installed from this ISO. }
+                tpm_enabled: { type: boolean, default: false, description: Enable emulated vTPM 2.0 by default for VMs installed from this ISO. }
                 bootable: { type: boolean, default: true }
                 size_bytes: { type: integer, format: int64, minimum: 0 }
                 upload_pending: { type: boolean, description: Set true (or omit url and source_url) to upload an ISO file via /import. }
@@ -6974,12 +7085,38 @@ components:
           description: Optional additional data disks provisioned as attached project volumes (vdb..vdi) on initial boot.
           items: { $ref: '#/components/schemas/VMDataDiskInput' }
         network_id: { type: string, format: uuid }
+        additional_network_ids:
+          type: array
+          maxItems: 7
+          description: Optional additional project networks in the same zone for multi-NIC VMs (eth1..eth7; up to 8 total NICs). Requires network_id.
+          items: { type: string, format: uuid }
         storage_pool_id: { type: string, format: uuid }
+        firmware: { type: string, enum: [bios, uefi, uefi_secure], description: Optional guest firmware override for KVM VMs (defaults to template/ISO firmware). }
+        tpm_enabled: { type: boolean, description: Optional emulated vTPM 2.0 override for KVM VMs (defaults to template/ISO setting; requires swtpm on host). }
         cloud_init_user_data: { type: string, maxLength: 32768 }
         ssh_key_ids:
           type: array
           maxItems: 16
           items: { type: string, format: uuid }
+    VMResizeInput:
+      type: object
+      additionalProperties: false
+      required: [offering_id]
+      properties:
+        offering_id: { type: string, format: uuid, description: Target enabled instance type UUID. }
+    VMNICAttachInput:
+      type: object
+      additionalProperties: false
+      required: [network_id]
+      properties:
+        network_id: { type: string, format: uuid, description: Project network UUID in the same zone as the VM. }
+    VMNICListResponse:
+      type: object
+      required: [nics]
+      properties:
+        nics:
+          type: array
+          items: { $ref: '#/components/schemas/Port' }
     SMTPSettings:
       type: object
       required: [enabled, host, port, tls_mode, username, has_password, from_address, from_name, notify_invites, notify_alerts, alert_recipients, min_alert_severity]
@@ -7197,6 +7334,8 @@ components:
         iso_id: { type: string, format: uuid, description: Currently mounted CD-ROM ISO UUID, if any. }
         offering_id: { type: string, format: uuid }
         runtime: { type: string, enum: [libvirt, firecracker] }
+        firmware: { type: string, enum: [bios, uefi, uefi_secure], description: Guest firmware mode (bios, uefi, or uefi_secure for KVM VMs). }
+        tpm_enabled: { type: boolean, description: Whether an emulated vTPM 2.0 device is attached (KVM only). }
         state: { type: string, enum: [queued, provisioning, running, stopped, error, deleting, deleted] }
         cpus: { type: integer, minimum: 1 }
         memory_bytes: { type: integer, format: int64, minimum: 1 }
@@ -7454,6 +7593,8 @@ components:
         os_type: { type: string, minLength: 1, maxLength: 128 }
         format: { type: string, enum: [raw, firecracker_ext4], default: raw }
         architecture: { type: string, enum: [amd64, arm64], default: amd64 }
+        firmware: { type: string, enum: [bios, uefi, uefi_secure], default: bios, description: Default guest firmware mode for KVM (raw) templates. }
+        tpm_enabled: { type: boolean, default: false, description: Enable emulated vTPM 2.0 by default for KVM (raw) templates. }
         k3s_version: { type: string, maxLength: 64, description: Optional K3s version baked into a custom K3s template (e.g. v1.32.2+k3s1) so it appears as an upgrade target. }
         minimum_cpus: { type: integer, minimum: 1 }
         minimum_memory_bytes: { type: integer, format: int64, minimum: 1 }
@@ -7503,6 +7644,8 @@ components:
         os_type: { type: string }
         format: { type: string, enum: [raw, firecracker_ext4] }
         architecture: { type: string, enum: [amd64, arm64] }
+        firmware: { type: string, enum: [bios, uefi, uefi_secure] }
+        tpm_enabled: { type: boolean }
         minimum_cpus: { type: integer, minimum: 1 }
         minimum_memory_bytes: { type: integer, format: int64, minimum: 1 }
         raw_size_bytes: { type: integer, format: int64 }
@@ -8598,6 +8741,8 @@ components:
         url: { type: string }
         os_type: { type: string }
         architecture: { type: string, enum: [amd64, arm64] }
+        firmware: { type: string, enum: [bios, uefi, uefi_secure] }
+        tpm_enabled: { type: boolean }
         bootable: { type: boolean }
         size_bytes: { type: integer, format: int64 }
         raw_sha256: { type: string }
