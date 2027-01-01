@@ -305,6 +305,8 @@ func createISO(store catalog.ComputeGroupsStore, contentStoreConfigured bool) fu
 			SourceSHA256  string `json:"source_sha256"`
 			OSType        string `json:"os_type"`
 			Architecture  string `json:"architecture"`
+			Firmware      string `json:"firmware"`
+			TPMEnabled    bool   `json:"tpm_enabled"`
 			Bootable      *bool  `json:"bootable"`
 			SizeBytes     int64  `json:"size_bytes"`
 			UploadPending bool   `json:"upload_pending"`
@@ -348,6 +350,8 @@ func createISO(store catalog.ComputeGroupsStore, contentStoreConfigured bool) fu
 			SourceSHA256:  sha,
 			OSType:        input.OSType,
 			Architecture:  input.Architecture,
+			Firmware:      strings.ToLower(strings.TrimSpace(input.Firmware)),
+			TPMEnabled:    input.TPMEnabled,
 			Bootable:      input.Bootable,
 			SizeBytes:     input.SizeBytes,
 			UploadPending: uploadPending,

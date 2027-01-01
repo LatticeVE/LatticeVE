@@ -16,12 +16,14 @@ import (
 )
 
 const vmColumns = `id::text, project_id::text, name, coalesce(template_id::text, ''), coalesce(iso_id::text, ''), offering_id::text, runtime,
+	firmware, tpm_enabled,
 	state, cpus, memory_bytes, root_disk_bytes, coalesce(host_id::text, ''), coalesce(storage_pool_id::text, ''), coalesce(preferred_storage_pool_id::text, ''), coalesce(root_disk_id::text, ''),
 	desired_generation, observed_generation, created_at`
 
 func scanVMRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
 	var vm catalog.VM
 	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.ISOID, &vm.OfferingID, &vm.Runtime,
+		&vm.Firmware, &vm.TPMEnabled,
 		&vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.HostID, &vm.StoragePoolID, &vm.PreferredStoragePoolID, &vm.RootDiskID,
 		&vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt)
 	if err != nil {
@@ -78,22 +80,52 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 			StoragePoolID: poolID,
 		})
 	}
+	spec.Firmware = strings.ToLower(strings.TrimSpace(spec.Firmware))
+	if spec.Firmware != "" && spec.Firmware != "bios" && spec.Firmware != "uefi" && spec.Firmware != "uefi_secure" {
+		return catalog.VM{}, "", fmt.Errorf("%w: firmware must be bios, uefi, or uefi_secure", catalog.ErrInvalidSpecification)
+	}
+	if len(spec.AdditionalNetworkIDs) > 7 {
+		return catalog.VM{}, "", fmt.Errorf("%w: at most 7 additional_network_ids are allowed (8 total NICs)", catalog.ErrInvalidSpecification)
+	}
+	if len(spec.AdditionalNetworkIDs) > 0 && spec.NetworkID == "" {
+		return catalog.VM{}, "", fmt.Errorf("%w: network_id is required when specifying additional_network_ids", catalog.ErrInvalidSpecification)
+	}
+	seenNetIDs := make(map[string]struct{}, len(spec.AdditionalNetworkIDs)+1)
+	if spec.NetworkID != "" {
+		seenNetIDs[strings.ToLower(spec.NetworkID)] = struct{}{}
+	}
+	normalizedExtraNetIDs := make([]string, 0, len(spec.AdditionalNetworkIDs))
+	for i, netID := range spec.AdditionalNetworkIDs {
+		netID = strings.TrimSpace(netID)
+		if !catalog.ValidUUID(netID) {
+			return catalog.VM{}, "", fmt.Errorf("%w: additional_network_ids[%d] must be a valid UUID", catalog.ErrInvalidSpecification, i)
+		}
+		lower := strings.ToLower(netID)
+		if _, dup := seenNetIDs[lower]; dup {
+			return catalog.VM{}, "", fmt.Errorf("%w: duplicate network ID %s in additional_network_ids", catalog.ErrInvalidSpecification, netID)
+		}
+		seenNetIDs[lower] = struct{}{}
+		normalizedExtraNetIDs = append(normalizedExtraNetIDs, netID)
+	}
 	var cloudInitHash string
 	if spec.CloudInitUserData != "" {
 		sum := sha256.Sum256([]byte(spec.CloudInitUserData))
 		cloudInitHash = hex.EncodeToString(sum[:])
 	}
 	request, err := json.Marshal(struct {
-		Name            string                   `json:"name"`
-		TemplateID      string                   `json:"template_id,omitempty"`
-		ISOID           string                   `json:"iso_id,omitempty"`
-		OfferingID      string                   `json:"offering_id"`
-		RootDiskBytes   int64                    `json:"root_disk_bytes,omitempty"`
-		DataDisks       []catalog.VMDataDiskSpec `json:"data_disks,omitempty"`
-		NetworkID       string                   `json:"network_id,omitempty"`
-		StoragePoolID   string                   `json:"storage_pool_id,omitempty"`
-		CloudInitSHA256 string                   `json:"cloud_init_sha256,omitempty"`
-	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.ISOID, spec.OfferingID, spec.RootDiskBytes, normalizedDisks, spec.NetworkID, spec.StoragePoolID, cloudInitHash})
+		Name                 string                   `json:"name"`
+		TemplateID           string                   `json:"template_id,omitempty"`
+		ISOID                string                   `json:"iso_id,omitempty"`
+		OfferingID           string                   `json:"offering_id"`
+		RootDiskBytes        int64                    `json:"root_disk_bytes,omitempty"`
+		DataDisks            []catalog.VMDataDiskSpec `json:"data_disks,omitempty"`
+		NetworkID            string                   `json:"network_id,omitempty"`
+		AdditionalNetworkIDs []string                 `json:"additional_network_ids,omitempty"`
+		StoragePoolID        string                   `json:"storage_pool_id,omitempty"`
+		Firmware             string                   `json:"firmware,omitempty"`
+		TPMEnabled           *bool                    `json:"tpm_enabled,omitempty"`
+		CloudInitSHA256      string                   `json:"cloud_init_sha256,omitempty"`
+	}{strings.TrimSpace(spec.Name), spec.TemplateID, spec.ISOID, spec.OfferingID, spec.RootDiskBytes, normalizedDisks, spec.NetworkID, normalizedExtraNetIDs, spec.StoragePoolID, spec.Firmware, spec.TPMEnabled, cloudInitHash})
 	if err != nil {
 		return catalog.VM{}, "", err
 	}
@@ -132,13 +164,14 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	}
 	var cpus, minCPUs int
 	var memoryBytes, diskBytes, minMemoryBytes, tplRawSize int64
-	var tplFormat string
+	var tplFormat, sourceFirmware string
+	var sourceTPM bool
 	if hasTemplate {
-		err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes, t.format, coalesce(t.raw_size_bytes, 0)
+		err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, t.minimum_cpus, t.minimum_memory_bytes, t.format, coalesce(t.raw_size_bytes, 0), t.firmware, t.tpm_enabled
 			FROM latticeve.vm_offerings o CROSS JOIN latticeve.templates t
 			WHERE o.id=$1 AND o.state='enabled' AND (o.project_id IS NULL OR o.project_id=$3)
 				AND t.id=$2 AND t.state='ready' AND (t.project_id IS NULL OR t.project_id=$3) FOR SHARE OF o,t`,
-			spec.OfferingID, spec.TemplateID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes, &tplFormat, &tplRawSize)
+			spec.OfferingID, spec.TemplateID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &minCPUs, &minMemoryBytes, &tplFormat, &tplRawSize, &sourceFirmware, &sourceTPM)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.VM{}, "", fmt.Errorf("%w: instance type or ready template not found in project", catalog.ErrNotFound)
 		}
@@ -163,11 +196,11 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	} else {
 		var isoBootable, isoStored bool
 		var isoAttachedVM string
-		err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, i.bootable, (i.raw_sha256 IS NOT NULL), coalesce(i.attached_vm_id::text, '')
+		err = tx.QueryRow(ctx, `SELECT o.cpus, o.memory_bytes, o.root_disk_bytes, i.bootable, (i.raw_sha256 IS NOT NULL), coalesce(i.attached_vm_id::text, ''), i.firmware, i.tpm_enabled
 				FROM latticeve.vm_offerings o CROSS JOIN latticeve.isos i
 				WHERE o.id=$1 AND o.state='enabled' AND (o.project_id IS NULL OR o.project_id=$3)
 					AND i.id=$2 AND i.state='ready' AND (i.project_id IS NULL OR i.project_id=$3) FOR UPDATE OF o,i`,
-			spec.OfferingID, spec.ISOID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &isoBootable, &isoStored, &isoAttachedVM)
+			spec.OfferingID, spec.ISOID, projectID).Scan(&cpus, &memoryBytes, &diskBytes, &isoBootable, &isoStored, &isoAttachedVM, &sourceFirmware, &sourceTPM)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return catalog.VM{}, "", fmt.Errorf("%w: instance type or ready ISO not found in project", catalog.ErrNotFound)
 		}
@@ -283,6 +316,36 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	if tplFormat == "firecracker_ext4" {
 		runtime = "firecracker"
 	}
+	firmware := spec.Firmware
+	if firmware == "" {
+		firmware = sourceFirmware
+	}
+	if firmware == "" {
+		firmware = "bios"
+	}
+	tpmEnabled := sourceTPM
+	if spec.TPMEnabled != nil {
+		tpmEnabled = *spec.TPMEnabled
+	}
+	if runtime == "firecracker" && (firmware != "bios" || tpmEnabled) {
+		return catalog.VM{}, "", fmt.Errorf("%w: UEFI firmware and vTPM are only supported for KVM (libvirt) VMs, not Firecracker", catalog.ErrInvalidSpecification)
+	}
+	for i, extraNetID := range normalizedExtraNetIDs {
+		var netState, netZoneID string
+		err = tx.QueryRow(ctx, `SELECT state, zone_id::text FROM latticeve.networks WHERE id = $1 AND project_id = $2 FOR SHARE`, extraNetID, projectID).Scan(&netState, &netZoneID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return catalog.VM{}, "", fmt.Errorf("%w: additional_network_ids[%d] not found in project", catalog.ErrNotFound, i)
+		}
+		if err != nil {
+			return catalog.VM{}, "", err
+		}
+		if netState == "deleting" || netState == "error" {
+			return catalog.VM{}, "", fmt.Errorf("%w: additional network %s is in state %q and cannot attach new VMs", catalog.ErrConflict, extraNetID, netState)
+		}
+		if vmZoneID != "" && !strings.EqualFold(vmZoneID, netZoneID) {
+			return catalog.VM{}, "", fmt.Errorf("%w: additional network %s belongs to a different zone than the primary network", catalog.ErrConflict, extraNetID)
+		}
+	}
 	if len(normalizedDisks) > 0 {
 		for idx, d := range normalizedDisks {
 			if runtime == "firecracker" && d.Format != "raw" {
@@ -347,9 +410,9 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		cloudInitEncrypted = true
 	}
 	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
-		(id,project_id,name,template_id,iso_id,offering_id,runtime,cpus,memory_bytes,root_disk_bytes,preferred_storage_pool_id,cloud_init_user_data,cloud_init_encrypted,cloud_init_network_config)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING `+vmColumns,
-		vmID, projectID, strings.TrimSpace(spec.Name), nullableText(spec.TemplateID), nullableText(spec.ISOID), spec.OfferingID, runtime, cpus, memoryBytes, diskBytes, preferredPool, userData, cloudInitEncrypted, netConfig))
+		(id,project_id,name,template_id,iso_id,offering_id,runtime,firmware,tpm_enabled,cpus,memory_bytes,root_disk_bytes,preferred_storage_pool_id,cloud_init_user_data,cloud_init_encrypted,cloud_init_network_config)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING `+vmColumns,
+		vmID, projectID, strings.TrimSpace(spec.Name), nullableText(spec.TemplateID), nullableText(spec.ISOID), spec.OfferingID, runtime, firmware, tpmEnabled, cpus, memoryBytes, diskBytes, preferredPool, userData, cloudInitEncrypted, netConfig))
 	if err != nil {
 		return catalog.VM{}, "", mapConflict(err)
 	}
@@ -386,6 +449,7 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		}
 	}
 	if spec.NetworkID != "" {
+		var nicEntries []cloudInitNICEntry
 		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address)
 			VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, portID, projectID, spec.NetworkID, vmID, portMAC); err != nil {
 			return catalog.VM{}, "", mapConflict(err)
@@ -397,8 +461,28 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 		if err != nil {
 			return catalog.VM{}, "", err
 		}
-		if alloc.IPv4 != "" || alloc.IPv6 != "" {
-			netConfig = renderCloudInitNetworkConfig(portMAC, alloc)
+		nicEntries = append(nicEntries, cloudInitNICEntry{MAC: portMAC, Alloc: alloc})
+		for idx, extraNetID := range normalizedExtraNetIDs {
+			extraPortID, err := newUUID()
+			if err != nil {
+				return catalog.VM{}, "", err
+			}
+			extraMAC := deterministicPortMAC(fmt.Sprintf("latticeve-vm-%s-nic-%d", vmID, idx+1))
+			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.network_ports (id, project_id, network_id, owner_type, owner_id, mac_address)
+				VALUES ($1, $2, $3, 'vm', $4, $5::macaddr)`, extraPortID, projectID, extraNetID, vmID, extraMAC); err != nil {
+				return catalog.VM{}, "", mapConflict(err)
+			}
+			if err := ensureProjectDefaultSecurityGroupForPortTx(ctx, tx, projectID, extraPortID); err != nil {
+				return catalog.VM{}, "", err
+			}
+			extraAlloc, err := allocateAutoPortIPsInTx(ctx, tx, projectID, extraNetID, extraPortID, extraMAC)
+			if err != nil {
+				return catalog.VM{}, "", err
+			}
+			nicEntries = append(nicEntries, cloudInitNICEntry{MAC: extraMAC, Alloc: extraAlloc})
+		}
+		netConfig = renderCloudInitMultiNICConfig(nicEntries)
+		if netConfig != "" && netConfig != "version: 2\nethernets:\n" {
 			if _, err := tx.Exec(ctx, `UPDATE latticeve.virtual_machines SET cloud_init_network_config = $2 WHERE id = $1`, vmID, netConfig); err != nil {
 				return catalog.VM{}, "", err
 			}
@@ -581,6 +665,7 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 }
 
 const vmListColumns = `vm.id::text, vm.project_id::text, vm.name, coalesce(vm.template_id::text, ''), coalesce(vm.iso_id::text, ''), vm.offering_id::text, vm.runtime,
+	vm.firmware, vm.tpm_enabled,
 	vm.state, vm.cpus, vm.memory_bytes, vm.root_disk_bytes, coalesce(vm.host_id::text, ''), coalesce(vm.storage_pool_id::text, ''), coalesce(vm.preferred_storage_pool_id::text, ''), coalesce(vm.root_disk_id::text, ''),
 	vm.desired_generation, vm.observed_generation, vm.created_at, coalesce(kn.cluster_id::text, ''), coalesce(kc.name, '')`
 
@@ -591,6 +676,7 @@ const vmListJoins = `FROM latticeve.virtual_machines vm
 func scanVMListRow(row interface{ Scan(...any) error }) (catalog.VM, error) {
 	var vm catalog.VM
 	err := row.Scan(&vm.ID, &vm.ProjectID, &vm.Name, &vm.TemplateID, &vm.ISOID, &vm.OfferingID, &vm.Runtime,
+		&vm.Firmware, &vm.TPMEnabled,
 		&vm.State, &vm.CPUs, &vm.MemoryBytes, &vm.RootDiskBytes, &vm.HostID, &vm.StoragePoolID, &vm.PreferredStoragePoolID, &vm.RootDiskID,
 		&vm.DesiredGeneration, &vm.ObservedGeneration, &vm.CreatedAt, &vm.K3sClusterID, &vm.K3sClusterName)
 	if err != nil {
@@ -641,7 +727,7 @@ func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, 
 			LEFT JOIN latticeve.k3s_nodes kn ON kn.port_id = p.id
 			LEFT JOIN latticeve.ip_allocations a ON a.port_id = p.id
 			LEFT JOIN latticeve.floating_ips f ON f.port_id = p.id
-			WHERE p.project_id = $1 AND (p.owner_type = 'vm' OR kn.vm_id IS NOT NULL)
+			WHERE p.project_id = $1 AND p.state <> 'deleting' AND (p.owner_type = 'vm' OR kn.vm_id IS NOT NULL)
 			GROUP BY coalesce(kn.vm_id::text, p.owner_id::text)`, projectID)
 		if err == nil {
 			ipMap := make(map[string][]string)
@@ -722,6 +808,8 @@ func publicJobFailure(message string) (category, reason string) {
 		return "configuration", "The host runtime could not run this VM task."
 	case "template downloader is not configured", "invalid template SHA-256 digest", "firecracker create requires ext4 template metadata and downloader":
 		return "template", "The host could not prepare the VM template."
+	case "vTPM requires swtpm to be installed on the host":
+		return "configuration", "The host does not have swtpm installed for vTPM 2.0."
 	default:
 		return "execution", "The executor did not complete the VM operation."
 	}

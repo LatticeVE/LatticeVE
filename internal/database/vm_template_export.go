@@ -33,17 +33,18 @@ func (c *Catalog) CreateTemplateFromVM(ctx context.Context, actor catalog.Princi
 	}
 	defer tx.Rollback(context.Background())
 
-	var vmName, vmState, vmRuntime, hostID, poolID, rootDiskID, hostArch string
+	var vmName, vmState, vmRuntime, vmFirmware, hostID, poolID, rootDiskID, hostArch string
+	var vmTPMEnabled bool
 	var vmCPUs int
 	var vmMemBytes, vmRootDiskBytes int64
-	err = tx.QueryRow(ctx, `SELECT vm.name, vm.state, vm.runtime,
+	err = tx.QueryRow(ctx, `SELECT vm.name, vm.state, vm.runtime, vm.firmware, vm.tpm_enabled,
 			coalesce(vm.host_id::text, ''), coalesce(vm.storage_pool_id::text, ''), coalesce(vm.root_disk_id::text, ''),
 			vm.cpus, vm.memory_bytes, vm.root_disk_bytes, coalesce(h.architecture, '')
 		FROM latticeve.virtual_machines vm
 		LEFT JOIN latticeve.hosts h ON h.id = vm.host_id
 		WHERE vm.id = $1 AND vm.project_id = $2 AND vm.state <> 'deleted'
 		FOR UPDATE OF vm`, spec.VMID, spec.ProjectID).
-		Scan(&vmName, &vmState, &vmRuntime, &hostID, &poolID, &rootDiskID, &vmCPUs, &vmMemBytes, &vmRootDiskBytes, &hostArch)
+		Scan(&vmName, &vmState, &vmRuntime, &vmFirmware, &vmTPMEnabled, &hostID, &poolID, &rootDiskID, &vmCPUs, &vmMemBytes, &vmRootDiskBytes, &hostArch)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.Template{}, catalog.ErrNotFound
 	}
@@ -94,6 +95,9 @@ func (c *Catalog) CreateTemplateFromVM(ctx context.Context, actor catalog.Princi
 	if vmRuntime == "firecracker" {
 		format = "firecracker_ext4"
 	}
+	if vmFirmware == "" {
+		vmFirmware = "bios"
+	}
 	minCPUs := spec.MinimumCPUs
 	if minCPUs <= 0 {
 		minCPUs = 1
@@ -128,10 +132,10 @@ func (c *Catalog) CreateTemplateFromVM(ctx context.Context, actor catalog.Princi
 	}
 	imageRef := "vm://" + spec.VMID
 	item, err := scanTemplate(tx.QueryRow(ctx, `INSERT INTO latticeve.templates
-		(id, project_id, name, image_ref, os_type, format, architecture, minimum_cpus, minimum_memory_bytes, state, source_vm_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'preparing', $10)
+		(id, project_id, name, image_ref, os_type, format, architecture, firmware, tpm_enabled, minimum_cpus, minimum_memory_bytes, state, source_vm_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'preparing', $12)
 		RETURNING `+templateColumns,
-		templateID, projectArg, name, imageRef, osType, format, arch, minCPUs, minMem, spec.VMID))
+		templateID, projectArg, name, imageRef, osType, format, arch, vmFirmware, vmTPMEnabled, minCPUs, minMem, spec.VMID))
 	if err != nil {
 		return catalog.Template{}, mapConflict(err)
 	}

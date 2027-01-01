@@ -353,3 +353,15 @@ test('K3s node matching prioritizes node_name over recycled IP and computes real
   assert.equal(clusterFields.find(f => f.key === 'control_plane_offering_id')?.label, 'Control plane instance type');
   assert.equal(clusterFields.find(f => f.key === 'worker_offering_id')?.label, 'Worker instance type');
 });
+
+test('template and ISO creation workflows expose firmware and vTPM options', () => {
+  const tplPlan = workflow('templates', 'create', [], defaultScope);
+  const tplFields = tplPlan.steps.flatMap(s => s.fields);
+  assert.equal(tplFields.find(f => f.key === 'firmware')?.label, 'Guest firmware');
+  assert.equal(tplFields.find(f => f.key === 'tpm_enabled')?.label, 'Virtual TPM 2.0');
+
+  const isoPlan = workflow('isos', 'create', [], defaultScope);
+  const isoFields = isoPlan.steps.flatMap(s => s.fields);
+  assert.equal(isoFields.find(f => f.key === 'firmware')?.label, 'Guest firmware');
+  assert.equal(isoFields.find(f => f.key === 'tpm_enabled')?.label, 'Virtual TPM 2.0');
+});

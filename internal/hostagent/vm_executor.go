@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -47,6 +48,7 @@ type VMExecutor struct {
 	CloudInit           CloudInitBuilder
 	Runner              CmdRunner
 	ObserveDiskUsers    func(context.Context, string) ([]string, error)
+	LookPath            func(string) (string, error)
 	GracefulStopWait    time.Duration
 }
 
@@ -124,6 +126,15 @@ func (e *VMExecutor) executeVM(ctx context.Context, task catalog.HostVMTask) err
 
 	switch task.Action {
 	case "create":
+		if task.TPMEnabled {
+			lookPath := e.LookPath
+			if lookPath == nil {
+				lookPath = exec.LookPath
+			}
+			if _, err := lookPath("swtpm"); err != nil {
+				return errors.New("vTPM requires swtpm to be installed on the host")
+			}
+		}
 		if err := e.ensureRootDisk(ctx, execRoot, identity, task); err != nil {
 			return err
 		}
@@ -137,6 +148,15 @@ func (e *VMExecutor) executeVM(ctx context.Context, task catalog.HostVMTask) err
 		}
 		return e.Libvirt.DefineDomain(ctx, xmlDoc)
 	case "start":
+		if task.TPMEnabled {
+			lookPath := e.LookPath
+			if lookPath == nil {
+				lookPath = exec.LookPath
+			}
+			if _, err := lookPath("swtpm"); err != nil {
+				return errors.New("vTPM requires swtpm to be installed on the host")
+			}
+		}
 		state, err := InspectRootDisk(execRoot, identity)
 		if err != nil {
 			return err
@@ -228,6 +248,8 @@ func (e *VMExecutor) buildDomainSpec(ctx context.Context, diskPath, poolPath str
 		VMID:         task.VMID,
 		Name:         task.VMName,
 		Architecture: task.Architecture,
+		Firmware:     task.Firmware,
+		TPMEnabled:   task.TPMEnabled,
 		CPUs:         task.CPUs,
 		MemoryBytes:  task.MemoryBytes,
 		DiskPath:     diskPath,

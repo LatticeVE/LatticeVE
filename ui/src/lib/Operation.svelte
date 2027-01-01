@@ -93,6 +93,9 @@
       const mode = values.import_source || 'url';
       if (field.key === 'file') return mode === 'file';
       if (field.key === 'source_url' || field.key === 'source_sha256') return mode === 'url';
+      if (kind === 'templates' && (field.key === 'firmware' || field.key === 'tpm_enabled')) {
+        return (values.format || 'raw') !== 'firecracker_ext4';
+      }
     }
     if (kind === 'networks' && action === 'create') {
       const topology = values.topology || 'routed';
@@ -135,6 +138,10 @@
       } else {
         file = undefined;
       }
+    }
+    if (kind === 'templates' && (action === 'create' || action === 'create-global') && key === 'format' && value === 'firecracker_ext4') {
+      values.firmware = 'bios';
+      values.tpm_enabled = 'false';
     }
     if (kind === 'networks' && action === 'create') {
       if (key === 'dhcp4_enabled') dhcp4Touched = true;

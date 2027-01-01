@@ -45,6 +45,7 @@ const labels: Values = {
   control_plane_offering_id: 'Control plane instance type', worker_offering_id: 'Worker instance type',
   control_plane_count: 'Control plane nodes', worker_count: 'Worker nodes',
   k3s_version: 'K3s version', cni: 'CNI', ssh_authorized_keys: 'SSH public keys',
+  firmware: 'Guest firmware', tpm_enabled: 'Virtual TPM 2.0',
   auto_upgrade_enabled: 'Auto-upgrade', upgrade_channel: 'Upgrade channel',
   cloud_init_user_data: 'Cloud-init user data', image_ref: 'Image reference', os_type: 'OS type',
   import_source: 'Image source', source_url: 'Image URL (HTTPS)', source_sha256: 'Expected SHA-256 (optional)',
@@ -257,7 +258,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
         import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },
         file: { type: 'file', required: false }
       }, {
-        Image: ['name', 'image_ref', 'os_type', 'format', 'architecture', 'k3s_version'],
+        Image: ['name', 'image_ref', 'os_type', 'format', 'architecture', 'firmware', 'tpm_enabled', 'k3s_version'],
         Source: ['import_source', 'source_url', 'source_sha256', 'file'],
         Requirements: ['minimum_cpus', 'minimum_memory_bytes']
       });
@@ -300,7 +301,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
       import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },
       file: { type: 'file', required: false }
     }, {
-      ISO: ['name', 'os_type', 'architecture', 'bootable'],
+      ISO: ['name', 'os_type', 'architecture', 'firmware', 'tpm_enabled', 'bootable'],
       Source: ['import_source', 'source_url', 'source_sha256', 'file']
     });
     case 'volumes': return form('Create volume', 'Create a standalone data volume (minimum 1 GiB, 512-byte aligned) in the selected zone.', schemas.createVolume);
@@ -347,7 +348,7 @@ export function workflow(kind: Kind, action: Action, rows: Row[], scope: Scope, 
       import_source: { type: 'string', enum: ['url', 'file'], default: 'url', required: true },
       file: { type: 'file', required: false }
     }, {
-      Image: ['name', 'image_ref', 'os_type', 'format', 'architecture', 'k3s_version'],
+      Image: ['name', 'image_ref', 'os_type', 'format', 'architecture', 'firmware', 'tpm_enabled', 'k3s_version'],
       Source: ['import_source', 'source_url', 'source_sha256', 'file'],
       Requirements: ['minimum_cpus', 'minimum_memory_bytes']
     });
