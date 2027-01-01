@@ -223,12 +223,14 @@ func run() error {
 		}()
 	}
 
-	selfFenceAfter := 60 * time.Second
+	selfFenceExplicit := false
+	selfFenceAfter := 270 * time.Second
 	if raw := strings.TrimSpace(os.Getenv("LATTICEVE_AGENT_SELF_FENCE_AFTER")); raw != "" {
 		parsed, err := time.ParseDuration(raw)
 		if err != nil || parsed < 0 {
 			return errors.New("LATTICEVE_AGENT_SELF_FENCE_AFTER must be a non-negative duration")
 		}
+		selfFenceExplicit = true
 		selfFenceAfter = parsed
 	}
 
@@ -289,6 +291,8 @@ func run() error {
 
 	var lastHeartbeatOK time.Time
 	var fenced bool
+	var warnedFenceDelay bool
+	var lastFencibleVMIDs *[]string
 	for {
 		hbStart := time.Now()
 		hbCycleCtx, hbSpan := telProvider.Tracer("latticeve/agent").Start(ctx, "hostagent.heartbeat")
@@ -328,6 +332,16 @@ func run() error {
 			capabilities.VMMetrics = metricsCollector.Collect(metricsCtx)
 			metricsStop()
 			vmCount = len(capabilities.VMMetrics)
+			if vmReconciler != nil {
+				discoverCtx, discoverStop := context.WithTimeout(hbCycleCtx, 5*time.Second)
+				runningIDs, discoverErr := vmReconciler.DiscoverRunningVMs(discoverCtx)
+				discoverStop()
+				if discoverErr != nil {
+					log.Printf("discover running VMs failed: %v", discoverErr)
+				} else {
+					capabilities.RunningVMIDs = &runningIDs
+				}
+			}
 			heartbeatCtx, stop := context.WithTimeout(hbCycleCtx, 12*time.Second)
 			resp, hbErr := client.SendWithResponse(heartbeatCtx, version, capabilities)
 			stop()
@@ -336,6 +350,14 @@ func run() error {
 				lastHeartbeatOK = time.Now()
 				fenced = false
 				agentMetrics.SetFenced(false)
+				lastFencibleVMIDs = resp.FencibleVMIDs
+				if !selfFenceExplicit && resp.FailoverDelaySeconds > 0 {
+					selfFenceAfter = deriveSelfFenceAfter(resp.FailoverDelaySeconds)
+				}
+				if selfFenceExplicit && selfFenceAfter > 0 && resp.FailoverDelaySeconds > 0 && selfFenceAfter >= time.Duration(resp.FailoverDelaySeconds)*time.Second && !warnedFenceDelay {
+					log.Printf("warning: LATTICEVE_AGENT_SELF_FENCE_AFTER (%s) is >= controller failover_delay_seconds (%ds)", selfFenceAfter, resp.FailoverDelaySeconds)
+					warnedFenceDelay = true
+				}
 				if vmReconciler != nil && resp.AssignedVMIDs != nil {
 					reconcileCtx, reconcileStop := context.WithTimeout(hbCycleCtx, 15*time.Second)
 					vmReconciler.ReconcileAssigned(reconcileCtx, resp.AssignedVMIDs)
@@ -355,7 +377,11 @@ func run() error {
 			if vmReconciler != nil && selfFenceAfter > 0 && !lastHeartbeatOK.IsZero() && !fenced && time.Since(lastHeartbeatOK) >= selfFenceAfter {
 				log.Printf("controller heartbeat lost for %s; self-fencing local VMs", time.Since(lastHeartbeatOK).Round(time.Second))
 				fenceCtx, fenceStop := context.WithTimeout(ctx, 20*time.Second)
-				vmReconciler.FenceAllRunning(fenceCtx)
+				if lastFencibleVMIDs != nil {
+					vmReconciler.FenceVMs(fenceCtx, *lastFencibleVMIDs)
+				} else {
+					vmReconciler.FenceAllRunning(fenceCtx)
+				}
 				fenceStop()
 				fenced = true
 				agentMetrics.SetFenced(true)
@@ -370,6 +396,18 @@ func run() error {
 		case <-timer.C:
 		}
 	}
+}
+
+func deriveSelfFenceAfter(failoverDelaySeconds int) time.Duration {
+	delay := time.Duration(failoverDelaySeconds) * time.Second
+	margin := 30 * time.Second
+	if delay <= 15*time.Second {
+		return delay
+	}
+	if delay <= margin {
+		return delay - 10*time.Second
+	}
+	return delay - margin
 }
 
 type certificateRenewer interface {

@@ -91,6 +91,7 @@ type Capabilities struct {
 	LibvirtVersion  string
 	StoragePools    []catalog.HostStoragePoolReport
 	VMMetrics       []catalog.HostVMMetricReport
+	RunningVMIDs    *[]string
 }
 
 func ProbeCapabilities(ctx context.Context) (Capabilities, error) {

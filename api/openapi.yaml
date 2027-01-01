@@ -1044,6 +1044,22 @@ paths:
                   type: array
                   maxItems: 64
                   items: { $ref: '#/components/schemas/HostStoragePoolReport' }
+                vm_metrics:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [vm_id, cpu_percent, memory_used_bytes, memory_total_bytes]
+                    properties:
+                      vm_id: { type: string, format: uuid }
+                      cpu_percent: { type: number, minimum: 0, maximum: 100 }
+                      memory_used_bytes: { type: integer, format: int64, minimum: 0 }
+                      memory_total_bytes: { type: integer, format: int64, minimum: 0 }
+                running_vm_ids:
+                  type: array
+                  maxItems: 4096
+                  description: Authoritative list of running VM UUIDs currently observed on the host (empty array means none running; omit when discovery failed).
+                  items: { type: string, format: uuid }
       responses:
         '200':
           description: Host identity validated and heartbeat persisted.
@@ -1054,6 +1070,16 @@ paths:
                 required: [host]
                 properties:
                   host: { $ref: '#/components/schemas/Host' }
+                  assigned_vm_ids:
+                    type: array
+                    items: { type: string, format: uuid }
+                  fencible_vm_ids:
+                    type: array
+                    description: Subset of assigned VMs on enabled shared storage with another healthy host in the zone, eligible for self-fencing.
+                    items: { type: string, format: uuid }
+                  failover_delay_seconds:
+                    type: integer
+                    minimum: 0
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict' }

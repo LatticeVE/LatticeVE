@@ -22,6 +22,10 @@ type AssignedVMProvider interface {
 	ListHostAssignedVMIDs(context.Context, string) ([]string, error)
 }
 
+type FencibleVMProvider interface {
+	ListHostFencibleVMIDs(context.Context, string) ([]string, error)
+}
+
 type FailoverDelayProvider interface {
 	FailoverDelay() time.Duration
 }
@@ -137,9 +141,16 @@ func (s *HostEnrollmentService) ListHostAssignedVMIDs(ctx context.Context, hostI
 	return nil, nil
 }
 
+func (s *HostEnrollmentService) ListHostFencibleVMIDs(ctx context.Context, hostID string) ([]string, error) {
+	if provider, ok := s.repository.(FencibleVMProvider); ok {
+		return provider.ListHostFencibleVMIDs(ctx, hostID)
+	}
+	return nil, nil
+}
+
 func (s *HostEnrollmentService) FailoverDelay() time.Duration {
 	if provider, ok := s.repository.(FailoverDelayProvider); ok {
 		return provider.FailoverDelay()
 	}
-	return 90 * time.Second
+	return 5 * time.Minute
 }

@@ -9,7 +9,9 @@ import (
 type fakeReconcileRunner struct {
 	libvirtListAll     string
 	libvirtListRunning string
+	libvirtErr         error
 	fcUnits            string
+	fcErr              error
 	calls              [][]string
 }
 
@@ -19,11 +21,11 @@ func (f *fakeReconcileRunner) Run(_ context.Context, name string, args ...string
 	joined := strings.Join(call, " ")
 	switch {
 	case joined == "virsh list --all --name":
-		return []byte(f.libvirtListAll), nil
+		return []byte(f.libvirtListAll), f.libvirtErr
 	case joined == "virsh list --name --state-running":
-		return []byte(f.libvirtListRunning), nil
+		return []byte(f.libvirtListRunning), f.libvirtErr
 	case strings.HasPrefix(joined, "systemctl list-units"):
-		return []byte(f.fcUnits), nil
+		return []byte(f.fcUnits), f.fcErr
 	case name == "systemctl" && len(args) > 0 && args[0] == "is-active":
 		return nil, context.DeadlineExceeded
 	default:
@@ -113,5 +115,86 @@ func TestHostVMReconcilerFenceAllRunning(t *testing.T) {
 	stopped := reconciler.FenceAllRunning(context.Background())
 	if len(stopped) != 2 {
 		t.Fatalf("FenceAllRunning stopped = %v, want 2", stopped)
+	}
+}
+
+func TestHostVMReconcilerDiscoverRunningVMs(t *testing.T) {
+	vmLibvirt := "44444444-4444-4444-8444-444444444444"
+	vmFC := "55555555-5555-4555-8555-555555555555"
+
+	runner := &fakeReconcileRunner{
+		libvirtListRunning: "latticeve-" + vmFC + "\nlatticeve-" + vmLibvirt + "\nunrelated\n",
+		fcUnits:            "latticeve-fc-" + vmFC + ".service loaded active running\n",
+	}
+	fcMgr := NewFirecrackerManager("/usr/bin/firecracker", "/var/lib/latticeve/vmlinux", t.TempDir())
+	fcMgr.Runner = runner
+	reconciler := &HostVMReconciler{
+		Libvirt:     NewLibvirtManager(&fakeVirshRunner{}),
+		Firecracker: fcMgr,
+		Runner:      runner,
+	}
+
+	got, err := reconciler.DiscoverRunningVMs(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverRunningVMs error = %v", err)
+	}
+	if len(got) != 2 || got[0] != vmLibvirt || got[1] != vmFC {
+		t.Fatalf("DiscoverRunningVMs = %v, want [%s %s]", got, vmLibvirt, vmFC)
+	}
+
+	runner.libvirtListRunning = ""
+	runner.fcUnits = ""
+	got, err = reconciler.DiscoverRunningVMs(context.Background())
+	if err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("DiscoverRunningVMs empty = %#v err=%v, want non-nil empty slice", got, err)
+	}
+
+	runner.libvirtErr = context.DeadlineExceeded
+	if _, err := reconciler.DiscoverRunningVMs(context.Background()); err == nil {
+		t.Fatal("DiscoverRunningVMs swallowed virsh error")
+	}
+	runner.libvirtErr = nil
+	runner.fcErr = context.DeadlineExceeded
+	if _, err := reconciler.DiscoverRunningVMs(context.Background()); err == nil {
+		t.Fatal("DiscoverRunningVMs swallowed systemctl error")
+	}
+	if _, err := (&HostVMReconciler{}).DiscoverRunningVMs(context.Background()); err == nil {
+		t.Fatal("DiscoverRunningVMs succeeded with no runtime")
+	}
+}
+
+func TestHostVMReconcilerFenceVMs(t *testing.T) {
+	vmShared := "44444444-4444-4444-8444-444444444444"
+	vmLocal := "55555555-5555-4555-8555-555555555555"
+	vmFCShared := "66666666-6666-4666-8666-666666666666"
+	vmFCLocal := "77777777-7777-4777-8777-777777777777"
+
+	runner := &fakeReconcileRunner{
+		libvirtListRunning: "latticeve-" + vmShared + "\nlatticeve-" + vmLocal + "\n",
+		fcUnits:            "latticeve-fc-" + vmFCShared + ".service loaded active running\nlatticeve-fc-" + vmFCLocal + ".service loaded active running\n",
+	}
+	fcMgr := NewFirecrackerManager("/usr/bin/firecracker", "/var/lib/latticeve/vmlinux", t.TempDir())
+	fcMgr.Runner = runner
+	reconciler := &HostVMReconciler{
+		Libvirt:     NewLibvirtManager(&fakeVirshRunner{}),
+		Firecracker: fcMgr,
+		Runner:      runner,
+	}
+
+	if stopped := reconciler.FenceVMs(context.Background(), []string{}); len(stopped) != 0 {
+		t.Fatalf("FenceVMs empty stopped = %v, want none", stopped)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("FenceVMs empty invoked commands: %v", runner.calls)
+	}
+
+	stopped := reconciler.FenceVMs(context.Background(), []string{strings.ToUpper(vmShared), vmFCShared})
+	if len(stopped) != 2 || stopped[0] != vmShared || stopped[1] != vmFCShared {
+		t.Fatalf("FenceVMs targeted stopped = %v, want [%s %s]", stopped, vmShared, vmFCShared)
+	}
+
+	stopped = reconciler.FenceVMs(context.Background(), nil)
+	if len(stopped) != 4 {
+		t.Fatalf("FenceVMs nil fallback stopped = %v, want 4", stopped)
 	}
 }
