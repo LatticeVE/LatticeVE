@@ -3,14 +3,39 @@ import type { components } from './schema';
 export type CatalogK3sNode = components['schemas']['K3sNode'];
 export type LiveK3sNode = components['schemas']['K3sLiveNode'];
 
+function sanitizeHostname(name: string): string {
+  let out = '';
+  let lastHyphen = false;
+  for (const ch of name.trim().toLowerCase()) {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+      out += ch;
+      lastHyphen = false;
+    } else if (ch === '-' || ch === '_' || ch === ' ' || ch === '.') {
+      if (out.length > 0 && !lastHyphen) {
+        out += '-';
+        lastHyphen = true;
+      }
+    }
+    if (out.length >= 63) break;
+  }
+  return out.replace(/^-+|-+$/g, '');
+}
+
+function nodeNameCandidates(name: string | undefined): string[] {
+  const raw = name?.trim().toLowerCase();
+  if (!raw) return [];
+  const sanitized = sanitizeHostname(raw);
+  return sanitized && sanitized !== raw ? [raw, sanitized] : [raw];
+}
+
 export function matchLiveK3sNode(
   liveNodes: LiveK3sNode[] | undefined,
   node: Pick<CatalogK3sNode, 'node_name' | 'node_ip'>
 ): LiveK3sNode | undefined {
   if (!liveNodes?.length) return undefined;
-  const wantName = node.node_name?.trim().toLowerCase();
-  if (wantName) {
-    const byName = liveNodes.find(n => n.name.trim().toLowerCase() === wantName);
+  const wantNames = nodeNameCandidates(node.node_name);
+  if (wantNames.length) {
+    const byName = liveNodes.find(n => wantNames.includes(n.name.trim().toLowerCase()));
     if (byName) return byName;
   }
   const wantIP = node.node_ip?.trim();
@@ -18,9 +43,10 @@ export function matchLiveK3sNode(
   let fallback: LiveK3sNode | undefined;
   for (const ln of liveNodes) {
     if (ln.internal_ip !== wantIP) continue;
+    const liveName = ln.name.trim().toLowerCase();
     // When we know the expected k3s node name, do not falsely attach a stale
     // deleted k3s-* node object that happened to hold the same recycled IP.
-    if (wantName && ln.name.trim().toLowerCase().startsWith('k3s-') && ln.name.trim().toLowerCase() !== wantName) {
+    if (wantNames.length && liveName.startsWith('k3s-') && !wantNames.includes(liveName)) {
       continue;
     }
     if (ln.ready) return ln;

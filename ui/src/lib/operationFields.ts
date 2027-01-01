@@ -117,6 +117,11 @@ function memberForm(scope: Scope, edit: boolean) {
 
 const addressing = ['ipv4_cidr', 'ipv4_gateway', 'ipv6_prefix', 'ipv6_gateway'];
 
+export function networkDHCP4Default(prefillValue: string | undefined, providerNetworkID: string | undefined): string {
+  if (prefillValue !== undefined && prefillValue !== '') return prefillValue;
+  return providerNetworkID ? 'false' : 'true';
+}
+
 export function allNetworkRuleWarning(values: Values): string | undefined {
   const cidr = values.remote_cidr?.trim();
   if (values.action !== 'allow' || !cidr || !/\/0+$/.test(cidr)) return;
