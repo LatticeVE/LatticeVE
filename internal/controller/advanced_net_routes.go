@@ -78,7 +78,7 @@ func deletePortForwardingRule(store catalog.AdvancedNetworkStore) func(http.Resp
 			writeAdvancedNetErr(w, err, "port forwarding rule could not be deleted")
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		w.WriteHeader(http.StatusAccepted)
 	}
 }
 

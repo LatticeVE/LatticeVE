@@ -776,6 +776,16 @@ func syncK3sImageCatalog(syncer *K3sImageSyncer) http.HandlerFunc {
 	}
 }
 
+const apiDeprecationSunset = "Thu, 01 Jul 2027 00:00:00 GMT"
+
+func writeDeprecatedHeaders(w http.ResponseWriter, successor string) {
+	w.Header().Set("Deprecation", "true")
+	w.Header().Set("Sunset", apiDeprecationSunset)
+	if successor != "" {
+		w.Header().Set("Link", `<`+successor+`>; rel="successor-version"`)
+	}
+}
+
 func securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
@@ -785,7 +795,7 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 		if r.TLS != nil {
 			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
-		if r.Method == http.MethodGet && r.URL.Query().Get("include_deleting") == "true" {
+		if r.Method == http.MethodGet && strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_deleting")), "true") {
 			r = r.WithContext(catalog.WithIncludeDeleting(r.Context()))
 		}
 		next.ServeHTTP(w, r)
@@ -1238,6 +1248,7 @@ func createProviderNetwork(store catalog.ProviderNetworks) http.HandlerFunc {
 
 func listNetworkProfiles(store catalog.NetworkOfferings) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		writeDeprecatedHeaders(w, "")
 		items, err := store.ListNetworkOfferings(r.Context())
 		if err != nil {
 			writeProblem(w, "network profile catalog unavailable", http.StatusInternalServerError)
@@ -1263,6 +1274,7 @@ func createNetworkProfile(store catalog.NetworkOfferings) http.HandlerFunc {
 		RAEnabled    bool   `json:"ra_enabled"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		writeDeprecatedHeaders(w, "")
 		var input request
 		if !decodeJSON(w, r, &input) {
 			return
@@ -1290,8 +1302,7 @@ func createNetworkProfile(store catalog.NetworkOfferings) http.HandlerFunc {
 
 func listNetworkOfferings(store catalog.NetworkOfferings) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Deprecation", "true")
-		w.Header().Set("Link", `</api/v1/network-profiles>; rel="successor-version"`)
+		writeDeprecatedHeaders(w, "")
 		items, err := store.ListNetworkOfferings(r.Context())
 		if err != nil {
 			writeProblem(w, "network offering catalog unavailable", http.StatusInternalServerError)
@@ -1314,8 +1325,7 @@ func createNetworkOffering(store catalog.NetworkOfferings) http.HandlerFunc {
 		RAEnabled    bool   `json:"ra_enabled"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Deprecation", "true")
-		w.Header().Set("Link", `</api/v1/network-profiles>; rel="successor-version"`)
+		writeDeprecatedHeaders(w, "")
 		var input request
 		if !decodeJSON(w, r, &input) {
 			return
@@ -1641,8 +1651,7 @@ func createInstanceType(store catalog.VMConfigurations) http.HandlerFunc {
 
 func listVMOfferings(store catalog.VMConfigurations) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Deprecation", "true")
-		w.Header().Set("Link", `</api/v1/instance-types>; rel="successor-version"`)
+		writeDeprecatedHeaders(w, "/api/v1/instance-types")
 		items, err := store.ListVMOfferings(r.Context())
 		if err != nil {
 			writeProblem(w, "VM offering catalog unavailable", http.StatusInternalServerError)
@@ -1662,8 +1671,7 @@ func createVMOffering(store catalog.VMConfigurations) http.HandlerFunc {
 		RootDiskBytes int64  `json:"root_disk_bytes"`
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Deprecation", "true")
-		w.Header().Set("Link", `</api/v1/instance-types>; rel="successor-version"`)
+		writeDeprecatedHeaders(w, "/api/v1/instance-types")
 		var input request
 		if !decodeJSON(w, r, &input) {
 			return

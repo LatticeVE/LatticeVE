@@ -645,8 +645,7 @@ func createProjectInstanceType(pc catalog.ProjectCatalog) func(http.ResponseWrit
 func listProjectVMOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		projectID := r.PathValue("projectID")
-		w.Header().Set("Deprecation", "true")
-		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/instance-types>; rel="successor-version"`)
+		writeDeprecatedHeaders(w, "/api/v1/projects/"+projectID+"/instance-types")
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
 			return
@@ -665,8 +664,7 @@ func listProjectVMOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
 func createProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 		projectID := r.PathValue("projectID")
-		w.Header().Set("Deprecation", "true")
-		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/instance-types>; rel="successor-version"`)
+		writeDeprecatedHeaders(w, "/api/v1/projects/"+projectID+"/instance-types")
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
 			return
@@ -709,11 +707,13 @@ func createProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter
 
 func listProjectNetworkProfiles(pc catalog.ProjectCatalog) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		projectID := r.PathValue("projectID")
+		writeDeprecatedHeaders(w, "/api/v1/projects/"+projectID+"/networks")
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
 			return
 		}
-		items, err := pc.ListProjectNetworkOfferings(r.Context(), r.PathValue("projectID"))
+		items, err := pc.ListProjectNetworkOfferings(r.Context(), projectID)
 		if err != nil {
 			writeProblem(w, "network profile catalog unavailable", http.StatusInternalServerError)
 			return
@@ -729,6 +729,8 @@ func listProjectNetworkProfiles(pc catalog.ProjectCatalog) http.HandlerFunc {
 
 func createProjectNetworkProfile(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		projectID := r.PathValue("projectID")
+		writeDeprecatedHeaders(w, "/api/v1/projects/"+projectID+"/networks")
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
 			return
@@ -751,7 +753,7 @@ func createProjectNetworkProfile(pc catalog.ProjectCatalog) func(http.ResponseWr
 			return
 		}
 		item, err := pc.CreateProjectNetworkOffering(r.Context(), catalog.NetworkOfferingSpec{
-			ProjectID:    r.PathValue("projectID"),
+			ProjectID:    projectID,
 			Name:         input.Name,
 			Topology:     input.Topology,
 			IPv4Enabled:  input.IPv4Enabled,
@@ -778,8 +780,7 @@ func createProjectNetworkProfile(pc catalog.ProjectCatalog) func(http.ResponseWr
 func listProjectNetworkOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		projectID := r.PathValue("projectID")
-		w.Header().Set("Deprecation", "true")
-		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/network-profiles>; rel="successor-version"`)
+		writeDeprecatedHeaders(w, "/api/v1/projects/"+projectID+"/networks")
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
 			return
@@ -798,8 +799,7 @@ func listProjectNetworkOfferings(pc catalog.ProjectCatalog) http.HandlerFunc {
 func createProjectNetworkOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 		projectID := r.PathValue("projectID")
-		w.Header().Set("Deprecation", "true")
-		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/network-profiles>; rel="successor-version"`)
+		writeDeprecatedHeaders(w, "/api/v1/projects/"+projectID+"/networks")
 		if pc == nil {
 			writeProblem(w, "project catalog is not configured", http.StatusServiceUnavailable)
 			return
@@ -888,8 +888,7 @@ func deleteProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 		projectID := r.PathValue("projectID")
 		offeringID := r.PathValue("offeringID")
-		w.Header().Set("Deprecation", "true")
-		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/instance-types/`+offeringID+`>; rel="successor-version"`)
+		writeDeprecatedHeaders(w, "/api/v1/projects/"+projectID+"/instance-types/"+offeringID)
 		deleter, ok := pc.(projectOfferingDeleter)
 		if !ok || deleter == nil {
 			writeProblem(w, "project offering deletion is not configured", http.StatusServiceUnavailable)
@@ -922,6 +921,8 @@ func deleteProjectVMOffering(pc catalog.ProjectCatalog) func(http.ResponseWriter
 
 func deleteProjectNetworkProfile(pc catalog.ProjectCatalog) func(http.ResponseWriter, *http.Request, authn.Principal) {
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
+		projectID := r.PathValue("projectID")
+		writeDeprecatedHeaders(w, "/api/v1/projects/"+projectID+"/networks")
 		deleter, ok := pc.(projectOfferingDeleter)
 		if !ok || deleter == nil {
 			writeProblem(w, "project network profile deletion is not configured", http.StatusServiceUnavailable)
@@ -957,8 +958,7 @@ func deleteProjectNetworkOffering(pc catalog.ProjectCatalog) func(http.ResponseW
 	return func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 		projectID := r.PathValue("projectID")
 		offeringID := r.PathValue("offeringID")
-		w.Header().Set("Deprecation", "true")
-		w.Header().Set("Link", `</api/v1/projects/`+projectID+`/network-profiles/`+offeringID+`>; rel="successor-version"`)
+		writeDeprecatedHeaders(w, "/api/v1/projects/"+projectID+"/networks")
 		deleter, ok := pc.(projectOfferingDeleter)
 		if !ok || deleter == nil {
 			writeProblem(w, "project offering deletion is not configured", http.StatusServiceUnavailable)

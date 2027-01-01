@@ -144,7 +144,7 @@ func TestAdvancedNetRoutes(t *testing.T) {
 	}); w.Code != http.StatusCreated {
 		t.Fatalf("create pf = %d %s", w.Code, w.Body.String())
 	}
-	if w := do(http.MethodDelete, "/api/v1/projects/"+projID+"/port-forwarding/00000000-0000-4000-8000-000000000901", nil); w.Code != http.StatusNoContent {
+	if w := do(http.MethodDelete, "/api/v1/projects/"+projID+"/port-forwarding/00000000-0000-4000-8000-000000000901", nil); w.Code != http.StatusAccepted {
 		t.Fatalf("delete pf = %d", w.Code)
 	}
 	if w := do(http.MethodPost, "/api/v1/projects/"+projID+"/vpn-tunnels", map[string]any{
