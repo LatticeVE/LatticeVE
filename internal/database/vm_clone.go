@@ -57,11 +57,12 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 		return catalog.VM{}, fmt.Errorf("%w: snapshot has no disk artifacts recorded", catalog.ErrConflict)
 	}
 
-	var srcTemplateID, srcOfferingID, srcRuntime, srcPoolID string
+	var srcTemplateID, srcOfferingID, srcRuntime, srcFirmware, srcPoolID string
+	var srcTPMEnabled bool
 	var srcRootDiskBytes int64
-	err = tx.QueryRow(ctx, `SELECT coalesce(template_id::text, ''), offering_id::text, runtime, coalesce(storage_pool_id::text, ''), root_disk_bytes
+	err = tx.QueryRow(ctx, `SELECT coalesce(template_id::text, ''), offering_id::text, runtime, firmware, tpm_enabled, coalesce(storage_pool_id::text, ''), root_disk_bytes
 		FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2`,
-		snap.VMID, spec.ProjectID).Scan(&srcTemplateID, &srcOfferingID, &srcRuntime, &srcPoolID, &srcRootDiskBytes)
+		snap.VMID, spec.ProjectID).Scan(&srcTemplateID, &srcOfferingID, &srcRuntime, &srcFirmware, &srcTPMEnabled, &srcPoolID, &srcRootDiskBytes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.VM{}, catalog.ErrNotFound
 	}
@@ -226,12 +227,15 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 		cloudInitEncrypted = true
 	}
 
+	if srcFirmware == "" {
+		srcFirmware = "bios"
+	}
 	vm, err := scanVMRow(tx.QueryRow(ctx, `INSERT INTO latticeve.virtual_machines
-		(id, project_id, name, template_id, offering_id, runtime, state, cpus, memory_bytes, root_disk_bytes,
+		(id, project_id, name, template_id, offering_id, runtime, firmware, tpm_enabled, state, cpus, memory_bytes, root_disk_bytes,
 			host_id, storage_pool_id, preferred_storage_pool_id, root_disk_id, cloud_init_user_data, cloud_init_encrypted, desired_generation, observed_generation)
-		VALUES ($1, $2, $3, $4, $5, $6, 'provisioning', $7, $8, $9, $10, $11, $11, $12, $13, $14, 1, 0)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'provisioning', $9, $10, $11, $12, $13, $13, $14, $15, $16, 1, 0)
 		RETURNING `+vmColumns,
-		newVMID, spec.ProjectID, name, nullableText(srcTemplateID), offeringID, srcRuntime, cpus, memoryBytes, diskBytes,
+		newVMID, spec.ProjectID, name, nullableText(srcTemplateID), offeringID, srcRuntime, srcFirmware, srcTPMEnabled, cpus, memoryBytes, diskBytes,
 		targetHostID, rootPoolID, newRootDiskID, userData, cloudInitEncrypted))
 	if err != nil {
 		return catalog.VM{}, mapConflict(err)

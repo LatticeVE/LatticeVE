@@ -74,8 +74,7 @@ func (c *Catalog) SetISOImportSource(ctx context.Context, projectID, isoID, sour
 			state = 'preparing', raw_sha256 = NULL, updated_at = clock_timestamp()
 		WHERE id = $1 AND project_id = $2
 			AND (state IN ('preparing', 'error') OR (state = 'ready' AND raw_sha256 IS NULL))
-		RETURNING id::text, COALESCE(project_id::text, ''), name, url, os_type, architecture, bootable, size_bytes,
-			COALESCE(encode(raw_sha256, 'hex'), ''), import_error, state, COALESCE(attached_vm_id::text, ''), created_at, updated_at, source_url, source_sha256`,
+		RETURNING `+isoReturningColumns,
 		isoID, projectID, sourceURL, sourceSHA256))
 	if errors.Is(err, pgx.ErrNoRows) {
 		var exists bool

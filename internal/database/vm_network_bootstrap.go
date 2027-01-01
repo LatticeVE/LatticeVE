@@ -303,36 +303,60 @@ func collectProviderNetworkUsedIPv4(ctx context.Context, tx pgx.Tx, providerNetw
 	return nil
 }
 
+type cloudInitNICEntry struct {
+	MAC   string
+	Alloc portAutoAllocation
+}
+
 func renderCloudInitNetworkConfig(mac string, alloc portAutoAllocation) string {
+	return renderCloudInitMultiNICConfig([]cloudInitNICEntry{{MAC: mac, Alloc: alloc}})
+}
+
+func renderCloudInitMultiNICConfig(entries []cloudInitNICEntry) string {
 	var b strings.Builder
-	b.WriteString("version: 2\nethernets:\n  eth0:\n    match:\n      macaddress: \"")
-	b.WriteString(strings.ToLower(mac))
-	b.WriteString("\"\n    set-name: eth0\n    addresses:\n")
-	if alloc.IPv4 != "" {
-		fmt.Fprintf(&b, "      - %s/%d\n", alloc.IPv4, alloc.IPv4Bits)
-	}
-	if alloc.IPv6 != "" {
-		fmt.Fprintf(&b, "      - %s/%d\n", alloc.IPv6, alloc.IPv6Bits)
-	}
-	if alloc.IPv4GW != "" || alloc.IPv6GW != "" {
-		b.WriteString("    routes:\n")
-		if alloc.IPv4GW != "" {
-			b.WriteString("      - to: 0.0.0.0/0\n        via: ")
-			b.WriteString(alloc.IPv4GW)
-			b.WriteByte('\n')
+	b.WriteString("version: 2\nethernets:\n")
+	for idx, entry := range entries {
+		if entry.Alloc.IPv4 == "" && entry.Alloc.IPv6 == "" {
+			continue
 		}
-		if alloc.IPv6GW != "" {
-			b.WriteString("      - to: ::/0\n        via: ")
-			b.WriteString(alloc.IPv6GW)
-			b.WriteByte('\n')
+		ifName := fmt.Sprintf("eth%d", idx)
+		b.WriteString("  ")
+		b.WriteString(ifName)
+		b.WriteString(":\n    match:\n      macaddress: \"")
+		b.WriteString(strings.ToLower(entry.MAC))
+		b.WriteString("\"\n    set-name: ")
+		b.WriteString(ifName)
+		b.WriteString("\n    addresses:\n")
+		if entry.Alloc.IPv4 != "" {
+			fmt.Fprintf(&b, "      - %s/%d\n", entry.Alloc.IPv4, entry.Alloc.IPv4Bits)
 		}
-	}
-	b.WriteString("    nameservers:\n      addresses:\n")
-	if alloc.IPv4 != "" {
-		b.WriteString("        - 1.1.1.1\n        - 8.8.8.8\n")
-	}
-	if alloc.IPv6 != "" {
-		b.WriteString("        - 2606:4700:4700::1111\n        - 2001:4860:4860::8888\n")
+		if entry.Alloc.IPv6 != "" {
+			fmt.Fprintf(&b, "      - %s/%d\n", entry.Alloc.IPv6, entry.Alloc.IPv6Bits)
+		}
+		if idx == 0 {
+			if entry.Alloc.IPv4GW != "" || entry.Alloc.IPv6GW != "" {
+				b.WriteString("    routes:\n")
+				if entry.Alloc.IPv4GW != "" {
+					b.WriteString("      - to: 0.0.0.0/0\n        via: ")
+					b.WriteString(entry.Alloc.IPv4GW)
+					b.WriteByte('\n')
+				}
+				if entry.Alloc.IPv6GW != "" {
+					b.WriteString("      - to: ::/0\n        via: ")
+					b.WriteString(entry.Alloc.IPv6GW)
+					b.WriteByte('\n')
+				}
+			}
+			if entry.Alloc.IPv4 != "" || entry.Alloc.IPv6 != "" {
+				b.WriteString("    nameservers:\n      addresses:\n")
+				if entry.Alloc.IPv4 != "" {
+					b.WriteString("        - 1.1.1.1\n        - 8.8.8.8\n")
+				}
+				if entry.Alloc.IPv6 != "" {
+					b.WriteString("        - 2606:4700:4700::1111\n        - 2001:4860:4860::8888\n")
+				}
+			}
+		}
 	}
 	return b.String()
 }

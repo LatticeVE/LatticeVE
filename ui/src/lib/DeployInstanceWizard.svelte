@@ -54,6 +54,10 @@
   let dataDisks = $state<DataDiskDraft[]>([]);
   // undefined allows an initial default; an empty string is an explicit isolated launch.
   let networkID = $state<string>();
+  let additionalNetworkIDs = $state<string[]>([]);
+  let firmware = $state<'bios' | 'uefi' | 'uefi_secure'>('bios');
+  let tpmEnabled = $state(false);
+  let lastBootSourceKey = '';
   let storagePoolID = $state('');
   let selectedKeys = $state<string[]>([]);
   let showCloudInit = $state(false);
@@ -146,12 +150,51 @@
     dataDisks.reduce((sum, d) => sum + (Number.isInteger(d.sizeGiB) && d.sizeGiB >= 1 ? d.sizeGiB * GiB : 0), 0)
   );
 
-  // Firecracker data volumes require raw format.
+  // Firecracker data volumes require raw format and BIOS without vTPM.
   $effect(() => {
     if (isFirecracker && dataDisks.some(d => d.format !== 'raw')) {
       dataDisks = dataDisks.map(d => d.format === 'raw' ? d : { ...d, format: 'raw' });
     }
+    const key = bootSource === 'template' ? `t:${selectedTemplate?.id ?? ''}` : `i:${selectedISO?.id ?? ''}`;
+    if (key !== lastBootSourceKey) {
+      lastBootSourceKey = key;
+      if (isFirecracker) {
+        firmware = 'bios';
+        tpmEnabled = false;
+      } else {
+        const src = bootSource === 'template' ? selectedTemplate : selectedISO;
+        const srcFW = src?.firmware;
+        firmware = srcFW === 'uefi' || srcFW === 'uefi_secure' ? srcFW : 'bios';
+        tpmEnabled = !!src?.tpm_enabled;
+      }
+    }
   });
+
+  const extraNetworkCandidates = $derived(
+    selectedNetwork
+      ? networks.filter(n => n.id !== selectedNetwork.id && n.zone_id === selectedNetwork.zone_id)
+      : []
+  );
+
+  $effect(() => {
+    if (!selectedNetwork) {
+      if (additionalNetworkIDs.length) additionalNetworkIDs = [];
+      return;
+    }
+    const validIDs = new Set(extraNetworkCandidates.map(n => n.id));
+    if (additionalNetworkIDs.some(id => !validIDs.has(id))) {
+      additionalNetworkIDs = additionalNetworkIDs.filter(id => validIDs.has(id));
+    }
+  });
+
+  function toggleAdditionalNetwork(id: string) {
+    if (additionalNetworkIDs.includes(id)) {
+      additionalNetworkIDs = additionalNetworkIDs.filter(n => n !== id);
+    } else if (additionalNetworkIDs.length < 7) {
+      additionalNetworkIDs = [...additionalNetworkIDs, id];
+    }
+    idempotencyKey = newKey();
+  }
 
   function addDataDisk() {
     if (dataDisks.length >= 8) return;
@@ -265,6 +308,8 @@
           }))
         } : {}),
         ...(selectedNetwork ? { network_id: selectedNetwork.id } : {}),
+        ...(selectedNetwork && additionalNetworkIDs.length ? { additional_network_ids: additionalNetworkIDs } : {}),
+        ...(!isFirecracker ? { firmware, tpm_enabled: tpmEnabled } : {}),
         ...(storagePoolID ? { storage_pool_id: storagePoolID } : {}),
         ...(selectedKeys.length ? { ssh_key_ids: selectedKeys } : {}),
         ...(cloudInit.trim() ? { cloud_init_user_data: cloudInit } : {})
@@ -630,6 +675,29 @@
           {#if networkUnavailable}
             <p class="error text-xs" role="alert">The selected network is no longer ready in this project. Select another network or launch without one.</p>
           {/if}
+          {#if selectedNetwork && extraNetworkCandidates.length}
+            <div class="panel p-4 bg-(--raised) grid gap-2.5">
+              <div>
+                <span class="text-xs font-medium">Additional networks (optional · Multi-NIC)</span>
+                <p class="text-xs muted">Attach up to 7 secondary interfaces (<span class="mono">eth1</span>–<span class="mono">eth7</span>) in the same zone.</p>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                {#each extraNetworkCandidates as n (n.id)}
+                  {const active = $derived(additionalNetworkIDs.includes(n.id))}
+                  <button
+                    type="button"
+                    class={['btn small', { primary: active }]}
+                    disabled={!active && additionalNetworkIDs.length >= 7}
+                    aria-pressed={active}
+                    onclick={() => toggleAdditionalNetwork(n.id)}
+                  >
+                    {#if active}<Check size={12}/>{/if}
+                    {n.name}{n.ipv4_cidr ? ` (${n.ipv4_cidr})` : ''}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
         </section>
 
         <!-- 5. SSH Keypairs -->
@@ -676,6 +744,26 @@
             <span class="label">Instance name</span>
             <input class="input" bind:value={name} required maxlength="128" placeholder="web-01" oninput={() => idempotencyKey = newKey()}/>
           </label>
+          {#if !isFirecracker}
+            <div class="panel p-4 bg-(--raised) grid sm:grid-cols-2 gap-4">
+              <label class="grid gap-1.5 text-xs">
+                <span class="font-medium">Boot firmware (KVM)</span>
+                <select class="input" bind:value={firmware} onchange={() => idempotencyKey = newKey()}>
+                  <option value="bios">BIOS (legacy)</option>
+                  <option value="uefi">UEFI (OVMF)</option>
+                  <option value="uefi_secure">UEFI + Secure Boot</option>
+                </select>
+                <span class="muted">Select UEFI + Secure Boot for Windows 11 and modern signed images.</span>
+              </label>
+              <label class="flex items-start gap-2.5 text-xs pt-5 cursor-pointer">
+                <input type="checkbox" class="mt-0.5" bind:checked={tpmEnabled} onchange={() => idempotencyKey = newKey()}/>
+                <span class="grid gap-0.5">
+                  <span class="font-medium">Enable virtual TPM 2.0 (vTPM)</span>
+                  <span class="muted">Requires <code class="mono">swtpm</code> on the target compute host.</span>
+                </span>
+              </label>
+            </div>
+          {/if}
           <div class="grid gap-2">
             <div class="row gap-3">
               <button type="button" class="link" onclick={() => showCloudInit = !showCloudInit}>
@@ -715,7 +803,10 @@
           {#if dataDisks.length}
             <div><dt>Additional disks</dt><dd class="mono">{dataDisks.length} ({bytes(additionalDiskBytes)})</dd></div>
           {/if}
-          <div><dt>Network</dt><dd>{selectedNetwork?.name ?? (networkUnavailable ? 'Selection unavailable' : 'Isolated (no NIC)')}</dd></div>
+          <div><dt>Network</dt><dd>{selectedNetwork?.name ?? (networkUnavailable ? 'Selection unavailable' : 'Isolated (no NIC)')}{#if additionalNetworkIDs.length} + {additionalNetworkIDs.length} extra NIC{additionalNetworkIDs.length === 1 ? '' : 's'}{/if}</dd></div>
+          {#if !isFirecracker}
+            <div><dt>Firmware</dt><dd>{firmware === 'uefi_secure' ? 'UEFI + Secure Boot' : firmware === 'uefi' ? 'UEFI' : 'BIOS'}{tpmEnabled ? ' · vTPM 2.0' : ''}</dd></div>
+          {/if}
           <div><dt>SSH keys</dt><dd>{selectedKeys.length ? `${selectedKeys.length} selected` : 'None'}</dd></div>
           <div><dt>Cloud-init</dt><dd>{cloudInit.trim() ? `Provided (${bytes(cloudInitBytes)})` : 'None'}</dd></div>
         </dl>
