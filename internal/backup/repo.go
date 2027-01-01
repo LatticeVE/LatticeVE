@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/latticeve/latticeve/internal/catalog"
 )
@@ -178,7 +179,31 @@ func (r *nfsRepo) resolve(key string) (string, error) {
 	return rel, nil
 }
 
-func ensureRootParentDirs(root *os.Root, rel string) error {
+// nfsRootPerms derives directory/file permissions and optional owner inheritance
+// from the mounted NFS backup root so root host-agents and the non-root
+// latticeve controller can share read/write access under UMask=0027.
+func nfsRootPerms(rootPath string) (dirMode, fileMode os.FileMode, uid, gid int, chownNeeded bool) {
+	dirMode, fileMode = 0o750, 0o640
+	info, err := os.Stat(rootPath)
+	if err != nil {
+		return dirMode, fileMode, 0, 0, false
+	}
+	perm := info.Mode().Perm()
+	switch {
+	case perm&0o002 != 0:
+		dirMode, fileMode = 0o777, 0o666
+	case perm&0o020 != 0:
+		dirMode, fileMode = 0o770, 0o660
+	}
+	if os.Geteuid() == 0 {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && (st.Uid != 0 || st.Gid != 0) {
+			uid, gid, chownNeeded = int(st.Uid), int(st.Gid), true
+		}
+	}
+	return dirMode, fileMode, uid, gid, chownNeeded
+}
+
+func ensureRootParentDirs(root *os.Root, rel string, dirMode os.FileMode, uid, gid int, chownNeeded bool) error {
 	dir := filepath.Dir(rel)
 	if dir == "." || dir == "" {
 		return nil
@@ -193,26 +218,42 @@ func ensureRootParentDirs(root *os.Root, rel string) error {
 		} else {
 			cur = filepath.Join(cur, seg)
 		}
-		if err := root.Mkdir(cur, 0o750); err != nil && !errors.Is(err, os.ErrExist) {
-			return err
+		created := false
+		if err := root.Mkdir(cur, dirMode); err != nil {
+			if !errors.Is(err, os.ErrExist) {
+				return err
+			}
+		} else {
+			created = true
+		}
+		if created {
+			if err := root.Chmod(cur, dirMode); err != nil && !errors.Is(err, syscall.EPERM) {
+				return err
+			}
+			if chownNeeded {
+				if err := root.Chown(cur, uid, gid); err != nil && !errors.Is(err, syscall.EPERM) {
+					return err
+				}
+			}
 		}
 	}
 	return nil
 }
 
 func (r *nfsRepo) writeAtomic(rel string, fn func(io.Writer) (int64, error)) (int64, string, error) {
+	dirMode, fileMode, uid, gid, chownNeeded := nfsRootPerms(r.root)
 	root, err := r.openRoot()
 	if err != nil {
 		return 0, "", err
 	}
 	defer root.Close()
-	if err := ensureRootParentDirs(root, rel); err != nil {
+	if err := ensureRootParentDirs(root, rel, dirMode, uid, gid, chownNeeded); err != nil {
 		return 0, "", err
 	}
 	dir := filepath.Dir(rel)
 	base := filepath.Base(rel)
 	tmpRel := filepath.Join(dir, fmt.Sprintf(".latticeve-bk-%s.tmp", base))
-	tmp, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	tmp, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, fileMode)
 	if err != nil {
 		return 0, "", err
 	}
@@ -234,8 +275,13 @@ func (r *nfsRepo) writeAtomic(rel string, fn func(io.Writer) (int64, error)) (in
 	if err := tmp.Close(); err != nil {
 		return 0, "", err
 	}
-	if err := root.Chmod(tmpRel, 0o640); err != nil {
+	if err := root.Chmod(tmpRel, fileMode); err != nil && !errors.Is(err, syscall.EPERM) {
 		return 0, "", err
+	}
+	if chownNeeded {
+		if err := root.Chown(tmpRel, uid, gid); err != nil && !errors.Is(err, syscall.EPERM) {
+			return 0, "", err
+		}
 	}
 	if err := root.Rename(tmpRel, rel); err != nil {
 		return 0, "", err

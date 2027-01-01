@@ -126,6 +126,7 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 		for _, sg := range sgs {
 			if sg.State == "deleting" {
 				if err := r.client.DeleteSecurityGroup(ctx, sg.ID); err != nil {
+					errs = append(errs, err)
 					continue
 				}
 				if err := r.store.MarkSecurityGroupReconciled(ctx, sg.ID, sg.Generation, true); err != nil {
@@ -134,6 +135,7 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 				continue
 			}
 			if err := r.client.EnsureSecurityGroup(ctx, sg); err != nil {
+				errs = append(errs, err)
 				continue
 			}
 			if err := r.store.MarkSecurityGroupReconciled(ctx, sg.ID, sg.Generation, false); err != nil {
