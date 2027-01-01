@@ -110,7 +110,7 @@ export class Catalog {
 
   async refresh() {
     const version = ++this.sequence;
-    const catalogs = ['accounts', 'projects', 'zones', 'agent-ca', 'oidc-providers', 'local-users', 'alerts', 'api-keys'] as const;
+    const catalogs = ['accounts', 'projects', 'zones', 'agent-ca', 'oidc-providers', 'backup-targets', 'local-users', 'alerts', 'api-keys'] as const;
     const health = this.checkHealth();
     const secondary = this.loadSecondaryStorage();
     await Promise.all(catalogs.map(k => this.load(k)));
@@ -367,6 +367,7 @@ export class Catalog {
           : (await unwrap(c.GET('/api/v1/network-profiles'))).network_profiles;
         case 'agent-ca': return (await unwrap(c.GET('/api/v1/cluster/agent-ca'))).agent_cas;
         case 'oidc-providers': return (await unwrap(c.GET('/api/v1/cluster/oidc-providers'))).oidc_providers;
+        case 'backup-targets': return (await unwrap(c.GET('/api/v1/backup-targets'))).backup_targets;
         case 'local-users': return (await unwrap(c.GET('/api/v1/local-users'))).local_users;
         case 'smtp': return [];
         case 'vms': return (await unwrap(c.GET('/api/v1/projects/{projectID}/vms', project))).vms;

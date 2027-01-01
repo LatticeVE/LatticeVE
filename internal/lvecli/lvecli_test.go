@@ -771,3 +771,63 @@ func TestK3sCSIManifestCommand(t *testing.T) {
 		t.Fatalf("unexpected csi-manifest output=%q query=%q", out.String(), gotQuery)
 	}
 }
+
+func TestBackupTargetCommands(t *testing.T) {
+	const targetID = "33333333-3333-4333-8333-333333333333"
+	var deleted bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/backup-targets":
+			var body BackupTargetCreateRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"backup_target": catalog.BackupTarget{
+					ID: targetID, Name: body.Name, Kind: body.Kind, Enabled: true, IsDefault: body.IsDefault,
+					S3Endpoint: body.S3Endpoint, S3Bucket: body.S3Bucket, HasSecretKey: body.S3SecretAccessKey != "",
+					NFSServer: body.NFSServer, NFSExportPath: body.NFSExportPath,
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/backup-targets":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"backup_targets": []catalog.BackupTarget{
+					{ID: targetID, Name: "minio-lab", Kind: "s3", Enabled: true, IsDefault: true, S3Endpoint: "https://minio.lab:9000", S3Bucket: "backups"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/backup-targets/"+targetID+"/test":
+			_ = json.NewEncoder(w).Encode(BackupTargetTestResult{OK: true, Message: "Connected to s3://backups", LatencyMs: 9})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/backup-targets/"+targetID:
+			deleted = true
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+
+	run := func(args ...string) string {
+		var out, errBuf bytes.Buffer
+		app := &App{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, IsTTY: func() bool { return false }}
+		base := []string{"--endpoint", server.URL, "--api-key", "lve_ak_test"}
+		if err := app.Run(context.Background(), append(base, args...)); err != nil {
+			t.Fatalf("args %v: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		return out.String()
+	}
+
+	if got := run("backup", "target", "create", "minio-lab", "--kind", "s3", "--s3-endpoint", "https://minio.lab:9000", "--bucket", "backups", "--access-key", "ak", "--secret-key", "sk", "--default"); !strings.Contains(got, "Created backup target minio-lab") {
+		t.Fatalf("unexpected create output: %q", got)
+	}
+	if got := run("backup", "target", "list"); !strings.Contains(got, "minio-lab") {
+		t.Fatalf("unexpected list output: %q", got)
+	}
+	if got := run("backup", "target", "test", "minio-lab"); !strings.Contains(got, "OK (9ms)") {
+		t.Fatalf("unexpected test output: %q", got)
+	}
+	run("backup", "target", "delete", "minio-lab")
+	if !deleted {
+		t.Fatal("expected delete request")
+	}
+}

@@ -71,6 +71,8 @@ type HandlerOptions struct {
 	Ops                catalog.OpsStore
 	Storage            catalog.StorageStore
 	VMStorageMaturity  catalog.VMStorageMaturityStore
+	BackupTargets      catalog.BackupTargets
+	BackupTargetTester func(context.Context, catalog.BackupTargetCredentials) (bool, string, int64)
 	ComputeGroups            catalog.ComputeGroupsStore
 	AdvancedNet              catalog.AdvancedNetworkStore
 	EnableExperimentalVPNBGP bool

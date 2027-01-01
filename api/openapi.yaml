@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: LatticeVE API
-  version: 0.6.0
+  version: 0.7.0
   description: >-
     Initial control-plane API. This contract describes implemented routes only;
     it does not imply VM, OVN, or Kubernetes lifecycle support.
@@ -1534,6 +1534,143 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
         '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/backup-targets:
+    get:
+      tags: [Infrastructure]
+      operationId: listBackupTargets
+      summary: List configured off-cluster backup targets
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Configured S3 and NFS backup targets (without S3 secret keys or CA PEM contents).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup_targets]
+                properties:
+                  backup_targets:
+                    type: array
+                    items: { $ref: '#/components/schemas/BackupTarget' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    post:
+      tags: [Infrastructure]
+      operationId: createBackupTarget
+      summary: Register an S3-compatible or NFS backup target
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BackupTargetCreateRequest' }
+      responses:
+        '201':
+          description: Created backup target.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup_target]
+                properties:
+                  backup_target: { $ref: '#/components/schemas/BackupTarget' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /api/v1/backup-targets/{targetID}:
+    parameters:
+      - name: targetID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Infrastructure]
+      operationId: getBackupTarget
+      summary: Get a backup target by ID
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Backup target details.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup_target]
+                properties:
+                  backup_target: { $ref: '#/components/schemas/BackupTarget' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [Infrastructure]
+      operationId: updateBackupTarget
+      summary: Update a backup target
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BackupTargetUpdateRequest' }
+      responses:
+        '200':
+          description: Updated backup target.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [backup_target]
+                properties:
+                  backup_target: { $ref: '#/components/schemas/BackupTarget' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+    delete:
+      tags: [Infrastructure]
+      operationId: deleteBackupTarget
+      summary: Delete an unused backup target
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '204': { description: Backup target deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/backup-targets/{targetID}/test:
+    parameters:
+      - name: targetID
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Infrastructure]
+      operationId: testBackupTarget
+      summary: Test connectivity and credentials for a backup target
+      security: [{ bearerAuth: [] }, { sessionCookie: [] }]
+      responses:
+        '200':
+          description: Connectivity test result.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BackupTargetTestResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /api/v1/cluster/oidc-providers:
     get:
@@ -7703,6 +7840,84 @@ components:
       properties:
         ok: { type: boolean }
         recipient: { type: string }
+    BackupTarget:
+      type: object
+      required: [id, name, kind, enabled, is_default, has_secret_key, s3_force_path_style, s3_insecure_skip_verify, has_ca_cert, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string }
+        kind: { type: string, enum: [s3, nfs] }
+        enabled: { type: boolean }
+        is_default: { type: boolean }
+        s3_endpoint: { type: string }
+        s3_region: { type: string }
+        s3_bucket: { type: string }
+        s3_prefix: { type: string }
+        s3_access_key_id: { type: string }
+        has_secret_key: { type: boolean }
+        s3_force_path_style: { type: boolean }
+        s3_insecure_skip_verify: { type: boolean }
+        has_ca_cert: { type: boolean }
+        nfs_server: { type: string }
+        nfs_export_path: { type: string }
+        nfs_mount_options: { type: string }
+        nfs_local_path: { type: string }
+        last_tested_at: { type: string, format: date-time }
+        last_test_ok: { type: boolean }
+        last_test_message: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    BackupTargetCreateRequest:
+      type: object
+      required: [name, kind]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        description: { type: string, maxLength: 512 }
+        kind: { type: string, enum: [s3, nfs] }
+        enabled: { type: boolean }
+        is_default: { type: boolean }
+        s3_endpoint: { type: string }
+        s3_region: { type: string }
+        s3_bucket: { type: string }
+        s3_prefix: { type: string }
+        s3_access_key_id: { type: string }
+        s3_secret_access_key: { type: string, writeOnly: true }
+        s3_force_path_style: { type: boolean }
+        s3_insecure_skip_verify: { type: boolean }
+        s3_ca_cert_pem: { type: string, writeOnly: true }
+        nfs_server: { type: string }
+        nfs_export_path: { type: string }
+        nfs_mount_options: { type: string }
+        nfs_local_path: { type: string }
+    BackupTargetUpdateRequest:
+      type: object
+      properties:
+        name: { type: string, minLength: 1, maxLength: 128 }
+        description: { type: string, maxLength: 512 }
+        enabled: { type: boolean }
+        is_default: { type: boolean }
+        s3_endpoint: { type: string }
+        s3_region: { type: string }
+        s3_bucket: { type: string }
+        s3_prefix: { type: string }
+        s3_access_key_id: { type: string }
+        s3_secret_access_key: { type: string, writeOnly: true }
+        s3_force_path_style: { type: boolean }
+        s3_insecure_skip_verify: { type: boolean }
+        s3_ca_cert_pem: { type: string, writeOnly: true }
+        nfs_server: { type: string }
+        nfs_export_path: { type: string }
+        nfs_mount_options: { type: string }
+        nfs_local_path: { type: string }
+    BackupTargetTestResponse:
+      type: object
+      required: [ok, message, latency_ms, backup_target]
+      properties:
+        ok: { type: boolean }
+        message: { type: string }
+        latency_ms: { type: integer, format: int64 }
+        backup_target: { $ref: '#/components/schemas/BackupTarget' }
     OIDCProvider:
       type: object
       required: [id, name, display_name, preset, issuer, client_id, has_client_secret, redirect_url, scopes, enabled, created_at, updated_at]

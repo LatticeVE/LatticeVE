@@ -743,3 +743,73 @@ func (c *Client) ResolveSSHKey(ctx context.Context, projectID, ref string) (cata
 	}
 	return resolveByIDOrName("SSH key", ref, items, func(k catalog.SSHKey) string { return k.ID }, func(k catalog.SSHKey) string { return k.Name })
 }
+
+type BackupTargetCreateRequest struct {
+	Name                 string `json:"name"`
+	Description          string `json:"description,omitempty"`
+	Kind                 string `json:"kind"`
+	Enabled              *bool  `json:"enabled,omitempty"`
+	IsDefault            bool   `json:"is_default,omitempty"`
+	S3Endpoint           string `json:"s3_endpoint,omitempty"`
+	S3Region             string `json:"s3_region,omitempty"`
+	S3Bucket             string `json:"s3_bucket,omitempty"`
+	S3Prefix             string `json:"s3_prefix,omitempty"`
+	S3AccessKeyID        string `json:"s3_access_key_id,omitempty"`
+	S3SecretAccessKey    string `json:"s3_secret_access_key,omitempty"`
+	S3ForcePathStyle     *bool  `json:"s3_force_path_style,omitempty"`
+	S3InsecureSkipVerify bool   `json:"s3_insecure_skip_verify,omitempty"`
+	S3CACertPEM          string `json:"s3_ca_cert_pem,omitempty"`
+	NFSServer            string `json:"nfs_server,omitempty"`
+	NFSExportPath        string `json:"nfs_export_path,omitempty"`
+	NFSMountOptions      string `json:"nfs_mount_options,omitempty"`
+	NFSLocalPath         string `json:"nfs_local_path,omitempty"`
+}
+
+type BackupTargetTestResult struct {
+	OK           bool                 `json:"ok"`
+	Message      string               `json:"message"`
+	LatencyMs    int64                `json:"latency_ms"`
+	BackupTarget catalog.BackupTarget `json:"backup_target"`
+}
+
+func (c *Client) ListBackupTargets(ctx context.Context) ([]catalog.BackupTarget, error) {
+	var resp struct {
+		BackupTargets []catalog.BackupTarget `json:"backup_targets"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/backup-targets", nil, nil, &resp); err != nil {
+		return nil, err
+	}
+	return resp.BackupTargets, nil
+}
+
+func (c *Client) GetBackupTarget(ctx context.Context, targetID string) (catalog.BackupTarget, error) {
+	var resp struct {
+		BackupTarget catalog.BackupTarget `json:"backup_target"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/backup-targets/"+url.PathEscape(targetID), nil, nil, &resp); err != nil {
+		return catalog.BackupTarget{}, err
+	}
+	return resp.BackupTarget, nil
+}
+
+func (c *Client) CreateBackupTarget(ctx context.Context, req BackupTargetCreateRequest) (catalog.BackupTarget, error) {
+	var resp struct {
+		BackupTarget catalog.BackupTarget `json:"backup_target"`
+	}
+	if err := c.do(ctx, http.MethodPost, "/api/v1/backup-targets", req, nil, &resp); err != nil {
+		return catalog.BackupTarget{}, err
+	}
+	return resp.BackupTarget, nil
+}
+
+func (c *Client) DeleteBackupTarget(ctx context.Context, targetID string) error {
+	return c.do(ctx, http.MethodDelete, "/api/v1/backup-targets/"+url.PathEscape(targetID), nil, nil, nil)
+}
+
+func (c *Client) TestBackupTarget(ctx context.Context, targetID string) (BackupTargetTestResult, error) {
+	var resp BackupTargetTestResult
+	if err := c.do(ctx, http.MethodPost, "/api/v1/backup-targets/"+url.PathEscape(targetID)+"/test", nil, nil, &resp); err != nil {
+		return BackupTargetTestResult{}, err
+	}
+	return resp, nil
+}

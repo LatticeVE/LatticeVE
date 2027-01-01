@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, Bell, Boxes, Building2, Cable, Camera, CircuitBoard, Cloud, Disc, Disc3, FolderKanban, Gauge, GitBranch, Globe, HardDrive, History, KeyRound, KeySquare, Layers3, Lock, Mail, MapPin, Monitor, Network, Router, Scale, Scaling, ScrollText, Server, Share2, Shield, ShieldCheck, SlidersHorizontal, Split, Tags, Users } from '@lucide/svelte';
+import { Activity, Archive, ArrowLeftRight, Bell, Boxes, Building2, Cable, Camera, CircuitBoard, Cloud, Disc, Disc3, FolderKanban, Gauge, GitBranch, Globe, HardDrive, History, KeyRound, KeySquare, Layers3, Lock, Mail, MapPin, Monitor, Network, Router, Scale, Scaling, ScrollText, Server, Share2, Shield, ShieldCheck, SlidersHorizontal, Split, Tags, Users } from '@lucide/svelte';
 
 export const sections = {
   Compute: {
@@ -39,6 +39,7 @@ export const sections = {
     zones: ['Zones', MapPin, 'Create zone'],
     hosts: ['Hosts', Server, 'Register host'],
     'storage-pools': ['Storage pools', HardDrive, 'Register pool'],
+    'backup-targets': ['Backup targets', Archive, 'Add backup target'],
     'provider-networks': ['Provider networks', Router, 'Register mapping'],
     'agent-ca': ['Agent CAs', ShieldCheck, 'Stage CA']
   },
@@ -85,7 +86,7 @@ export const sectionIcons: Record<keyof typeof sections, typeof Monitor> = {
   Events: Activity,
   Accounts: Users
 };
-export const systemOnlyKinds = new Set<Kind>(['hosts', 'zones', 'storage-pools', 'provider-networks', 'agent-ca', 'accounts', 'oidc-providers', 'local-users', 'smtp', 'alerts']);
+export const systemOnlyKinds = new Set<Kind>(['hosts', 'zones', 'storage-pools', 'backup-targets', 'provider-networks', 'agent-ca', 'accounts', 'oidc-providers', 'local-users', 'smtp', 'alerts']);
 export const hiddenNavKinds = new Set<Kind>(['network-profiles']);
 export const teamAccessKinds: Kind[] = ['members', 'local-users', 'invites', 'roles'];
 export const nestedNetworkKinds = new Set<Kind>(['ports', 'port-forwarding', 'vpn-tunnels', 'bgp-peers', 'vpc-peerings']);

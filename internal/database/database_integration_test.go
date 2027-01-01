@@ -60,8 +60,8 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, "SELECT version FROM latticeve.schema_version WHERE singleton = true").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("schema version = %d, want %d: %v", version, schemaVersion, err)
 	}
-	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 72 {
-		t.Fatalf("LatticeVE schema table count = %d, want 72: %v", tableCount, err)
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'latticeve' AND table_type = 'BASE TABLE'").Scan(&tableCount); err != nil || tableCount != 73 {
+		t.Fatalf("LatticeVE schema table count = %d, want 73: %v", tableCount, err)
 	}
 	clusterID, err := NewCatalog(pool).ClusterID(ctx)
 	if err != nil || !catalog.ValidUUID(clusterID) {
@@ -6414,5 +6414,58 @@ func testRemainingFeaturesPostgres(
 	}
 	if _, err := catalogStore.GetK3sNodePool(ctx, cpProj.ID, dnsK3sClusterID, pool2.ID); !errors.Is(err, catalog.ErrNotFound) {
 		t.Fatalf("expected deleted pool2 to be NotFound after sync, got %v", err)
+	}
+
+	// Verify backup_targets CRUD, secret encryption/redaction, default swap, and test recording.
+	t.Setenv("LATTICEVE_SECRET_KEY", "test-backup-secret-key-0123456789")
+	bt1, err := catalogStore.CreateBackupTarget(ctx, catalog.BackupTargetSpec{
+		Name:              "minio-primary",
+		Kind:              "s3",
+		IsDefault:         true,
+		S3Endpoint:        "https://192.168.1.50:9000",
+		S3Region:          "us-east-1",
+		S3Bucket:          "latticeve-backups",
+		S3Prefix:          "lab",
+		S3AccessKeyID:     "minioadmin",
+		S3SecretAccessKey: "super-secret-value",
+	})
+	if err != nil || !bt1.IsDefault || !bt1.HasSecretKey {
+		t.Fatalf("CreateBackupTarget s3: %+v err=%v", bt1, err)
+	}
+	if _, err := catalogStore.CreateBackupTarget(ctx, catalog.BackupTargetSpec{
+		Name:          "MINIO-PRIMARY",
+		Kind:          "nfs",
+		NFSServer:     "192.168.1.50",
+		NFSExportPath: "/export/backups",
+	}); !errors.Is(err, catalog.ErrConflict) {
+		t.Fatalf("expected duplicate case-insensitive backup target name conflict, got %v", err)
+	}
+	btCreds, err := catalogStore.GetBackupTargetCredentials(ctx, bt1.ID)
+	if err != nil || btCreds.S3SecretAccessKey != "super-secret-value" {
+		t.Fatalf("GetBackupTargetCredentials mismatch: err=%v", err)
+	}
+	bt2, err := catalogStore.CreateBackupTarget(ctx, catalog.BackupTargetSpec{
+		Name:          "nfs-archive",
+		Kind:          "nfs",
+		IsDefault:     true,
+		NFSServer:     "192.168.1.60",
+		NFSExportPath: "/export/archive",
+	})
+	if err != nil || !bt2.IsDefault {
+		t.Fatalf("CreateBackupTarget nfs: %+v err=%v", bt2, err)
+	}
+	bt1After, err := catalogStore.GetBackupTarget(ctx, bt1.ID)
+	if err != nil || bt1After.IsDefault {
+		t.Fatalf("expected bt1 default cleared when bt2 became default: %+v err=%v", bt1After, err)
+	}
+	tested, err := catalogStore.RecordBackupTargetTest(ctx, bt1.ID, true, "Connected to s3://latticeve-backups/lab")
+	if err != nil || tested.LastTestOK == nil || !*tested.LastTestOK {
+		t.Fatalf("RecordBackupTargetTest: %+v err=%v", tested, err)
+	}
+	if err := catalogStore.DeleteBackupTarget(ctx, bt1.ID); err != nil {
+		t.Fatalf("DeleteBackupTarget bt1: %v", err)
+	}
+	if err := catalogStore.DeleteBackupTarget(ctx, bt2.ID); err != nil {
+		t.Fatalf("DeleteBackupTarget bt2: %v", err)
 	}
 }

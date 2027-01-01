@@ -25,6 +25,7 @@
   import DeployClusterWizard from './DeployClusterWizard.svelte';
   import SetupWizard from './SetupWizard.svelte';
   import OIDCSettings from './OIDCSettings.svelte';
+  import BackupTargetsSettings from './BackupTargetsSettings.svelte';
   import LocalUsersSettings from './LocalUsersSettings.svelte';
   import K3sCatalogDrawer from './K3sCatalogDrawer.svelte';
   import ProfileSettings from './ProfileSettings.svelte';
@@ -47,6 +48,7 @@
   let timer: ReturnType<typeof setTimeout>;
   let detailTick = $state(0);
   let openOIDCCreate = $state(false);
+  let openBackupTargetCreate = $state(false);
   let openLocalUserCreate = $state(false);
   let k3sCatalogOpen = $state(false);
   let changePWOpen = $state(false);
@@ -196,7 +198,7 @@
     if (projectKinds.includes(current)) return `Project · ${catalog.project?.name ?? 'None selected'}`;
     if (zoneKinds.includes(current)) return `Zone · ${catalog.zone?.name ?? 'None selected'}`;
     if (current === 'projects' || current === 'accounts') return 'Tenancy';
-    if (current === 'oidc-providers') return 'Cluster';
+    if (current === 'oidc-providers' || current === 'backup-targets') return 'Cluster';
     if (current === 'local-users') return 'System accounts';
     if (current === 'roles') return 'Access control';
     if (current === 'api-keys') return 'Personal';
@@ -409,6 +411,10 @@
             {#if !me.capabilities || me.capabilities.system_admin}
               <button class="btn primary" onclick={()=>openOIDCCreate=true}><Plus size={16}/>{views['oidc-providers'][2]}</button>
             {/if}
+          {:else if current === 'backup-targets'}
+            {#if !me.capabilities || me.capabilities.system_admin}
+              <button class="btn primary" onclick={()=>openBackupTargetCreate=true}><Plus size={16}/>{views['backup-targets'][2]}</button>
+            {/if}
           {:else if current === 'local-users'}
             {#if !me.capabilities || me.capabilities.system_admin}
               <button class="btn primary" onclick={()=>openLocalUserCreate=true}><Plus size={16}/>{views['local-users'][2]}</button>
@@ -440,6 +446,8 @@
         <Overview {catalog} {canViewSystem} createFirstResource={me.capabilities?.system_admin ? kind=>requestKind(kind, 'create') : undefined}/>
       {:else if current === 'oidc-providers'}
         <OIDCSettings {catalog} {client} {me} {notify} bind:openCreate={openOIDCCreate}/>
+      {:else if current === 'backup-targets'}
+        <BackupTargetsSettings {catalog} {client} {me} {notify} bind:openCreate={openBackupTargetCreate}/>
       {:else if current === 'smtp'}
         <SMTPSettings {client} {me} {notify}/>
         <WebhookSettings {client} {me} {notify}/>

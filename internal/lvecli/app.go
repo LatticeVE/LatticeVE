@@ -221,6 +221,7 @@ Commands:
   template    Manage templates (list, upload)
   dns         Manage VPC internal DNS records (list, add, delete)
   pci         Inspect passthrough-enabled PCI/GPU devices
+  backup      Manage off-cluster backup targets (target list/create/test/delete)
   version     Print CLI version information
   help        Show help for lve
 `)
@@ -266,6 +267,8 @@ func (a *App) Run(ctx context.Context, args []string) (err error) {
 		return a.cmdDNS(ctx, g, subArgs)
 	case "pci":
 		return a.cmdPCI(ctx, g, subArgs)
+	case "backup":
+		return a.cmdBackup(ctx, g, subArgs)
 	default:
 		return fmt.Errorf("unknown command %q (run `lve help` for usage)", cmd)
 	}
@@ -1495,4 +1498,179 @@ func (a *App) cmdPCI(ctx context.Context, g GlobalFlags, args []string) error {
 			shortID(d.ID), d.HostName, d.PCIAddress, d.DeviceType, d.IOMMUGroup, d.DeviceName, status)
 	}
 	return tw.Flush()
+}
+
+func (a *App) cmdBackup(ctx context.Context, g GlobalFlags, args []string) error {
+	if hasHelpFlag(args) || len(args) == 0 {
+		fmt.Fprintln(a.Stderr, "usage: lve backup target <list|create|test|delete> [flags]")
+		return nil
+	}
+	if args[0] != "target" && args[0] != "targets" {
+		return fmt.Errorf("unknown backup subcommand %q (expected target)", args[0])
+	}
+	rest := args[1:]
+	if len(rest) == 0 || hasHelpFlag(rest) {
+		fmt.Fprintln(a.Stderr, "usage: lve backup target <list|create|test|delete> [flags]")
+		return nil
+	}
+	sub := rest[0]
+	rest = rest[1:]
+
+	_, opts, client, err := a.loadClient(g)
+	if err != nil {
+		return err
+	}
+
+	resolveTarget := func(ref string) (catalog.BackupTarget, error) {
+		items, err := client.ListBackupTargets(ctx)
+		if err != nil {
+			return catalog.BackupTarget{}, err
+		}
+		return resolveByIDOrName("backup target", ref, items,
+			func(t catalog.BackupTarget) string { return t.ID },
+			func(t catalog.BackupTarget) string { return t.Name })
+	}
+
+	switch sub {
+	case "list", "ls":
+		items, err := client.ListBackupTargets(ctx)
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(items)
+		}
+		tw := a.newTabWriter()
+		fmt.Fprintln(tw, "ID\tNAME\tKIND\tDEFAULT\tLOCATION\tSTATUS\tLAST TEST")
+		for _, t := range items {
+			loc := t.S3Endpoint + "/" + t.S3Bucket
+			if t.Kind == "s3" && t.S3Prefix != "" {
+				loc += "/" + t.S3Prefix
+			}
+			if t.Kind == "nfs" {
+				loc = t.NFSServer + ":" + t.NFSExportPath
+			}
+			def := "no"
+			if t.IsDefault {
+				def = "yes"
+			}
+			st := "enabled"
+			if !t.Enabled {
+				st = "disabled"
+			}
+			lastTest := "untested"
+			if t.LastTestOK != nil {
+				if *t.LastTestOK {
+					lastTest = "ok"
+				} else {
+					lastTest = "failed"
+				}
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+				shortID(t.ID), t.Name, t.Kind, def, loc, st, lastTest)
+		}
+		return tw.Flush()
+
+	case "create":
+		fs := a.newFlagSet("lve backup target create")
+		kind := fs.String("kind", "", "Target kind: s3 or nfs (required)")
+		desc := fs.String("description", "", "Optional description")
+		isDefault := fs.Bool("default", false, "Set as default backup target")
+		endpoint := fs.String("s3-endpoint", "", "S3 endpoint URL")
+		region := fs.String("region", "us-east-1", "S3 region")
+		bucket := fs.String("bucket", "", "S3 bucket name")
+		prefix := fs.String("prefix", "", "Optional S3 key prefix")
+		accessKey := fs.String("access-key", "", "S3 access key ID")
+		secretKey := fs.String("secret-key", "", "S3 secret access key (env: LVE_BACKUP_S3_SECRET_KEY)")
+		pathStyle := fs.Bool("path-style", true, "Use S3 path-style addressing")
+		insecure := fs.Bool("insecure", false, "Skip TLS verification for S3 endpoint")
+		server := fs.String("server", "", "NFS server hostname or IP")
+		exportPath := fs.String("export", "", "NFS export path")
+		mountOpts := fs.String("mount-options", "", "Optional NFS mount options")
+		localPath := fs.String("local-path", "", "Optional mounted local NFS directory")
+		asJSON := fs.Bool("json", opts.JSON, "Emit JSON output")
+		if len(rest) == 0 {
+			return errors.New("usage: lve backup target create <name> --kind <s3|nfs> [flags]")
+		}
+		name := rest[0]
+		if err := fs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		secret := strings.TrimSpace(*secretKey)
+		if secret == "" {
+			secret = strings.TrimSpace(os.Getenv("LVE_BACKUP_S3_SECRET_KEY"))
+		}
+		req := BackupTargetCreateRequest{
+			Name:                 name,
+			Description:          *desc,
+			Kind:                 strings.ToLower(strings.TrimSpace(*kind)),
+			IsDefault:            *isDefault,
+			S3Endpoint:           *endpoint,
+			S3Region:             *region,
+			S3Bucket:             *bucket,
+			S3Prefix:             *prefix,
+			S3AccessKeyID:        *accessKey,
+			S3SecretAccessKey:    secret,
+			S3ForcePathStyle:     pathStyle,
+			S3InsecureSkipVerify: *insecure,
+			NFSServer:            *server,
+			NFSExportPath:        *exportPath,
+			NFSMountOptions:      *mountOpts,
+			NFSLocalPath:         *localPath,
+		}
+		created, err := client.CreateBackupTarget(ctx, req)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return a.printJSON(created)
+		}
+		fmt.Fprintf(a.Stdout, "Created backup target %s (%s, %s)\n", created.Name, created.ID, created.Kind)
+		return nil
+
+	case "test":
+		if len(rest) != 1 {
+			return errors.New("usage: lve backup target test <id-or-name>")
+		}
+		target, err := resolveTarget(rest[0])
+		if err != nil {
+			return err
+		}
+		res, err := client.TestBackupTarget(ctx, target.ID)
+		if err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(res)
+		}
+		status := "FAILED"
+		if res.OK {
+			status = "OK"
+		}
+		fmt.Fprintf(a.Stdout, "%s (%dms): %s\n", status, res.LatencyMs, res.Message)
+		if !res.OK {
+			return errors.New("backup target connectivity test failed")
+		}
+		return nil
+
+	case "delete", "rm":
+		if len(rest) != 1 {
+			return errors.New("usage: lve backup target delete <id-or-name>")
+		}
+		target, err := resolveTarget(rest[0])
+		if err != nil {
+			return err
+		}
+		if err := client.DeleteBackupTarget(ctx, target.ID); err != nil {
+			return err
+		}
+		if opts.JSON {
+			return a.printJSON(map[string]any{"deleted": true, "id": target.ID, "name": target.Name})
+		}
+		fmt.Fprintf(a.Stdout, "Deleted backup target %s (%s)\n", target.Name, target.ID)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown backup target subcommand %q (expected list, create, test, delete)", sub)
+	}
 }
