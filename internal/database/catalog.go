@@ -733,7 +733,7 @@ func (c *Catalog) ListHostAssignedVMIDs(ctx context.Context, hostID string) ([]s
 		WHERE host_id = $1 AND state IN ('queued', 'provisioning', 'running', 'stopped', 'migrating', 'deleting', 'error')
 		UNION
 		SELECT vm_id::text FROM latticeve.vm_migrations
-		WHERE target_host_id = $1 AND state IN ('queued', 'running')
+		WHERE target_host_id = $1 AND state IN ('queued', 'migrating')
 		ORDER BY 1`, hostID)
 	if err != nil {
 		return nil, err
@@ -1065,11 +1065,18 @@ func (c *Catalog) reconcileHostRunningVMs(ctx context.Context, hostID string, ru
 			AND NOT (vm.id = ANY($3::uuid[]))
 			AND NOT EXISTS (
 				SELECT 1 FROM latticeve.jobs j
-				WHERE j.project_id = vm.project_id AND j.resource_id = vm.id AND j.status IN ('queued', 'running')
+				WHERE j.project_id = vm.project_id AND j.status IN ('queued', 'running')
+					AND (
+						j.resource_id = vm.id
+						OR (j.resource_type = 'storage' AND (
+							j.request->>'vm_id' = vm.id::text
+							OR j.request->>'source_vm_id' = vm.id::text
+						))
+					)
 			)
 			AND NOT EXISTS (
 				SELECT 1 FROM latticeve.vm_migrations m
-				WHERE m.vm_id = vm.id AND m.state IN ('queued', 'running')
+				WHERE m.vm_id = vm.id AND m.state IN ('queued', 'migrating')
 			)`, hostID, grace.Microseconds(), normalized)
 	return err
 }

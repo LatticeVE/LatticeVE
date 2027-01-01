@@ -217,7 +217,7 @@ func RunBootstrap(ctx context.Context, opts BootstrapOptions) error {
 		}
 	}
 	for _, pool := range pools {
-		if err := os.MkdirAll(pool.LocalPath, 0711); err != nil {
+		if err := ensureDirAllMode(pool.LocalPath, 0o711); err != nil {
 			return fmt.Errorf("create storage pool directory %s: %w", pool.LocalPath, err)
 		}
 	}

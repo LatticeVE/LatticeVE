@@ -44,12 +44,12 @@ func isBlockedBackupHost(host string) bool {
 	if h == "" || strings.ContainsAny(h, " \t\r\n\x00'\"`$;|&<>\\/@") {
 		return true
 	}
-	if h == "metadata.google.internal" || h == "metadata.goog" {
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") || h == "metadata.google.internal" || h == "metadata.goog" {
 		return true
 	}
 	if addr, err := netip.ParseAddr(h); err == nil {
 		addr = addr.Unmap()
-		if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() || addr.Zone() != "" {
+		if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() || addr.Zone() != "" {
 			return true
 		}
 		if addr.Is4() {

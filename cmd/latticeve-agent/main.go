@@ -186,6 +186,9 @@ func run() error {
 		if err := os.MkdirAll(p.LocalPath, 0711); err != nil {
 			return fmt.Errorf("create storage pool directory %s: %w", p.LocalPath, err)
 		}
+		if err := os.Chmod(p.LocalPath, 0711); err != nil {
+			return fmt.Errorf("chmod storage pool directory %s: %w", p.LocalPath, err)
+		}
 		root, err := os.OpenRoot(p.LocalPath)
 		if err != nil {
 			return fmt.Errorf("open storage pool root %s: %w", p.LocalPath, err)
@@ -292,7 +295,7 @@ func run() error {
 		}()
 	}
 
-	var lastHeartbeatOK time.Time
+	lastHeartbeatOK := time.Now()
 	var fenced bool
 	var warnedFenceDelay bool
 	var lastFencibleVMIDs *[]string
@@ -377,17 +380,22 @@ func run() error {
 		hbSpan.End()
 		if probeErr != nil && ctx.Err() == nil {
 			log.Printf("host heartbeat failed: %v", probeErr)
-			if vmReconciler != nil && selfFenceAfter > 0 && !lastHeartbeatOK.IsZero() && !fenced && time.Since(lastHeartbeatOK) >= selfFenceAfter {
+			if vmReconciler != nil && selfFenceAfter > 0 && !fenced && time.Since(lastHeartbeatOK) >= selfFenceAfter {
 				log.Printf("controller heartbeat lost for %s; self-fencing local VMs", time.Since(lastHeartbeatOK).Round(time.Second))
 				fenceCtx, fenceStop := context.WithTimeout(ctx, 20*time.Second)
+				var allStopped bool
 				if lastFencibleVMIDs != nil {
-					vmReconciler.FenceVMs(fenceCtx, *lastFencibleVMIDs)
+					_, allStopped = vmReconciler.FenceVMs(fenceCtx, *lastFencibleVMIDs)
 				} else {
-					vmReconciler.FenceAllRunning(fenceCtx)
+					_, allStopped = vmReconciler.FenceAllRunning(fenceCtx)
 				}
 				fenceStop()
-				fenced = true
-				agentMetrics.SetFenced(true)
+				if allStopped {
+					fenced = true
+					agentMetrics.SetFenced(true)
+				} else {
+					log.Printf("self-fence did not stop all target VMs; will retry on next heartbeat failure")
+				}
 			}
 		}
 		timer := time.NewTimer(interval)

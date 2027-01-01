@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -74,6 +75,39 @@ func TestInitializeRootDisk(t *testing.T) {
 		}
 		if _, err := pool.Lstat(filepath.Join(id.DiskID, "owner.json")); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("initializer modified an unowned directory: %v", err)
+		}
+	})
+	t.Run("enforces 0711 under restrictive umask", func(t *testing.T) {
+		old := syscall.Umask(0o027)
+		defer syscall.Umask(old)
+		path := t.TempDir()
+		pool, err := os.OpenRoot(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		if _, err := InitializeRootDisk(pool, id); err != nil {
+			t.Fatalf("InitializeRootDisk under umask 0027: %v", err)
+		}
+		info, err := pool.Lstat(id.DiskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o711 {
+			t.Fatalf("disk dir perm=%04o, want 0711", perm)
+		}
+		nested := filepath.Join(path, "projects", "p1", "d1")
+		if err := ensureDirAllUnderBase(path, filepath.Join("projects", "p1", "d1"), 0o711); err != nil {
+			t.Fatalf("ensureDirAllUnderBase: %v", err)
+		}
+		for _, p := range []string{filepath.Join(path, "projects"), filepath.Join(path, "projects", "p1"), nested} {
+			fi, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm := fi.Mode().Perm(); perm != 0o711 {
+				t.Fatalf("nested dir %s perm=%04o, want 0711", p, perm)
+			}
 		}
 	})
 }

@@ -162,34 +162,65 @@ type nfsRepo struct {
 	root string
 }
 
+func (r *nfsRepo) openRoot() (*os.Root, error) {
+	return os.OpenRoot(r.root)
+}
+
 func (r *nfsRepo) resolve(key string) (string, error) {
 	clean, err := sanitizeObjectKey(key)
 	if err != nil {
 		return "", err
 	}
-	full := filepath.Join(r.root, filepath.FromSlash(clean))
-	rel, err := filepath.Rel(r.root, full)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	rel := filepath.FromSlash(clean)
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
 		return "", errors.New("backup object key escapes NFS root")
 	}
-	return full, nil
+	return rel, nil
 }
 
-func (r *nfsRepo) writeAtomic(dest string, fn func(io.Writer) (int64, error)) (int64, string, error) {
-	dir := filepath.Dir(dest)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return 0, "", err
+func ensureRootParentDirs(root *os.Root, rel string) error {
+	dir := filepath.Dir(rel)
+	if dir == "." || dir == "" {
+		return nil
 	}
-	tmp, err := os.CreateTemp(dir, ".latticeve-bk-*")
+	cur := ""
+	for _, seg := range strings.Split(dir, string(os.PathSeparator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = filepath.Join(cur, seg)
+		}
+		if err := root.Mkdir(cur, 0o750); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *nfsRepo) writeAtomic(rel string, fn func(io.Writer) (int64, error)) (int64, string, error) {
+	root, err := r.openRoot()
 	if err != nil {
 		return 0, "", err
 	}
-	tmpName := tmp.Name()
+	defer root.Close()
+	if err := ensureRootParentDirs(root, rel); err != nil {
+		return 0, "", err
+	}
+	dir := filepath.Dir(rel)
+	base := filepath.Base(rel)
+	tmpRel := filepath.Join(dir, fmt.Sprintf(".latticeve-bk-%s.tmp", base))
+	tmp, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	if err != nil {
+		return 0, "", err
+	}
 	cleanup := true
 	defer func() {
 		_ = tmp.Close()
 		if cleanup {
-			_ = os.Remove(tmpName)
+			_ = root.Remove(tmpRel)
 		}
 	}()
 	hasher := sha256.New()
@@ -203,10 +234,10 @@ func (r *nfsRepo) writeAtomic(dest string, fn func(io.Writer) (int64, error)) (i
 	if err := tmp.Close(); err != nil {
 		return 0, "", err
 	}
-	if err := os.Chmod(tmpName, 0o640); err != nil {
+	if err := root.Chmod(tmpRel, 0o640); err != nil {
 		return 0, "", err
 	}
-	if err := os.Rename(tmpName, dest); err != nil {
+	if err := root.Rename(tmpRel, rel); err != nil {
 		return 0, "", err
 	}
 	cleanup = false
@@ -229,7 +260,12 @@ func (r *nfsRepo) GetBytes(_ context.Context, key string, maxBytes int64) ([]byt
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(src)
+	root, err := r.openRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	f, err := root.Open(src)
 	if err != nil {
 		return nil, err
 	}
@@ -256,17 +292,22 @@ func (r *nfsRepo) PutFile(_ context.Context, key, filePath string) (int64, strin
 }
 
 func (r *nfsRepo) GetToFile(_ context.Context, key, destPath, expectedSHA256 string) (int64, string, error) {
-	srcPath, err := r.resolve(key)
+	srcRel, err := r.resolve(key)
 	if err != nil {
 		return 0, "", err
 	}
-	src, err := os.Open(srcPath)
+	root, err := r.openRoot()
+	if err != nil {
+		return 0, "", err
+	}
+	defer root.Close()
+	src, err := root.Open(srcRel)
 	if err != nil {
 		return 0, "", err
 	}
 	defer src.Close()
 	dir := filepath.Dir(destPath)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
+	if err := os.MkdirAll(dir, 0o711); err != nil {
 		return 0, "", err
 	}
 	tmp, err := os.CreateTemp(dir, ".latticeve-rs-*")
@@ -311,7 +352,12 @@ func (r *nfsRepo) Delete(_ context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(dest); err != nil && !errors.Is(err, os.ErrNotExist) {
+	root, err := r.openRoot()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(dest); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return nil

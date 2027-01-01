@@ -686,7 +686,9 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 		sum := sha256.Sum256(manifestBytes)
 		digest = hex.EncodeToString(sum[:])
 		sizeBytes = int64(len(manifestBytes))
-		if _, _, err := repo.PutBytes(ctx, objectKey+"/manifest.json", manifestBytes, "application/json"); err != nil {
+		uploadCtx, uploadCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer uploadCancel()
+		if _, _, err := repo.PutBytes(uploadCtx, objectKey+"/manifest.json", manifestBytes, "application/json"); err != nil {
 			return failUpload(err)
 		}
 		updated, err := scanBackup(c.pool.QueryRow(ctx, `UPDATE latticeve.backups
@@ -1330,9 +1332,11 @@ func (c *Catalog) deleteBackupObjects(ctx context.Context, b catalog.Backup) err
 	if err != nil {
 		return fmt.Errorf("open backup repository: %w", err)
 	}
+	delCtx, delCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer delCancel()
 	var errs []error
 	for _, key := range []string{b.ObjectKey + "/disk.img", b.ObjectKey + "/manifest.json"} {
-		if err := repo.Delete(ctx, key); err != nil {
+		if err := repo.Delete(delCtx, key); err != nil {
 			errs = append(errs, fmt.Errorf("delete backup object %s: %w", key, err))
 		}
 	}

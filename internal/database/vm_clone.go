@@ -128,6 +128,9 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 	rootPoolID := rootDisk.StoragePoolID
 
 	// Check project quotas (instances, vcpus, memory_bytes, storage_bytes).
+	if err := lockProjectQuotaTx(ctx, tx, spec.ProjectID); err != nil {
+		return catalog.VM{}, err
+	}
 	var usedInstances, usedCPUs, usedMemory int64
 	if err := tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(cpus),0), COALESCE(sum(memory_bytes),0)
 		FROM latticeve.virtual_machines WHERE project_id = $1 AND state <> 'deleted'`, spec.ProjectID).
@@ -546,6 +549,9 @@ func (c *Catalog) CloneVM(ctx context.Context, actor catalog.Principal, spec cat
 	}
 
 	// Check project quotas (instances, vcpus, memory_bytes, storage_bytes).
+	if err := lockProjectQuotaTx(ctx, tx, spec.ProjectID); err != nil {
+		return catalog.VM{}, err
+	}
 	var usedInstances, usedCPUs, usedMemory int64
 	if err := tx.QueryRow(ctx, `SELECT count(*), COALESCE(sum(cpus),0), COALESCE(sum(memory_bytes),0)
 		FROM latticeve.virtual_machines WHERE project_id = $1 AND state <> 'deleted'`, spec.ProjectID).

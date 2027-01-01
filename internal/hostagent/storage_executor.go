@@ -186,7 +186,12 @@ func (e *VMExecutor) storageVolumeDelete(ctx context.Context, task catalog.HostS
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	return syncDirPath(filepath.Dir(path))
+	dir := filepath.Dir(path)
+	if err := syncDirPath(dir); err != nil {
+		return err
+	}
+	_ = os.Remove(dir)
+	return nil
 }
 
 func (e *VMExecutor) storagePool(poolID, poolPath string) (*os.Root, string, error) {
@@ -431,7 +436,11 @@ func (e *VMExecutor) storageVolumeClone(ctx context.Context, task catalog.HostSt
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o711); err != nil {
+	if rel, relErr := filepath.Rel(poolPath, filepath.Dir(dst)); relErr == nil && !strings.HasPrefix(rel, "..") {
+		if err := ensureDirAllUnderBase(poolPath, rel, 0o711); err != nil {
+			return err
+		}
+	} else if err := ensureDirAllMode(filepath.Dir(dst), 0o711); err != nil {
 		return err
 	}
 	runner := e.Runner
@@ -653,7 +662,7 @@ func (e *VMExecutor) storageVMSnapshotClone(ctx context.Context, task catalog.Ho
 				return errors.New("invalid target root disk ID")
 			}
 			diskDir := filepath.Join(poolPath, "projects", strings.ToLower(task.ProjectID), strings.ToLower(dstDisk.DiskID))
-			if err := os.MkdirAll(diskDir, 0o711); err != nil {
+			if err := ensureDirAllUnderBase(poolPath, filepath.Join("projects", strings.ToLower(task.ProjectID), strings.ToLower(dstDisk.DiskID)), 0o711); err != nil {
 				return err
 			}
 			fileName := "root.qcow2"
@@ -746,7 +755,7 @@ func (e *VMExecutor) storageVMClone(ctx context.Context, task catalog.HostStorag
 				return err
 			}
 			diskDir = filepath.Join(dstPoolPath, "projects", strings.ToLower(task.ProjectID), strings.ToLower(dstDisk.DiskID))
-			if err := os.MkdirAll(diskDir, 0o711); err != nil {
+			if err := ensureDirAllUnderBase(dstPoolPath, filepath.Join("projects", strings.ToLower(task.ProjectID), strings.ToLower(dstDisk.DiskID)), 0o711); err != nil {
 				return err
 			}
 			fileName := "root.qcow2"
@@ -935,7 +944,7 @@ func stageFileCopy(ctx context.Context, src, dst string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", errors.New("source artifact is not a regular file")
 	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0o711); err != nil {
+	if err := ensureDirAllMode(filepath.Dir(dst), 0o711); err != nil {
 		return "", err
 	}
 	in, err := os.Open(src)
