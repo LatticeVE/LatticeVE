@@ -1,11 +1,14 @@
 package controller
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/cache"
 )
 
 const (
@@ -23,6 +26,8 @@ type rateWindow struct {
 // without trusting forwarded headers.
 type ipRateLimiter struct {
 	mu         sync.Mutex
+	store      cache.Store
+	scope      string
 	limit      int
 	window     time.Duration
 	maxEntries int
@@ -31,6 +36,10 @@ type ipRateLimiter struct {
 }
 
 func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
+	return newSharedIPRateLimiter(nil, "", limit, window)
+}
+
+func newSharedIPRateLimiter(store cache.Store, scope string, limit int, window time.Duration) *ipRateLimiter {
 	if limit <= 0 {
 		limit = authRateLimitPerMinute
 	}
@@ -38,12 +47,26 @@ func newIPRateLimiter(limit int, window time.Duration) *ipRateLimiter {
 		window = time.Minute
 	}
 	return &ipRateLimiter{
+		store:      store,
+		scope:      scope,
 		limit:      limit,
 		window:     window,
 		maxEntries: rateLimiterMaxEntries,
 		entries:    make(map[string]rateWindow),
 		now:        time.Now,
 	}
+}
+
+func (l *ipRateLimiter) allowContext(ctx context.Context, ip string) (bool, time.Duration) {
+	if l.store != nil {
+		limitCtx, cancel := context.WithTimeout(ctx, time.Second)
+		allowed, retryAfter, err := l.store.AllowFixedWindow(limitCtx, "rl:"+l.scope+":"+ip, l.limit, l.window)
+		cancel()
+		if err == nil {
+			return allowed, retryAfter
+		}
+	}
+	return l.allow(ip)
 }
 
 func (l *ipRateLimiter) allow(ip string) (bool, time.Duration) {
@@ -88,7 +111,7 @@ func (l *ipRateLimiter) allow(ip string) (bool, time.Duration) {
 
 func (l *ipRateLimiter) wrap(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		allowed, retryAfter := l.allow(requestPeerIP(r))
+		allowed, retryAfter := l.allowContext(r.Context(), requestPeerIP(r))
 		if !allowed {
 			seconds := int((retryAfter + time.Second - 1) / time.Second)
 			if seconds < 1 {

@@ -470,7 +470,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			localPasswordLoginStore = s
 		}
 	}
-	authLimiter := newIPRateLimiter(authRateLimitPerMinute, time.Minute)
+	authLimiter := newSharedIPRateLimiter(opts.Cache, "auth", authRateLimitPerMinute, time.Minute)
 	mux.HandleFunc("GET /auth/providers", listAuthProviders(opts.OIDC))
 	mux.HandleFunc("GET /auth/setup", localAccessStatus(opts.LocalAccess, localUsers))
 	mux.HandleFunc("POST /auth/setup", authLimiter.wrap(redeemLocalAccess(opts.LocalAccess, authn.LocalAccessSetup, opts.SessionTTL)))
@@ -527,7 +527,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 				listEvents(opts.Ops, true)(w, r)
 			}))
 		}
-		apiKeyLimiter := newIPRateLimiter(20, time.Minute)
+		apiKeyLimiter := newSharedIPRateLimiter(opts.Cache, "apikey", 20, time.Minute)
 		mux.Handle("GET /api/v1/api-keys", requireAuthenticationWithSessions(authenticator, sessions, listAPIKeys(opts.Ops)))
 		mux.Handle("POST /api/v1/api-keys", apiKeyLimiter.wrapHandler(requireAuthenticationWithSessions(authenticator, sessions, createAPIKey(opts.Ops))))
 		mux.Handle("DELETE /api/v1/api-keys/{keyID}", requireAuthenticationWithSessions(authenticator, sessions, revokeAPIKey(opts.Ops)))
@@ -543,7 +543,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 		mux.Handle("PATCH /api/v1/cluster/alert-webhooks/{webhookID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, updateAlertWebhook(obsStore)))
 		mux.Handle("DELETE /api/v1/cluster/alert-webhooks/{webhookID}", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, deleteAlertWebhook(obsStore)))
 		mux.Handle("POST /api/v1/cluster/alert-webhooks/{webhookID}/test", requireSystemWithSessions(authenticator, sessions, authorizer, authz.Admin, testAlertWebhook(obsStore)))
-		metricsLimiter := newIPRateLimiter(120, time.Minute)
+		metricsLimiter := newSharedIPRateLimiter(opts.Cache, "metrics", 120, time.Minute)
 		mux.Handle("GET /metrics", metricsLimiter.wrapHandler(metricsHandler(obsStore, opts.MetricsToken, opts.TelemetryMetrics, authenticator, sessions, authorizer)))
 	}
 	if authorizer != nil {

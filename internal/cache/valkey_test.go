@@ -1,0 +1,99 @@
+package cache
+
+import (
+	"context"
+	"crypto/tls"
+	"os"
+	"testing"
+	"time"
+)
+
+func TestOpenFromEnvAndValkeyURLParsing(t *testing.T) {
+	store, err := OpenFromEnv(context.Background(), func(string) string { return "" })
+	if err != nil || store.Backend() != "memory" {
+		t.Fatalf("empty env = (%v, %v), want memory", store, err)
+	}
+	_ = store.Close()
+
+	if _, err := OpenFromEnv(context.Background(), func(k string) string {
+		if k == "LATTICEVE_VALKEY_URL" {
+			return "http://localhost:6379"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected unsupported scheme error")
+	}
+
+	if _, err := OpenFromEnv(context.Background(), func(k string) string {
+		switch k {
+		case "LATTICEVE_VALKEY_URL":
+			return "valkey://localhost:6379/0"
+		case "LATTICEVE_VALKEY_PREFIX":
+			return "bad prefix!"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("expected invalid prefix error")
+	}
+
+	for _, tc := range []struct {
+		url     string
+		wantTLS bool
+	}{
+		{"valkey://127.0.0.1:6379/0", false},
+		{"redis://127.0.0.1:6379/0", false},
+		{"valkeys://127.0.0.1:6380/0", true},
+		{"rediss://127.0.0.1:6380/0", true},
+	} {
+		opt, prefix, err := parseValkeyClientOption(ValkeyConfig{URL: tc.url})
+		if err != nil {
+			t.Fatalf("parseValkeyClientOption(%q): %v", tc.url, err)
+		}
+		if prefix != DefaultValkeyPrefix {
+			t.Fatalf("prefix = %q, want %q", prefix, DefaultValkeyPrefix)
+		}
+		if !opt.DisableCache {
+			t.Fatalf("expected DisableCache=true for %q", tc.url)
+		}
+		hasTLS := opt.TLSConfig != nil
+		if hasTLS != tc.wantTLS {
+			t.Fatalf("url=%q hasTLS=%t want=%t", tc.url, hasTLS, tc.wantTLS)
+		}
+		if tc.wantTLS && opt.TLSConfig.MinVersion < tls.VersionTLS12 {
+			t.Fatalf("expected TLS >= 1.2 for %q", tc.url)
+		}
+	}
+
+	if _, _, err := parseValkeyClientOption(ValkeyConfig{
+		URL:    "valkeys://127.0.0.1:6380/0",
+		CAFile: "/nonexistent/valkey-ca.pem",
+	}); err == nil {
+		t.Fatal("expected missing CA file error")
+	}
+}
+
+func TestValkeyStoreIntegration(t *testing.T) {
+	url := os.Getenv("LATTICEVE_TEST_VALKEY_URL")
+	if url == "" {
+		t.Skip("LATTICEVE_TEST_VALKEY_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	store, err := NewValkeyStore(ctx, ValkeyConfig{URL: url, Prefix: "lvetest:"})
+	if err != nil {
+		t.Fatalf("NewValkeyStore: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.Ping(ctx); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if err := store.Set(ctx, "k", []byte("hello"), 10*time.Second); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	got, ok, err := store.Get(ctx, "k")
+	if err != nil || !ok || string(got) != "hello" {
+		t.Fatalf("Get = (%q, %t, %v)", got, ok, err)
+	}
+	_ = store.Delete(ctx, "k")
+}
