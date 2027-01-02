@@ -699,6 +699,9 @@ func (c *Catalog) DeleteVolume(ctx context.Context, projectID, volumeID string) 
 	if err != nil {
 		return err
 	}
+	if state == "deleting" {
+		return nil
+	}
 	if state != "available" && state != "error" && state != "creating" {
 		return fmt.Errorf("%w: cannot delete volume while in state %q (detach it first)", catalog.ErrConflict, state)
 	}

@@ -1,5 +1,5 @@
 # LatticeVE CSI Driver (csi.latticeve.io) & default latticeve-block StorageClass
-# Replace LATTICEVE_ENDPOINT and LATTICEVE_PROJECT_ID (or download a cluster-scoped
+# Replace LATTICEVE_ENDPOINT, LATTICEVE_PROJECT_ID, and LATTICEVE_ZONE_ID (or download a cluster-scoped
 # manifest via: lve k3s csi-manifest <cluster> > latticeve-csi.yaml).
 #
 # Runtime requirement:
@@ -96,6 +96,8 @@ spec:
             - name: LATTICEVE_ENDPOINT
               value: "https://controller.example.invalid:8443"
             - name: LATTICEVE_PROJECT_ID
+              value: "00000000-0000-0000-0000-000000000000"
+            - name: LATTICEVE_ZONE_ID
               value: "00000000-0000-0000-0000-000000000000"
             - name: LATTICEVE_API_KEY
               valueFrom:
@@ -213,4 +215,4 @@ volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
 reclaimPolicy: Delete
 parameters:
-  fsType: ext4
+  csi.storage.k8s.io/fstype: ext4

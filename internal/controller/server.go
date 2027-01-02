@@ -351,7 +351,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 			getK3sUpgradePlan(opts.K3sClusters, opts.ProjectCatalog, k3sInspector)(w, r)
 		}))
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/csi-manifest", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
-			getK3sCSIManifest(opts.K3sClusters, opts.PublicURL)(w, r)
+			getK3sCSIManifest(opts.K3sClusters, projects, opts.PublicURL)(w, r)
 		}))
 		mux.Handle("GET /api/v1/projects/{projectID}/k3s-clusters/{clusterID}/etcd-snapshots", requireProjectWithSessions(authenticator, sessions, accountAuthorizer, authz.View, func(w http.ResponseWriter, r *http.Request, _ authn.Principal) {
 			listK3sEtcdSnapshots(k3sEtcdSnapshots)(w, r)

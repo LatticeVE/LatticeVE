@@ -12,6 +12,7 @@ const DefaultCSIImage = "ghcr.io/latticeve/latticeve-csi:latest"
 type CSIManifestOptions struct {
 	ControllerURL string
 	ProjectID     string
+	ZoneID        string
 	ClusterID     string
 	StoragePoolID string
 	Image         string
@@ -43,7 +44,11 @@ func RenderCSIManifest(opts CSIManifestOptions) (string, error) {
 	if opts.DefaultClass {
 		isDefault = "true"
 	}
-	scParams := "  fsType: ext4\n"
+	scParams := "  csi.storage.k8s.io/fstype: ext4\n"
+	zoneID := strings.TrimSpace(opts.ZoneID)
+	if zoneID != "" {
+		scParams += fmt.Sprintf("  zoneId: %q\n", zoneID)
+	}
 	if sp := strings.TrimSpace(opts.StoragePoolID); sp != "" {
 		scParams += fmt.Sprintf("  storagePoolId: %q\n", sp)
 	}
@@ -51,6 +56,9 @@ func RenderCSIManifest(opts CSIManifestOptions) (string, error) {
 	fmt.Fprintf(&envLines, "            - name: LATTICEVE_ENDPOINT\n              value: %q\n", controllerURL)
 	if opts.ProjectID != "" {
 		fmt.Fprintf(&envLines, "            - name: LATTICEVE_PROJECT_ID\n              value: %q\n", opts.ProjectID)
+	}
+	if zoneID != "" {
+		fmt.Fprintf(&envLines, "            - name: LATTICEVE_ZONE_ID\n              value: %q\n", zoneID)
 	}
 	if opts.ClusterID != "" {
 		fmt.Fprintf(&envLines, "            - name: LATTICEVE_CLUSTER_ID\n              value: %q\n", opts.ClusterID)
