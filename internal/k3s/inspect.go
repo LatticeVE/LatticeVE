@@ -17,6 +17,7 @@ import (
 
 const (
 	defaultInspectCacheTTL = 15 * time.Second
+	negativeCacheTTL       = 3 * time.Second
 	maxInspectCacheEntries = 256
 	podsPageLimit          = 500
 	maxPodsPages           = 4
@@ -124,17 +125,31 @@ type cachedEventsEntry struct {
 	expiresAt time.Time
 }
 
+type cachedErrorEntry struct {
+	err       error
+	expiresAt time.Time
+}
+
+type inspectFlight[T any] struct {
+	done chan struct{}
+	val  T
+	err  error
+}
+
 // Inspector implements ClusterInspector with a bounded in-memory TTL cache.
 type Inspector struct {
 	ttl time.Duration
 	now func() time.Time
 
-	mu        sync.Mutex
-	pods      map[string]cachedPodsEntry
-	nodes     map[string]cachedNodesEntry
-	workloads map[string]cachedWorkloadsEntry
-	events    map[string]cachedEventsEntry
-	services  map[string]cachedServicesEntry
+	mu          sync.Mutex
+	pods        map[string]cachedPodsEntry
+	nodes       map[string]cachedNodesEntry
+	nodeErrors  map[string]cachedErrorEntry
+	nodeFlights map[string]*inspectFlight[LiveNodesSnapshot]
+	podFlights  map[string]*inspectFlight[PodsSnapshot]
+	workloads   map[string]cachedWorkloadsEntry
+	events      map[string]cachedEventsEntry
+	services    map[string]cachedServicesEntry
 }
 
 // NewInspector creates a ClusterInspector with the given cache TTL.
@@ -143,13 +158,16 @@ func NewInspector(ttl time.Duration) *Inspector {
 		ttl = defaultInspectCacheTTL
 	}
 	return &Inspector{
-		ttl:       ttl,
-		now:       time.Now,
-		pods:      make(map[string]cachedPodsEntry),
-		nodes:     make(map[string]cachedNodesEntry),
-		workloads: make(map[string]cachedWorkloadsEntry),
-		events:    make(map[string]cachedEventsEntry),
-		services:  make(map[string]cachedServicesEntry),
+		ttl:         ttl,
+		now:         time.Now,
+		pods:        make(map[string]cachedPodsEntry),
+		nodes:       make(map[string]cachedNodesEntry),
+		nodeErrors:  make(map[string]cachedErrorEntry),
+		nodeFlights: make(map[string]*inspectFlight[LiveNodesSnapshot]),
+		podFlights:  make(map[string]*inspectFlight[PodsSnapshot]),
+		workloads:   make(map[string]cachedWorkloadsEntry),
+		events:      make(map[string]cachedEventsEntry),
+		services:    make(map[string]cachedServicesEntry),
 	}
 }
 
@@ -384,6 +402,58 @@ func (i *Inspector) putCachedNodes(clusterID string, snap LiveNodesSnapshot) {
 	i.nodes[clusterID] = cachedNodesEntry{snapshot: cloneNodesSnapshot(snap), expiresAt: now.Add(i.ttl)}
 }
 
+func (i *Inspector) getCachedNodeError(clusterID string) (error, bool) {
+	if i == nil {
+		return nil, false
+	}
+	now := i.nowFn()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	entry, ok := i.nodeErrors[clusterID]
+	if !ok || !now.Before(entry.expiresAt) {
+		if ok {
+			delete(i.nodeErrors, clusterID)
+		}
+		return nil, false
+	}
+	return entry.err, true
+}
+
+func (i *Inspector) putCachedNodeError(clusterID string, err error) {
+	if i == nil || clusterID == "" || err == nil {
+		return
+	}
+	now := i.nowFn()
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.nodeErrors == nil {
+		i.nodeErrors = make(map[string]cachedErrorEntry)
+	}
+	if len(i.nodeErrors) >= maxInspectCacheEntries {
+		for k, v := range i.nodeErrors {
+			if !now.Before(v.expiresAt) {
+				delete(i.nodeErrors, k)
+			}
+		}
+		if len(i.nodeErrors) >= maxInspectCacheEntries {
+			for k := range i.nodeErrors {
+				delete(i.nodeErrors, k)
+				break
+			}
+		}
+	}
+	i.nodeErrors[clusterID] = cachedErrorEntry{err: err, expiresAt: now.Add(negativeCacheTTL)}
+}
+
+func (i *Inspector) clearCachedNodeError(clusterID string) {
+	if i == nil || clusterID == "" {
+		return
+	}
+	i.mu.Lock()
+	delete(i.nodeErrors, clusterID)
+	i.mu.Unlock()
+}
+
 func cloneInt64Ptr(p *int64) *int64 {
 	if p == nil {
 		return nil
@@ -531,15 +601,100 @@ func (i *Inspector) ListPods(ctx context.Context, clusterID, kubeconfigYAML, nam
 	return snap, nil
 }
 
+// fetchNodePodCounts paginates /api/v1/pods decoding only spec.nodeName so
+// ListLiveNodes does not incur container/status parsing or an unused pod-metrics call.
+func fetchNodePodCounts(ctx context.Context, server string, client *http.Client, token string) (map[string]int, bool) {
+	counts := make(map[string]int)
+	continueTok := ""
+	for page := 0; page < maxPodsPages; page++ {
+		q := url.Values{}
+		q.Set("limit", strconv.Itoa(podsPageLimit))
+		if continueTok != "" {
+			q.Set("continue", continueTok)
+		}
+		code, data, err := k8sRequest(ctx, client, http.MethodGet, server+"/api/v1/pods?"+q.Encode(), token, "", nil)
+		if err != nil || code != http.StatusOK {
+			return nil, false
+		}
+		var list struct {
+			Metadata struct {
+				Continue string `json:"continue"`
+			} `json:"metadata"`
+			Items []struct {
+				Spec struct {
+					NodeName string `json:"nodeName"`
+				} `json:"spec"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal(data, &list); err != nil {
+			return nil, false
+		}
+		for _, item := range list.Items {
+			if item.Spec.NodeName != "" {
+				counts[item.Spec.NodeName]++
+			}
+		}
+		if list.Metadata.Continue == "" {
+			return counts, true
+		}
+		continueTok = list.Metadata.Continue
+	}
+	// Truncated past maxPodsPages; report pod counts as unavailable.
+	return nil, false
+}
+
 // ListLiveNodes returns live Kubernetes node status, pod counts, and
-// best-effort metrics-server CPU/memory usage.
+// best-effort metrics-server CPU/memory usage. Upstream API calls run
+// concurrently and are coalesced across callers for the same cluster.
 func (i *Inspector) ListLiveNodes(ctx context.Context, clusterID, kubeconfigYAML string, forceRefresh bool) (LiveNodesSnapshot, error) {
 	if !forceRefresh {
 		if cached, ok := i.getCachedNodes(clusterID); ok {
 			return cached, nil
 		}
+		if cachedErr, ok := i.getCachedNodeError(clusterID); ok {
+			return LiveNodesSnapshot{}, cachedErr
+		}
 	}
 
+	flightKey := clusterID
+	if forceRefresh {
+		flightKey = clusterID + "|force"
+	}
+	i.mu.Lock()
+	if i.nodeFlights == nil {
+		i.nodeFlights = make(map[string]*inspectFlight[LiveNodesSnapshot])
+	}
+	if flight, ok := i.nodeFlights[flightKey]; ok {
+		i.mu.Unlock()
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return LiveNodesSnapshot{}, flight.err
+			}
+			return cloneNodesSnapshot(flight.val), nil
+		case <-ctx.Done():
+			return LiveNodesSnapshot{}, ctx.Err()
+		}
+	}
+	flight := &inspectFlight[LiveNodesSnapshot]{done: make(chan struct{})}
+	i.nodeFlights[flightKey] = flight
+	i.mu.Unlock()
+
+	snap, err := i.fetchLiveNodesSnapshot(ctx, clusterID, kubeconfigYAML, forceRefresh)
+	flight.val = snap
+	flight.err = err
+	i.mu.Lock()
+	delete(i.nodeFlights, flightKey)
+	i.mu.Unlock()
+	close(flight.done)
+
+	if err != nil {
+		return LiveNodesSnapshot{}, err
+	}
+	return cloneNodesSnapshot(snap), nil
+}
+
+func (i *Inspector) fetchLiveNodesSnapshot(ctx context.Context, clusterID, kubeconfigYAML string, forceRefresh bool) (LiveNodesSnapshot, error) {
 	server, client, token, err := ParseKubeconfigClient(kubeconfigYAML)
 	if err != nil {
 		return LiveNodesSnapshot{}, fmt.Errorf("%w: %v", ErrClusterAPIUnreachable, err)
@@ -575,62 +730,84 @@ func (i *Inspector) ListLiveNodes(ctx context.Context, clusterID, kubeconfigYAML
 			} `json:"nodeInfo"`
 		} `json:"status"`
 	}
-	var nodeItems []rawNodeItem
-	continueTok := ""
-	nodesTruncated := false
-	for page := 0; page < maxNodesPages; page++ {
-		q := url.Values{}
-		q.Set("limit", strconv.Itoa(nodesPageLimit))
-		if continueTok != "" {
-			q.Set("continue", continueTok)
-		}
-		code, data, err := k8sRequest(reqCtx, client, http.MethodGet, server+"/api/v1/nodes?"+q.Encode(), token, "", nil)
-		if err != nil {
-			return LiveNodesSnapshot{}, fmt.Errorf("%w: %v", ErrClusterAPIUnreachable, err)
-		}
-		if code != http.StatusOK {
-			return LiveNodesSnapshot{}, fmt.Errorf("%w: kubernetes nodes API returned HTTP %d", ErrClusterAPIUnreachable, code)
-		}
-		var nodeList struct {
-			Metadata struct {
-				Continue string `json:"continue"`
-			} `json:"metadata"`
-			Items []rawNodeItem `json:"items"`
-		}
-		if err := json.Unmarshal(data, &nodeList); err != nil {
-			return LiveNodesSnapshot{}, fmt.Errorf("%w: decode nodes response: %v", ErrClusterAPIUnreachable, err)
-		}
-		nodeItems = append(nodeItems, nodeList.Items...)
-		if nodeList.Metadata.Continue == "" {
-			nodesTruncated = false
-			break
-		}
-		continueTok = nodeList.Metadata.Continue
-		nodesTruncated = true
-	}
 
-	podCounts := make(map[string]int)
-	podCountsAvailable := false
+	var (
+		wg                 sync.WaitGroup
+		nodeItems          []rawNodeItem
+		nodesTruncated     bool
+		nodesErr           error
+		podCounts          map[string]int
+		podCountsAvailable bool
+		nodeMetrics        map[string]usageSample
+		metricsAvailable   bool
+	)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		continueTok := ""
+		for page := 0; page < maxNodesPages; page++ {
+			q := url.Values{}
+			q.Set("limit", strconv.Itoa(nodesPageLimit))
+			if continueTok != "" {
+				q.Set("continue", continueTok)
+			}
+			code, data, err := k8sRequest(reqCtx, client, http.MethodGet, server+"/api/v1/nodes?"+q.Encode(), token, "", nil)
+			if err != nil {
+				nodesErr = fmt.Errorf("%w: %v", ErrClusterAPIUnreachable, err)
+				return
+			}
+			if code != http.StatusOK {
+				nodesErr = fmt.Errorf("%w: kubernetes nodes API returned HTTP %d", ErrClusterAPIUnreachable, code)
+				return
+			}
+			var nodeList struct {
+				Metadata struct {
+					Continue string `json:"continue"`
+				} `json:"metadata"`
+				Items []rawNodeItem `json:"items"`
+			}
+			if err := json.Unmarshal(data, &nodeList); err != nil {
+				nodesErr = fmt.Errorf("%w: decode nodes response: %v", ErrClusterAPIUnreachable, err)
+				return
+			}
+			nodeItems = append(nodeItems, nodeList.Items...)
+			if nodeList.Metadata.Continue == "" {
+				nodesTruncated = false
+				return
+			}
+			continueTok = nodeList.Metadata.Continue
+			nodesTruncated = true
+		}
+	}()
+
 	if cachedPods, ok := i.getCachedPods(clusterID); ok && !forceRefresh && !cachedPods.Truncated {
+		podCounts = make(map[string]int)
 		podCountsAvailable = true
 		for _, p := range cachedPods.Pods {
 			if p.NodeName != "" {
 				podCounts[p.NodeName]++
 			}
 		}
-	} else if podsSnap, podsErr := fetchPodsSnapshot(reqCtx, server, client, token, "", "", i.nowFn()); podsErr == nil {
-		i.putCachedPods(clusterID, podsSnap)
-		if !podsSnap.Truncated {
-			podCountsAvailable = true
-			for _, p := range podsSnap.Pods {
-				if p.NodeName != "" {
-					podCounts[p.NodeName]++
-				}
-			}
-		}
+	} else {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			podCounts, podCountsAvailable = fetchNodePodCounts(reqCtx, server, client, token)
+		}()
 	}
 
-	nodeMetrics, metricsAvailable := fetchNodeMetrics(reqCtx, server, client, token)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		nodeMetrics, metricsAvailable = fetchNodeMetrics(reqCtx, server, client, token)
+	}()
+
+	wg.Wait()
+	if nodesErr != nil {
+		i.putCachedNodeError(clusterID, nodesErr)
+		return LiveNodesSnapshot{}, nodesErr
+	}
 
 	nodes := make([]LiveNode, 0, len(nodeItems))
 	for _, item := range nodeItems {
@@ -698,6 +875,7 @@ func (i *Inspector) ListLiveNodes(ctx context.Context, clusterID, kubeconfigYAML
 		NodesTruncated:     nodesTruncated,
 		ObservedAt:         i.nowFn().UTC(),
 	}
+	i.clearCachedNodeError(clusterID)
 	i.putCachedNodes(clusterID, snap)
 	return snap, nil
 }
