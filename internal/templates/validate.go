@@ -91,6 +91,9 @@ func ValidateImageFile(r io.ReaderAt, size int64, spec ValidationSpec) error {
 }
 
 func validateFirecrackerK3sRootfs(fs *ext4FS, arch string) error {
+	if fs.blockSize < 4096 {
+		return fmt.Errorf("K3s Firecracker rootfs contract failed: ext4 block size is %d bytes (require at least 4096 bytes so online resize2fs works on disks larger than 16 GiB)", fs.blockSize)
+	}
 	for _, req := range requiredFirecrackerK3sFiles {
 		in, err := fs.lookup(req.path)
 		if err != nil {
