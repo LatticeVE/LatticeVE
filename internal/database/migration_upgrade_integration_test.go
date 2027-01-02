@@ -281,4 +281,76 @@ func TestIncrementalMigrationUpgradesPostgres(t *testing.T) {
 		}
 		assertJobActionsAllowed(t, projectID, vmID)
 	})
+
+	t.Run("v67_to_latest", func(t *testing.T) {
+		resetSchema(t)
+		if err := migrateTo(ctx, pool, 67); err != nil {
+			t.Fatalf("migrateTo(67): %v", err)
+		}
+
+		zoneID, _ := newUUID()
+		accountID, _ := newUUID()
+		projectID, _ := newUUID()
+		hostID, _ := newUUID()
+		vmOfferingID, _ := newUUID()
+		templateID, _ := newUUID()
+		vmID, _ := newUUID()
+		targetID, _ := newUUID()
+		policyID, _ := newUUID()
+		backupID, _ := newUUID()
+
+		mustExec(t, `INSERT INTO latticeve.zones (id, name, state) VALUES ($1, 'zone-v67', 'enabled')`, zoneID)
+		mustExec(t, `INSERT INTO latticeve.accounts (id, name, state) VALUES ($1, 'acct-v67', 'enabled')`, accountID)
+		mustExec(t, `INSERT INTO latticeve.projects (id, account_id, name, state) VALUES ($1, $2, 'proj-v67', 'enabled')`, projectID, accountID)
+		mustExec(t, `INSERT INTO latticeve.hosts (id, zone_id, name, management_address, state, cpus, memory_bytes, last_heartbeat_at)
+			VALUES ($1, $2, 'host-v67', '10.67.1.10', 'enabled', 16, $3, now())`, hostID, zoneID, int64(32<<30))
+		mustExec(t, `INSERT INTO latticeve.vm_offerings (id, name, cpus, memory_bytes, root_disk_bytes)
+			VALUES ($1, 'off-v67', 2, $2, $3)`, vmOfferingID, int64(2<<30), int64(20<<30))
+		mustExec(t, `INSERT INTO latticeve.templates (id, name, image_ref, os_type, minimum_cpus, minimum_memory_bytes, state)
+			VALUES ($1, 'tpl-v67', 'https://example.invalid/tpl.qcow2', 'linux', 1, $2, 'ready')`, templateID, int64(1<<30))
+		mustExec(t, `INSERT INTO latticeve.virtual_machines (id, project_id, name, template_id, offering_id, state, cpus, memory_bytes, root_disk_bytes)
+			VALUES ($1, $2, 'vm-v67', $3, $4, 'stopped', 2, $5, $6)`, vmID, projectID, templateID, vmOfferingID, int64(2<<30), int64(20<<30))
+		mustExec(t, `INSERT INTO latticeve.backup_targets (id, name, kind, enabled, is_default, nfs_server, nfs_export_path, nfs_local_path)
+			VALUES ($1, 'nfs-v67', 'nfs', true, true, '10.67.0.5', '/export/backups', '/var/lib/latticeve/backups')`, targetID)
+		mustExec(t, `INSERT INTO latticeve.backup_policies (id, project_id, name, source_type, source_id, backup_target_id, interval_minutes)
+			VALUES ($1, $2, 'pol-v67', 'vm', $3, $4, 60)`, policyID, projectID, vmID, targetID)
+		mustExec(t, `INSERT INTO latticeve.backups (id, project_id, policy_id, backup_target_id, source_type, source_id, source_name, name, object_key, state)
+			VALUES ($1, $2, $3, $4, 'vm', $5, 'vm-v67', 'bak-v67', 'vm/vm-v67/bak-1', 'ready')`, backupID, projectID, policyID, targetID, vmID)
+
+		assertLatestSchema(t)
+
+		var nfsLocalPath, policyName, backupState, vmName string
+		if err := pool.QueryRow(ctx, `SELECT bt.nfs_local_path, bp.name, b.state, vm.name
+			FROM latticeve.backup_targets bt
+			JOIN latticeve.backup_policies bp ON bp.backup_target_id = bt.id
+			JOIN latticeve.backups b ON b.policy_id = bp.id
+			JOIN latticeve.virtual_machines vm ON vm.id = b.source_id
+			WHERE bt.id = $1 AND bp.id = $2 AND b.id = $3 AND vm.id = $4`,
+			targetID, policyID, backupID, vmID).Scan(&nfsLocalPath, &policyName, &backupState, &vmName); err != nil {
+			t.Fatalf("read upgraded v67 rows: %v", err)
+		}
+		if nfsLocalPath != "/var/lib/latticeve/backups" || policyName != "pol-v67" || backupState != "ready" || vmName != "vm-v67" {
+			t.Fatalf("unexpected upgraded v67 rows: nfs=%q policy=%q backup=%q vm=%q", nfsLocalPath, policyName, backupState, vmName)
+		}
+
+		var hasIdempotencyTable bool
+		if err := pool.QueryRow(ctx, `SELECT to_regclass('latticeve.api_idempotency_keys') IS NOT NULL`).Scan(&hasIdempotencyTable); err != nil || !hasIdempotencyTable {
+			t.Fatalf("expected table latticeve.api_idempotency_keys after upgrade (exists=%t, err=%v)", hasIdempotencyTable, err)
+		}
+
+		cat := NewCatalog(pool)
+		reqHash := sha256.Sum256([]byte(`{"upgrade":"v67"}`))
+		if _, exists, err := cat.ReserveAPIIdempotencyKey(ctx, "POST:/upgrade-test", "idem-v67-1", reqHash[:], time.Hour); err != nil || exists {
+			t.Fatalf("ReserveAPIIdempotencyKey after upgrade = (exists=%t, err=%v), want (false, nil)", exists, err)
+		}
+		if err := cat.CompleteAPIIdempotencyKey(ctx, "POST:/upgrade-test", "idem-v67-1", 202, []byte(`{"ok":true}`)); err != nil {
+			t.Fatalf("CompleteAPIIdempotencyKey after upgrade: %v", err)
+		}
+		rec, exists, err := cat.ReserveAPIIdempotencyKey(ctx, "POST:/upgrade-test", "idem-v67-1", reqHash[:], time.Hour)
+		if err != nil || !exists || !rec.Completed || rec.StatusCode != 202 || string(rec.ResponseBody) != `{"ok":true}` {
+			t.Fatalf("idempotency round-trip after upgrade = (exists=%t, rec=%+v, err=%v)", exists, rec, err)
+		}
+
+		assertJobActionsAllowed(t, projectID, vmID)
+	})
 }

@@ -175,7 +175,7 @@
   </div>
 
   {#if error}
-    <p class="error text-xs">{error}</p>
+    <p class="error text-xs" role="alert">{error}</p>
   {/if}
 
   {#if loading && !nics.length}
