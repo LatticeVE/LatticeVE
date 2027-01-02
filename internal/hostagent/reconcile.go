@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"sync"
 )
 
 type HostVMReconciler struct {
@@ -118,20 +119,46 @@ func (r *HostVMReconciler) DiscoverRunningVMs(ctx context.Context) ([]string, er
 			ids = append(ids, id)
 		}
 	}
+	var (
+		wg         sync.WaitGroup
+		libvirtIDs []string
+		libvirtErr error
+		fcIDs      []string
+		fcErr      error
+	)
 	if r.Libvirt != nil {
-		out, err := r.runner().Run(ctx, "virsh", "list", "--name", "--state-running", "--state-paused")
-		if err != nil {
-			return nil, err
-		}
-		addAll(parsePrefixedUUIDLines(out, "latticeve-", ""))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, err := r.runner().Run(ctx, "virsh", "list", "--name", "--state-running", "--state-paused")
+			if err != nil {
+				libvirtErr = err
+				return
+			}
+			libvirtIDs = parsePrefixedUUIDLines(out, "latticeve-", "")
+		}()
 	}
 	if r.Firecracker != nil {
-		out, err := r.runner().Run(ctx, "systemctl", "list-units", "--type=service", "--state=running", "--no-legend", "--plain", "latticeve-fc-*.service")
-		if err != nil {
-			return nil, err
-		}
-		addAll(parsePrefixedUUIDLines(out, "latticeve-fc-", ".service"))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, err := r.runner().Run(ctx, "systemctl", "list-units", "--type=service", "--state=running", "--no-legend", "--plain", "latticeve-fc-*.service")
+			if err != nil {
+				fcErr = err
+				return
+			}
+			fcIDs = parsePrefixedUUIDLines(out, "latticeve-fc-", ".service")
+		}()
 	}
+	wg.Wait()
+	if libvirtErr != nil {
+		return nil, libvirtErr
+	}
+	if fcErr != nil {
+		return nil, fcErr
+	}
+	addAll(libvirtIDs)
+	addAll(fcIDs)
 	sort.Strings(ids)
 	return ids, nil
 }

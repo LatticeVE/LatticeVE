@@ -80,8 +80,9 @@ type FirecrackerManager struct {
 	HTTPClientFactory  func(sockPath string) *http.Client
 	WaitForLockReady   func(ctx context.Context, lockReadyPath string) error
 	WaitForSocket      func(ctx context.Context, sockPath string) error
-	PrepareJail        func(ctx context.Context, spec FirecrackerSpec, uid, gid int) error
-	CleanupJail        func(ctx context.Context, vmID string) error
+	PrepareJail             func(ctx context.Context, spec FirecrackerSpec, uid, gid int) error
+	CleanupJail             func(ctx context.Context, vmID string) error
+	CheckHostMountNamespace func() error
 }
 
 func NewFirecrackerManager(binaryPath, kernelPath, runDir string) *FirecrackerManager {
@@ -456,7 +457,33 @@ func (m *FirecrackerManager) cleanupJail(ctx context.Context, vmID string) error
 	return m.defaultCleanupJail(ctx, vmID)
 }
 
+func checkMountNamespaceIDs(selfNS, pid1NS string) error {
+	if selfNS == "" || pid1NS == "" || selfNS == pid1NS {
+		return nil
+	}
+	return fmt.Errorf("firecracker jailer requires host mount namespace (agent %s != PID 1 %s): remove mount-namespace sandboxing directives such as ProtectHome, ProtectKernelModules, and ProtectKernelLogs from latticeve-agent.service", selfNS, pid1NS)
+}
+
+func defaultCheckHostMountNamespace() error {
+	selfNS, err := os.Readlink("/proc/self/ns/mnt")
+	if err != nil {
+		return nil
+	}
+	pid1NS, err := os.Readlink("/proc/1/ns/mnt")
+	if err != nil {
+		return nil
+	}
+	return checkMountNamespaceIDs(selfNS, pid1NS)
+}
+
 func (m *FirecrackerManager) defaultPrepareJail(ctx context.Context, spec FirecrackerSpec, uid, gid int) error {
+	checkMountNS := m.CheckHostMountNamespace
+	if checkMountNS == nil {
+		checkMountNS = defaultCheckHostMountNamespace
+	}
+	if err := checkMountNS(); err != nil {
+		return err
+	}
 	if err := m.cleanupJail(ctx, spec.VMID); err != nil {
 		return fmt.Errorf("clean previous firecracker jail: %w", err)
 	}
