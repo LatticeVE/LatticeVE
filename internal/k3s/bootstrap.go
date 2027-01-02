@@ -29,6 +29,9 @@ type NodeBootstrapSpec struct {
 	SSHAuthorizedKeys []string
 	NodeLabels        map[string]string
 	NodeTaints        []string
+	CallbackURL       string
+	CallbackToken     string
+	ControllerCAPEM   string
 }
 
 // RenderCloudInitUserData generates a cloud-config YAML payload that writes
@@ -79,6 +82,22 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 	for _, taint := range spec.NodeTaints {
 		if strings.TrimSpace(taint) == "" || !utf8.ValidString(taint) || strings.ContainsAny(taint, " \t\r\n\x00'\"`$;|&<>\\") {
 			return nil, fmt.Errorf("invalid node taint %q", taint)
+		}
+	}
+	callbackURL := strings.TrimSpace(spec.CallbackURL)
+	callbackToken := strings.TrimSpace(spec.CallbackToken)
+	controllerCAPEM := strings.TrimSpace(spec.ControllerCAPEM)
+	hasCallback := spec.Role == "server" && callbackURL != ""
+	if hasCallback {
+		parsed, err := url.Parse(callbackURL)
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || strings.ContainsAny(callbackURL, " \t\r\n\x00'\"`$;|&<>\\") {
+			return nil, errors.New("k3s callback URL must be a valid HTTPS URL")
+		}
+		if !safeYAMLAtom(callbackToken, 256) {
+			return nil, errors.New("invalid k3s callback token")
+		}
+		if controllerCAPEM != "" && (!utf8.ValidString(controllerCAPEM) || strings.ContainsRune(controllerCAPEM, '\x00')) {
+			return nil, errors.New("invalid controller CA PEM")
 		}
 	}
 
@@ -137,6 +156,22 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 	for _, line := range strings.Split(strings.TrimSuffix(cfg.String(), "\n"), "\n") {
 		out.WriteString("      " + line + "\n")
 	}
+	if hasCallback {
+		out.WriteString("  - path: /etc/latticeve/k3s-callback-header\n")
+		out.WriteString("    permissions: '0600'\n")
+		out.WriteString("    owner: root:root\n")
+		out.WriteString("    content: |\n")
+		fmt.Fprintf(&out, "      X-Cluster-Token: %s\n", callbackToken)
+		if controllerCAPEM != "" {
+			out.WriteString("  - path: /etc/latticeve/controller-ca.crt\n")
+			out.WriteString("    permissions: '0644'\n")
+			out.WriteString("    owner: root:root\n")
+			out.WriteString("    content: |\n")
+			for _, line := range strings.Split(controllerCAPEM, "\n") {
+				out.WriteString("      " + line + "\n")
+			}
+		}
+	}
 	out.WriteString("runcmd:\n")
 	if spec.Role == "server" {
 		fmt.Fprintf(&out, "  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=%s INSTALL_K3S_EXEC=server sh -\"]\n", spec.K3sVersion)
@@ -147,6 +182,14 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 			}
 			ciliumCmd := fmt.Sprintf("for i in $(seq 1 150); do k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done && curl -fsSL https://get.helm.sh/helm-v3.22.2-linux-amd64.tar.gz | tar -xz -C /usr/local/bin --strip-components=1 linux-amd64/helm && KUBECONFIG=/etc/rancher/k3s/k3s.yaml /usr/local/bin/helm upgrade --install cilium https://helm.cilium.io/cilium-1.20.6.tgz --namespace kube-system --set kubeProxyReplacement=true --set k8sServiceHost=%s --set k8sServicePort=6443 --set operator.replicas=1 --set ipam.mode=cluster-pool --set ipam.operator.clusterPoolIPv4PodCIDRList='{10.42.0.0/16}' --set ipam.operator.clusterPoolIPv4MaskSize=24", host)
 			fmt.Fprintf(&out, "  - [sh, -c, %q]\n", ciliumCmd)
+		}
+		if hasCallback {
+			cacertArg := ""
+			if controllerCAPEM != "" {
+				cacertArg = "--cacert /etc/latticeve/controller-ca.crt "
+			}
+			callbackCmd := fmt.Sprintf("for i in $(seq 1 150); do [ -s /etc/rancher/k3s/k3s.yaml ] && break; sleep 2; done; for i in $(seq 1 30); do curl -fsS --max-time 15 -X POST -H @/etc/latticeve/k3s-callback-header --data-binary @/etc/rancher/k3s/k3s.yaml %s%s && rm -f /etc/latticeve/k3s-callback-header && break; sleep 5; done", cacertArg, callbackURL)
+			fmt.Fprintf(&out, "  - [sh, -c, %q]\n", callbackCmd)
 		}
 	} else {
 		fmt.Fprintf(&out, "  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=%s INSTALL_K3S_EXEC=agent sh -\"]\n", spec.K3sVersion)

@@ -1029,7 +1029,7 @@ func (c *Catalog) provisionK3sNodeInternal(ctx context.Context, clusterID, role,
 				sans = []string{nodeIP}
 			}
 			if isInit || serverURL != "" {
-				rendered, err := k3s.RenderCloudInitUserData(k3s.NodeBootstrapSpec{
+				spec := k3s.NodeBootstrapSpec{
 					ClusterName:       clusterName,
 					NodeName:          vmName,
 					Role:              role,
@@ -1043,7 +1043,13 @@ func (c *Catalog) provisionK3sNodeInternal(ctx context.Context, clusterID, role,
 					SSHAuthorizedKeys: sshKeys,
 					NodeLabels:        nodeLabels,
 					NodeTaints:        nodeTaintStrings,
-				})
+				}
+				if role == "server" && c.publicURL != "" && callbackToken != "" {
+					spec.CallbackURL = c.publicURL + "/api/internal/k3s/" + clusterID + "/kubeconfig"
+					spec.CallbackToken = callbackToken
+					spec.ControllerCAPEM = c.controllerCAPEM
+				}
+				rendered, err := k3s.RenderCloudInitUserData(spec)
 				if err != nil {
 					return k3s.NodeState{}, err
 				}
