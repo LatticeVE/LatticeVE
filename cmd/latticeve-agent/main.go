@@ -238,6 +238,8 @@ func run() error {
 	}
 
 	metricsCollector := hostagent.NewVMMetricsCollector()
+	storagePoolProber := hostagent.NewStoragePoolProber()
+	storagePoolProber.Logf = log.Printf
 	var wg sync.WaitGroup
 	var fcMgr *hostagent.FirecrackerManager
 	var libvirtMgr *hostagent.LibvirtManager
@@ -332,14 +334,16 @@ func run() error {
 		vmCount := 0
 		if probeErr == nil {
 			if len(configuredPools) > 0 {
-				capabilities.StoragePools = hostagent.ProbeStoragePools(configuredPools)
+				storageCtx, storageStop := context.WithTimeout(hbCycleCtx, 5*time.Second)
+				capabilities.StoragePools = storagePoolProber.Probe(storageCtx, configuredPools)
+				storageStop()
 			}
 			metricsCtx, metricsStop := context.WithTimeout(hbCycleCtx, 5*time.Second)
 			capabilities.VMMetrics = metricsCollector.Collect(metricsCtx)
 			metricsStop()
 			vmCount = len(capabilities.VMMetrics)
 			if vmReconciler != nil {
-				discoverCtx, discoverStop := context.WithTimeout(hbCycleCtx, 5*time.Second)
+				discoverCtx, discoverStop := context.WithTimeout(hbCycleCtx, libvirtProbeTimeout+5*time.Second)
 				runningIDs, discoverErr := vmReconciler.DiscoverRunningVMs(discoverCtx)
 				discoverStop()
 				if discoverErr != nil {

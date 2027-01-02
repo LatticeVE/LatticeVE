@@ -3,8 +3,13 @@
 package hostagent
 
 import (
+	"context"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/latticeve/latticeve/internal/catalog"
 )
 
 func TestParseAndProbeStoragePools(t *testing.T) {
@@ -37,5 +42,65 @@ func TestParseAndProbeStoragePools(t *testing.T) {
 		if _, err := ParseStoragePools(bad); err == nil {
 			t.Errorf("accepted invalid storage pool spec %q", bad)
 		}
+	}
+}
+
+func TestStoragePoolProberTimeoutAndNoGoroutineLeak(t *testing.T) {
+	id := "00000000-0000-4000-8000-000000000010"
+	pools := []ConfiguredStoragePool{{PoolID: id, LocalPath: t.TempDir()}}
+
+	block := make(chan struct{})
+	var calls atomic.Int32
+	prober := NewStoragePoolProber()
+	prober.probeFn = func(p ConfiguredStoragePool) catalog.HostStoragePoolReport {
+		calls.Add(1)
+		<-block
+		return catalog.HostStoragePoolReport{
+			PoolID:         p.PoolID,
+			LocalPath:      p.LocalPath,
+			CapacityBytes:  1024,
+			AvailableBytes: 512,
+			Reachable:      true,
+		}
+	}
+
+	probeWithTimeout := func(timeout time.Duration) []catalog.HostStoragePoolReport {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		return prober.Probe(ctx, pools)
+	}
+
+	// Attempts 1 and 2 time out below threshold: omit report, do not leak goroutines.
+	if reports := probeWithTimeout(20 * time.Millisecond); len(reports) != 0 {
+		t.Fatalf("attempt 1 expected omitted report, got %#v", reports)
+	}
+	if reports := probeWithTimeout(20 * time.Millisecond); len(reports) != 0 {
+		t.Fatalf("attempt 2 expected omitted report, got %#v", reports)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("probeFn calls after 2 timeouts = %d, want 1", got)
+	}
+
+	// Attempt 3 hits failure threshold: emit unreachable report, still only 1 goroutine.
+	reports := probeWithTimeout(20 * time.Millisecond)
+	if len(reports) != 1 || reports[0].Reachable || reports[0].PoolID != id {
+		t.Fatalf("attempt 3 expected unreachable report, got %#v", reports)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("probeFn calls after 3 timeouts = %d, want 1", got)
+	}
+
+	// Unblock the in-flight probe: next call receives the completed report and resets timeouts.
+	close(block)
+	reports = probeWithTimeout(time.Second)
+	if len(reports) != 1 || !reports[0].Reachable || reports[0].CapacityBytes != 1024 {
+		t.Fatalf("recovery expected reachable report, got %#v", reports)
+	}
+	prober.mu.Lock()
+	remainingInFlight := len(prober.inFlight)
+	timeoutCount := prober.timeouts[id]
+	prober.mu.Unlock()
+	if remainingInFlight != 0 || timeoutCount != 0 {
+		t.Fatalf("expected clean state after recovery, inFlight=%d timeouts=%d", remainingInFlight, timeoutCount)
 	}
 }

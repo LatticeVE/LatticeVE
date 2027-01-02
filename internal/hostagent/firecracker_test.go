@@ -687,3 +687,70 @@ func TestFirecrackerMultiArchBootArgsAndKernelCache(t *testing.T) {
 		t.Fatalf("expected SHA-256 mismatch, got %v", err)
 	}
 }
+
+func TestAgentSystemdUnitSharesHostMountNamespace(t *testing.T) {
+	unitPath := filepath.Join("..", "..", "packaging", "latticeve-agent.service")
+	data, err := os.ReadFile(unitPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", unitPath, err)
+	}
+	forbidden := []string{
+		"ProtectHome=",
+		"ProtectSystem=",
+		"ProtectKernelModules=",
+		"ProtectKernelLogs=",
+		"PrivateTmp=",
+		"PrivateDevices=",
+		"MountFlags=",
+	}
+	for _, rawLine := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		for _, prefix := range forbidden {
+			if strings.HasPrefix(line, prefix) {
+				t.Errorf("latticeve-agent.service contains mount-namespace-isolating directive %q", line)
+			}
+		}
+	}
+}
+
+func TestCheckMountNamespaceIDs(t *testing.T) {
+	if err := checkMountNamespaceIDs("mnt:[4026531841]", "mnt:[4026531841]"); err != nil {
+		t.Fatalf("matching namespaces rejected: %v", err)
+	}
+	if err := checkMountNamespaceIDs("", "mnt:[4026531841]"); err != nil {
+		t.Fatalf("empty self namespace rejected: %v", err)
+	}
+	if err := checkMountNamespaceIDs("mnt:[4026532347]", "mnt:[4026531841]"); err == nil {
+		t.Fatal("mismatched namespaces accepted")
+	} else if !strings.Contains(err.Error(), "host mount namespace") {
+		t.Fatalf("unexpected error message: %v", err)
+	}
+}
+
+func TestDefaultPrepareJailRejectsIsolatedMountNamespace(t *testing.T) {
+	chrootBase := t.TempDir()
+	vmID := "00000000-0000-4000-8000-000000000077"
+	expectedErr := errors.New("isolated mount namespace")
+	mgr := &FirecrackerManager{
+		BinaryPath:    "/usr/bin/firecracker",
+		JailerPath:    "/usr/bin/jailer",
+		ChrootBaseDir: chrootBase,
+		KernelPath:    "/nonexistent/vmlinux",
+		CheckHostMountNamespace: func() error {
+			return expectedErr
+		},
+	}
+	err := mgr.defaultPrepareJail(context.Background(), FirecrackerSpec{
+		VMID:       vmID,
+		RootfsPath: "/nonexistent/rootfs.ext4",
+	}, 300001, 300001)
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("defaultPrepareJail err = %v, want %v", err, expectedErr)
+	}
+	if _, statErr := os.Lstat(mgr.JailDir(vmID)); !os.IsNotExist(statErr) {
+		t.Fatalf("jail dir should not be created when mount namespace check fails (statErr=%v)", statErr)
+	}
+}

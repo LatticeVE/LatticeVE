@@ -21,9 +21,12 @@ StandardError=journal
 SyslogIdentifier=latticeve-agent
 LimitNOFILE=65536
 UMask=0027
-ProtectHome=true
-ProtectKernelModules=true
-ProtectKernelLogs=true
+# Do NOT enable mount-namespace-isolating directives (ProtectHome,
+# ProtectSystem, ProtectKernelModules, ProtectKernelLogs, PrivateTmp,
+# PrivateDevices, MountFlags) on latticeve-agent.service: Firecracker jailer
+# bind mounts under /srv/jailer must be visible in PID 1's mount namespace so
+# transient systemd-run microVM units see the real rootfs instead of the empty
+# stub file.
 ProtectClock=true
 LockPersonality=true
 RestrictRealtime=true

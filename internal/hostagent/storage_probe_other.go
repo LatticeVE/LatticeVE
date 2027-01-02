@@ -3,6 +3,7 @@
 package hostagent
 
 import (
+	"context"
 	"errors"
 
 	"github.com/latticeve/latticeve/internal/catalog"
@@ -11,6 +12,18 @@ import (
 type ConfiguredStoragePool struct {
 	PoolID    string
 	LocalPath string
+}
+
+type StoragePoolProber struct {
+	Logf func(string, ...any)
+}
+
+func NewStoragePoolProber() *StoragePoolProber {
+	return &StoragePoolProber{}
+}
+
+func (*StoragePoolProber) Probe(context.Context, []ConfiguredStoragePool) []catalog.HostStoragePoolReport {
+	return nil
 }
 
 func ParseStoragePools(string) ([]ConfiguredStoragePool, error) {

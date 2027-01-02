@@ -3,29 +3,44 @@ package hostagent
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type fakeReconcileRunner struct {
+	mu                 sync.Mutex
 	libvirtListAll     string
 	libvirtListRunning string
 	libvirtErr         error
 	fcUnits            string
 	fcErr              error
 	calls              [][]string
+	onRun              func(joined string)
 }
 
 func (f *fakeReconcileRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
 	call := append([]string{name}, args...)
-	f.calls = append(f.calls, call)
 	joined := strings.Join(call, " ")
+	f.mu.Lock()
+	f.calls = append(f.calls, call)
+	libvirtListAll := f.libvirtListAll
+	libvirtListRunning := f.libvirtListRunning
+	libvirtErr := f.libvirtErr
+	fcUnits := f.fcUnits
+	fcErr := f.fcErr
+	onRun := f.onRun
+	f.mu.Unlock()
+	if onRun != nil {
+		onRun(joined)
+	}
 	switch {
 	case joined == "virsh list --all --name":
-		return []byte(f.libvirtListAll), f.libvirtErr
+		return []byte(libvirtListAll), libvirtErr
 	case joined == "virsh list --name --state-running --state-paused":
-		return []byte(f.libvirtListRunning), f.libvirtErr
+		return []byte(libvirtListRunning), libvirtErr
 	case strings.HasPrefix(joined, "systemctl list-units"):
-		return []byte(f.fcUnits), f.fcErr
+		return []byte(fcUnits), fcErr
 	case name == "systemctl" && len(args) > 0 && args[0] == "is-active":
 		return nil, context.DeadlineExceeded
 	default:
@@ -160,6 +175,53 @@ func TestHostVMReconcilerDiscoverRunningVMs(t *testing.T) {
 	}
 	if _, err := (&HostVMReconciler{}).DiscoverRunningVMs(context.Background()); err == nil {
 		t.Fatal("DiscoverRunningVMs succeeded with no runtime")
+	}
+}
+
+func TestHostVMReconcilerDiscoverRunningVMsConcurrent(t *testing.T) {
+	vmLibvirt := "44444444-4444-4444-8444-444444444444"
+	vmFC := "55555555-5555-4555-8555-555555555555"
+
+	bothStarted := make(chan struct{})
+	var countMu sync.Mutex
+	started := 0
+	runner := &fakeReconcileRunner{
+		libvirtListRunning: "latticeve-" + vmLibvirt + "\n",
+		fcUnits:            "latticeve-fc-" + vmFC + ".service loaded active running\n",
+		onRun: func(joined string) {
+			if joined == "virsh list --name --state-running --state-paused" || strings.HasPrefix(joined, "systemctl list-units") {
+				countMu.Lock()
+				started++
+				if started == 2 {
+					close(bothStarted)
+				}
+				countMu.Unlock()
+				select {
+				case <-bothStarted:
+				case <-time.After(2 * time.Second):
+				}
+			}
+		},
+	}
+	fcMgr := NewFirecrackerManager("/usr/bin/firecracker", "/var/lib/latticeve/vmlinux", t.TempDir())
+	fcMgr.Runner = runner
+	reconciler := &HostVMReconciler{
+		Libvirt:     NewLibvirtManager(&fakeVirshRunner{}),
+		Firecracker: fcMgr,
+		Runner:      runner,
+	}
+
+	got, err := reconciler.DiscoverRunningVMs(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverRunningVMs concurrent error = %v", err)
+	}
+	select {
+	case <-bothStarted:
+	default:
+		t.Fatal("virsh and systemctl did not execute concurrently")
+	}
+	if len(got) != 2 || got[0] != vmLibvirt || got[1] != vmFC {
+		t.Fatalf("DiscoverRunningVMs concurrent = %v, want [%s %s]", got, vmLibvirt, vmFC)
 	}
 }
 
