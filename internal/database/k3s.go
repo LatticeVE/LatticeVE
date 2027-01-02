@@ -198,7 +198,8 @@ func (c *Catalog) ListK3sNodes(ctx context.Context, projectID, clusterID string)
 	}
 	rows, err := c.pool.Query(ctx, `SELECT n.id::text, n.cluster_id::text, n.project_id::text, n.role, n.ordinal,
 			coalesce(vm.name, ''), coalesce(n.vm_id::text, ''), coalesce(n.port_id::text, ''), coalesce(host(n.node_ip), ''),
-			n.k3s_version, n.state, coalesce(vm.state, ''), coalesce(n.node_pool_id::text, ''), coalesce(np.name, ''),
+			n.k3s_version, n.state, coalesce(vm.state, ''), n.health_state, n.health_reason, n.health_checked_at,
+			coalesce(n.node_pool_id::text, ''), coalesce(np.name, ''),
 			n.replace_requested_at, n.replace_reason, n.created_at, n.updated_at
 		FROM latticeve.k3s_nodes n
 		LEFT JOIN latticeve.virtual_machines vm ON vm.id = n.vm_id
@@ -213,7 +214,8 @@ func (c *Catalog) ListK3sNodes(ctx context.Context, projectID, clusterID string)
 	for rows.Next() {
 		var n catalog.K3sNode
 		if err := rows.Scan(&n.ID, &n.ClusterID, &n.ProjectID, &n.Role, &n.Ordinal, &n.NodeName, &n.VMID, &n.PortID,
-			&n.NodeIP, &n.K3sVersion, &n.State, &n.VMState, &n.NodePoolID, &n.NodePoolName,
+			&n.NodeIP, &n.K3sVersion, &n.State, &n.VMState, &n.HealthState, &n.HealthReason, &n.HealthCheckedAt,
+			&n.NodePoolID, &n.NodePoolName,
 			&n.ReplaceRequestedAt, &n.ReplaceReason, &n.CreatedAt, &n.UpdatedAt); err != nil {
 			return nil, err
 		}
@@ -2163,6 +2165,64 @@ func (c *Catalog) ReportK3sClusterHealth(ctx context.Context, clusterID string, 
 	return nil
 }
 
+func sanitizeK3sNodeHealthState(state string) string {
+	switch strings.TrimSpace(state) {
+	case "ready", "not_ready", "not_joined", "unreachable", "unhealthy", "unknown":
+		return strings.TrimSpace(state)
+	default:
+		return "unknown"
+	}
+}
+
+func sanitizeK3sNodeHealthReason(reason string) string {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		return ""
+	}
+	if !utf8.ValidString(trimmed) {
+		trimmed = strings.ToValidUTF8(trimmed, "")
+	}
+	trimmed = strings.ReplaceAll(trimmed, "\x00", "")
+	trimmed = strings.TrimSpace(trimmed)
+	if runes := []rune(trimmed); len(runes) > 256 {
+		return string(runes[:256])
+	}
+	return trimmed
+}
+
+func (c *Catalog) ReportK3sNodeHealth(ctx context.Context, clusterID string, updates []k3s.NodeHealthUpdate) error {
+	if !catalog.ValidUUID(clusterID) || len(updates) == 0 {
+		return nil
+	}
+	tx, err := c.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(context.Background())
+
+	for _, u := range updates {
+		if !catalog.ValidUUID(u.NodeID) {
+			continue
+		}
+		state := sanitizeK3sNodeHealthState(u.HealthState)
+		reason := sanitizeK3sNodeHealthReason(u.HealthReason)
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.k3s_nodes
+			SET health_state = $3,
+				health_reason = $4,
+				health_checked_at = clock_timestamp(),
+				updated_at = CASE
+					WHEN health_state IS DISTINCT FROM $3 OR health_reason IS DISTINCT FROM $4
+					THEN clock_timestamp()
+					ELSE updated_at
+				END
+			WHERE id = $1::uuid AND cluster_id = $2::uuid AND state <> 'deleted'`,
+			u.NodeID, clusterID, state, reason); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
 func sanitizeK3sReplaceReason(reason string) string {
 	trimmed := strings.TrimSpace(reason)
 	if trimmed == "" {
@@ -2216,12 +2276,14 @@ func (c *Catalog) ReplaceK3sNode(ctx context.Context, actor catalog.Principal, p
 	var nodeVMID *string
 	err = tx.QueryRow(ctx, `SELECT id::text, cluster_id::text, project_id::text, role, ordinal,
 			coalesce(vm_id::text, ''), coalesce(port_id::text, ''), coalesce(host(node_ip), ''),
-			k3s_version, state, replace_requested_at, replace_reason, created_at, updated_at
+			k3s_version, state, health_state, health_reason, health_checked_at,
+			replace_requested_at, replace_reason, created_at, updated_at
 		FROM latticeve.k3s_nodes
 		WHERE id = $1::uuid AND cluster_id = $2::uuid AND project_id = $3::uuid FOR UPDATE`,
 		nodeID, clusterID, projectID).
 		Scan(&n.ID, &n.ClusterID, &n.ProjectID, &n.Role, &n.Ordinal, &n.VMID, &n.PortID,
-			&n.NodeIP, &n.K3sVersion, &n.State, &n.ReplaceRequestedAt, &n.ReplaceReason, &n.CreatedAt, &n.UpdatedAt)
+			&n.NodeIP, &n.K3sVersion, &n.State, &n.HealthState, &n.HealthReason, &n.HealthCheckedAt,
+			&n.ReplaceRequestedAt, &n.ReplaceReason, &n.CreatedAt, &n.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return catalog.K3sNode{}, fmt.Errorf("%w: k3s node not found", catalog.ErrNotFound)
 	}

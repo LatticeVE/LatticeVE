@@ -8724,6 +8724,9 @@ components:
         k3s_version: { type: string }
         state: { type: string, enum: [pending, provisioning, joining, ready, deleting, deleted, error] }
         vm_state: { type: string, enum: [queued, provisioning, running, stopped, error, deleting, deleted] }
+        health_state: { type: string, enum: [unknown, ready, not_ready, not_joined, unreachable, unhealthy] }
+        health_reason: { type: string }
+        health_checked_at: { type: string, format: date-time }
         node_pool_id: { type: string, format: uuid }
         node_pool_name: { type: string }
         replace_requested_at: { type: string, format: date-time }

@@ -271,24 +271,33 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 	}
 	nodeLister, hasNodeLister := r.upgradeClient.(NodeHealthLister)
 	nodeDeleter, hasNodeDeleter := r.upgradeClient.(NodeDeleter)
+	nodeReporter, hasNodeReporter := r.healthStore.(NodeHealthReporter)
 
 	for _, c := range clusters {
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		ready, probeErr := r.upgradeClient.IsServerAPIReady(probeCtx, c.KubeconfigYAML, "")
 		var unhealthyReason string
 		var unhealthyNodes []UnhealthyNode
+		var nodeUpdates []NodeHealthUpdate
 		switch {
 		case probeErr != nil:
 			unhealthyReason = probeErr.Error()
+			nodeUpdates = evaluateUnreachableAPINodeHealth(ctx, c, r.upgradeClient)
 		case !ready:
 			unhealthyReason = "Kubernetes API server /readyz check failed"
+			nodeUpdates = evaluateUnreachableAPINodeHealth(ctx, c, r.upgradeClient)
 		case len(c.Nodes) > 0:
-			unhealthyReason, unhealthyNodes = evaluateK3sNodeHealth(probeCtx, c, nodeLister, hasNodeLister, nodeDeleter, hasNodeDeleter, now, grace)
+			unhealthyReason, unhealthyNodes, nodeUpdates = evaluateK3sNodeHealth(probeCtx, c, nodeLister, hasNodeLister, nodeDeleter, hasNodeDeleter, now, grace)
 		}
 		cancel()
 
 		if unhealthyReason == "" {
 			r.healthFailures[c.ID] = 0
+			if hasNodeReporter && len(nodeUpdates) > 0 {
+				if err := nodeReporter.ReportK3sNodeHealth(ctx, c.ID, nodeUpdates); err != nil {
+					return err
+				}
+			}
 			if c.State == "degraded" {
 				if err := r.healthStore.ReportK3sClusterHealth(ctx, c.ID, true, ""); err != nil {
 					return err
@@ -297,6 +306,13 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 			continue
 		}
 		r.healthFailures[c.ID]++
+		if r.healthFailures[c.ID] >= threshold || c.State == "degraded" {
+			if hasNodeReporter && len(nodeUpdates) > 0 {
+				if err := nodeReporter.ReportK3sNodeHealth(ctx, c.ID, nodeUpdates); err != nil {
+					return err
+				}
+			}
+		}
 		if r.healthFailures[c.ID] >= threshold {
 			if err := r.healthStore.ReportK3sClusterHealth(ctx, c.ID, false, unhealthyReason); err != nil {
 				return err
@@ -346,12 +362,61 @@ func pickAutoHealTarget(unhealthy []UnhealthyNode, cpCount int) (UnhealthyNode, 
 	return UnhealthyNode{}, false
 }
 
-func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister NodeHealthLister, hasLister bool, deleter NodeDeleter, hasDeleter bool, now time.Time, grace time.Duration) (string, []UnhealthyNode) {
+func evaluateUnreachableAPINodeHealth(ctx context.Context, c HealthClusterState, client UpgradeClient) []NodeHealthUpdate {
+	if len(c.Nodes) == 0 {
+		return nil
+	}
+	updates := make([]NodeHealthUpdate, 0, len(c.Nodes))
+	for _, n := range c.Nodes {
+		u := NodeHealthUpdate{NodeID: n.ID}
+		switch {
+		case n.State == "error" || n.VMState == "error":
+			u.HealthState = "unhealthy"
+			u.HealthReason = "VM is in error state"
+		case n.VMState == "stopped":
+			u.HealthState = "unhealthy"
+			u.HealthReason = "VM is stopped"
+		case n.VMState == "queued" || n.VMState == "provisioning":
+			u.HealthState = "unknown"
+			u.HealthReason = "VM is provisioning"
+		case n.Role == "server":
+			if strings.TrimSpace(n.NodeIP) == "" {
+				u.HealthState = "unreachable"
+				u.HealthReason = "Control plane node has no IP assigned"
+			} else {
+				srvCtx, srvCancel := context.WithTimeout(ctx, 3*time.Second)
+				srvReady, srvErr := client.IsServerAPIReady(srvCtx, c.KubeconfigYAML, n.NodeIP)
+				srvCancel()
+				if srvErr == nil && srvReady {
+					u.HealthState = "ready"
+					u.HealthReason = ""
+				} else {
+					u.HealthState = "unreachable"
+					u.HealthReason = "Kubernetes API server /readyz check failed"
+				}
+			}
+		default:
+			u.HealthState = "unknown"
+			u.HealthReason = "Control plane API unreachable"
+		}
+		updates = append(updates, u)
+	}
+	return updates
+}
+
+func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister NodeHealthLister, hasLister bool, deleter NodeDeleter, hasDeleter bool, now time.Time, grace time.Duration) (string, []UnhealthyNode, []NodeHealthUpdate) {
 	var problems []string
 	var unhealthy []UnhealthyNode
-	var checkK8s []HealthNodeState
+	type k8sCheckEntry struct {
+		node    HealthNodeState
+		inGrace bool
+		idx     int
+	}
+	var checkK8s []k8sCheckEntry
+	updates := make([]NodeHealthUpdate, len(c.Nodes))
 	activeNames := make(map[string]struct{}, len(c.Nodes))
-	for _, n := range c.Nodes {
+	for i, n := range c.Nodes {
+		updates[i] = NodeHealthUpdate{NodeID: n.ID, HealthState: "unknown"}
 		for name := range nodeNameSet(n.NodeName, n.ID) {
 			activeNames[name] = struct{}{}
 		}
@@ -359,110 +424,160 @@ func evaluateK3sNodeHealth(ctx context.Context, c HealthClusterState, lister Nod
 		if label == "" {
 			label = fmt.Sprintf("%s-%d", n.Role, n.Ordinal)
 		}
+		inGrace := !n.CreatedAt.IsZero() && now.Sub(n.CreatedAt) < grace
 		if n.State == "error" || n.VMState == "error" {
+			updates[i].HealthState = "unhealthy"
+			updates[i].HealthReason = "VM is in error state"
 			problems = append(problems, fmt.Sprintf("%s (VM error)", label))
 			unhealthy = append(unhealthy, UnhealthyNode{NodeID: n.ID, NodeName: label, Role: n.Role, Reason: "VM error"})
 			continue
 		}
-		if !n.CreatedAt.IsZero() && now.Sub(n.CreatedAt) < grace {
-			continue
-		}
 		if n.VMState == "stopped" {
+			if inGrace {
+				updates[i].HealthState = "unknown"
+				updates[i].HealthReason = "VM is starting"
+				continue
+			}
+			updates[i].HealthState = "unhealthy"
+			updates[i].HealthReason = "VM is stopped"
 			problems = append(problems, fmt.Sprintf("%s (VM stopped)", label))
 			unhealthy = append(unhealthy, UnhealthyNode{NodeID: n.ID, NodeName: label, Role: n.Role, Reason: "VM stopped"})
 			continue
 		}
-		checkK8s = append(checkK8s, n)
+		if n.VMState == "queued" || n.VMState == "provisioning" {
+			updates[i].HealthState = "unknown"
+			updates[i].HealthReason = "VM is provisioning"
+			if inGrace {
+				continue
+			}
+		}
+		checkK8s = append(checkK8s, k8sCheckEntry{node: n, inGrace: inGrace, idx: i})
+	}
+
+	if len(checkK8s) > 0 && (!hasLister || lister == nil) {
+		for _, entry := range checkK8s {
+			if entry.node.VMState != "queued" && entry.node.VMState != "provisioning" {
+				updates[entry.idx].HealthState = "ready"
+				updates[entry.idx].HealthReason = ""
+			}
+		}
 	}
 
 	if (len(checkK8s) > 0 || len(c.DeletedNodeNames) > 0) && hasLister && lister != nil {
 		liveNodes, err := lister.ListNodeHealth(ctx, c.KubeconfigYAML)
 		if err != nil {
-			if len(checkK8s) > 0 {
-				return fmt.Sprintf("failed to list Kubernetes nodes: %v", err), nil
+			hasNonGrace := false
+			for _, entry := range checkK8s {
+				updates[entry.idx].HealthState = "unknown"
+				updates[entry.idx].HealthReason = "Failed to list Kubernetes nodes"
+				if !entry.inGrace {
+					hasNonGrace = true
+				}
+			}
+			if hasNonGrace {
+				return fmt.Sprintf("failed to list Kubernetes nodes: %v", err), nil, updates
 			}
 			liveNodes = nil
-		}
-
-		// Automatically prune orphaned NotReady Kubernetes Node objects whose
-		// backing k3s_nodes row and VM have already been deleted (e.g. direct VM deletion).
-		deletedNames := make(map[string]struct{}, len(c.DeletedNodeNames))
-		for _, name := range c.DeletedNodeNames {
-			for candidate := range nodeNameSet(name, "") {
-				deletedNames[candidate] = struct{}{}
+		} else {
+			// Automatically prune orphaned NotReady Kubernetes Node objects whose
+			// backing k3s_nodes row and VM have already been deleted (e.g. direct VM deletion).
+			deletedNames := make(map[string]struct{}, len(c.DeletedNodeNames))
+			for _, name := range c.DeletedNodeNames {
+				for candidate := range nodeNameSet(name, "") {
+					deletedNames[candidate] = struct{}{}
+				}
 			}
-		}
-		if hasDeleter && deleter != nil && len(deletedNames) > 0 {
-			kept := make([]NodeHealthStatus, 0, len(liveNodes))
-			for _, ln := range liveNodes {
-				lower := strings.ToLower(ln.Name)
-				if !ln.Ready && lower != "" {
-					if _, isDeleted := deletedNames[lower]; isDeleted {
-						if _, isActive := activeNames[lower]; !isActive {
-							if delErr := deleter.DeleteK8sNode(ctx, c.KubeconfigYAML, ln.Name); delErr == nil {
-								continue
+			if hasDeleter && deleter != nil && len(deletedNames) > 0 {
+				kept := make([]NodeHealthStatus, 0, len(liveNodes))
+				for _, ln := range liveNodes {
+					lower := strings.ToLower(ln.Name)
+					if !ln.Ready && lower != "" {
+						if _, isDeleted := deletedNames[lower]; isDeleted {
+							if _, isActive := activeNames[lower]; !isActive {
+								if delErr := deleter.DeleteK8sNode(ctx, c.KubeconfigYAML, ln.Name); delErr == nil {
+									continue
+								}
 							}
 						}
 					}
+					kept = append(kept, ln)
 				}
-				kept = append(kept, ln)
+				liveNodes = kept
 			}
-			liveNodes = kept
-		}
 
-		byIP := make(map[string]NodeHealthStatus, len(liveNodes))
-		byName := make(map[string]NodeHealthStatus, len(liveNodes))
-		for _, ln := range liveNodes {
-			if ln.Name != "" {
-				byName[strings.ToLower(ln.Name)] = ln
-			}
-			if ln.InternalIP != "" {
-				if prev, exists := byIP[ln.InternalIP]; !exists || (!prev.Ready && ln.Ready) {
-					byIP[ln.InternalIP] = ln
+			byIP := make(map[string]NodeHealthStatus, len(liveNodes))
+			byName := make(map[string]NodeHealthStatus, len(liveNodes))
+			for _, ln := range liveNodes {
+				if ln.Name != "" {
+					byName[strings.ToLower(ln.Name)] = ln
 				}
-			}
-		}
-		for _, n := range checkK8s {
-			label := n.NodeName
-			if label == "" {
-				label = fmt.Sprintf("%s-%d", n.Role, n.Ordinal)
-			}
-			var (
-				ln    NodeHealthStatus
-				found bool
-			)
-			candidates := nodeNameSet(n.NodeName, n.ID)
-			for candidate := range candidates {
-				if live, ok := byName[candidate]; ok {
-					ln, found = live, true
-					break
-				}
-			}
-			if !found && n.NodeIP != "" {
-				if cand, ok := byIP[n.NodeIP]; ok {
-					// Avoid falsely matching a stale or different k3s-* node sharing a recycled IP.
-					candidateName := strings.ToLower(cand.Name)
-					_, expected := candidates[candidateName]
-					if n.NodeName == "" || !strings.HasPrefix(candidateName, "k3s-") || expected {
-						ln, found = cand, true
+				if ln.InternalIP != "" {
+					if prev, exists := byIP[ln.InternalIP]; !exists || (!prev.Ready && ln.Ready) {
+						byIP[ln.InternalIP] = ln
 					}
 				}
 			}
-			switch {
-			case !found:
-				problems = append(problems, fmt.Sprintf("%s (not joined)", label))
-				unhealthy = append(unhealthy, UnhealthyNode{NodeID: n.ID, NodeName: label, Role: n.Role, Reason: "not joined"})
-			case !ln.Ready:
-				problems = append(problems, fmt.Sprintf("%s (NotReady)", label))
-				unhealthy = append(unhealthy, UnhealthyNode{NodeID: n.ID, NodeName: label, Role: n.Role, Reason: "NotReady"})
+			for _, entry := range checkK8s {
+				n := entry.node
+				label := n.NodeName
+				if label == "" {
+					label = fmt.Sprintf("%s-%d", n.Role, n.Ordinal)
+				}
+				var (
+					ln    NodeHealthStatus
+					found bool
+				)
+				candidates := nodeNameSet(n.NodeName, n.ID)
+				for candidate := range candidates {
+					if live, ok := byName[candidate]; ok {
+						ln, found = live, true
+						break
+					}
+				}
+				if !found && n.NodeIP != "" {
+					if cand, ok := byIP[n.NodeIP]; ok {
+						// Avoid falsely matching a stale or different k3s-* node sharing a recycled IP.
+						candidateName := strings.ToLower(cand.Name)
+						_, expected := candidates[candidateName]
+						if n.NodeName == "" || !strings.HasPrefix(candidateName, "k3s-") || expected {
+							ln, found = cand, true
+						}
+					}
+				}
+				switch {
+				case found && ln.Ready:
+					updates[entry.idx].HealthState = "ready"
+					updates[entry.idx].HealthReason = ""
+				case !found:
+					if entry.inGrace {
+						updates[entry.idx].HealthState = "unknown"
+						updates[entry.idx].HealthReason = "Waiting for node to join Kubernetes"
+					} else {
+						updates[entry.idx].HealthState = "not_joined"
+						updates[entry.idx].HealthReason = "Node has not joined Kubernetes"
+						problems = append(problems, fmt.Sprintf("%s (not joined)", label))
+						unhealthy = append(unhealthy, UnhealthyNode{NodeID: n.ID, NodeName: label, Role: n.Role, Reason: "not joined"})
+					}
+				case !ln.Ready:
+					reason := "Kubernetes node is NotReady"
+					if msg := strings.TrimSpace(ln.Message); msg != "" {
+						reason = "NotReady: " + msg
+					}
+					updates[entry.idx].HealthState = "not_ready"
+					updates[entry.idx].HealthReason = reason
+					if !entry.inGrace {
+						problems = append(problems, fmt.Sprintf("%s (NotReady)", label))
+						unhealthy = append(unhealthy, UnhealthyNode{NodeID: n.ID, NodeName: label, Role: n.Role, Reason: "NotReady"})
+					}
+				}
 			}
 		}
 	}
 
 	if len(problems) == 0 {
-		return "", nil
+		return "", nil, updates
 	}
-	return fmt.Sprintf("%d of %d K3s node(s) unhealthy: %s", len(problems), len(c.Nodes), strings.Join(problems, ", ")), unhealthy
+	return fmt.Sprintf("%d of %d K3s node(s) unhealthy: %s", len(problems), len(c.Nodes), strings.Join(problems, ", ")), unhealthy, updates
 }
 
 func (r *Reconciler) reconcileAutoUpgrade(ctx context.Context) error {

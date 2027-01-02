@@ -3,7 +3,7 @@ import test from 'node:test';
 import { APIError, unwrap } from './api';
 import { columns, referencedName, references } from './columns';
 import { kinds, sectionOf, sections, systemOnlyKinds, teamAccessKinds, templateState, tone, type Data, type Row, type Scope } from './model';
-import { k3sNodeDisplayState, matchLiveK3sNode, orphanedLiveK3sNodes } from './k3sNodes';
+import { k3sNodeDisplayState, k3sNodeHealthDetail, matchLiveK3sNode, orphanedLiveK3sNodes } from './k3sNodes';
 import { initialValues, networkDHCP4Default, workflow } from './operationFields';
 import { choices, preview, validationError, vpcCIDROverlapWarning, type InputContext } from './operationInput';
 import { countUsedProviderIPs, ipv4PoolSize, otherPoolIPUsages } from './providerIPs';
@@ -352,7 +352,19 @@ test('K3s node matching prioritizes node_name over recycled IP and computes real
   assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'running' }, { ...liveNodes[0], ready: false }, true), 'not_ready');
   assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'stopped' }, liveNodes[1], true), 'stopped');
   assert.equal(k3sNodeDisplayState({ state: 'error', vm_state: 'error' }, liveNodes[1], true), 'error');
+  assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'running', health_state: 'unreachable' }, undefined, false), 'unreachable');
+  assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'running', health_state: 'not_ready' }, undefined, false), 'not_ready');
+  assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'running', health_state: 'not_joined' }, undefined, false), 'not_joined');
+  assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'running', health_state: 'unhealthy' }, undefined, false), 'unhealthy');
+  assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'running', health_state: 'unknown' }, undefined, false), 'unknown');
+  assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'running', health_state: 'ready' }, undefined, false), 'ready');
+  assert.equal(k3sNodeDisplayState({ state: 'ready', vm_state: 'running', health_state: 'not_joined' }, undefined, true), 'not_joined');
+  assert.equal(k3sNodeHealthDetail({ health_reason: 'Kubernetes API server /readyz check failed' }, 'unreachable'), 'Kubernetes API server /readyz check failed');
+  assert.equal(k3sNodeHealthDetail({ health_reason: 'stale reason' }, 'ready'), '');
   assert.equal(tone('not_ready'), 'danger');
+  assert.equal(tone('not_joined'), 'danger');
+  assert.equal(tone('unhealthy'), 'danger');
+  assert.equal(tone('unknown'), 'warning');
   assert.equal(tone('orphaned'), 'warning');
   assert.equal(tone('cordoned'), 'warning');
 

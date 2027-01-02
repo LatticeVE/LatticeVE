@@ -23,7 +23,7 @@
   import { columns, display, shortKey } from './columns';
   import type { Kind, Row, RequestAction } from './model';
   import { bytes, time, title, nameOf, keyOf, templateState, views, sectionOf, systemOnlyKinds } from './model';
-  import { k3sNodeDisplayState, matchLiveK3sNode, orphanedLiveK3sNodes } from './k3sNodes';
+  import { k3sNodeDisplayState, k3sNodeHealthDetail, matchLiveK3sNode, orphanedLiveK3sNodes } from './k3sNodes';
   import type { Client } from './api';
   import { unwrap } from './api';
   import type { components } from './schema';
@@ -2314,6 +2314,7 @@
                       {#each result?.nodes ?? [] as node (node.id)}
                         {const liveNode = $derived(matchLiveK3sNode(liveSnap?.nodes, node))}
                         {const nodeStatus = $derived(k3sNodeDisplayState(node, liveNode, !!liveSnap))}
+                        {const nodeHealthDetail = $derived(k3sNodeHealthDetail(node, nodeStatus))}
                         <tr>
                           <td class="font-medium">
                             <div class="row gap-1 flex-wrap">
@@ -2329,6 +2330,9 @@
                               {#if node.replace_requested_at}<span title={node.replace_reason || 'Replacement requested'}><Badge value="replacing"/></span>{/if}
                               {#if liveNode?.unschedulable}<Badge value="cordoned"/>{/if}
                             </div>
+                            {#if nodeHealthDetail}
+                              <div class="text-xs muted mt-1">{nodeHealthDetail}</div>
+                            {/if}
                           </td>
                           <td class="mono">
                             {#if liveNode}

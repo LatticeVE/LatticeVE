@@ -46,6 +46,19 @@ type NodeHealthStatus struct {
 	Name       string
 	InternalIP string
 	Ready      bool
+	Message    string
+}
+
+type NodeHealthUpdate struct {
+	NodeID       string
+	HealthState  string
+	HealthReason string
+}
+
+// NodeHealthReporter is optionally implemented by HealthStore implementations
+// that persist per-node health status and diagnostic reasons.
+type NodeHealthReporter interface {
+	ReportK3sNodeHealth(ctx context.Context, clusterID string, updates []NodeHealthUpdate) error
 }
 
 // NodeHealthLister is optionally implemented by UpgradeClient to inspect live

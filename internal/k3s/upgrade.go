@@ -41,8 +41,10 @@ type k8sNodeItem struct {
 			Address string `json:"address"`
 		} `json:"addresses"`
 		Conditions []struct {
-			Type   string `json:"type"`
-			Status string `json:"status"`
+			Type    string `json:"type"`
+			Status  string `json:"status"`
+			Reason  string `json:"reason"`
+			Message string `json:"message"`
 		} `json:"conditions"`
 		NodeInfo struct {
 			KubeletVersion string `json:"kubeletVersion"`
@@ -94,8 +96,26 @@ func (HTTPUpgradeClient) ListNodeHealth(ctx context.Context, kubeconfigYAML stri
 			}
 		}
 		for _, c := range item.Status.Conditions {
-			if c.Type == "Ready" && c.Status == "True" {
-				st.Ready = true
+			if c.Type == "Ready" {
+				if c.Status == "True" {
+					st.Ready = true
+				} else {
+					r := strings.TrimSpace(c.Reason)
+					m := strings.TrimSpace(c.Message)
+					var msg string
+					switch {
+					case r != "" && m != "":
+						msg = r + ": " + m
+					case r != "":
+						msg = r
+					default:
+						msg = m
+					}
+					if runes := []rune(msg); len(runes) > 240 {
+						msg = string(runes[:240])
+					}
+					st.Message = msg
+				}
 				break
 			}
 		}
