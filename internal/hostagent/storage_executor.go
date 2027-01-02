@@ -367,9 +367,24 @@ func (e *VMExecutor) storageVolumeSnapshotCreate(ctx context.Context, task catal
 	if err != nil {
 		return err
 	}
-	if info, err := os.Stat(src); err != nil {
-		return fmt.Errorf("volume artifact is not available: %w", err)
-	} else if !info.Mode().IsRegular() {
+	info, err := os.Stat(src)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) && task.SizeBytes > 0 && task.SizeBytes%512 == 0 {
+			if src, err = e.ensureDataVolume(ctx, task.ProjectID, catalog.HostVMVolume{
+				VolumeID:      task.VolumeID,
+				Format:        task.Format,
+				SizeBytes:     task.SizeBytes,
+				StoragePoolID: task.StoragePoolID,
+			}); err != nil {
+				return err
+			}
+			info, err = os.Stat(src)
+		}
+		if err != nil {
+			return fmt.Errorf("volume artifact is not available: %w", err)
+		}
+	}
+	if !info.Mode().IsRegular() {
 		return errors.New("volume artifact is not a regular file")
 	}
 	dst, err := volumeSnapshotArtifactPath(poolPath, task.ProjectID, task.SnapshotID)
