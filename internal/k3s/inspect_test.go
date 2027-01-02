@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/cache"
 )
 
 func TestParseK8sQuantities(t *testing.T) {
@@ -1115,5 +1117,69 @@ func TestInspectorListLiveNodesParallelSkipsPodMetricsSingleflightAndNegativeCac
 	failNodes.Store(false)
 	if snap, err := inspector.ListLiveNodes(context.Background(), "c-par", kc, true); err != nil || len(snap.Nodes) != 1 {
 		t.Fatalf("forceRefresh should bypass negative cache, snap=%#v err=%v", snap, err)
+	}
+}
+
+func TestInspectorSharedCacheAcrossReplicas(t *testing.T) {
+	prev := kubeconfigAllowLoopbackForTest
+	kubeconfigAllowLoopbackForTest = true
+	defer func() { kubeconfigAllowLoopbackForTest = prev }()
+
+	var nodeHits, podHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/nodes":
+			nodeHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "server-0"},
+					"status": map[string]any{
+						"addresses":  []map[string]any{{"type": "InternalIP", "address": "10.0.0.1"}},
+						"conditions": []map[string]any{{"type": "Ready", "status": "True"}},
+					},
+				}},
+			})
+		case "/api/v1/pods":
+			podHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "coredns-0", "namespace": "kube-system"},
+					"spec":     map[string]any{"nodeName": "server-0", "containers": []map[string]any{{"name": "coredns"}}},
+					"status":   map[string]any{"phase": "Running", "containerStatuses": []map[string]any{{"ready": true}}},
+				}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	shared := cache.NewMemoryStore()
+	defer shared.Close()
+	kc := testKubeconfigFromServer(srv)
+
+	repA := NewInspector(15 * time.Second)
+	repA.SetCache(shared)
+	repB := NewInspector(15 * time.Second)
+	repB.SetCache(shared)
+
+	if _, err := repA.ListLiveNodes(context.Background(), "c-shared", kc, false); err != nil {
+		t.Fatalf("repA ListLiveNodes: %v", err)
+	}
+	if _, err := repA.ListPods(context.Background(), "c-shared", kc, "", "", false); err != nil {
+		t.Fatalf("repA ListPods: %v", err)
+	}
+	nodesBeforeB := nodeHits.Load()
+	podsBeforeB := podHits.Load()
+
+	// Replica B must hit shared cache with zero additional upstream HTTP requests.
+	if snap, err := repB.ListLiveNodes(context.Background(), "c-shared", kc, false); err != nil || len(snap.Nodes) != 1 {
+		t.Fatalf("repB ListLiveNodes = %#v err=%v", snap, err)
+	}
+	if snap, err := repB.ListPods(context.Background(), "c-shared", kc, "", "", false); err != nil || len(snap.Pods) != 1 {
+		t.Fatalf("repB ListPods = %#v err=%v", snap, err)
+	}
+	if nodeHits.Load() != nodesBeforeB || podHits.Load() != podsBeforeB {
+		t.Fatalf("replica B missed shared cache: nodeHits %d->%d podHits %d->%d", nodesBeforeB, nodeHits.Load(), podsBeforeB, podHits.Load())
 	}
 }

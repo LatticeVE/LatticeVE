@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/latticeve/latticeve/internal/cache"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/hostagent"
 	"github.com/latticeve/latticeve/internal/jobs"
@@ -94,6 +95,7 @@ type HandlerOptions struct {
 	Observability      catalog.ObservabilityStore
 	TelemetryMetrics   *telemetry.ControllerMetrics
 	K3sImageSyncer     *K3sImageSyncer
+	Cache              cache.Store
 	MetricsToken       string
 	PublicURL          string
 	Console            *ConsoleHub

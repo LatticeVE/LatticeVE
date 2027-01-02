@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/cache"
 )
 
 const (
@@ -136,10 +138,12 @@ type inspectFlight[T any] struct {
 	err  error
 }
 
-// Inspector implements ClusterInspector with a bounded in-memory TTL cache.
+// Inspector implements ClusterInspector with a bounded in-memory TTL cache
+// and optional shared cache.Store (e.g. Valkey) for multi-controller HA.
 type Inspector struct {
-	ttl time.Duration
-	now func() time.Time
+	ttl   time.Duration
+	now   func() time.Time
+	cache cache.Store
 
 	mu          sync.Mutex
 	pods        map[string]cachedPodsEntry
@@ -322,9 +326,40 @@ func (i *Inspector) nowFn() time.Time {
 	return time.Now()
 }
 
+// SetCache configures an optional shared cache.Store (e.g. Valkey).
+func (i *Inspector) SetCache(store cache.Store) {
+	if i == nil {
+		return
+	}
+	i.mu.Lock()
+	i.cache = store
+	i.mu.Unlock()
+}
+
+func (i *Inspector) sharedCache() cache.Store {
+	if i == nil {
+		return nil
+	}
+	i.mu.Lock()
+	s := i.cache
+	i.mu.Unlock()
+	return s
+}
+
 func (i *Inspector) getCachedPods(clusterID string) (PodsSnapshot, bool) {
 	if i == nil {
 		return PodsSnapshot{}, false
+	}
+	if s := i.sharedCache(); s != nil {
+		cCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		data, ok, err := s.Get(cCtx, "k3s:pods:"+clusterID)
+		cancel()
+		if err == nil && ok {
+			var snap PodsSnapshot
+			if json.Unmarshal(data, &snap) == nil {
+				return clonePodsSnapshot(snap), true
+			}
+		}
 	}
 	now := i.nowFn()
 	i.mu.Lock()
@@ -342,6 +377,13 @@ func (i *Inspector) getCachedPods(clusterID string) (PodsSnapshot, bool) {
 func (i *Inspector) putCachedPods(clusterID string, snap PodsSnapshot) {
 	if i == nil || clusterID == "" {
 		return
+	}
+	if s := i.sharedCache(); s != nil {
+		if data, err := json.Marshal(snap); err == nil {
+			cCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			_ = s.Set(cCtx, "k3s:pods:"+clusterID, data, i.ttl)
+			cancel()
+		}
 	}
 	now := i.nowFn()
 	i.mu.Lock()
@@ -366,6 +408,17 @@ func (i *Inspector) getCachedNodes(clusterID string) (LiveNodesSnapshot, bool) {
 	if i == nil {
 		return LiveNodesSnapshot{}, false
 	}
+	if s := i.sharedCache(); s != nil {
+		cCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		data, ok, err := s.Get(cCtx, "k3s:nodes:"+clusterID)
+		cancel()
+		if err == nil && ok {
+			var snap LiveNodesSnapshot
+			if json.Unmarshal(data, &snap) == nil {
+				return cloneNodesSnapshot(snap), true
+			}
+		}
+	}
 	now := i.nowFn()
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -382,6 +435,13 @@ func (i *Inspector) getCachedNodes(clusterID string) (LiveNodesSnapshot, bool) {
 func (i *Inspector) putCachedNodes(clusterID string, snap LiveNodesSnapshot) {
 	if i == nil || clusterID == "" {
 		return
+	}
+	if s := i.sharedCache(); s != nil {
+		if data, err := json.Marshal(snap); err == nil {
+			cCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			_ = s.Set(cCtx, "k3s:nodes:"+clusterID, data, i.ttl)
+			cancel()
+		}
 	}
 	now := i.nowFn()
 	i.mu.Lock()
@@ -406,6 +466,14 @@ func (i *Inspector) getCachedNodeError(clusterID string) (error, bool) {
 	if i == nil {
 		return nil, false
 	}
+	if s := i.sharedCache(); s != nil {
+		cCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		data, ok, err := s.Get(cCtx, "k3s:nodes:err:"+clusterID)
+		cancel()
+		if err == nil && ok {
+			return fmt.Errorf("%w: %s", ErrClusterAPIUnreachable, string(data)), true
+		}
+	}
 	now := i.nowFn()
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -422,6 +490,11 @@ func (i *Inspector) getCachedNodeError(clusterID string) (error, bool) {
 func (i *Inspector) putCachedNodeError(clusterID string, err error) {
 	if i == nil || clusterID == "" || err == nil {
 		return
+	}
+	if s := i.sharedCache(); s != nil {
+		cCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_ = s.Set(cCtx, "k3s:nodes:err:"+clusterID, []byte(err.Error()), negativeCacheTTL)
+		cancel()
 	}
 	now := i.nowFn()
 	i.mu.Lock()
@@ -448,6 +521,11 @@ func (i *Inspector) putCachedNodeError(clusterID string, err error) {
 func (i *Inspector) clearCachedNodeError(clusterID string) {
 	if i == nil || clusterID == "" {
 		return
+	}
+	if s := i.sharedCache(); s != nil {
+		cCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_ = s.Delete(cCtx, "k3s:nodes:err:"+clusterID)
+		cancel()
 	}
 	i.mu.Lock()
 	delete(i.nodeErrors, clusterID)

@@ -1,10 +1,14 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/latticeve/latticeve/internal/cache"
 )
 
 func TestIPRateLimiterBoundsAuthRequests(t *testing.T) {
@@ -86,5 +90,39 @@ func TestIPRateLimiterPurgesExpiredEntries(t *testing.T) {
 	}
 	if len(limiter.entries) != 1 {
 		t.Fatalf("expired entries not purged: %d", len(limiter.entries))
+	}
+}
+
+type failingRateLimitStore struct {
+	cache.Store
+}
+
+func (failingRateLimitStore) AllowFixedWindow(context.Context, string, int, time.Duration) (bool, time.Duration, error) {
+	return false, 0, errors.New("valkey down")
+}
+
+func TestSharedIPRateLimiterAndFailOpenFallback(t *testing.T) {
+	shared := cache.NewMemoryStore()
+	defer shared.Close()
+	limA := newSharedIPRateLimiter(shared, "auth", 2, time.Minute)
+	limB := newSharedIPRateLimiter(shared, "auth", 2, time.Minute)
+
+	if ok, _ := limA.allowContext(context.Background(), "192.0.2.50"); !ok {
+		t.Fatal("replica A request 1 denied")
+	}
+	if ok, _ := limB.allowContext(context.Background(), "192.0.2.50"); !ok {
+		t.Fatal("replica B request 2 denied")
+	}
+	if ok, retry := limA.allowContext(context.Background(), "192.0.2.50"); ok || retry <= 0 {
+		t.Fatalf("shared limit not enforced: ok=%t retry=%s", ok, retry)
+	}
+
+	// Fail open to local memory when shared store errors.
+	degraded := newSharedIPRateLimiter(failingRateLimitStore{Store: shared}, "auth", 1, time.Minute)
+	if ok, _ := degraded.allowContext(context.Background(), "192.0.2.51"); !ok {
+		t.Fatal("fallback request 1 denied")
+	}
+	if ok, _ := degraded.allowContext(context.Background(), "192.0.2.51"); ok {
+		t.Fatal("fallback local limit not enforced")
 	}
 }

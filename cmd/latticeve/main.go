@@ -29,6 +29,7 @@ import (
 	"github.com/latticeve/latticeve/internal/authn"
 	"github.com/latticeve/latticeve/internal/authz"
 	"github.com/latticeve/latticeve/internal/autoscale"
+	"github.com/latticeve/latticeve/internal/cache"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/controller"
 	"github.com/latticeve/latticeve/internal/database"
@@ -595,6 +596,14 @@ func run() error {
 		return err
 	}
 	policy := authz.New(pool)
+	cacheStore, err := cache.OpenFromEnv(ctx, os.Getenv)
+	if err != nil {
+		return fmt.Errorf("initialize cache: %w", err)
+	}
+	defer cacheStore.Close()
+	log.Printf("cache backend: %s", cacheStore.Backend())
+	k3sInspector := k3s.NewInspector(15 * time.Second)
+	k3sInspector.SetCache(cacheStore)
 	consoleHub := controller.NewConsoleHub()
 	defer consoleHub.Close()
 	opts := controller.HandlerOptions{
@@ -614,6 +623,8 @@ func run() error {
 		NetworkPorts:      catalogStore,
 		AgentCARotation:   catalogStore,
 		K3sClusters:       catalogStore,
+		K3sInspector:      k3sInspector,
+		Cache:             cacheStore,
 		SecurityGroups:    catalogStore,
 		FloatingIPs:       catalogStore,
 		ProjectCatalog:    catalogStore,
