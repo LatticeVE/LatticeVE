@@ -81,7 +81,19 @@
   let lastEventsSeq = 0;
   let lastServicesSeq = 0;
   let lastHealthSeq = 0;
-  let liveNodes = $state<Promise<LiveNodesResponse | { error: string }> | undefined>(undefined);
+  type K3sClusterDetailResponse = {
+    cluster: components['schemas']['K3sCluster'];
+    nodes: components['schemas']['K3sNode'][];
+  };
+  let clusterDetailData = $state<K3sClusterDetailResponse | undefined>(undefined);
+  let clusterDetailError = $state('');
+  let clusterDetailLoading = $state(false);
+  let clusterDetailReqSeq = 0;
+  let lastClusterDetailID = '';
+  let liveNodesData = $state<LiveNodesResponse | { error: string } | undefined>(undefined);
+  let liveNodesLoading = $state(false);
+  let liveNodesReqSeq = 0;
+  let lastLiveNodesClusterID = '';
   let nodeTabPods = $state<Promise<Record<string, PodsResponse | { error: string }>> | undefined>(undefined);
   let clusterPods = $state<Promise<PodsResponse | { error: string }> | undefined>(undefined);
   let clusterWorkloads = $state<Promise<WorkloadsResponse | { error: string }> | undefined>(undefined);
@@ -272,26 +284,69 @@
     return resourceHref(targetKind, String(value), resource);
   }
 
-  const cluster = $derived.by(() => {
-    tick;
-    if (kind !== 'clusters' || tab !== 'Nodes') return undefined;
-    return unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}', {
-      params: { path: { projectID: row.project_id, clusterID: row.id } }
-    }));
+  $effect(() => {
+    const t = tick;
+    void t;
+    if (kind !== 'clusters' || tab !== 'Nodes') {
+      return;
+    }
+    const clusterID = row.id;
+    const projectID = row.project_id;
+    if (lastClusterDetailID !== clusterID) {
+      lastClusterDetailID = clusterID;
+      clusterDetailData = undefined;
+      clusterDetailError = '';
+    }
+    const reqID = ++clusterDetailReqSeq;
+    clusterDetailLoading = true;
+    clusterDetailError = '';
+    void unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}', {
+      params: { path: { projectID, clusterID } }
+    })).then((res) => {
+      if (reqID !== clusterDetailReqSeq) return;
+      clusterDetailData = res;
+      clusterDetailError = '';
+    }).catch((err) => {
+      if (reqID !== clusterDetailReqSeq) return;
+      clusterDetailError = message(err);
+    }).finally(() => {
+      if (reqID === clusterDetailReqSeq) {
+        clusterDetailLoading = false;
+      }
+    });
   });
 
   $effect(() => {
     const seq = nodesForceSeq;
     const force = seq !== lastLiveNodesSeq;
     lastLiveNodesSeq = seq;
-    tick;
+    const t = tick;
+    void t;
+    const clusterID = row.id;
+    if (lastLiveNodesClusterID !== clusterID) {
+      lastLiveNodesClusterID = clusterID;
+      liveNodesData = undefined;
+    }
     if (kind !== 'clusters' || tab !== 'Nodes' || !row.kubeconfig_ready) {
-      liveNodes = undefined;
+      liveNodesLoading = false;
+      if (!row.kubeconfig_ready) liveNodesData = undefined;
       return;
     }
-    liveNodes = unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes', {
-      params: { path: { projectID: row.project_id, clusterID: row.id }, query: force ? { refresh: true } : undefined }
-    })).catch((err): { error: string } => ({ error: message(err) }));
+    const reqID = ++liveNodesReqSeq;
+    liveNodesLoading = true;
+    void unwrap(client.GET('/api/v1/projects/{projectID}/k3s-clusters/{clusterID}/live-nodes', {
+      params: { path: { projectID: row.project_id, clusterID }, query: force ? { refresh: true } : undefined }
+    })).then((res) => {
+      if (reqID !== liveNodesReqSeq) return;
+      liveNodesData = res;
+    }).catch((err) => {
+      if (reqID !== liveNodesReqSeq) return;
+      liveNodesData = { error: message(err) };
+    }).finally(() => {
+      if (reqID === liveNodesReqSeq) {
+        liveNodesLoading = false;
+      }
+    });
   });
 
   $effect(() => {
@@ -2287,31 +2342,38 @@
                   {/if}
                 {/await}
               {/if}
-              {#await Promise.all([cluster, liveNodes ?? Promise.resolve(undefined)])}<p class="muted">Loading nodes…</p>{:then [result, live]}
+              {#if !clusterDetailData && clusterDetailLoading}
+                <p class="muted">Loading nodes…</p>
+              {:else if !clusterDetailData && clusterDetailError}
+                <p class="error">{clusterDetailError}</p>
+              {:else}
+                {const live = $derived(liveNodesData)}
+                {const liveSnap = $derived(liveResponse(live))}
+                {const orphaned = $derived(orphanedLiveK3sNodes(liveSnap?.nodes, clusterDetailData?.nodes))}
                 <div class="row mb-3">
-                  {#if live && 'error' in live}
+                  {#if liveNodesLoading}
+                    <span class="text-xs muted">Refreshing live Kubernetes metrics…</span>
+                  {:else if live && 'error' in live}
                     <span class="text-xs muted">Live Kubernetes status unavailable: {live.error}</span>
-                  {:else if liveResponse(live) && !liveResponse(live)?.metrics_available}
+                  {:else if liveSnap && !liveSnap.metrics_available}
                     <span class="text-xs muted">Kubernetes metrics-server unavailable — showing node status without CPU/memory usage.</span>
-                  {:else if liveResponse(live) && !liveResponse(live)?.pod_counts_available}
+                  {:else if liveSnap && !liveSnap.pod_counts_available}
                     <span class="text-xs muted">Live pod counts unavailable.</span>
-                  {:else if liveResponse(live)?.nodes_truncated}
+                  {:else if liveSnap?.nodes_truncated}
                     <span class="text-xs muted">Live node list is truncated; only the first 1,000 nodes are shown.</span>
                   {:else if !row.kubeconfig_ready}
                     <span class="text-xs muted">Waiting for initial cluster kubeconfig before querying live Kubernetes nodes.</span>
                   {/if}
                   <span class="spacer"></span>
                   {#if row.kubeconfig_ready}
-                    <button class="btn small" type="button" onclick={() => { nodesForceSeq++; localTick++; }}><RefreshCw size={13}/>Refresh</button>
+                    <button class="btn small" type="button" disabled={liveNodesLoading || clusterDetailLoading} onclick={() => { nodesForceSeq++; localTick++; }}><RefreshCw size={13}/>{liveNodesLoading ? 'Refreshing…' : 'Refresh'}</button>
                   {/if}
                 </div>
-                {#if result?.nodes?.length || liveResponse(live)?.nodes?.length}
-                  {const liveSnap = $derived(liveResponse(live))}
-                  {const orphaned = $derived(orphanedLiveK3sNodes(liveSnap?.nodes, result?.nodes))}
+                {#if clusterDetailData?.nodes?.length || liveSnap?.nodes?.length}
                   <table class="sub-table">
                     <thead><tr><th>Role</th><th>Ordinal</th><th>Version</th><th>Status</th><th>Pods</th><th>CPU</th><th>Memory</th><th>Node IP</th><th>VM</th><th>Actions</th></tr></thead>
                     <tbody>
-                      {#each result?.nodes ?? [] as node (node.id)}
+                      {#each clusterDetailData?.nodes ?? [] as node (node.id)}
                         {const liveNode = $derived(matchLiveK3sNode(liveSnap?.nodes, node))}
                         {const nodeStatus = $derived(k3sNodeDisplayState(node, liveNode, !!liveSnap))}
                         {const nodeHealthDetail = $derived(k3sNodeHealthDetail(node, nodeStatus))}
@@ -2470,7 +2532,7 @@
                     </tbody>
                   </table>
                 {:else}<p class="muted">No nodes reported.</p>{/if}
-              {:catch error}<p class="error">{message(error)}</p>{/await}
+              {/if}
             {:else if label === 'Node Pools'}
               <K3sNodePoolsTab
                 projectID={row.project_id}

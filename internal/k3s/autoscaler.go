@@ -2,6 +2,7 @@ package k3s
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -13,10 +14,30 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/netguard"
+)
+
+const maxKubeconfigClientCache = 128
+
+type kubeconfigCacheKey struct {
+	digest        [sha256.Size]byte
+	allowLoopback bool
+}
+
+type cachedKubeconfigClient struct {
+	server    string
+	client    *http.Client
+	transport *http.Transport
+	token     string
+}
+
+var (
+	kubeconfigClientsMu sync.Mutex
+	kubeconfigClients   = make(map[kubeconfigCacheKey]cachedKubeconfigClient)
 )
 
 // kubeconfigAllowLoopbackForTest may be enabled only by in-package unit tests
@@ -64,7 +85,20 @@ type NodePoolAutoscaleStore interface {
 }
 
 // ParseKubeconfigClient extracts the server URL and TLS/token credentials from a k3s YAML kubeconfig.
+// Parsed clients are cached by kubeconfig digest with keep-alive and HTTP/2 enabled so
+// repeated inspection calls reuse TLS connections instead of handshaking every request.
 func ParseKubeconfigClient(kubeconfigYAML string) (string, *http.Client, string, error) {
+	cacheKey := kubeconfigCacheKey{
+		digest:        sha256.Sum256([]byte(kubeconfigYAML)),
+		allowLoopback: kubeconfigAllowLoopbackForTest,
+	}
+	kubeconfigClientsMu.Lock()
+	if cached, ok := kubeconfigClients[cacheKey]; ok {
+		kubeconfigClientsMu.Unlock()
+		return cached.server, cached.client, cached.token, nil
+	}
+	kubeconfigClientsMu.Unlock()
+
 	var server, caB64, certB64, keyB64, token string
 	for _, rawLine := range strings.Split(kubeconfigYAML, "\n") {
 		line := strings.TrimSpace(rawLine)
@@ -135,11 +169,15 @@ func ParseKubeconfigClient(kubeconfigYAML string) (string, *http.Client, string,
 		}
 		tlsCfg.Certificates = []tls.Certificate{pair}
 	}
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 	transport := &http.Transport{
 		Proxy:                 nil,
 		TLSClientConfig:       tlsCfg,
-		DisableKeepAlives:     true,
+		DisableKeepAlives:     false,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ResponseHeaderTimeout: 5 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -172,6 +210,30 @@ func ParseKubeconfigClient(kubeconfigYAML string) (string, *http.Client, string,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
+	}
+	var evicted *http.Transport
+	kubeconfigClientsMu.Lock()
+	if existing, ok := kubeconfigClients[cacheKey]; ok {
+		kubeconfigClientsMu.Unlock()
+		transport.CloseIdleConnections()
+		return existing.server, existing.client, existing.token, nil
+	}
+	if len(kubeconfigClients) >= maxKubeconfigClientCache {
+		for k, v := range kubeconfigClients {
+			evicted = v.transport
+			delete(kubeconfigClients, k)
+			break
+		}
+	}
+	kubeconfigClients[cacheKey] = cachedKubeconfigClient{
+		server:    server,
+		client:    client,
+		transport: transport,
+		token:     token,
+	}
+	kubeconfigClientsMu.Unlock()
+	if evicted != nil {
+		evicted.CloseIdleConnections()
 	}
 	return server, client, token, nil
 }

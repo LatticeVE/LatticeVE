@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -276,14 +277,17 @@ func TestInspectorListPodsAndLiveNodesWithMetricsAndFallback(t *testing.T) {
 }
 
 func TestInspectorPaginationServerFilteringPendingAndMalformedMetrics(t *testing.T) {
+	var seenMu sync.Mutex
 	var seenPaths []string
 	var seenQueries []string
 	var unfilteredPodHits atomic.Int32
 	var failPods atomic.Bool
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenMu.Lock()
 		seenPaths = append(seenPaths, r.URL.Path)
 		seenQueries = append(seenQueries, r.URL.RawQuery)
+		seenMu.Unlock()
 		switch r.URL.Path {
 		case "/api/v1/pods":
 			unfilteredPodHits.Add(1)
@@ -395,11 +399,13 @@ func TestInspectorPaginationServerFilteringPendingAndMalformedMetrics(t *testing
 		t.Fatalf("filtered request re-fetched unfiltered pods: before=%d after=%d", hitsBeforeFiltered, unfilteredPodHits.Load())
 	}
 	foundFilteredPath := false
+	seenMu.Lock()
 	for idx, p := range seenPaths {
 		if p == "/api/v1/namespaces/app-ns/pods" && strings.Contains(seenQueries[idx], "fieldSelector=spec.nodeName%3Dworker-1") {
 			foundFilteredPath = true
 		}
 	}
+	seenMu.Unlock()
 	if !foundFilteredPath {
 		t.Fatalf("expected server-side namespace + fieldSelector query, got paths=%v queries=%v", seenPaths, seenQueries)
 	}
@@ -947,5 +953,167 @@ func TestInspectorServicesEndpointsAndHealth(t *testing.T) {
 	downHealth, err := inspector.GetClusterHealth(context.Background(), "c1", kc, true)
 	if err != nil || downHealth.APIReachable || downHealth.APIError == "" {
 		t.Fatalf("expected API-down graceful degradation: %#v err=%v", downHealth, err)
+	}
+}
+
+func TestParseKubeconfigClientReusesKeepAliveClient(t *testing.T) {
+	prev := kubeconfigAllowLoopbackForTest
+	kubeconfigAllowLoopbackForTest = true
+	defer func() { kubeconfigAllowLoopbackForTest = prev }()
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	kc := testKubeconfigFromServer(srv)
+	s1, c1, t1, err := ParseKubeconfigClient(kc)
+	if err != nil {
+		t.Fatalf("first ParseKubeconfigClient: %v", err)
+	}
+	s2, c2, t2, err := ParseKubeconfigClient(kc)
+	if err != nil {
+		t.Fatalf("second ParseKubeconfigClient: %v", err)
+	}
+	if s1 != s2 || t1 != t2 || c1 != c2 {
+		t.Fatalf("expected identical cached client pointer, got c1=%p c2=%p", c1, c2)
+	}
+	if tr, ok := c1.Transport.(*http.Transport); !ok || tr.DisableKeepAlives {
+		t.Fatalf("expected keep-alive *http.Transport, got %#v", c1.Transport)
+	}
+}
+
+func TestInspectorListLiveNodesParallelSkipsPodMetricsSingleflightAndNegativeCache(t *testing.T) {
+	prev := kubeconfigAllowLoopbackForTest
+	kubeconfigAllowLoopbackForTest = true
+	defer func() { kubeconfigAllowLoopbackForTest = prev }()
+
+	var (
+		nodeHits       atomic.Int32
+		podHits        atomic.Int32
+		nodeMetricHits atomic.Int32
+		podMetricHits  atomic.Int32
+		failNodes      atomic.Bool
+		allStarted     = make(chan struct{})
+		startMu        sync.Mutex
+		startedCount   int
+	)
+	recordParallelStart := func() {
+		startMu.Lock()
+		startedCount++
+		if startedCount == 3 {
+			close(allStarted)
+		}
+		startMu.Unlock()
+		select {
+		case <-allStarted:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/nodes":
+			hit := nodeHits.Add(1)
+			if failNodes.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if hit == 1 {
+				recordParallelStart()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"metadata": map[string]any{"name": "server-0"},
+						"status": map[string]any{
+							"addresses":  []map[string]any{{"type": "InternalIP", "address": "10.0.0.1"}},
+							"conditions": []map[string]any{{"type": "Ready", "status": "True"}},
+						},
+					},
+				},
+			})
+		case "/api/v1/pods":
+			if podHits.Add(1) == 1 {
+				recordParallelStart()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{"spec": map[string]any{"nodeName": "server-0"}},
+					{"spec": map[string]any{"nodeName": "server-0"}},
+				},
+			})
+		case "/apis/metrics.k8s.io/v1beta1/nodes":
+			if nodeMetricHits.Add(1) == 1 {
+				recordParallelStart()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"metadata": map[string]any{"name": "server-0"},
+						"usage":    map[string]any{"cpu": "125m", "memory": "64Mi"},
+					},
+				},
+			})
+		case "/apis/metrics.k8s.io/v1beta1/pods":
+			podMetricHits.Add(1)
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	now := time.Date(2027, 1, 2, 6, 0, 0, 0, time.UTC)
+	inspector := NewInspector(15 * time.Second)
+	inspector.now = func() time.Time { return now }
+	kc := testKubeconfigFromServer(srv)
+
+	// 4 concurrent callers coalesce into 1 parallel fetch (singleflight).
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	snaps := make([]LiveNodesSnapshot, 4)
+	for idx := 0; idx < 4; idx++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			snaps[n], errs[n] = inspector.ListLiveNodes(context.Background(), "c-par", kc, false)
+		}(idx)
+	}
+	wg.Wait()
+	for idx := 0; idx < 4; idx++ {
+		if errs[idx] != nil || len(snaps[idx].Nodes) != 1 || snaps[idx].Nodes[0].PodCount == nil || *snaps[idx].Nodes[0].PodCount != 2 {
+			t.Fatalf("caller %d = %#v err=%v", idx, snaps[idx], errs[idx])
+		}
+	}
+	select {
+	case <-allStarted:
+	default:
+		t.Fatal("expected /nodes, /pods, and node metrics to run concurrently")
+	}
+	if nodeHits.Load() != 1 || podHits.Load() != 1 || nodeMetricHits.Load() != 1 {
+		t.Fatalf("singleflight failed: nodeHits=%d podHits=%d nodeMetricHits=%d", nodeHits.Load(), podHits.Load(), nodeMetricHits.Load())
+	}
+	if podMetricHits.Load() != 0 {
+		t.Fatalf("ListLiveNodes must not fetch unused pod metrics (got %d)", podMetricHits.Load())
+	}
+
+	// Expire positive cache and verify negative cache short-circuits repeated failures.
+	now = now.Add(20 * time.Second)
+	failNodes.Store(true)
+	if _, err := inspector.ListLiveNodes(context.Background(), "c-par", kc, false); err == nil {
+		t.Fatal("expected error when nodes API fails")
+	}
+	hitsAfterFail := nodeHits.Load()
+	if _, err := inspector.ListLiveNodes(context.Background(), "c-par", kc, false); err == nil {
+		t.Fatal("expected cached negative error")
+	}
+	if nodeHits.Load() != hitsAfterFail {
+		t.Fatalf("negative cache missed: before=%d after=%d", hitsAfterFail, nodeHits.Load())
+	}
+	// forceRefresh bypasses negative cache.
+	failNodes.Store(false)
+	if snap, err := inspector.ListLiveNodes(context.Background(), "c-par", kc, true); err != nil || len(snap.Nodes) != 1 {
+		t.Fatalf("forceRefresh should bypass negative cache, snap=%#v err=%v", snap, err)
 	}
 }
