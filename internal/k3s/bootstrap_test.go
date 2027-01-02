@@ -55,6 +55,39 @@ func TestRenderCloudInitUserDataWithSSHKeys(t *testing.T) {
 		!strings.Contains(flannel, "disable-network-policy: true") {
 		t.Fatalf("expected EL10 nftables prep script on flannel server:\n%s", flannel)
 	}
+	script := renderNFTablesPrepScript("server")
+	for _, want := range []string{
+		"cat > /usr/local/libexec/latticeve/k3s-nft-masq.sh <<'MASQ'",
+		"chmod 0755 /usr/local/libexec/latticeve/k3s-nft-masq.sh",
+		"nft delete table ip latticeve_k3s_masq",
+		"nft add table ip latticeve_k3s_masq",
+		"nft add chain ip latticeve_k3s_masq postrouting",
+		"nft add rule ip latticeve_k3s_masq postrouting ip saddr 10.42.0.0/16 ip daddr != 10.42.0.0/16 masquerade",
+		"ExecStart=/usr/local/libexec/latticeve/k3s-nft-masq.sh",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("nftables prep script missing %q:\n%s", want, script)
+		}
+	}
+	_, afterUnit, ok := strings.Cut(script, "cat > /etc/systemd/system/latticeve-k3s-nft-masq.service <<'UNIT'\n")
+	if !ok {
+		t.Fatalf("missing systemd unit heredoc in script:\n%s", script)
+	}
+	unitBody, _, ok := strings.Cut(afterUnit, "\nUNIT\n")
+	if !ok {
+		t.Fatalf("unterminated systemd unit heredoc in script:\n%s", script)
+	}
+	for _, line := range strings.Split(unitBody, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		isSection := strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")
+		isKV := strings.Contains(trimmed, "=")
+		if !isSection && !isKV {
+			t.Fatalf("invalid non-INI line in latticeve-k3s-nft-masq.service: %q\n%s", line, unitBody)
+		}
+	}
 	prepIdx := strings.Index(flannel, `["/usr/local/libexec/latticeve/k3s-prepare-nftables.sh"]`)
 	installIdx := strings.Index(flannel, "get.k3s.io")
 	if prepIdx < 0 || installIdx < 0 || prepIdx > installIdx {
