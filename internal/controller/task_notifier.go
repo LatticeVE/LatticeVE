@@ -26,6 +26,7 @@ type TaskNotifier struct {
 	cache     cache.Store
 	pubCh     chan string
 	cancel    context.CancelFunc
+	closed    chan struct{}
 	wg        sync.WaitGroup
 	closeOnce sync.Once
 }
@@ -37,6 +38,7 @@ func NewTaskNotifier(ctx context.Context, store cache.Store) *TaskNotifier {
 	n := &TaskNotifier{
 		waiters: make(map[string]map[chan struct{}]struct{}),
 		cache:   store,
+		closed:  make(chan struct{}),
 	}
 	if store != nil && store.Backend() == "valkey" {
 		subCtx, cancel := context.WithCancel(ctx)
@@ -98,12 +100,23 @@ func (n *TaskNotifier) runPublisher(ctx context.Context) {
 	}
 }
 
-// Close stops background Valkey Pub/Sub goroutines. Safe on nil receiver.
+// Done returns a channel that is closed when Close begins draining waiters.
+// Returns nil on a nil receiver.
+func (n *TaskNotifier) Done() <-chan struct{} {
+	if n == nil {
+		return nil
+	}
+	return n.closed
+}
+
+// Close signals waiting long-pollers and stops background Valkey Pub/Sub
+// goroutines. Safe on nil receiver.
 func (n *TaskNotifier) Close() {
 	if n == nil {
 		return
 	}
 	n.closeOnce.Do(func() {
+		close(n.closed)
 		if n.cancel != nil {
 			n.cancel()
 		}

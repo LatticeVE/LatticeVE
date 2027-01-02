@@ -197,3 +197,99 @@ func TestTaskNotifierValkeyPubSubIntegration(t *testing.T) {
 	}
 	t.Fatal("timed out waiting for cross-instance Valkey Pub/Sub task wakeup")
 }
+
+type reconnectTestSub struct {
+	ch   chan string
+	once sync.Once
+}
+
+func (s *reconnectTestSub) Channel() <-chan string { return s.ch }
+func (s *reconnectTestSub) Close() error {
+	s.once.Do(func() { close(s.ch) })
+	return nil
+}
+
+type reconnectTestStore struct {
+	cache.Store
+	mu       sync.Mutex
+	attempts int
+	secondCh chan string
+}
+
+func (s *reconnectTestStore) Backend() string { return "valkey" }
+
+func (s *reconnectTestStore) Subscribe(context.Context, ...string) (cache.Subscription, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attempts++
+	if s.attempts == 1 {
+		sub := &reconnectTestSub{ch: make(chan string)}
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			_ = sub.Close()
+		}()
+		return sub, nil
+	}
+	sub := &reconnectTestSub{ch: make(chan string, 4)}
+	s.secondCh = sub.ch
+	return sub, nil
+}
+
+func (s *reconnectTestStore) Publish(context.Context, string, string) error { return nil }
+
+func (s *reconnectTestStore) sendSecond(msg string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.secondCh == nil {
+		return false
+	}
+	s.secondCh <- msg
+	return true
+}
+
+func TestTaskNotifierReconnectsAndDrainsLongPoll(t *testing.T) {
+	store := &reconnectTestStore{}
+	n := NewTaskNotifier(context.Background(), store)
+	defer n.Close()
+
+	hostID := "00000000-0000-4000-8000-000000000055"
+	wakeCh, unreg := n.Register(hostID)
+	defer unreg()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if store.sendSecond(hostID) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	select {
+	case <-wakeCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected TaskNotifier to reconnect and deliver wakeup on second subscription")
+	}
+
+	// Verify claimHostVMTask returns 204 immediately when notifier.Close() is called.
+	tasks := &stubClaimHostTasks{}
+	h := claimHostVMTask(tasks, n)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	start := time.Now()
+	go func() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newTestHostClaimRequest(hostID, `{"lease_seconds":60,"wait_seconds":10}`))
+		done <- w
+	}()
+	time.Sleep(50 * time.Millisecond)
+	n.Close()
+	select {
+	case w := <-done:
+		if w.Code != http.StatusNoContent {
+			t.Fatalf("drain claim status=%d want=204", w.Code)
+		}
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("drain took too long: %s", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for long-poll drain on notifier.Close()")
+	}
+}

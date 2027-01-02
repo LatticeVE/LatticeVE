@@ -444,6 +444,10 @@ func claimHostVMTask(tasks catalog.HostTasks, notifier *TaskNotifier) http.Handl
 			select {
 			case <-r.Context().Done():
 				return
+			case <-notifier.Done():
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusNoContent)
+				return
 			case <-timer.C:
 				w.Header().Set("Cache-Control", "no-store")
 				w.WriteHeader(http.StatusNoContent)
