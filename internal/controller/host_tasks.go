@@ -21,7 +21,16 @@ import (
 	"github.com/latticeve/latticeve/internal/jobs"
 	"github.com/latticeve/latticeve/internal/k3s"
 	"github.com/latticeve/latticeve/internal/telemetry"
+	"github.com/latticeve/latticeve/internal/templates"
 )
+
+type templateMetaProvider interface {
+	TemplateValidationMeta(ctx context.Context, templateID string) (catalog.TemplateValidationMeta, error)
+}
+
+type rawValidatedImporter interface {
+	ImportRawValidated(ctx context.Context, templateID string, src io.Reader, maxBytes int64, spec templates.ValidationSpec) (int64, [sha256.Size]byte, bool, error)
+}
 
 const defaultMaxTemplateBytes int64 = 32 << 30 // 32 GiB
 
@@ -154,9 +163,45 @@ func importRawTemplate(store TemplateContentStore, recorder catalog.RawTemplateR
 				quotaLimited = true
 			}
 		}
-		sizeBytes, digest, created, err := store.ImportRaw(r.Context(), templateID, r.Body, limit)
+		var (
+			sizeBytes int64
+			digest    [sha256.Size]byte
+			created   bool
+		)
+		if validated, okStore := store.(rawValidatedImporter); okStore {
+			if provider, okMeta := recorder.(templateMetaProvider); okMeta {
+				metaCtx, metaCancel := context.WithTimeout(r.Context(), 5*time.Second)
+				meta, metaErr := provider.TemplateValidationMeta(metaCtx, templateID)
+				metaCancel()
+				if errors.Is(metaErr, catalog.ErrNotFound) {
+					writeProblem(w, "template not found", http.StatusNotFound)
+					return
+				}
+				if metaErr != nil {
+					writeProblem(w, "template metadata lookup failed", http.StatusInternalServerError)
+					return
+				}
+				if strings.TrimSpace(meta.Format) != "" {
+					sizeBytes, digest, created, err = validated.ImportRawValidated(r.Context(), templateID, r.Body, limit, templates.ValidationSpec{
+						Format:       meta.Format,
+						Architecture: meta.Architecture,
+						K3sVersion:   meta.K3sVersion,
+					})
+				} else {
+					sizeBytes, digest, created, err = store.ImportRaw(r.Context(), templateID, r.Body, limit)
+				}
+			} else {
+				sizeBytes, digest, created, err = store.ImportRaw(r.Context(), templateID, r.Body, limit)
+			}
+		} else {
+			sizeBytes, digest, created, err = store.ImportRaw(r.Context(), templateID, r.Body, limit)
+		}
 		if quotaLimited && errors.Is(err, catalog.ErrTemplateTooLarge) {
 			writeProblem(w, "project template storage quota would be exceeded", http.StatusConflict)
+			return
+		}
+		if errors.Is(err, templates.ErrInvalidImageFormat) {
+			writeProblem(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, catalog.ErrInvalidSpecification) {

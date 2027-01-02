@@ -30,7 +30,7 @@ func sanitizeImportError(message string) string {
 }
 
 func (c *Catalog) ListPendingTemplateImports(ctx context.Context) ([]catalog.TemplateImport, error) {
-	rows, err := c.pool.Query(ctx, `SELECT id::text, coalesce(project_id::text, ''), source_url, source_sha256, kernel_url, kernel_sha256
+	rows, err := c.pool.Query(ctx, `SELECT id::text, coalesce(project_id::text, ''), format, architecture, k3s_version, source_url, source_sha256, kernel_url, kernel_sha256
 		FROM latticeve.templates
 		WHERE state = 'preparing' AND source_url <> ''
 		ORDER BY updated_at, id LIMIT 16`)
@@ -41,7 +41,7 @@ func (c *Catalog) ListPendingTemplateImports(ctx context.Context) ([]catalog.Tem
 	items := make([]catalog.TemplateImport, 0)
 	for rows.Next() {
 		var item catalog.TemplateImport
-		if err := rows.Scan(&item.TemplateID, &item.ProjectID, &item.SourceURL, &item.SourceSHA256, &item.KernelURL, &item.KernelSHA256); err != nil {
+		if err := rows.Scan(&item.TemplateID, &item.ProjectID, &item.Format, &item.Architecture, &item.K3sVersion, &item.SourceURL, &item.SourceSHA256, &item.KernelURL, &item.KernelSHA256); err != nil {
 			return nil, err
 		}
 		items = append(items, item)
@@ -50,7 +50,7 @@ func (c *Catalog) ListPendingTemplateImports(ctx context.Context) ([]catalog.Tem
 }
 
 func (c *Catalog) ListReadyTemplatesWithKernels(ctx context.Context) ([]catalog.TemplateImport, error) {
-	rows, err := c.pool.Query(ctx, `SELECT id::text, coalesce(project_id::text, ''), source_url, source_sha256, kernel_url, kernel_sha256
+	rows, err := c.pool.Query(ctx, `SELECT id::text, coalesce(project_id::text, ''), format, architecture, k3s_version, source_url, source_sha256, kernel_url, kernel_sha256
 		FROM latticeve.templates
 		WHERE state = 'ready' AND kernel_url <> '' AND kernel_sha256 <> ''
 		ORDER BY updated_at, id LIMIT 64`)
@@ -61,7 +61,7 @@ func (c *Catalog) ListReadyTemplatesWithKernels(ctx context.Context) ([]catalog.
 	items := make([]catalog.TemplateImport, 0)
 	for rows.Next() {
 		var item catalog.TemplateImport
-		if err := rows.Scan(&item.TemplateID, &item.ProjectID, &item.SourceURL, &item.SourceSHA256, &item.KernelURL, &item.KernelSHA256); err != nil {
+		if err := rows.Scan(&item.TemplateID, &item.ProjectID, &item.Format, &item.Architecture, &item.K3sVersion, &item.SourceURL, &item.SourceSHA256, &item.KernelURL, &item.KernelSHA256); err != nil {
 			return nil, err
 		}
 		items = append(items, item)

@@ -58,13 +58,19 @@ func (s *Store) Close() error {
 // ImportRaw verifies and stores a raw template image, returning
 // catalog.ErrConflict if a different artifact already exists for templateID.
 func (s *Store) ImportRaw(ctx context.Context, templateID string, src io.Reader, maxBytes int64) (int64, [sha256.Size]byte, bool, error) {
-	return s.importRaw(ctx, templateID, src, maxBytes, false, nil)
+	return s.importRaw(ctx, templateID, src, maxBytes, false, nil, nil)
+}
+
+// ImportRawValidated verifies image format/structure (and the Firecracker K3s
+// rootfs contract when K3sVersion is set) before publishing the artifact.
+func (s *Store) ImportRawValidated(ctx context.Context, templateID string, src io.Reader, maxBytes int64, spec ValidationSpec) (int64, [sha256.Size]byte, bool, error) {
+	return s.importRaw(ctx, templateID, src, maxBytes, false, nil, &spec)
 }
 
 // ReplaceRaw verifies and stores a raw template image, atomically replacing any
 // existing artifact when content differs (used for URL re-import updates).
 func (s *Store) ReplaceRaw(ctx context.Context, templateID string, src io.Reader, maxBytes int64) (int64, [sha256.Size]byte, bool, error) {
-	return s.importRaw(ctx, templateID, src, maxBytes, true, nil)
+	return s.importRaw(ctx, templateID, src, maxBytes, true, nil, nil)
 }
 
 // ReplaceRawVerified verifies an optional expected SHA-256 digest before
@@ -77,10 +83,22 @@ func (s *Store) ReplaceRawVerified(ctx context.Context, templateID string, src i
 	} else if normalized != "" {
 		expected, _ = hex.DecodeString(normalized)
 	}
-	return s.importRaw(ctx, templateID, src, maxBytes, true, expected)
+	return s.importRaw(ctx, templateID, src, maxBytes, true, expected, nil)
 }
 
-func (s *Store) importRaw(ctx context.Context, templateID string, src io.Reader, maxBytes int64, allowReplace bool, expectedDigest []byte) (int64, [sha256.Size]byte, bool, error) {
+// ReplaceRawValidated verifies an optional expected SHA-256 digest and image
+// format/structure before atomically publishing or replacing the artifact.
+func (s *Store) ReplaceRawValidated(ctx context.Context, templateID string, src io.Reader, maxBytes int64, expectedSHA256 string, spec ValidationSpec) (int64, [sha256.Size]byte, bool, error) {
+	var expected []byte
+	if normalized, ok := ValidSourceSHA256(expectedSHA256); !ok {
+		return 0, [sha256.Size]byte{}, false, catalog.ErrInvalidSpecification
+	} else if normalized != "" {
+		expected, _ = hex.DecodeString(normalized)
+	}
+	return s.importRaw(ctx, templateID, src, maxBytes, true, expected, &spec)
+}
+
+func (s *Store) importRaw(ctx context.Context, templateID string, src io.Reader, maxBytes int64, allowReplace bool, expectedDigest []byte, spec *ValidationSpec) (int64, [sha256.Size]byte, bool, error) {
 	var zero [sha256.Size]byte
 	if s == nil || s.root == nil || !catalog.ValidUUID(templateID) || src == nil || maxBytes <= 0 {
 		return 0, zero, false, catalog.ErrInvalidSpecification
@@ -108,13 +126,18 @@ func (s *Store) importRaw(ctx context.Context, templateID string, src io.Reader,
 	if err := file.Sync(); err != nil {
 		return 0, zero, false, err
 	}
-	if err := file.Close(); err != nil {
-		return 0, zero, false, err
-	}
 	var digest [sha256.Size]byte
 	copy(digest[:], hasher.Sum(nil))
 	if len(expectedDigest) == sha256.Size && subtle.ConstantTimeCompare(digest[:], expectedDigest) != 1 {
 		return sizeBytes, digest, false, ErrChecksumMismatch
+	}
+	if spec != nil && strings.TrimSpace(spec.Format) != "" {
+		if err := ValidateImageFile(file, sizeBytes, *spec); err != nil {
+			return sizeBytes, digest, false, err
+		}
+	}
+	if err := file.Close(); err != nil {
+		return 0, zero, false, err
 	}
 
 	finalName := rawFilename(templateID)
@@ -271,6 +294,17 @@ func (s *Store) HasKernel(sha256Hex string) bool {
 // verifies its SHA-256 digest against expectedSHA256, and atomically publishes it under
 // kernels/<sha256>.vmlinux. Unlike raw disk templates, kernels are not 512-byte aligned.
 func (s *Store) ImportKernelVerified(ctx context.Context, expectedSHA256 string, src io.Reader, maxBytes int64) (int64, bool, error) {
+	return s.importKernel(ctx, expectedSHA256, "", src, maxBytes, false)
+}
+
+// ImportKernelValidated streams a Firecracker guest kernel, verifies both its
+// SHA-256 digest and its CPU architecture header (x86_64 ELF or arm64 Image/ELF),
+// and atomically publishes it under kernels/<sha256>.vmlinux.
+func (s *Store) ImportKernelValidated(ctx context.Context, expectedSHA256, arch string, src io.Reader, maxBytes int64) (int64, bool, error) {
+	return s.importKernel(ctx, expectedSHA256, arch, src, maxBytes, true)
+}
+
+func (s *Store) importKernel(ctx context.Context, expectedSHA256, arch string, src io.Reader, maxBytes int64, validate bool) (int64, bool, error) {
 	if s == nil || s.root == nil || src == nil || maxBytes <= 0 {
 		return 0, false, catalog.ErrInvalidSpecification
 	}
@@ -310,13 +344,18 @@ func (s *Store) ImportKernelVerified(ctx context.Context, expectedSHA256 string,
 	if err := file.Sync(); err != nil {
 		return 0, false, err
 	}
-	if err := file.Close(); err != nil {
-		return 0, false, err
-	}
 	var digest [sha256.Size]byte
 	copy(digest[:], hasher.Sum(nil))
 	if subtle.ConstantTimeCompare(digest[:], expectedBytes) != 1 {
 		return sizeBytes, false, ErrChecksumMismatch
+	}
+	if validate {
+		if err := ValidateKernelFile(file, sizeBytes, arch); err != nil {
+			return sizeBytes, false, err
+		}
+	}
+	if err := file.Close(); err != nil {
+		return 0, false, err
 	}
 	if err := s.root.Rename(tmpRel, finalRel); err != nil {
 		return 0, false, err

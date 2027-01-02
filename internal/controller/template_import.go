@@ -114,7 +114,7 @@ func (i *TemplateImporter) ProcessPending(ctx context.Context) error {
 				if rec.KernelURL == "" || rec.KernelSHA256 == "" || ks.HasKernel(rec.KernelSHA256) {
 					continue
 				}
-				if err := i.importKernel(ctx, rec.KernelURL, rec.KernelSHA256, ks); err != nil && i.Logf != nil {
+				if err := i.importKernel(ctx, rec.KernelURL, rec.KernelSHA256, rec.Architecture, ks); err != nil && i.Logf != nil {
 					i.Logf("backfill kernel for template %s failed: %v", rec.TemplateID, err)
 				}
 			}
@@ -198,7 +198,7 @@ func (i *TemplateImporter) importOneISO(ctx context.Context, record catalog.ISOI
 	return nil
 }
 
-func (i *TemplateImporter) importKernel(ctx context.Context, kernelURL, kernelSHA256 string, ks templates.KernelStore) error {
+func (i *TemplateImporter) importKernel(ctx context.Context, kernelURL, kernelSHA256, arch string, ks templates.KernelStore) error {
 	timeout := i.Timeout
 	if timeout <= 0 {
 		timeout = templateImportTimeout
@@ -209,7 +209,7 @@ func (i *TemplateImporter) importKernel(ctx context.Context, kernelURL, kernelSH
 	if downloader == nil {
 		downloader = &templates.Downloader{}
 	}
-	sizeBytes, created, err := downloader.ImportKernelURL(fetchCtx, kernelURL, kernelSHA256, maxKernelImportBytes, ks)
+	sizeBytes, created, err := downloader.ImportKernelURLValidated(fetchCtx, kernelURL, kernelSHA256, arch, maxKernelImportBytes, ks)
 	if err != nil {
 		return err
 	}
@@ -225,6 +225,8 @@ func importErrorText(err error) string {
 		return "project template storage quota would be exceeded"
 	case errors.Is(err, catalog.ErrTemplateTooLarge):
 		return "template image exceeds the maximum allowed size"
+	case errors.Is(err, templates.ErrInvalidImageFormat):
+		return err.Error()
 	case errors.Is(err, templates.ErrChecksumMismatch):
 		return "template image SHA-256 checksum does not match"
 	case errors.Is(err, templates.ErrUnsafeURL):
@@ -276,7 +278,22 @@ func (i *TemplateImporter) importOne(ctx context.Context, record catalog.Templat
 	if downloader == nil {
 		downloader = &templates.Downloader{}
 	}
-	sizeBytes, digest, created, err := downloader.ImportURL(fetchCtx, record.SourceURL, record.SourceSHA256, record.TemplateID, limit, i.Store)
+	var (
+		sizeBytes int64
+		digest    [32]byte
+		created   bool
+		err       error
+	)
+	if strings.TrimSpace(record.Format) != "" {
+		spec := templates.ValidationSpec{
+			Format:       record.Format,
+			Architecture: record.Architecture,
+			K3sVersion:   record.K3sVersion,
+		}
+		sizeBytes, digest, created, err = downloader.ImportURLValidated(fetchCtx, record.SourceURL, record.SourceSHA256, record.TemplateID, limit, i.Store, spec)
+	} else {
+		sizeBytes, digest, created, err = downloader.ImportURL(fetchCtx, record.SourceURL, record.SourceSHA256, record.TemplateID, limit, i.Store)
+	}
 	if err != nil {
 		if created {
 			_ = i.Store.Delete(record.TemplateID)
@@ -288,7 +305,7 @@ func (i *TemplateImporter) importOne(ctx context.Context, record catalog.Templat
 	}
 	if record.KernelURL != "" && record.KernelSHA256 != "" {
 		if ks, ok := i.Store.(templates.KernelStore); ok {
-			if kErr := i.importKernel(fetchCtx, record.KernelURL, record.KernelSHA256, ks); kErr != nil {
+			if kErr := i.importKernel(fetchCtx, record.KernelURL, record.KernelSHA256, record.Architecture, ks); kErr != nil {
 				if created {
 					_ = i.Store.Delete(record.TemplateID)
 				}

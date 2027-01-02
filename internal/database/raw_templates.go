@@ -74,6 +74,25 @@ func (c *Catalog) TemplateUploadLimit(ctx context.Context, templateID string) (i
 	return remaining, nil
 }
 
+// TemplateValidationMeta returns the declared format, architecture, and
+// optional K3s version for a template so importers can validate image bytes
+// before publishing them to Secondary Storage.
+func (c *Catalog) TemplateValidationMeta(ctx context.Context, templateID string) (catalog.TemplateValidationMeta, error) {
+	if !catalog.ValidUUID(templateID) {
+		return catalog.TemplateValidationMeta{}, catalog.ErrInvalidSpecification
+	}
+	var meta catalog.TemplateValidationMeta
+	err := c.pool.QueryRow(ctx, `SELECT format, architecture, k3s_version FROM latticeve.templates WHERE id=$1`, templateID).
+		Scan(&meta.Format, &meta.Architecture, &meta.K3sVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return catalog.TemplateValidationMeta{}, catalog.ErrNotFound
+	}
+	if err != nil {
+		return catalog.TemplateValidationMeta{}, err
+	}
+	return meta, nil
+}
+
 // RecordVerifiedRawTemplate is an internal transition for a trusted importer
 // that has already verified the stored artifact. It does not inspect image bytes.
 func (c *Catalog) RecordVerifiedRawTemplate(ctx context.Context, templateID string, sizeBytes int64, digest [sha256.Size]byte, sourceURL, sourceSHA256 string) error {
