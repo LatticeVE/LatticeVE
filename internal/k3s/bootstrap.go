@@ -224,7 +224,7 @@ if ! command -v nft >/dev/null 2>&1; then
     apt-get update && apt-get install -y nftables
   fi
 fi
-mkdir -p /etc/sysctl.d /etc/rancher/k3s /etc/systemd/system
+mkdir -p /usr/local/libexec/latticeve /etc/sysctl.d /etc/rancher/k3s /etc/systemd/system
 printf '%s\n' 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/99-latticeve-k3s.conf
 sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
 if ! grep -q 'proxy-mode=nftables' /etc/rancher/k3s/config.yaml 2>/dev/null; then
@@ -237,7 +237,16 @@ fi
 fi
 `)
 	}
-	b.WriteString(`cat > /etc/systemd/system/latticeve-k3s-nft-masq.service <<'UNIT'
+	b.WriteString(`cat > /usr/local/libexec/latticeve/k3s-nft-masq.sh <<'MASQ'
+#!/bin/sh
+set -eu
+nft delete table ip latticeve_k3s_masq 2>/dev/null || true
+nft add table ip latticeve_k3s_masq
+nft add chain ip latticeve_k3s_masq postrouting '{ type nat hook postrouting priority srcnat; policy accept; }'
+nft add rule ip latticeve_k3s_masq postrouting ip saddr 10.42.0.0/16 ip daddr != 10.42.0.0/16 masquerade
+MASQ
+chmod 0755 /usr/local/libexec/latticeve/k3s-nft-masq.sh
+cat > /etc/systemd/system/latticeve-k3s-nft-masq.service <<'UNIT'
 [Unit]
 Description=LatticeVE K3s nftables pod masquerade
 After=network-online.target
@@ -246,14 +255,7 @@ Before=k3s.service k3s-agent.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -ec 'nft delete table ip latticeve_k3s_masq 2>/dev/null || true; nft -f - <<EOF
-table ip latticeve_k3s_masq {
-  chain postrouting {
-    type nat hook postrouting priority srcnat; policy accept;
-    ip saddr 10.42.0.0/16 ip daddr != 10.42.0.0/16 masquerade
-  }
-}
-EOF'
+ExecStart=/usr/local/libexec/latticeve/k3s-nft-masq.sh
 
 [Install]
 WantedBy=multi-user.target
