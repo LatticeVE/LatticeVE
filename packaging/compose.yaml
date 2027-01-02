@@ -3,6 +3,7 @@
 #
 # Required host variables:
 #   export POSTGRES_PASSWORD="$(openssl rand -hex 24)"   # URL-safe characters
+#   export VALKEY_PASSWORD="$(openssl rand -hex 24)"     # URL-safe characters
 #   export LATTICEVE_SECRET_KEY="$(openssl rand -hex 32)"
 # Place the controller TLS certificate/key in ./config/server.crt and ./config/server.key
 # (or override LATTICEVE_TLS_CERT_FILE / LATTICEVE_TLS_KEY_FILE with mounted paths).
@@ -36,6 +37,37 @@ services:
       - no-new-privileges:true
     # No host port: PostgreSQL is reachable only by the controller on the Compose network.
 
+  valkey:
+    image: valkey/valkey:9.2.2
+    restart: unless-stopped
+    command:
+      - valkey-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --requirepass
+      - ${VALKEY_PASSWORD:?set VALKEY_PASSWORD to a strong URL-safe password}
+    environment:
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:?set VALKEY_PASSWORD to a strong URL-safe password}
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$VALKEY_PASSWORD\" valkey-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    # No host port: Valkey is reachable only by the controller on the Compose network.
+
   controller:
     build:
       context: ..
@@ -43,6 +75,8 @@ services:
     stop_grace_period: 30s
     depends_on:
       postgres:
+        condition: service_healthy
+      valkey:
         condition: service_healthy
     read_only: true
     tmpfs:
@@ -53,6 +87,7 @@ services:
       - ALL
     environment:
       LATTICEVE_DATABASE_URL: postgres://latticeve:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD to a strong URL-safe password}@postgres:5432/latticeve?sslmode=disable
+      LATTICEVE_VALKEY_URL: valkey://:${VALKEY_PASSWORD:?set VALKEY_PASSWORD to a strong URL-safe password}@valkey:6379/0
       LATTICEVE_LISTEN: 0.0.0.0:8443
       LATTICEVE_SECRET_KEY: ${LATTICEVE_SECRET_KEY:?generate with openssl rand -hex 32}
       LATTICEVE_PUBLIC_URL: ${LATTICEVE_PUBLIC_URL:-https://127.0.0.1:8443}
