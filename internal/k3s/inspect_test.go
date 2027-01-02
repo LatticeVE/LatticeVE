@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1181,5 +1182,69 @@ func TestInspectorSharedCacheAcrossReplicas(t *testing.T) {
 	}
 	if nodeHits.Load() != nodesBeforeB || podHits.Load() != podsBeforeB {
 		t.Fatalf("replica B missed shared cache: nodeHits %d->%d podHits %d->%d", nodesBeforeB, nodeHits.Load(), podsBeforeB, podHits.Load())
+	}
+}
+
+func TestInspectorSharedValkeyCacheIntegration(t *testing.T) {
+	valkeyURL := os.Getenv("LATTICEVE_TEST_VALKEY_URL")
+	if valkeyURL == "" {
+		t.Skip("LATTICEVE_TEST_VALKEY_URL not set")
+	}
+	prev := kubeconfigAllowLoopbackForTest
+	kubeconfigAllowLoopbackForTest = true
+	defer func() { kubeconfigAllowLoopbackForTest = prev }()
+
+	var nodeHits atomic.Int32
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/nodes" {
+			nodeHits.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{{
+					"metadata": map[string]any{"name": "server-0"},
+					"status": map[string]any{
+						"addresses":  []map[string]any{{"type": "InternalIP", "address": "10.0.0.1"}},
+						"conditions": []map[string]any{{"type": "Ready", "status": "True"}},
+					},
+				}},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	prefix := fmt.Sprintf("lvetest-k3s-%d:", time.Now().UnixNano())
+	sA, err := cache.NewValkeyStore(ctx, cache.ValkeyConfig{URL: valkeyURL, Prefix: prefix})
+	if err != nil {
+		t.Fatalf("NewValkeyStore sA: %v", err)
+	}
+	defer sA.Close()
+	sB, err := cache.NewValkeyStore(ctx, cache.ValkeyConfig{URL: valkeyURL, Prefix: prefix})
+	if err != nil {
+		t.Fatalf("NewValkeyStore sB: %v", err)
+	}
+	defer sB.Close()
+
+	inspA := NewInspector(30 * time.Second)
+	inspA.SetCache(sA)
+	inspB := NewInspector(30 * time.Second)
+	inspB.SetCache(sB)
+	kc := testKubeconfigFromServer(srv)
+
+	snapA, err := inspA.ListLiveNodes(ctx, "c-valkey-ha", kc, false)
+	if err != nil || len(snapA.Nodes) != 1 {
+		t.Fatalf("inspA ListLiveNodes = (%#v, %v)", snapA, err)
+	}
+	if nodeHits.Load() != 1 {
+		t.Fatalf("expected 1 upstream /api/v1/nodes hit after inspA, got %d", nodeHits.Load())
+	}
+	snapB, err := inspB.ListLiveNodes(ctx, "c-valkey-ha", kc, false)
+	if err != nil || len(snapB.Nodes) != 1 || snapB.Nodes[0].Name != "server-0" {
+		t.Fatalf("inspB ListLiveNodes = (%#v, %v)", snapB, err)
+	}
+	if nodeHits.Load() != 1 {
+		t.Fatalf("expected inspB to hit shared Valkey cache (still 1 hit), got %d", nodeHits.Load())
 	}
 }
