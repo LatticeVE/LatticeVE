@@ -366,6 +366,7 @@ func (c *Catalog) CloneVMFromSnapshot(ctx context.Context, actor catalog.Princip
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.VM{}, err
 	}
+	c.notifyTaskQueued(targetHostID)
 	return vm, nil
 }
 
@@ -817,5 +818,6 @@ func (c *Catalog) CloneVM(ctx context.Context, actor catalog.Principal, spec cat
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.VM{}, err
 	}
+	c.notifyTaskQueued(srcHostID)
 	return vm, nil
 }

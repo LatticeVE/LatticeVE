@@ -733,6 +733,7 @@ func (c *Catalog) ProvisionAutoScaleMember(ctx context.Context, group autoscale.
 	if err := tx.Commit(ctx); err != nil {
 		return "", err
 	}
+	c.notifyTaskQueued("")
 	return vmID, nil
 }
 
@@ -837,7 +838,11 @@ func (c *Catalog) queueAutoScaleVMAction(ctx context.Context, projectID, vmID, a
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.jobs SET vm_generation=$2 WHERE id=$1`, job.ID, gen); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	c.notifyTaskQueued(hostID)
+	return nil
 }
 
 const isoSelectColumns = `i.id::text, COALESCE(i.project_id::text, ''), i.name, i.url, i.os_type, i.architecture, i.firmware, i.tpm_enabled, i.bootable, i.size_bytes,

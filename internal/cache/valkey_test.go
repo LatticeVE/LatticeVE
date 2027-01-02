@@ -95,5 +95,12 @@ func TestValkeyStoreIntegration(t *testing.T) {
 	if err != nil || !ok || string(got) != "hello" {
 		t.Fatalf("Get = (%q, %t, %v)", got, ok, err)
 	}
-	_ = store.Delete(ctx, "k")
+	if err := store.SetMulti(ctx, map[string][]byte{"m1": []byte("v1"), "m2": []byte("v2")}, 10*time.Second); err != nil {
+		t.Fatalf("SetMulti: %v", err)
+	}
+	mg, err := store.MGet(ctx, "m1", "m2", "missing")
+	if err != nil || len(mg) != 2 || string(mg["m1"]) != "v1" || string(mg["m2"]) != "v2" {
+		t.Fatalf("MGet = (%v, %v)", mg, err)
+	}
+	_ = store.Delete(ctx, "k", "m1", "m2")
 }

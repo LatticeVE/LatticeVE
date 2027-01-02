@@ -98,6 +98,30 @@ func (m *MemoryStore) Get(_ context.Context, key string) ([]byte, bool, error) {
 	return out, true, nil
 }
 
+func (m *MemoryStore) MGet(_ context.Context, keys ...string) (map[string][]byte, error) {
+	out := make(map[string][]byte)
+	if m == nil || len(keys) == 0 {
+		return out, nil
+	}
+	now := m.nowFn()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, key := range keys {
+		entry, ok := m.kv[key]
+		if !ok {
+			continue
+		}
+		if !now.Before(entry.expiresAt) {
+			delete(m.kv, key)
+			continue
+		}
+		cp := make([]byte, len(entry.value))
+		copy(cp, entry.value)
+		out[key] = cp
+	}
+	return out, nil
+}
+
 func (m *MemoryStore) Set(_ context.Context, key string, value []byte, ttl time.Duration) error {
 	if m == nil {
 		return nil
@@ -110,25 +134,50 @@ func (m *MemoryStore) Set(_ context.Context, key string, value []byte, ttl time.
 	copy(cp, value)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, exists := m.kv[key]; !exists && len(m.kv) >= m.maxCap() {
-		var oldestKey string
-		var oldestExp time.Time
-		first := true
-		for k, v := range m.kv {
-			if !now.Before(v.expiresAt) {
-				delete(m.kv, k)
-				continue
-			}
-			if first || v.expiresAt.Before(oldestExp) {
-				oldestKey, oldestExp, first = k, v.expiresAt, false
-			}
-		}
-		if len(m.kv) >= m.maxCap() && !first {
-			delete(m.kv, oldestKey)
-		}
-	}
+	m.evictIfFullLocked(key, now)
 	m.kv[key] = memoryKVEntry{value: cp, expiresAt: now.Add(ttl)}
 	return nil
+}
+
+func (m *MemoryStore) SetMulti(_ context.Context, entries map[string][]byte, ttl time.Duration) error {
+	if m == nil || len(entries) == 0 {
+		return nil
+	}
+	if ttl <= 0 {
+		return errors.New("cache TTL must be positive")
+	}
+	now := m.nowFn()
+	exp := now.Add(ttl)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, value := range entries {
+		m.evictIfFullLocked(key, now)
+		cp := make([]byte, len(value))
+		copy(cp, value)
+		m.kv[key] = memoryKVEntry{value: cp, expiresAt: exp}
+	}
+	return nil
+}
+
+func (m *MemoryStore) evictIfFullLocked(key string, now time.Time) {
+	if _, exists := m.kv[key]; exists || len(m.kv) < m.maxCap() {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	first := true
+	for k, v := range m.kv {
+		if !now.Before(v.expiresAt) {
+			delete(m.kv, k)
+			continue
+		}
+		if first || v.expiresAt.Before(oldestExp) {
+			oldestKey, oldestExp, first = k, v.expiresAt, false
+		}
+	}
+	if len(m.kv) >= m.maxCap() && !first {
+		delete(m.kv, oldestKey)
+	}
 }
 
 func (m *MemoryStore) Delete(_ context.Context, keys ...string) error {

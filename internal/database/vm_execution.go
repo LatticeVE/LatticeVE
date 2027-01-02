@@ -1197,5 +1197,11 @@ func (c *Catalog) FailHostVMTask(ctx context.Context, hostID string, fingerprint
 			}
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if status == "queued" && retryAfter <= 0 {
+		c.notifyTaskQueued("")
+	}
+	return nil
 }

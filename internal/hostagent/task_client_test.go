@@ -2,9 +2,13 @@ package hostagent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,5 +154,74 @@ func TestRunTaskOnceCompleteAndFail(t *testing.T) {
 	}
 	if len(store.completed) != 1 || store.completed[0] != "job-1" || len(store.failed) != 1 || store.failed[0] != "job-2" {
 		t.Fatalf("completed=%v failed=%v", store.completed, store.failed)
+	}
+}
+
+func TestTaskClientLongPollWaitSecondsAndTimeoutOverride(t *testing.T) {
+	var gotWait atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			LeaseSeconds int `json:"lease_seconds"`
+			WaitSeconds  int `json:"wait_seconds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		gotWait.Store(int64(req.WaitSeconds))
+		// Sleep longer than the HeartbeatClient's short HTTP timeout to prove cloning overrides it.
+		time.Sleep(120 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"task": map[string]any{"job_id": "job-lp", "action": "start", "fencing_token": 7},
+		})
+	}))
+	defer srv.Close()
+
+	hb := &HeartbeatClient{
+		endpoint: srv.URL + "/api/agent/v1/heartbeat",
+		base:     srv.URL,
+		hostID:   "host-1",
+		client:   &http.Client{Timeout: 40 * time.Millisecond},
+	}
+	tc, err := NewTaskClient(hb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tc.ClaimWait = 2 * time.Second
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	task, ok, err := tc.Claim(ctx, 30*time.Second)
+	if err != nil || !ok || task.JobID != "job-lp" {
+		t.Fatalf("Claim = (%#v, %t, %v)", task, ok, err)
+	}
+	if got := gotWait.Load(); got != 2 {
+		t.Fatalf("wait_seconds = %d, want 2", got)
+	}
+}
+
+type fastEmptyLongPollStore struct {
+	fakeTaskStore
+	claims atomic.Int64
+}
+
+func (f *fastEmptyLongPollStore) ClaimWaitDuration() time.Duration {
+	return 20 * time.Second
+}
+
+func (f *fastEmptyLongPollStore) Claim(context.Context, time.Duration) (catalog.HostVMTask, bool, error) {
+	f.claims.Add(1)
+	return catalog.HostVMTask{}, false, nil
+}
+
+func TestRunTaskLoopWithMetricsPreventsImmediate204Spin(t *testing.T) {
+	store := &fastEmptyLongPollStore{}
+	exec := fakeTaskExec{fn: func(context.Context, catalog.HostVMTask) error { return nil }}
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Millisecond)
+	defer cancel()
+	_ = RunTaskLoopWithMetrics(ctx, store, exec, 30*time.Second, 120*time.Millisecond, nil, nil)
+	if got := store.claims.Load(); got > 3 {
+		t.Fatalf("expected immediate 204 to respect pollInterval, got %d claims", got)
 	}
 }

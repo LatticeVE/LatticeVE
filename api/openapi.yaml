@@ -2497,6 +2497,7 @@ paths:
               additionalProperties: false
               properties:
                 lease_seconds: { type: integer, minimum: 10, maximum: 600, default: 60 }
+                wait_seconds: { type: integer, minimum: 0, maximum: 25, default: 0 }
       responses:
         '200':
           description: Task claimed.

@@ -667,6 +667,9 @@ func (c *Catalog) CreateBackup(ctx context.Context, actor catalog.Principal, spe
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Backup{}, err
 	}
+	if sourceType == "vm" || sourceType == "volume" {
+		c.notifyTaskQueued(sourceHostID)
+	}
 	if sourceType == "k3s_cluster" {
 		failUpload := func(uploadErr error) (catalog.Backup, error) {
 			_, _ = c.pool.Exec(ctx, `UPDATE latticeve.backups
@@ -878,6 +881,7 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 	}
 
 	var res catalog.BackupRestoreResult
+	var notifyHostID string
 	switch b.SourceType {
 	case "volume":
 		format := strField("format")
@@ -935,6 +939,7 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 		}
 		res.Volume = &vol
 		res.JobID = jobID
+		notifyHostID = hostID
 
 	case "vm":
 		if _, err := authorizeVMCreate(ctx, tx, actor, spec.ProjectID); err != nil {
@@ -1183,6 +1188,7 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 		}
 		res.VM = &vm
 		res.JobID = jobID
+		notifyHostID = hostID
 
 	default:
 		return catalog.BackupRestoreResult{}, fmt.Errorf("%w: k3s_cluster backups store declarative manifests and etcd snapshots; restore clusters using the manifest", catalog.ErrUnsupportedFeature)
@@ -1198,6 +1204,9 @@ func (c *Catalog) RestoreBackup(ctx context.Context, actor catalog.Principal, sp
 	res.Backup = updatedBackup
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.BackupRestoreResult{}, err
+	}
+	if notifyHostID != "" {
+		c.notifyTaskQueued(notifyHostID)
 	}
 	return res, nil
 }
@@ -1294,6 +1303,7 @@ func (c *Catalog) DeleteBackup(ctx context.Context, actor catalog.Principal, pro
 			if err := tx.Commit(ctx); err != nil {
 				return catalog.Backup{}, err
 			}
+			c.notifyTaskQueued(cur.SourceHostID)
 			return updated, nil
 		}
 	}

@@ -96,6 +96,7 @@ type HandlerOptions struct {
 	TelemetryMetrics   *telemetry.ControllerMetrics
 	K3sImageSyncer     *K3sImageSyncer
 	Cache              cache.Store
+	TaskNotifier       *TaskNotifier
 	MetricsToken       string
 	PublicURL          string
 	Console            *ConsoleHub
@@ -385,7 +386,7 @@ func downloadTemplateKernel(tasks catalog.HostTasks, store TemplateContentStore)
 	}
 }
 
-func claimHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
+func claimHostVMTask(tasks catalog.HostTasks, notifier *TaskNotifier) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if tasks == nil {
 			writeProblem(w, "host task execution is not configured", http.StatusServiceUnavailable)
@@ -397,6 +398,7 @@ func claimHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
 		}
 		var input struct {
 			LeaseSeconds int `json:"lease_seconds"`
+			WaitSeconds  int `json:"wait_seconds"`
 		}
 		if !decodeJSON(w, r, &input) {
 			return
@@ -408,18 +410,57 @@ func claimHostVMTask(tasks catalog.HostTasks) http.HandlerFunc {
 			writeProblem(w, "lease_seconds must be between 10 and 600", http.StatusBadRequest)
 			return
 		}
-		task, claimed, err := tasks.ClaimHostVMTask(r.Context(), hostID, fingerprint, time.Duration(input.LeaseSeconds)*time.Second)
+		if input.WaitSeconds < 0 || input.WaitSeconds > 25 {
+			writeProblem(w, "wait_seconds must be between 0 and 25", http.StatusBadRequest)
+			return
+		}
+		var wakeCh <-chan struct{}
+		if input.WaitSeconds > 0 && notifier != nil {
+			rc := http.NewResponseController(w)
+			_ = rc.SetWriteDeadline(time.Now().Add(time.Duration(input.WaitSeconds+10) * time.Second))
+			var unregister func()
+			wakeCh, unregister = notifier.Register(hostID)
+			defer unregister()
+		}
+		lease := time.Duration(input.LeaseSeconds) * time.Second
+		task, claimed, err := tasks.ClaimHostVMTask(r.Context(), hostID, fingerprint, lease)
 		if mapHostTaskError(w, err) {
 			return
 		}
-		if !claimed {
+		if claimed {
+			writeJSON(w, http.StatusOK, struct {
+				Task catalog.HostVMTask `json:"task"`
+			}{task})
+			return
+		}
+		if input.WaitSeconds == 0 || notifier == nil {
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-		writeJSON(w, http.StatusOK, struct {
-			Task catalog.HostVMTask `json:"task"`
-		}{task})
+		timer := time.NewTimer(time.Duration(input.WaitSeconds) * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-timer.C:
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			case <-wakeCh:
+				task, claimed, err = tasks.ClaimHostVMTask(r.Context(), hostID, fingerprint, lease)
+				if mapHostTaskError(w, err) {
+					return
+				}
+				if claimed {
+					writeJSON(w, http.StatusOK, struct {
+						Task catalog.HostVMTask `json:"task"`
+					}{task})
+					return
+				}
+			}
+		}
 	}
 }
 

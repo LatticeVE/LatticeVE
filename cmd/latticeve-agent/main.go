@@ -249,6 +249,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		taskClient.ClaimWait = 20 * time.Second
 		if fcKernel := os.Getenv("LATTICEVE_FIRECRACKER_KERNEL"); fcKernel != "" {
 			fcMgr = hostagent.NewFirecrackerManager(os.Getenv("LATTICEVE_FIRECRACKER_BIN"), fcKernel, "")
 			fcMgr.JailerPath = strings.TrimSpace(os.Getenv("LATTICEVE_FIRECRACKER_JAILER_BIN"))

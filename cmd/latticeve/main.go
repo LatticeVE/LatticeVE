@@ -602,6 +602,10 @@ func run() error {
 	}
 	defer cacheStore.Close()
 	log.Printf("cache backend: %s", cacheStore.Backend())
+	catalogStore.SetCache(cacheStore)
+	taskNotifier := controller.NewTaskNotifier(ctx, cacheStore)
+	defer taskNotifier.Close()
+	catalogStore.SetOnTaskQueued(taskNotifier.Notify)
 	k3sInspector := k3s.NewInspector(15 * time.Second)
 	k3sInspector.SetCache(cacheStore)
 	consoleHub := controller.NewConsoleHub()
@@ -625,6 +629,7 @@ func run() error {
 		K3sClusters:       catalogStore,
 		K3sInspector:      k3sInspector,
 		Cache:             cacheStore,
+		TaskNotifier:      taskNotifier,
 		SecurityGroups:    catalogStore,
 		FloatingIPs:       catalogStore,
 		ProjectCatalog:    catalogStore,

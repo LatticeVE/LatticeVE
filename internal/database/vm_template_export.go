@@ -158,6 +158,7 @@ func (c *Catalog) CreateTemplateFromVM(ctx context.Context, actor catalog.Princi
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Template{}, err
 	}
+	c.notifyTaskQueued(hostID)
 	return item, nil
 }
 
@@ -335,6 +336,7 @@ func (c *Catalog) CreateTemplateFromSnapshot(ctx context.Context, actor catalog.
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Template{}, err
 	}
+	c.notifyTaskQueued(targetHostID)
 	return item, nil
 }
 

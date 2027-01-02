@@ -247,6 +247,9 @@ func (c *Catalog) CreateVolume(ctx context.Context, spec catalog.VolumeSpec) (ca
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Volume{}, err
 	}
+	if source != nil {
+		c.notifyTaskQueued(cloneHostID)
+	}
 	return item, nil
 }
 
@@ -437,6 +440,9 @@ func (c *Catalog) AttachVolume(ctx context.Context, projectID, volumeID, vmID, d
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Volume{}, err
 	}
+	if vmState == "running" {
+		c.notifyTaskQueued(vmHostID)
+	}
 	return item, nil
 }
 
@@ -551,6 +557,9 @@ func (c *Catalog) DetachVolume(ctx context.Context, projectID, volumeID string) 
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Volume{}, err
 	}
+	if vmState == "running" {
+		c.notifyTaskQueued(vmHostID)
+	}
 	return item, nil
 }
 
@@ -659,6 +668,7 @@ func (c *Catalog) ResizeVolume(ctx context.Context, projectID, volumeID string, 
 		if err := tx.Commit(ctx); err != nil {
 			return catalog.Volume{}, err
 		}
+		c.notifyTaskQueued(vmHostID)
 		return item, nil
 	}
 	var item catalog.Volume
@@ -745,7 +755,11 @@ func (c *Catalog) DeleteVolume(ctx context.Context, projectID, volumeID string) 
 		}); err != nil {
 			return err
 		}
-		return tx.Commit(ctx)
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		c.notifyTaskQueued(hostID)
+		return nil
 	}
 
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.volumes SET state = 'deleted', pending_size_bytes = 0, updated_at = now() WHERE id = $1`, volumeID); err != nil {
@@ -937,6 +951,7 @@ func (c *Catalog) CreateVolumeSnapshot(ctx context.Context, spec catalog.VolumeS
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.VolumeSnapshot{}, err
 	}
+	c.notifyTaskQueued(hostID)
 	return item, nil
 }
 
@@ -1008,7 +1023,11 @@ func (c *Catalog) DeleteVolumeSnapshot(ctx context.Context, projectID, snapshotI
 	}); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	c.notifyTaskQueued(hostID)
+	return nil
 }
 
 func (c *Catalog) ListVMSnapshots(ctx context.Context, projectID string) ([]catalog.VMSnapshot, error) {
@@ -1190,6 +1209,7 @@ func (c *Catalog) CreateVMSnapshot(ctx context.Context, spec catalog.VMSnapshotS
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.VMSnapshot{}, err
 	}
+	c.notifyTaskQueued(hostID)
 	return item, nil
 }
 
@@ -1311,6 +1331,7 @@ func (c *Catalog) RevertVMSnapshot(ctx context.Context, projectID, snapshotID st
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.VMSnapshot{}, err
 	}
+	c.notifyTaskQueued(snapshot.HostID)
 	snapshot.State = "reverting"
 	snapshot.Error = ""
 	return snapshot, nil
@@ -1393,5 +1414,9 @@ func (c *Catalog) DeleteVMSnapshot(ctx context.Context, projectID, snapshotID st
 	}); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	c.notifyTaskQueued(snapshot.HostID)
+	return nil
 }
