@@ -134,6 +134,29 @@ func TestStorageExecutorVolumeSnapshotCloneAndDelete(t *testing.T) {
 		t.Fatalf("snapshot contents = %q", got)
 	}
 
+	// Snapshotting an unmaterialized lazy raw volume should initialize the sparse file first.
+	const lazySnapID = "00000000-0000-4000-8000-000000001099"
+	const lazyVolID = "00000000-0000-4000-8000-000000001098"
+	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &catalog.HostStorageTask{
+		Kind:          "volume_snapshot_create",
+		ProjectID:     testProjectID,
+		VolumeID:      lazyVolID,
+		Format:        "raw",
+		SizeBytes:     4096,
+		StoragePoolID: testPoolID,
+		PoolPath:      poolPath,
+		SnapshotID:    lazySnapID,
+	}}); err != nil {
+		t.Fatalf("lazy volume snapshot create: %v", err)
+	}
+	lazySnapPath, err := volumeSnapshotArtifactPath(poolPath, testProjectID, lazySnapID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(lazySnapPath); err != nil || info.Size() != 4096 {
+		t.Fatalf("lazy snapshot stat = (%v, %v), want size 4096", info, err)
+	}
+
 	if err := executor.Execute(context.Background(), catalog.HostVMTask{Storage: &catalog.HostStorageTask{
 		Kind:             "volume_clone",
 		ProjectID:        testProjectID,

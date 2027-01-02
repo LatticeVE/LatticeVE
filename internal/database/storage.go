@@ -466,11 +466,26 @@ func (c *Catalog) DetachVolume(ctx context.Context, projectID, volumeID string) 
 	var vmState, vmRuntime, vmPoolID, vmHostID, vmName string
 	err = tx.QueryRow(ctx, `SELECT state, runtime, COALESCE(storage_pool_id::text, ''), COALESCE(host_id::text, ''), name
 		FROM latticeve.virtual_machines WHERE id = $1 AND project_id = $2 FOR UPDATE`, attachedVMID, projectID).Scan(&vmState, &vmRuntime, &vmPoolID, &vmHostID, &vmName)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return catalog.Volume{}, catalog.ErrNotFound
-	}
-	if err != nil {
+	vmGone := errors.Is(err, pgx.ErrNoRows)
+	if err != nil && !vmGone {
 		return catalog.Volume{}, err
+	}
+	if vmGone || vmState == "deleted" {
+		var item catalog.Volume
+		if err := tx.QueryRow(ctx, `UPDATE latticeve.volumes
+			SET state = 'available', attached_vm_id = NULL, device_name = '', updated_at = now()
+			WHERE id = $1 AND project_id = $2
+			RETURNING id, project_id, zone_id, COALESCE(storage_pool_id::text, ''), name, size_bytes, format, state, COALESCE(attached_vm_id::text, ''), device_name, created_at, updated_at`,
+			volumeID, projectID).
+			Scan(&item.ID, &item.ProjectID, &item.ZoneID, &item.StoragePoolID, &item.Name,
+				&item.SizeBytes, &item.Format, &item.State, &item.AttachedVMID, &item.DeviceName,
+				&item.CreatedAt, &item.UpdatedAt); err != nil {
+			return catalog.Volume{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return catalog.Volume{}, err
+		}
+		return item, nil
 	}
 	if vmState != "stopped" && vmState != "running" {
 		return catalog.Volume{}, catalog.ErrConflict

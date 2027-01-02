@@ -570,4 +570,27 @@ func TestBackupsAndVMClonePostgres(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM latticeve.api_idempotency_keys WHERE idempotency_key = 'idem-1'`).Scan(&idemRemaining); err != nil || idemRemaining != 0 {
 		t.Fatalf("expected expired idempotency key reaped, remaining=%d err=%v", idemRemaining, err)
 	}
+
+	// 9. DetachVolume cleanly releases volumes whose parent VM is already deleted.
+	orphanVol, err := store.CreateVolume(ctx, catalog.VolumeSpec{
+		ProjectID: project.ID, ZoneID: zoneA.ID, StoragePoolID: poolA.ID,
+		Name: "vol-orphan-detach", SizeBytes: 1 << 30, Format: "raw",
+	})
+	if err != nil {
+		t.Fatal("CreateVolume orphan:", err)
+	}
+	deletedVM := createAndBootVM("vm-deleted-orphan-parent", "bk-it-vm-orphan-parent", true)
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.virtual_machines SET state = 'deleted' WHERE id = $1`, deletedVM.ID); err != nil {
+		t.Fatal("mark parent VM deleted:", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE latticeve.volumes SET state = 'attached', attached_vm_id = $2, device_name = 'vdc' WHERE id = $1`, orphanVol.ID, deletedVM.ID); err != nil {
+		t.Fatal("attach orphan volume to deleted VM:", err)
+	}
+	detached, err := store.DetachVolume(ctx, project.ID, orphanVol.ID)
+	if err != nil {
+		t.Fatalf("DetachVolume on deleted parent VM: %v", err)
+	}
+	if detached.State != "available" || detached.AttachedVMID != "" || detached.DeviceName != "" {
+		t.Fatalf("detached orphan volume = %#v, want available and cleared", detached)
+	}
 }
