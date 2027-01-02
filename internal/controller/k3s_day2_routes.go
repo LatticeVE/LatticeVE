@@ -364,7 +364,7 @@ func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return decodeJSON(w, r, dst)
 }
 
-func getK3sCSIManifest(clusters catalog.K3sClusters, publicURL string) http.HandlerFunc {
+func getK3sCSIManifest(clusters catalog.K3sClusters, networks catalog.NetworkCatalog, publicURL string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if clusters == nil {
 			writeProblem(w, "k3s lifecycle is not configured", http.StatusServiceUnavailable)
@@ -379,6 +379,21 @@ func getK3sCSIManifest(clusters catalog.K3sClusters, publicURL string) http.Hand
 		cluster, err := clusters.GetK3sCluster(r.Context(), projectID, clusterID)
 		if mapK3sError(w, err) {
 			return
+		}
+		zoneID := strings.TrimSpace(r.URL.Query().Get("zone_id"))
+		if zoneID != "" && !catalog.ValidUUID(zoneID) {
+			writeProblem(w, "zone_id must be a valid UUID", http.StatusBadRequest)
+			return
+		}
+		if zoneID == "" && networks != nil && cluster.NetworkID != "" {
+			if list, err := networks.ListNetworks(r.Context(), projectID); err == nil {
+				for _, n := range list {
+					if n.ID == cluster.NetworkID && strings.TrimSpace(n.ZoneID) != "" {
+						zoneID = strings.TrimSpace(n.ZoneID)
+						break
+					}
+				}
+			}
 		}
 		storagePoolID := strings.TrimSpace(r.URL.Query().Get("storage_pool_id"))
 		if storagePoolID != "" && !catalog.ValidUUID(storagePoolID) {
@@ -395,6 +410,7 @@ func getK3sCSIManifest(clusters catalog.K3sClusters, publicURL string) http.Hand
 		manifest, err := k3s.RenderCSIManifest(k3s.CSIManifestOptions{
 			ControllerURL: publicURL,
 			ProjectID:     cluster.ProjectID,
+			ZoneID:        zoneID,
 			ClusterID:     cluster.ID,
 			StoragePoolID: storagePoolID,
 			Image:         r.URL.Query().Get("image"),

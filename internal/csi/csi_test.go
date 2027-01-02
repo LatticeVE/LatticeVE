@@ -17,11 +17,13 @@ import (
 )
 
 type fakeCSIAPI struct {
-	mu      sync.Mutex
-	volumes map[string]catalog.Volume
-	snaps   map[string]catalog.VolumeSnapshot
-	nodeVM  map[string]string
-	lastSrc string
+	mu           sync.Mutex
+	volumes      map[string]catalog.Volume
+	snaps        map[string]catalog.VolumeSnapshot
+	nodeVM       map[string]string
+	lastSrc      string
+	lastZoneID   string
+	resolvedZone string
 }
 
 func newFakeCSIAPI() *fakeCSIAPI {
@@ -46,6 +48,7 @@ func (f *fakeCSIAPI) CreateVolume(_ context.Context, req CreateVolumeRequest) (c
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.lastSrc = req.SourceSnapshotID
+	f.lastZoneID = req.ZoneID
 	v := catalog.Volume{
 		ID:            "vol-" + req.Name,
 		Name:          req.Name,
@@ -56,6 +59,12 @@ func (f *fakeCSIAPI) CreateVolume(_ context.Context, req CreateVolumeRequest) (c
 	}
 	f.volumes[v.ID] = v
 	return v, nil
+}
+
+func (f *fakeCSIAPI) ResolveZoneID(_ context.Context) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.resolvedZone, nil
 }
 
 func (f *fakeCSIAPI) DeleteVolume(_ context.Context, volumeID string) error {
@@ -417,5 +426,37 @@ func TestParseEndpointSecurityGuard(t *testing.T) {
 	t.Setenv("LATTICEVE_CSI_ALLOW_INSECURE_TCP", "true")
 	if netw, addr, err := parseEndpoint("tcp://0.0.0.0:9000"); err != nil || netw != "tcp" || addr != "0.0.0.0:9000" {
 		t.Fatalf("non-loopback tcp endpoint with opt-in = (%q, %q, %v)", netw, addr, err)
+	}
+}
+
+func TestCreateVolumeResolvesZoneIDFallback(t *testing.T) {
+	api := newFakeCSIAPI()
+	api.resolvedZone = "44444444-4444-4444-8444-444444444444"
+	drv, err := NewDriver(Config{
+		Endpoint:         "unix:///tmp/unused-csi-zone-test.sock",
+		Mode:             "controller",
+		PollInterval:     time.Millisecond,
+		OperationTimeout: time.Second,
+	}, api, newFakeMounter())
+	if err != nil {
+		t.Fatalf("NewDriver: %v", err)
+	}
+	_, err = drv.CreateVolume(context.Background(), &csipb.CreateVolumeRequest{
+		Name: "pvc-zone-fallback",
+		CapacityRange: &csipb.CapacityRange{
+			RequiredBytes: 1 << 30,
+		},
+		VolumeCapabilities: []*csipb.VolumeCapability{
+			{
+				AccessType: &csipb.VolumeCapability_Mount{Mount: &csipb.VolumeCapability_MountVolume{FsType: "ext4"}},
+				AccessMode: &csipb.VolumeCapability_AccessMode{Mode: csipb.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	if api.lastZoneID != api.resolvedZone {
+		t.Fatalf("CreateVolume zone_id = %q, want %q", api.lastZoneID, api.resolvedZone)
 	}
 }

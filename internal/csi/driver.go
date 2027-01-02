@@ -285,6 +285,10 @@ func (d *Driver) findVolumeByID(ctx context.Context, volumeID string) (catalog.V
 	return catalog.Volume{}, false, nil
 }
 
+type zoneResolver interface {
+	ResolveZoneID(ctx context.Context) (string, error)
+}
+
 func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeRequest) (*csipb.CreateVolumeResponse, error) {
 	name := strings.TrimSpace(req.GetName())
 	if name == "" {
@@ -322,6 +326,13 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csipb.CreateVolumeReques
 		Name:          name,
 		SizeBytes:     sizeBytes,
 		Format:        params["format"],
+	}
+	if createReq.ZoneID == "" {
+		if resolver, ok := d.api.(zoneResolver); ok {
+			if resolved, err := resolver.ResolveZoneID(ctx); err == nil && strings.TrimSpace(resolved) != "" {
+				createReq.ZoneID = strings.TrimSpace(resolved)
+			}
+		}
 	}
 	if src := req.GetVolumeContentSource(); src != nil && src.GetSnapshot() != nil {
 		createReq.SourceSnapshotID = strings.TrimSpace(src.GetSnapshot().GetSnapshotId())

@@ -298,3 +298,43 @@ func (c *HTTPClient) ResolveNodeVMID(ctx context.Context, nodeID string) (string
 	}
 	return "", fmt.Errorf("%w: VM for node %q", ErrNotFound, ref)
 }
+
+func (c *HTTPClient) ResolveZoneID(ctx context.Context) (string, error) {
+	networkID := ""
+	if c.clusterID != "" {
+		var resp struct {
+			Cluster catalog.K3sCluster `json:"cluster"`
+		}
+		if err := c.do(ctx, http.MethodGet, "/api/v1/projects/"+c.projectID+"/k3s-clusters/"+c.clusterID, nil, &resp); err == nil {
+			networkID = strings.TrimSpace(resp.Cluster.NetworkID)
+		}
+	}
+	var netResp struct {
+		Networks []catalog.Network `json:"networks"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/api/v1/projects/"+c.projectID+"/networks", nil, &netResp); err != nil {
+		return "", err
+	}
+	if networkID != "" {
+		for _, n := range netResp.Networks {
+			if n.ID == networkID && strings.TrimSpace(n.ZoneID) != "" {
+				return strings.TrimSpace(n.ZoneID), nil
+			}
+		}
+	}
+	unique := map[string]struct{}{}
+	for _, n := range netResp.Networks {
+		if n.State == "deleted" {
+			continue
+		}
+		if z := strings.TrimSpace(n.ZoneID); z != "" {
+			unique[z] = struct{}{}
+		}
+	}
+	if len(unique) == 1 {
+		for z := range unique {
+			return z, nil
+		}
+	}
+	return "", nil
+}

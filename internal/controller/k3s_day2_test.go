@@ -219,8 +219,15 @@ func TestK3sDay2EndpointsAndRBAC(t *testing.T) {
 
 	perm := authz.View
 	handler := HandlerWithOptions(HandlerOptions{
-		Ready:             func(context.Context) error { return nil },
-		Projects:          &projectStore{},
+		Ready: func(context.Context) error { return nil },
+		Projects: &projectStore{
+			networks: []catalog.Network{{
+				ID:        "66666666-6666-4666-8666-666666666666",
+				ProjectID: projectID,
+				ZoneID:    "88888888-8888-4888-8888-888888888888",
+				State:     "active",
+			}},
+		},
 		Authenticator:     fakeTokenAuthenticator{principal: authn.Principal{Issuer: "https://idp.test", Subject: "user-1", Type: "human"}},
 		AccountAuthorizer: day2ProjectAuth{allowFn: func(_ string, p authz.Permission) bool { return perm == authz.Admin || (perm == authz.Operate && p != authz.Admin) || p == authz.View }},
 		K3sClusters:       store,
@@ -384,13 +391,35 @@ func TestK3sDay2EndpointsAndRBAC(t *testing.T) {
 		t.Fatalf("POST scale auto_heal_enabled = %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 9. View can download cluster-scoped CSI manifest YAML.
+	// 9. View can download cluster-scoped CSI manifest YAML (auto-deriving zone_id from cluster network).
 	perm = authz.View
 	req = httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/csi-manifest", nil)
 	req.Header.Set("Authorization", "Bearer good")
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "name: latticeve-block") || !strings.Contains(rec.Header().Get("Content-Type"), "application/yaml") {
+	if rec.Code != http.StatusOK ||
+		!strings.Contains(rec.Body.String(), "name: latticeve-block") ||
+		!strings.Contains(rec.Body.String(), "LATTICEVE_ZONE_ID") ||
+		!strings.Contains(rec.Body.String(), `value: "88888888-8888-4888-8888-888888888888"`) ||
+		!strings.Contains(rec.Body.String(), `zoneId: "88888888-8888-4888-8888-888888888888"`) ||
+		!strings.Contains(rec.Body.String(), "csi.storage.k8s.io/fstype: ext4") ||
+		!strings.Contains(rec.Header().Get("Content-Type"), "application/yaml") {
 		t.Fatalf("GET csi-manifest = %d content-type=%q body=%s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+
+	// 9b. Explicit zone_id override works and invalid zone_id returns 400.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/csi-manifest?zone_id=99999999-9999-4999-8999-999999999999", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `zoneId: "99999999-9999-4999-8999-999999999999"`) {
+		t.Fatalf("GET csi-manifest override = %d body=%s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/k3s-clusters/"+clusterID+"/csi-manifest?zone_id=not-a-uuid", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET csi-manifest invalid zone_id = %d, want 400", rec.Code)
 	}
 }
