@@ -1,4 +1,4 @@
-VERSION ?= 0.8.1
+VERSION ?= 0.8.2
 COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo none)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 ARCH ?= amd64

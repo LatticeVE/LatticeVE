@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: LatticeVE API
-  version: 0.8.1
+  version: 0.8.2
   description: >-
     LatticeVE control-plane API. API freeze conventions: offering_id
     (control_plane_offering_id / worker_offering_id on K3s clusters) is the
