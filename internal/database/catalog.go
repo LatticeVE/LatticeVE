@@ -41,6 +41,9 @@ type Catalog struct {
 	onTaskQueued       func(hostID string)
 	vmMetricsFlushMu   sync.Mutex
 	vmMetricsLastFlush map[string]time.Time
+	heartbeatCacheMu   sync.Mutex
+	pciHeartbeatSync   map[string]pciHeartbeatSyncState
+	certHeartbeatFP    map[string][sha256.Size]byte
 }
 
 func NewCatalog(pool *pgxpool.Pool) *Catalog {
@@ -898,105 +901,115 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 	// Once the replacement certificate is observed on a heartbeat, retire older
 	// certificates for this host. Comparing creation times keeps an old
 	// certificate's in-flight heartbeat from revoking a newer replacement.
-	if _, err := tx.Exec(ctx, `UPDATE latticeve.host_agent_certificates
-		SET revoked_at=clock_timestamp()
-		WHERE host_id=$1 AND fingerprint<>$2 AND revoked_at IS NULL AND created_at < $3`,
-		hostID, fingerprint, certificateCreatedAt); err != nil {
-		return catalog.Host{}, err
+	certNeedsRetireCheck := c.shouldRetireOlderHostCerts(host.ID, fingerprint)
+	if certNeedsRetireCheck {
+		if _, err := tx.Exec(ctx, `UPDATE latticeve.host_agent_certificates
+			SET revoked_at=clock_timestamp()
+			WHERE host_id=$1 AND fingerprint<>$2 AND revoked_at IS NULL AND created_at < $3`,
+			hostID, fingerprint, certificateCreatedAt); err != nil {
+			return catalog.Host{}, err
+		}
 	}
+	heartbeatNow := time.Now()
+	var pciHash [sha256.Size]byte
+	pciSyncedThisHeartbeat := false
 	if heartbeat.PCIDevicesReported {
 		reportedAddrs := make([]string, 0, len(heartbeat.PCIDevices))
 		sortedPCI := append([]catalog.HostPCIDeviceReport(nil), heartbeat.PCIDevices...)
 		sort.Slice(sortedPCI, func(i, j int) bool { return sortedPCI[i].PCIAddress < sortedPCI[j].PCIAddress })
-		if len(sortedPCI) > 0 {
-			n := len(sortedPCI)
-			ids := make([]string, n)
-			vendorIDs := make([]string, n)
-			deviceIDs := make([]string, n)
-			pciClasses := make([]string, n)
-			deviceTypes := make([]string, n)
-			vendorNames := make([]string, n)
-			deviceNames := make([]string, n)
-			iommuGroups := make([]int32, n)
-			drivers := make([]string, n)
-			vfioBounds := make([]bool, n)
-			initEnables := make([]bool, n)
-			for i, dev := range sortedPCI {
-				devID, idErr := newUUID()
-				if idErr != nil {
-					return catalog.Host{}, idErr
+		pciHash = hashHostPCIDevices(sortedPCI)
+		pciSyncedThisHeartbeat = c.shouldSyncHostPCIDevices(host.ID, pciHash, heartbeatNow)
+		if pciSyncedThisHeartbeat {
+			if len(sortedPCI) > 0 {
+				n := len(sortedPCI)
+				ids := make([]string, n)
+				vendorIDs := make([]string, n)
+				deviceIDs := make([]string, n)
+				pciClasses := make([]string, n)
+				deviceTypes := make([]string, n)
+				vendorNames := make([]string, n)
+				deviceNames := make([]string, n)
+				iommuGroups := make([]int32, n)
+				drivers := make([]string, n)
+				vfioBounds := make([]bool, n)
+				initEnables := make([]bool, n)
+				for i, dev := range sortedPCI {
+					devID, idErr := newUUID()
+					if idErr != nil {
+						return catalog.Host{}, idErr
+					}
+					ids[i] = devID
+					reportedAddrs = append(reportedAddrs, dev.PCIAddress)
+					vendorIDs[i] = dev.VendorID
+					deviceIDs[i] = dev.DeviceID
+					pciClasses[i] = dev.PCIClass
+					deviceTypes[i] = dev.DeviceType
+					vendorNames[i] = dev.VendorName
+					deviceNames[i] = dev.DeviceName
+					iommuGroups[i] = int32(dev.IOMMUGroup)
+					drivers[i] = dev.Driver
+					vfioBounds[i] = dev.VFIOBound
+					initEnables[i] = dev.VFIOBound && dev.IOMMUGroup >= 0
 				}
-				ids[i] = devID
-				reportedAddrs = append(reportedAddrs, dev.PCIAddress)
-				vendorIDs[i] = dev.VendorID
-				deviceIDs[i] = dev.DeviceID
-				pciClasses[i] = dev.PCIClass
-				deviceTypes[i] = dev.DeviceType
-				vendorNames[i] = dev.VendorName
-				deviceNames[i] = dev.DeviceName
-				iommuGroups[i] = int32(dev.IOMMUGroup)
-				drivers[i] = dev.Driver
-				vfioBounds[i] = dev.VFIOBound
-				initEnables[i] = dev.VFIOBound && dev.IOMMUGroup >= 0
+				if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_pci_devices AS d
+						(id, host_id, pci_address, vendor_id, device_id, pci_class, device_type, vendor_name, device_name, iommu_group, driver, vfio_bound, passthrough_enabled, present, last_seen_at, updated_at)
+					SELECT u.id, $1::uuid, u.pci_address, u.vendor_id, u.device_id, u.pci_class, u.device_type, u.vendor_name, u.device_name, u.iommu_group, u.driver, u.vfio_bound, u.passthrough_enabled, true, clock_timestamp(), clock_timestamp()
+					FROM unnest(
+						$2::uuid[], $3::text[], $4::text[], $5::text[], $6::text[],
+						$7::text[], $8::text[], $9::text[], $10::integer[], $11::text[],
+						$12::boolean[], $13::boolean[]
+					) AS u(id, pci_address, vendor_id, device_id, pci_class, device_type, vendor_name, device_name, iommu_group, driver, vfio_bound, passthrough_enabled)
+					ON CONFLICT (host_id, pci_address) DO UPDATE SET
+						vendor_id = EXCLUDED.vendor_id,
+						device_id = EXCLUDED.device_id,
+						pci_class = EXCLUDED.pci_class,
+						device_type = EXCLUDED.device_type,
+						vendor_name = EXCLUDED.vendor_name,
+						device_name = EXCLUDED.device_name,
+						iommu_group = EXCLUDED.iommu_group,
+						driver = EXCLUDED.driver,
+						vfio_bound = EXCLUDED.vfio_bound,
+						passthrough_enabled = CASE
+							WHEN d.vendor_id <> EXCLUDED.vendor_id
+								OR d.device_id <> EXCLUDED.device_id
+								OR d.pci_class <> EXCLUDED.pci_class
+							THEN EXCLUDED.passthrough_enabled
+							ELSE d.passthrough_enabled
+						END,
+						attached_vm_id = CASE
+							WHEN d.vendor_id <> EXCLUDED.vendor_id
+								OR d.device_id <> EXCLUDED.device_id
+								OR d.pci_class <> EXCLUDED.pci_class
+							THEN NULL
+							ELSE d.attached_vm_id
+						END,
+						attached_project_id = CASE
+							WHEN d.vendor_id <> EXCLUDED.vendor_id
+								OR d.device_id <> EXCLUDED.device_id
+								OR d.pci_class <> EXCLUDED.pci_class
+							THEN NULL
+							ELSE d.attached_project_id
+						END,
+						present = true,
+						last_seen_at = clock_timestamp(),
+						updated_at = clock_timestamp()`,
+					host.ID, ids, reportedAddrs, vendorIDs, deviceIDs, pciClasses, deviceTypes,
+					vendorNames, deviceNames, iommuGroups, drivers, vfioBounds, initEnables); err != nil {
+					return catalog.Host{}, err
+				}
 			}
-			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_pci_devices AS d
-					(id, host_id, pci_address, vendor_id, device_id, pci_class, device_type, vendor_name, device_name, iommu_group, driver, vfio_bound, passthrough_enabled, present, last_seen_at, updated_at)
-				SELECT u.id, $1::uuid, u.pci_address, u.vendor_id, u.device_id, u.pci_class, u.device_type, u.vendor_name, u.device_name, u.iommu_group, u.driver, u.vfio_bound, u.passthrough_enabled, true, clock_timestamp(), clock_timestamp()
-				FROM unnest(
-					$2::uuid[], $3::text[], $4::text[], $5::text[], $6::text[],
-					$7::text[], $8::text[], $9::text[], $10::integer[], $11::text[],
-					$12::boolean[], $13::boolean[]
-				) AS u(id, pci_address, vendor_id, device_id, pci_class, device_type, vendor_name, device_name, iommu_group, driver, vfio_bound, passthrough_enabled)
-				ON CONFLICT (host_id, pci_address) DO UPDATE SET
-					vendor_id = EXCLUDED.vendor_id,
-					device_id = EXCLUDED.device_id,
-					pci_class = EXCLUDED.pci_class,
-					device_type = EXCLUDED.device_type,
-					vendor_name = EXCLUDED.vendor_name,
-					device_name = EXCLUDED.device_name,
-					iommu_group = EXCLUDED.iommu_group,
-					driver = EXCLUDED.driver,
-					vfio_bound = EXCLUDED.vfio_bound,
-					passthrough_enabled = CASE
-						WHEN d.vendor_id <> EXCLUDED.vendor_id
-							OR d.device_id <> EXCLUDED.device_id
-							OR d.pci_class <> EXCLUDED.pci_class
-						THEN EXCLUDED.passthrough_enabled
-						ELSE d.passthrough_enabled
-					END,
-					attached_vm_id = CASE
-						WHEN d.vendor_id <> EXCLUDED.vendor_id
-							OR d.device_id <> EXCLUDED.device_id
-							OR d.pci_class <> EXCLUDED.pci_class
-						THEN NULL
-						ELSE d.attached_vm_id
-					END,
-					attached_project_id = CASE
-						WHEN d.vendor_id <> EXCLUDED.vendor_id
-							OR d.device_id <> EXCLUDED.device_id
-							OR d.pci_class <> EXCLUDED.pci_class
-						THEN NULL
-						ELSE d.attached_project_id
-					END,
-					present = true,
-					last_seen_at = clock_timestamp(),
-					updated_at = clock_timestamp()`,
-				host.ID, ids, reportedAddrs, vendorIDs, deviceIDs, pciClasses, deviceTypes,
-				vendorNames, deviceNames, iommuGroups, drivers, vfioBounds, initEnables); err != nil {
-				return catalog.Host{}, err
-			}
-		}
-		if len(reportedAddrs) == 0 {
-			if _, err := tx.Exec(ctx, `UPDATE latticeve.host_pci_devices
-				SET present = false, updated_at = clock_timestamp()
-				WHERE host_id = $1::uuid AND present = true`, host.ID); err != nil {
-				return catalog.Host{}, err
-			}
-		} else {
-			if _, err := tx.Exec(ctx, `UPDATE latticeve.host_pci_devices
-				SET present = false, updated_at = clock_timestamp()
-				WHERE host_id = $1::uuid AND present = true AND NOT (pci_address = ANY($2::text[]))`, host.ID, reportedAddrs); err != nil {
-				return catalog.Host{}, err
+			if len(reportedAddrs) == 0 {
+				if _, err := tx.Exec(ctx, `UPDATE latticeve.host_pci_devices
+					SET present = false, updated_at = clock_timestamp()
+					WHERE host_id = $1::uuid AND present = true`, host.ID); err != nil {
+					return catalog.Host{}, err
+				}
+			} else {
+				if _, err := tx.Exec(ctx, `UPDATE latticeve.host_pci_devices
+					SET present = false, updated_at = clock_timestamp()
+					WHERE host_id = $1::uuid AND present = true AND NOT (pci_address = ANY($2::text[]))`, host.ID, reportedAddrs); err != nil {
+					return catalog.Host{}, err
+				}
 			}
 		}
 	}
@@ -1111,6 +1124,12 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Host{}, err
+	}
+	if certNeedsRetireCheck {
+		c.markHostCertObserved(host.ID, fingerprint)
+	}
+	if heartbeat.PCIDevicesReported && pciSyncedThisHeartbeat {
+		c.markHostPCIDevicesSynced(host.ID, pciHash, heartbeatNow)
 	}
 	if metricsWrittenToDB && c.cache != nil && c.cache.Backend() == "valkey" {
 		c.markVMMetricsFlushed(host.ID, metricsObservedAt)

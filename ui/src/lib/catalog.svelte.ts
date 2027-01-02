@@ -24,6 +24,17 @@ const transient = (error: unknown) => error instanceof APIError
   : error instanceof TypeError; // Fetch rejects with TypeError when the connection fails.
 export const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
+async function runBounded(tasks: Array<() => Promise<unknown>>, limit = 6) {
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, tasks.length) }, async () => {
+    while (next < tasks.length) {
+      const i = next++;
+      await tasks[i]();
+    }
+  });
+  await Promise.all(workers);
+}
+
 export class Catalog {
   data = $state<Data>(emptyData());
   quota = $state<QuotaReport>({ status: 'idle' });
@@ -113,7 +124,7 @@ export class Catalog {
     const catalogs = ['accounts', 'projects', 'zones', 'agent-ca', 'oidc-providers', 'backup-targets', 'local-users', 'alerts', 'api-keys'] as const;
     const health = this.checkHealth();
     const secondary = this.loadSecondaryStorage();
-    await Promise.all(catalogs.map(k => this.load(k)));
+    await runBounded(catalogs.map(k => () => this.load(k)), 6);
     if (version !== this.sequence || this.closed) return;
 
     if (this.savedProjectID && this.scope.projectID === this.savedProjectID && !this.errors.projects) {
@@ -213,19 +224,19 @@ export class Catalog {
   private async reloadProject() {
     const version = this.projectVersion;
     const projectID = this.scope.projectID;
-    await Promise.all([
-      ...projectKinds.filter(k => k !== 'ports' && k !== 'networks').map(k => this.load(k)),
-      ...scopedOfferings.map(k => this.load(k)),
-      !this.missing('vms') && this.loadQuotas(projectID),
-      (async () => {
+    await runBounded([
+      ...projectKinds.filter(k => k !== 'ports' && k !== 'networks').map(k => () => this.load(k)),
+      ...scopedOfferings.map(k => () => this.load(k)),
+      ...(!this.missing('vms') ? [() => this.loadQuotas(projectID)] : []),
+      async () => {
         await this.load('networks');
         if (version !== this.projectVersion || this.missing('networks')) return;
         if (!this.scope.networkID && !this.errors.networks && this.data.networks.length) {
           this.changeNetwork(this.data.networks[0].id);
         }
         await this.load('ports');
-      })()
-    ]);
+      }
+    ], 6);
   }
 
   private async reloadZone() {
