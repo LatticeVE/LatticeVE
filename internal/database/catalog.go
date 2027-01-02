@@ -898,16 +898,45 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 		reportedAddrs := make([]string, 0, len(heartbeat.PCIDevices))
 		sortedPCI := append([]catalog.HostPCIDeviceReport(nil), heartbeat.PCIDevices...)
 		sort.Slice(sortedPCI, func(i, j int) bool { return sortedPCI[i].PCIAddress < sortedPCI[j].PCIAddress })
-		for _, dev := range sortedPCI {
-			reportedAddrs = append(reportedAddrs, dev.PCIAddress)
-			devID, idErr := newUUID()
-			if idErr != nil {
-				return catalog.Host{}, idErr
+		if len(sortedPCI) > 0 {
+			n := len(sortedPCI)
+			ids := make([]string, n)
+			vendorIDs := make([]string, n)
+			deviceIDs := make([]string, n)
+			pciClasses := make([]string, n)
+			deviceTypes := make([]string, n)
+			vendorNames := make([]string, n)
+			deviceNames := make([]string, n)
+			iommuGroups := make([]int32, n)
+			drivers := make([]string, n)
+			vfioBounds := make([]bool, n)
+			initEnables := make([]bool, n)
+			for i, dev := range sortedPCI {
+				devID, idErr := newUUID()
+				if idErr != nil {
+					return catalog.Host{}, idErr
+				}
+				ids[i] = devID
+				reportedAddrs = append(reportedAddrs, dev.PCIAddress)
+				vendorIDs[i] = dev.VendorID
+				deviceIDs[i] = dev.DeviceID
+				pciClasses[i] = dev.PCIClass
+				deviceTypes[i] = dev.DeviceType
+				vendorNames[i] = dev.VendorName
+				deviceNames[i] = dev.DeviceName
+				iommuGroups[i] = int32(dev.IOMMUGroup)
+				drivers[i] = dev.Driver
+				vfioBounds[i] = dev.VFIOBound
+				initEnables[i] = dev.VFIOBound && dev.IOMMUGroup >= 0
 			}
-			initialEnable := dev.VFIOBound && dev.IOMMUGroup >= 0
 			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.host_pci_devices AS d
 					(id, host_id, pci_address, vendor_id, device_id, pci_class, device_type, vendor_name, device_name, iommu_group, driver, vfio_bound, passthrough_enabled, present, last_seen_at, updated_at)
-				VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, true, clock_timestamp(), clock_timestamp())
+				SELECT u.id, $1::uuid, u.pci_address, u.vendor_id, u.device_id, u.pci_class, u.device_type, u.vendor_name, u.device_name, u.iommu_group, u.driver, u.vfio_bound, u.passthrough_enabled, true, clock_timestamp(), clock_timestamp()
+				FROM unnest(
+					$2::uuid[], $3::text[], $4::text[], $5::text[], $6::text[],
+					$7::text[], $8::text[], $9::text[], $10::integer[], $11::text[],
+					$12::boolean[], $13::boolean[]
+				) AS u(id, pci_address, vendor_id, device_id, pci_class, device_type, vendor_name, device_name, iommu_group, driver, vfio_bound, passthrough_enabled)
 				ON CONFLICT (host_id, pci_address) DO UPDATE SET
 					vendor_id = EXCLUDED.vendor_id,
 					device_id = EXCLUDED.device_id,
@@ -942,8 +971,8 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 					present = true,
 					last_seen_at = clock_timestamp(),
 					updated_at = clock_timestamp()`,
-				devID, host.ID, dev.PCIAddress, dev.VendorID, dev.DeviceID, dev.PCIClass, dev.DeviceType,
-				dev.VendorName, dev.DeviceName, dev.IOMMUGroup, dev.Driver, dev.VFIOBound, initialEnable); err != nil {
+				host.ID, ids, reportedAddrs, vendorIDs, deviceIDs, pciClasses, deviceTypes,
+				vendorNames, deviceNames, iommuGroups, drivers, vfioBounds, initEnables); err != nil {
 				return catalog.Host{}, err
 			}
 		}
@@ -968,10 +997,13 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 		if report.Reachable {
 			poolState = "enabled"
 		}
-		var updatedPoolID string
+		var updatedPoolID, curState string
 		var shared bool
-		err := tx.QueryRow(ctx, `SELECT id::text, shared FROM latticeve.storage_pools WHERE id=$1 AND zone_id=$2 FOR UPDATE`,
-			report.PoolID, host.ZoneID).Scan(&updatedPoolID, &shared)
+		var curCap, curAvail int64
+		var curLastReported *time.Time
+		err := tx.QueryRow(ctx, `SELECT id::text, shared, state, capacity_bytes, available_bytes, last_reported_at
+			FROM latticeve.storage_pools WHERE id=$1 AND zone_id=$2`,
+			report.PoolID, host.ZoneID).Scan(&updatedPoolID, &shared, &curState, &curCap, &curAvail, &curLastReported)
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
@@ -1005,26 +1037,54 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 				effectiveReachable = true
 			}
 		}
-		if _, err := tx.Exec(ctx, `UPDATE latticeve.storage_pools
-			SET capacity_bytes=$2, available_bytes=$3,
-				state=CASE WHEN state='disabled' THEN 'disabled' WHEN $4 THEN 'enabled' ELSE 'unreachable' END,
-				last_reported_at=clock_timestamp(), updated_at=clock_timestamp()
-			WHERE id=$1`, updatedPoolID, report.CapacityBytes, report.AvailableBytes, effectiveReachable); err != nil {
-			return catalog.Host{}, err
+		targetState := "unreachable"
+		if effectiveReachable {
+			targetState = "enabled"
+		}
+		availDelta := curAvail - report.AvailableBytes
+		if availDelta < 0 {
+			availDelta = -availDelta
+		}
+		skipSharedUpdate := shared &&
+			curState != "disabled" &&
+			curState == targetState &&
+			curLastReported != nil &&
+			time.Since(*curLastReported) < 15*time.Second &&
+			curCap == report.CapacityBytes &&
+			availDelta < (64<<20)
+		if !skipSharedUpdate {
+			if _, err := tx.Exec(ctx, `UPDATE latticeve.storage_pools
+				SET capacity_bytes=$2, available_bytes=$3,
+					state=CASE WHEN state='disabled' THEN 'disabled' WHEN $4 THEN 'enabled' ELSE 'unreachable' END,
+					last_reported_at=clock_timestamp(), updated_at=clock_timestamp()
+				WHERE id=$1`, updatedPoolID, report.CapacityBytes, report.AvailableBytes, effectiveReachable); err != nil {
+				return catalog.Host{}, err
+			}
 		}
 	}
-	for _, m := range heartbeat.VMMetrics {
+	if len(heartbeat.VMMetrics) > 0 {
+		n := len(heartbeat.VMMetrics)
+		vmIDs := make([]string, n)
+		cpuPcts := make([]float64, n)
+		memUsed := make([]int64, n)
+		memTotal := make([]int64, n)
+		for i, m := range heartbeat.VMMetrics {
+			vmIDs[i] = m.VMID
+			cpuPcts[i] = m.CPUPercent
+			memUsed[i] = m.MemoryUsedBytes
+			memTotal[i] = m.MemoryTotalBytes
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.vm_metrics (vm_id, host_id, cpu_percent, memory_used_bytes, memory_total_bytes, observed_at)
-			SELECT vm.id, $2::uuid, $3, $4, $5, clock_timestamp()
-			FROM latticeve.virtual_machines vm
-			WHERE vm.id = $1::uuid AND vm.host_id = $2::uuid AND vm.state <> 'deleted'
+			SELECT vm.id, $1::uuid, u.cpu_percent, u.memory_used_bytes, u.memory_total_bytes, clock_timestamp()
+			FROM unnest($2::uuid[], $3::double precision[], $4::bigint[], $5::bigint[]) AS u(vm_id, cpu_percent, memory_used_bytes, memory_total_bytes)
+			JOIN latticeve.virtual_machines vm ON vm.id = u.vm_id AND vm.host_id = $1::uuid AND vm.state <> 'deleted'
 			ON CONFLICT (vm_id) DO UPDATE SET
 				host_id=EXCLUDED.host_id,
 				cpu_percent=EXCLUDED.cpu_percent,
 				memory_used_bytes=EXCLUDED.memory_used_bytes,
 				memory_total_bytes=EXCLUDED.memory_total_bytes,
 				observed_at=clock_timestamp()`,
-			m.VMID, host.ID, m.CPUPercent, m.MemoryUsedBytes, m.MemoryTotalBytes); err != nil {
+			host.ID, vmIDs, cpuPcts, memUsed, memTotal); err != nil {
 			return catalog.Host{}, err
 		}
 	}

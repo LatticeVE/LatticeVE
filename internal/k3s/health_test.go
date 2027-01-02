@@ -3,6 +3,7 @@ package k3s
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -387,5 +388,55 @@ func TestK3sNodeHealthReportingWithLiveNodes(t *testing.T) {
 	}
 	if byID["w2"].HealthState != "unknown" || byID["w2"].HealthReason != "Waiting for node to join Kubernetes" {
 		t.Fatalf("w2 = %+v, want unknown/waiting for join", byID["w2"])
+	}
+}
+
+type concurrentProbeClient struct {
+	mu      sync.Mutex
+	started int
+	both    chan struct{}
+}
+
+func (c *concurrentProbeClient) IsNodeReadyAtVersion(context.Context, string, string, string, string) (bool, error) {
+	return true, nil
+}
+func (c *concurrentProbeClient) CordonAndDrainNode(context.Context, string, string, string) (bool, error) {
+	return true, nil
+}
+func (c *concurrentProbeClient) IsServerAPIReady(context.Context, string, string) (bool, error) {
+	c.mu.Lock()
+	c.started++
+	if c.started == 2 {
+		close(c.both)
+	}
+	c.mu.Unlock()
+	select {
+	case <-c.both:
+		return true, nil
+	case <-time.After(2 * time.Second):
+		return false, context.DeadlineExceeded
+	}
+}
+
+func TestK3sReconcileHealthRunsClustersConcurrently(t *testing.T) {
+	store := &fakeHealthStore{
+		clusters: []HealthClusterState{
+			{ID: "c1", Name: "one", State: "ready", KubeconfigYAML: "kc1"},
+			{ID: "c2", Name: "two", State: "ready", KubeconfigYAML: "kc2"},
+		},
+	}
+	probe := &concurrentProbeClient{both: make(chan struct{})}
+	rec, err := NewReconciler(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.SetUpgradeClient(probe)
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("ReconcileOnce concurrent health check error: %v", err)
+	}
+	select {
+	case <-probe.both:
+	default:
+		t.Fatal("expected health checks for c1 and c2 to execute concurrently")
 	}
 }

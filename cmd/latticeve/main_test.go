@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/latticeve/latticeve/internal/authn"
 )
 
@@ -188,6 +189,59 @@ func TestRunVersion(t *testing.T) {
 		os.Args = []string{"latticeve", arg}
 		if err := run(); err != nil {
 			t.Fatalf("run(%q) error = %v", arg, err)
+		}
+	}
+}
+
+func TestConfigureDBPool(t *testing.T) {
+	baseDSN := "postgres://user:pass@localhost:5432/latticeve"
+	noEnv := func(string) string { return "" }
+
+	cfg, err := pgxpool.ParseConfig(baseDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := configureDBPool(cfg, baseDSN, noEnv); err != nil {
+		t.Fatalf("default configureDBPool: %v", err)
+	}
+	if cfg.MaxConns < 32 || cfg.MaxConns > 128 || cfg.MinConns != 4 {
+		t.Fatalf("unexpected defaults: max=%d min=%d", cfg.MaxConns, cfg.MinConns)
+	}
+
+	dsnOverride := baseDSN + "?pool_max_conns=12&pool_min_conns=2"
+	cfgDSN, err := pgxpool.ParseConfig(dsnOverride)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := configureDBPool(cfgDSN, dsnOverride, noEnv); err != nil {
+		t.Fatalf("dsn override configureDBPool: %v", err)
+	}
+	if cfgDSN.MaxConns != 12 || cfgDSN.MinConns != 2 {
+		t.Fatalf("DSN pool params were overwritten: max=%d min=%d", cfgDSN.MaxConns, cfgDSN.MinConns)
+	}
+
+	cfgEnv, err := pgxpool.ParseConfig(baseDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envMap := map[string]string{"LATTICEVE_DB_MAX_CONNS": "64", "LATTICEVE_DB_MIN_CONNS": "8"}
+	if err := configureDBPool(cfgEnv, baseDSN, func(k string) string { return envMap[k] }); err != nil {
+		t.Fatalf("env override configureDBPool: %v", err)
+	}
+	if cfgEnv.MaxConns != 64 || cfgEnv.MinConns != 8 {
+		t.Fatalf("unexpected env overrides: max=%d min=%d", cfgEnv.MaxConns, cfgEnv.MinConns)
+	}
+
+	for _, bad := range []map[string]string{
+		{"LATTICEVE_DB_MAX_CONNS": "2"},
+		{"LATTICEVE_DB_MAX_CONNS": "501"},
+		{"LATTICEVE_DB_MAX_CONNS": "abc"},
+		{"LATTICEVE_DB_MAX_CONNS": "10", "LATTICEVE_DB_MIN_CONNS": "11"},
+		{"LATTICEVE_DB_MIN_CONNS": "-1"},
+	} {
+		c, _ := pgxpool.ParseConfig(baseDSN)
+		if err := configureDBPool(c, baseDSN, func(k string) string { return bad[k] }); err == nil {
+			t.Errorf("expected error for invalid env %v", bad)
 		}
 	}
 }
