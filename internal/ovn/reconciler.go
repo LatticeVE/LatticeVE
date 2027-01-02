@@ -2,8 +2,10 @@ package ovn
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 )
@@ -90,6 +92,7 @@ type Reconciler struct {
 	store                 Store
 	client                *Client
 	fullReconcileInterval time.Duration
+	dnsHashes             map[string][sha256.Size]byte
 }
 
 func NewReconciler(store Store, client *Client) (*Reconciler, error) {
@@ -100,7 +103,39 @@ func NewReconciler(store Store, client *Client) (*Reconciler, error) {
 		store:                 store,
 		client:                client,
 		fullReconcileInterval: defaultFullReconcileInterval,
+		dnsHashes:             make(map[string][sha256.Size]byte),
 	}, nil
+}
+
+func hashDNSZone(zone DNSZoneDesiredState) [sha256.Size]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(zone.Scope))))
+	_, _ = h.Write([]byte{0})
+
+	subnets := append([]string(nil), zone.SubnetIDs...)
+	sort.Strings(subnets)
+	for _, s := range subnets {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{','})
+	}
+	_, _ = h.Write([]byte{0})
+
+	keys := make([]string, 0, len(zone.Records))
+	for k := range zone.Records {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		vals := append([]string(nil), zone.Records[k]...)
+		sort.Strings(vals)
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{'='})
+		_, _ = h.Write([]byte(strings.Join(vals, " ")))
+		_, _ = h.Write([]byte{'\n'})
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 // SetFullReconcileInterval configures how often Run executes a full OVN
@@ -322,9 +357,28 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context) error {
 		if zones, err := dnsStore.ListDNSZonesToReconcile(ctx); err != nil {
 			errs = append(errs, err)
 		} else {
+			if r.dnsHashes == nil {
+				r.dnsHashes = make(map[string][sha256.Size]byte, len(zones))
+			}
+			full := IsFullReconcile(ctx)
+			seen := make(map[string]struct{}, len(zones))
 			for _, zone := range zones {
+				seen[zone.Scope] = struct{}{}
+				digest := hashDNSZone(zone)
+				if !full {
+					if prev, ok := r.dnsHashes[zone.Scope]; ok && prev == digest {
+						continue
+					}
+				}
 				if err := r.client.EnsureDNSZone(ctx, zone); err != nil {
 					errs = append(errs, err)
+					continue
+				}
+				r.dnsHashes[zone.Scope] = digest
+			}
+			for scope := range r.dnsHashes {
+				if _, ok := seen[scope]; !ok {
+					delete(r.dnsHashes, scope)
 				}
 			}
 		}

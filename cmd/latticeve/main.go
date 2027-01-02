@@ -18,6 +18,8 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -47,6 +49,46 @@ func main() {
 		log.Print(err)
 		os.Exit(1)
 	}
+}
+
+func configureDBPool(poolCfg *pgxpool.Config, dsn string, envLookup func(string) string) error {
+	if poolCfg == nil {
+		return nil
+	}
+	if envLookup == nil {
+		envLookup = os.Getenv
+	}
+	dsnLower := strings.ToLower(dsn)
+	if raw := strings.TrimSpace(envLookup("LATTICEVE_DB_MAX_CONNS")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || v < 4 || v > 500 {
+			return errors.New("LATTICEVE_DB_MAX_CONNS must be an integer between 4 and 500")
+		}
+		poolCfg.MaxConns = int32(v)
+	} else if !strings.Contains(dsnLower, "pool_max_conns") {
+		defaultMax := int32(runtime.NumCPU() * 4)
+		if defaultMax < 32 {
+			defaultMax = 32
+		}
+		if defaultMax > 128 {
+			defaultMax = 128
+		}
+		poolCfg.MaxConns = defaultMax
+	}
+	if raw := strings.TrimSpace(envLookup("LATTICEVE_DB_MIN_CONNS")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || v < 0 || v > int64(poolCfg.MaxConns) {
+			return fmt.Errorf("LATTICEVE_DB_MIN_CONNS must be an integer between 0 and %d", poolCfg.MaxConns)
+		}
+		poolCfg.MinConns = int32(v)
+	} else if !strings.Contains(dsnLower, "pool_min_conns") {
+		minConns := int32(4)
+		if poolCfg.MaxConns > 0 && minConns > poolCfg.MaxConns {
+			minConns = poolCfg.MaxConns
+		}
+		poolCfg.MinConns = minConns
+	}
+	return nil
 }
 
 func run() error {
@@ -86,6 +128,9 @@ func run() error {
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
 		return errors.New("invalid PostgreSQL configuration")
+	}
+	if err := configureDBPool(poolCfg, dsn, os.Getenv); err != nil {
+		return err
 	}
 	if poolCfg.ConnConfig.RuntimeParams == nil {
 		poolCfg.ConnConfig.RuntimeParams = make(map[string]string)

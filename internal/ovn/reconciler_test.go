@@ -1297,3 +1297,67 @@ func TestReconcilerRunTriggersFullSweep(t *testing.T) {
 		t.Fatalf("expected at least one full reconcile tick, got %v", st.flags)
 	}
 }
+
+type dnsOnlyStore struct {
+	fakeOVNStore
+	zones []DNSZoneDesiredState
+}
+
+func (s *dnsOnlyStore) ListDNSZonesToReconcile(context.Context) ([]DNSZoneDesiredState, error) {
+	return s.zones, nil
+}
+
+func TestReconcilerSkipsUnchangedDNSZones(t *testing.T) {
+	const netID = "00000000-0000-4000-8000-000000000033"
+	st := &dnsOnlyStore{
+		zones: []DNSZoneDesiredState{{
+			Scope:     "network:" + netID,
+			SubnetIDs: []string{netID},
+			Records:   map[string][]string{"web.app.internal": {"10.20.0.10"}},
+		}},
+	}
+	runner := newDNSFakeRunner()
+	client, err := NewClient(runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := NewReconciler(st, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1st tick reconciles DNS zone.
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("first ReconcileOnce: %v", err)
+	}
+	callsAfterFirst := len(runner.calls)
+	if callsAfterFirst == 0 {
+		t.Fatal("expected OVN calls on first DNS reconcile")
+	}
+
+	// 2nd incremental tick with identical zone skips EnsureDNSZone completely.
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("second ReconcileOnce: %v", err)
+	}
+	if len(runner.calls) != callsAfterFirst {
+		t.Fatalf("expected unchanged DNS zone to be skipped: before=%d after=%d", callsAfterFirst, len(runner.calls))
+	}
+
+	// Modifying a record triggers EnsureDNSZone again.
+	st.zones[0].Records["api.app.internal"] = []string{"10.20.0.20"}
+	if err := rec.ReconcileOnce(context.Background()); err != nil {
+		t.Fatalf("third ReconcileOnce: %v", err)
+	}
+	if len(runner.calls) <= callsAfterFirst {
+		t.Fatal("expected changed DNS zone to trigger reconcile")
+	}
+	callsAfterChange := len(runner.calls)
+
+	// Full reconcile sweep always re-applies DNS zone to repair drift.
+	if err := rec.ReconcileOnce(WithFullReconcile(context.Background())); err != nil {
+		t.Fatalf("full ReconcileOnce: %v", err)
+	}
+	if len(runner.calls) <= callsAfterChange {
+		t.Fatal("expected full reconcile to re-apply DNS zone")
+	}
+}

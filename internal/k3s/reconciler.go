@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/latticeve/latticeve/internal/catalog"
 )
+
+const maxConcurrentClusterReconcile = 8
 
 type NodeState struct {
 	ID               string
@@ -89,6 +92,7 @@ type Reconciler struct {
 	loadBalancerClient     LoadBalancerClient
 	healthFailureThreshold int
 	nodeHealthGracePeriod  time.Duration
+	healthMu               sync.Mutex
 	healthFailures         map[string]int
 	upgradeClient          UpgradeClient
 	pendingPodsFn          func(ctx context.Context, kubeconfigYAML string) (int, error)
@@ -239,12 +243,32 @@ func (r *Reconciler) reconcileLoadBalancers(ctx context.Context) error {
 	if err != nil || len(clusters) == 0 {
 		return err
 	}
-	var errs []error
-	for _, c := range clusters {
-		if err := SyncClusterLoadBalancers(ctx, r.loadBalancerStore, r.loadBalancerClient, c); err != nil {
-			errs = append(errs, fmt.Errorf("k3s lb sync %s: %w", c.ID, err))
+	if len(clusters) == 1 {
+		if err := SyncClusterLoadBalancers(ctx, r.loadBalancerStore, r.loadBalancerClient, clusters[0]); err != nil {
+			return fmt.Errorf("k3s lb sync %s: %w", clusters[0].ID, err)
 		}
+		return nil
 	}
+	errs := make([]error, len(clusters))
+	sem := make(chan struct{}, maxConcurrentClusterReconcile)
+	var wg sync.WaitGroup
+	for i, c := range clusters {
+		wg.Add(1)
+		go func(idx int, cluster LoadBalancerCluster) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				errs[idx] = fmt.Errorf("k3s lb sync %s: %w", cluster.ID, ctx.Err())
+				return
+			}
+			defer func() { <-sem }()
+			if err := SyncClusterLoadBalancers(ctx, r.loadBalancerStore, r.loadBalancerClient, cluster); err != nil {
+				errs[idx] = fmt.Errorf("k3s lb sync %s: %w", cluster.ID, err)
+			}
+		}(i, c)
+	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 
@@ -266,14 +290,16 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 		nowFn = time.Now
 	}
 	now := nowFn()
+	r.healthMu.Lock()
 	if r.healthFailures == nil {
 		r.healthFailures = make(map[string]int)
 	}
+	r.healthMu.Unlock()
 	nodeLister, hasNodeLister := r.upgradeClient.(NodeHealthLister)
 	nodeDeleter, hasNodeDeleter := r.upgradeClient.(NodeDeleter)
 	nodeReporter, hasNodeReporter := r.healthStore.(NodeHealthReporter)
 
-	for _, c := range clusters {
+	checkCluster := func(c HealthClusterState) error {
 		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		ready, probeErr := r.upgradeClient.IsServerAPIReady(probeCtx, c.KubeconfigYAML, "")
 		var unhealthyReason string
@@ -292,7 +318,9 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 		cancel()
 
 		if unhealthyReason == "" {
+			r.healthMu.Lock()
 			r.healthFailures[c.ID] = 0
+			r.healthMu.Unlock()
 			if hasNodeReporter && len(nodeUpdates) > 0 {
 				if err := nodeReporter.ReportK3sNodeHealth(ctx, c.ID, nodeUpdates); err != nil {
 					return err
@@ -303,17 +331,20 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 					return err
 				}
 			}
-			continue
+			return nil
 		}
+		r.healthMu.Lock()
 		r.healthFailures[c.ID]++
-		if r.healthFailures[c.ID] >= threshold || c.State == "degraded" {
+		failures := r.healthFailures[c.ID]
+		r.healthMu.Unlock()
+		if failures >= threshold || c.State == "degraded" {
 			if hasNodeReporter && len(nodeUpdates) > 0 {
 				if err := nodeReporter.ReportK3sNodeHealth(ctx, c.ID, nodeUpdates); err != nil {
 					return err
 				}
 			}
 		}
-		if r.healthFailures[c.ID] >= threshold {
+		if failures >= threshold {
 			if err := r.healthStore.ReportK3sClusterHealth(ctx, c.ID, false, unhealthyReason); err != nil {
 				return err
 			}
@@ -335,13 +366,38 @@ func (r *Reconciler) reconcileHealth(ctx context.Context) error {
 						if err := r.autoHealStore.TriggerK3sNodeAutoHeal(ctx, c.ID, target.NodeID, target.Reason); err != nil {
 							return err
 						}
+						r.healthMu.Lock()
 						r.healthFailures[c.ID] = 0
+						r.healthMu.Unlock()
 					}
 				}
 			}
 		}
+		return nil
 	}
-	return nil
+
+	if len(clusters) == 1 {
+		return checkCluster(clusters[0])
+	}
+	errs := make([]error, len(clusters))
+	sem := make(chan struct{}, maxConcurrentClusterReconcile)
+	var wg sync.WaitGroup
+	for i, c := range clusters {
+		wg.Add(1)
+		go func(idx int, cluster HealthClusterState) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				errs[idx] = ctx.Err()
+				return
+			}
+			defer func() { <-sem }()
+			errs[idx] = checkCluster(cluster)
+		}(i, c)
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func pickAutoHealTarget(unhealthy []UnhealthyNode, cpCount int) (UnhealthyNode, bool) {
