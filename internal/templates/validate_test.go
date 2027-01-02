@@ -72,9 +72,17 @@ type dirEnt struct {
 }
 
 func newMiniExt4() *miniExt4Builder {
+	return newMiniExt4WithBlockSize(4096)
+}
+
+func newMiniExt4WithBlockSize(blockSize int) *miniExt4Builder {
+	totalBlks := 64
+	if blockSize == 1024 {
+		totalBlks = 128
+	}
 	return &miniExt4Builder{
-		blockSize: 1024,
-		totalBlks: 128,
+		blockSize: blockSize,
+		totalBlks: totalBlks,
 		nextBlk:   16,
 	}
 }
@@ -161,18 +169,30 @@ func (b *miniExt4Builder) build() []byte {
 	const inodeSize = 128
 	const inodeTableBlk = 4
 
+	var firstDataBlock uint32
+	var logBlockSize uint32
+	bgdtBlk := 1
+	if b.blockSize == 1024 {
+		firstDataBlock = 1
+		logBlockSize = 0
+		bgdtBlk = 2
+	} else {
+		firstDataBlock = 0
+		logBlockSize = 2
+		bgdtBlk = 1
+	}
+
 	binary.LittleEndian.PutUint32(sb[0x00:0x04], inodesCount)
 	binary.LittleEndian.PutUint32(sb[0x04:0x08], uint32(b.totalBlks))
-	binary.LittleEndian.PutUint32(sb[0x14:0x18], 1) // first_data_block
-	binary.LittleEndian.PutUint32(sb[0x18:0x1C], 0) // 1024 << 0
+	binary.LittleEndian.PutUint32(sb[0x14:0x18], firstDataBlock)
+	binary.LittleEndian.PutUint32(sb[0x18:0x1C], logBlockSize)
 	binary.LittleEndian.PutUint32(sb[0x20:0x24], uint32(b.totalBlks))
 	binary.LittleEndian.PutUint32(sb[0x28:0x2C], inodesCount)
 	binary.LittleEndian.PutUint16(sb[0x38:0x3A], ext4Magic)
 	binary.LittleEndian.PutUint32(sb[0x4C:0x50], 1) // rev_level
 	binary.LittleEndian.PutUint16(sb[0x58:0x5A], inodeSize)
 
-	// BGDT sits at block first_data_block+1 = 2.
-	bgdt := img[2*b.blockSize : 2*b.blockSize+32]
+	bgdt := img[bgdtBlk*b.blockSize : bgdtBlk*b.blockSize+32]
 	binary.LittleEndian.PutUint32(bgdt[0x08:0x0C], inodeTableBlk)
 
 	for _, ti := range b.inodes {
@@ -192,7 +212,11 @@ func (b *miniExt4Builder) build() []byte {
 }
 
 func makeK3sExt4Image(machine elf.Machine, skipPath string, k3sPayload []byte) []byte {
-	b := newMiniExt4()
+	return makeK3sExt4ImageWithBlockSize(4096, machine, skipPath, k3sPayload)
+}
+
+func makeK3sExt4ImageWithBlockSize(blockSize int, machine elf.Machine, skipPath string, k3sPayload []byte) []byte {
+	b := newMiniExt4WithBlockSize(blockSize)
 	if k3sPayload == nil {
 		k3sPayload = makeELF64LE(machine)
 	}
@@ -292,6 +316,7 @@ func TestValidateRawAndFirecrackerExt4(t *testing.T) {
 	mbr := makeMBRImage()
 	gpt := makeGPTImage()
 	ext4Img := makeK3sExt4Image(elf.EM_X86_64, "", nil)
+	ext4Img1K := makeK3sExt4ImageWithBlockSize(1024, elf.EM_X86_64, "", nil)
 	garbage := bytes.Repeat([]byte{0xAA}, 4096)
 
 	for _, tc := range []struct {
@@ -306,12 +331,14 @@ func TestValidateRawAndFirecrackerExt4(t *testing.T) {
 		{"raw_ext4", ext4Img, ValidationSpec{Format: "raw"}, true, ""},
 		{"raw_garbage", garbage, ValidationSpec{Format: "raw"}, false, "MBR/GPT"},
 		{"fc_ext4_plain", ext4Img, ValidationSpec{Format: "firecracker_ext4"}, true, ""},
+		{"fc_ext4_1k_plain", ext4Img1K, ValidationSpec{Format: "firecracker_ext4"}, true, ""},
 		{"fc_ext4_truncated", ext4Img[:len(ext4Img)-1024], ValidationSpec{Format: "firecracker_ext4"}, false, "truncated"},
 		{"fc_ext4_rejects_mbr", mbr, ValidationSpec{Format: "firecracker_ext4"}, false, "partitioned"},
 		{"fc_ext4_rejects_gpt", gpt, ValidationSpec{Format: "firecracker_ext4"}, false, "partitioned"},
 		{"fc_ext4_bad_magic", garbage, ValidationSpec{Format: "firecracker_ext4"}, false, "0xEF53"},
 		{"fc_k3s_amd64_ok", ext4Img, ValidationSpec{Format: "firecracker_ext4", Architecture: "amd64", K3sVersion: "v1.37.4+k3s1"}, true, ""},
 		{"fc_k3s_arm64_ok", makeK3sExt4Image(elf.EM_AARCH64, "", nil), ValidationSpec{Format: "firecracker_ext4", Architecture: "arm64", K3sVersion: "v1.37.4+k3s1"}, true, ""},
+		{"fc_k3s_1k_rejected", ext4Img1K, ValidationSpec{Format: "firecracker_ext4", Architecture: "amd64", K3sVersion: "v1.37.4+k3s1"}, false, "4096"},
 		{"fc_k3s_wrong_arch", makeK3sExt4Image(elf.EM_AARCH64, "", nil), ValidationSpec{Format: "firecracker_ext4", Architecture: "amd64", K3sVersion: "v1.37.4+k3s1"}, false, "ELF architecture is arm64, expected amd64"},
 		{"fc_k3s_non_elf_k3s", makeK3sExt4Image(elf.EM_X86_64, "", []byte("#!/bin/sh\necho hi\n")), ValidationSpec{Format: "firecracker_ext4", Architecture: "amd64", K3sVersion: "v1.37.4+k3s1"}, false, "not a valid 64-bit little-endian ELF"},
 	} {
@@ -449,7 +476,7 @@ func TestValidateRealMke2fsK3sImage(t *testing.T) {
 		}
 	}
 	outPath := filepath.Join(t.TempDir(), "rootfs.ext4")
-	cmd := exec.Command(mke2fs, "-q", "-t", "ext4", "-O", "^orphan_file,^metadata_csum_seed", "-d", root, outPath, "16M")
+	cmd := exec.Command(mke2fs, "-q", "-t", "ext4", "-b", "4096", "-O", "^orphan_file,^metadata_csum_seed", "-d", root, outPath, "16M")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("mke2fs failed: %v\n%s", err, out)
 	}

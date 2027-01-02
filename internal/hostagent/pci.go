@@ -50,6 +50,8 @@ var pciDeviceNames = map[string]string{
 	"1002:744c": "Radeon RX 7900 XTX",
 	"1002:73bf": "Radeon RX 6800/6900 XT",
 	"1002:740c": "Instinct MI250X/MI250",
+	"1002:67df": "Radeon RX 470/480/570/580/590",
+	"1002:aaf0": "Polaris HDMI Audio",
 	"8086:56a0": "Arc A770",
 	"8086:56a1": "Arc A750",
 	"8086:56a5": "Arc A380",
