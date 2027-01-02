@@ -572,6 +572,7 @@ func (c *Catalog) CreateVM(ctx context.Context, actor catalog.Principal, project
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.VM{}, "", err
 	}
+	c.notifyTaskQueued(vm.HostID)
 	return vm, job.ID, nil
 }
 
@@ -727,6 +728,7 @@ func (c *Catalog) QueueVMAction(ctx context.Context, actor catalog.Principal, pr
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.VM{}, "", err
 	}
+	c.notifyTaskQueued(vm.HostID)
 	return vm, job.ID, nil
 }
 
@@ -816,29 +818,38 @@ func (c *Catalog) ListVMs(ctx context.Context, projectID string) ([]catalog.VM, 
 				items[i].FloatingIPs = fipMap[items[i].ID]
 			}
 		}
-		mRows, err := c.pool.Query(ctx, `SELECT m.vm_id::text, m.cpu_percent, m.memory_used_bytes
-			FROM latticeve.vm_metrics m
-			JOIN latticeve.virtual_machines vm ON vm.id = m.vm_id
-			WHERE vm.project_id = $1 AND m.observed_at > now() - interval '5 minutes'`, projectID)
-		if err == nil {
-			cpuMap := make(map[string]float64)
-			memMap := make(map[string]int64)
-			for mRows.Next() {
-				var id string
-				var cpu float64
-				var mem int64
-				if err := mRows.Scan(&id, &cpu, &mem); err == nil {
-					cpuMap[id] = cpu
-					memMap[id] = mem
+		allMetricsCached := false
+		if c.cache != nil && c.cache.Backend() == "valkey" {
+			allMetricsCached = c.overlayCachedVMMetrics(ctx, items)
+		}
+		if !allMetricsCached {
+			mRows, err := c.pool.Query(ctx, `SELECT m.vm_id::text, m.cpu_percent, m.memory_used_bytes
+				FROM latticeve.vm_metrics m
+				JOIN latticeve.virtual_machines vm ON vm.id = m.vm_id
+				WHERE vm.project_id = $1 AND m.observed_at > now() - interval '5 minutes'`, projectID)
+			if err == nil {
+				cpuMap := make(map[string]float64)
+				memMap := make(map[string]int64)
+				for mRows.Next() {
+					var id string
+					var cpu float64
+					var mem int64
+					if err := mRows.Scan(&id, &cpu, &mem); err == nil {
+						cpuMap[id] = cpu
+						memMap[id] = mem
+					}
 				}
-			}
-			mRows.Close()
-			for i := range items {
-				if cpu, ok := cpuMap[items[i].ID]; ok {
-					cVal := cpu
-					mVal := memMap[items[i].ID]
-					items[i].CPUPercent = &cVal
-					items[i].MemoryUsedBytes = &mVal
+				mRows.Close()
+				for i := range items {
+					if items[i].CPUPercent != nil {
+						continue
+					}
+					if cpu, ok := cpuMap[items[i].ID]; ok {
+						cVal := cpu
+						mVal := memMap[items[i].ID]
+						items[i].CPUPercent = &cVal
+						items[i].MemoryUsedBytes = &mVal
+					}
 				}
 			}
 		}

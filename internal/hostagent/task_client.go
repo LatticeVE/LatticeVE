@@ -22,6 +22,19 @@ import (
 
 type TaskClient struct {
 	heartbeat *HeartbeatClient
+	ClaimWait time.Duration
+}
+
+const maxTaskClaimWait = 25 * time.Second
+
+func (c *TaskClient) ClaimWaitDuration() time.Duration {
+	if c == nil || c.ClaimWait <= 0 {
+		return 0
+	}
+	if c.ClaimWait > maxTaskClaimWait {
+		return maxTaskClaimWait
+	}
+	return c.ClaimWait
 }
 
 func NewTaskClient(heartbeat *HeartbeatClient) (*TaskClient, error) {
@@ -46,9 +59,26 @@ func (c *TaskClient) Claim(ctx context.Context, lease time.Duration) (catalog.Ho
 	if seconds > 600 {
 		seconds = 600
 	}
+	wait := c.ClaimWaitDuration()
+	waitSeconds := 0
+	reqClient := httpClient
+	if wait > 0 {
+		waitSeconds = int(wait.Seconds())
+		if waitSeconds < 1 {
+			waitSeconds = 1
+		}
+		if waitSeconds > int(maxTaskClaimWait.Seconds()) {
+			waitSeconds = int(maxTaskClaimWait.Seconds())
+		}
+		// Clone client without short request timeout so ctx controls long-poll deadline.
+		cloned := *httpClient
+		cloned.Timeout = 0
+		reqClient = &cloned
+	}
 	body, err := json.Marshal(struct {
 		LeaseSeconds int `json:"lease_seconds"`
-	}{seconds})
+		WaitSeconds  int `json:"wait_seconds,omitempty"`
+	}{seconds, waitSeconds})
 	if err != nil {
 		return catalog.HostVMTask{}, false, err
 	}
@@ -57,7 +87,7 @@ func (c *TaskClient) Claim(ctx context.Context, lease time.Duration) (catalog.Ho
 		return catalog.HostVMTask{}, false, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := httpClient.Do(req)
+	resp, err := reqClient.Do(req)
 	if err != nil {
 		return catalog.HostVMTask{}, false, err
 	}
@@ -286,7 +316,12 @@ func RunTaskLoopWithMetrics(ctx context.Context, store TaskStore, executor TaskE
 	}
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
+	longPollEnabled := false
+	if w, ok := store.(interface{ ClaimWaitDuration() time.Duration }); ok && w.ClaimWaitDuration() > 0 {
+		longPollEnabled = true
+	}
 	for {
+		attemptStart := time.Now()
 		claimed, err := runTaskOnceWithMetrics(ctx, store, executor, leaseDuration, metrics)
 		if err != nil && ctx.Err() == nil && reportError != nil {
 			reportError(err)
@@ -295,6 +330,18 @@ func RunTaskLoopWithMetrics(ctx context.Context, store TaskStore, executor TaskE
 			return ctx.Err()
 		}
 		if claimed {
+			continue
+		}
+		// Immediately re-poll after a clean long-poll 204, guarding against spin-loops
+		// if talking to an older controller that ignores wait_seconds.
+		if err == nil && longPollEnabled && time.Since(attemptStart) >= time.Second {
+			pause := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				pause.Stop()
+				return ctx.Err()
+			case <-pause.C:
+			}
 			continue
 		}
 		select {
@@ -311,7 +358,11 @@ func runTaskOnce(ctx context.Context, store TaskStore, executor TaskExecutor, le
 
 func runTaskOnceWithMetrics(ctx context.Context, store TaskStore, executor TaskExecutor, leaseDuration time.Duration, metrics *telemetry.AgentMetrics) (bool, error) {
 	tracer := otel.Tracer("latticeve/agent")
-	claimCtx, claimCancel := context.WithTimeout(ctx, 10*time.Second)
+	claimTimeout := 10 * time.Second
+	if w, ok := store.(interface{ ClaimWaitDuration() time.Duration }); ok && w.ClaimWaitDuration() > 0 {
+		claimTimeout = w.ClaimWaitDuration() + 10*time.Second
+	}
+	claimCtx, claimCancel := context.WithTimeout(ctx, claimTimeout)
 	claimCtx, claimSpan := tracer.Start(claimCtx, "hostagent.task.claim")
 	task, ok, err := store.Claim(claimCtx, leaseDuration)
 	if err != nil || !ok {

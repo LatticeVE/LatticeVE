@@ -500,7 +500,7 @@ func HandlerWithOptions(opts HandlerOptions) http.Handler {
 	mux.HandleFunc("GET /api/agent/v1/templates/{templateID}/kernel", downloadTemplateKernel(opts.HostTasks, opts.TemplateStore))
 	mux.HandleFunc("POST /api/agent/v1/templates/{templateID}/upload", uploadAgentTemplate(opts.HostTasks, opts.TemplateStore, opts.TemplateRecorder, opts.MaxTemplateBytes))
 	mux.HandleFunc("GET /api/agent/v1/isos/{isoID}/raw", downloadRawISO(opts.HostTasks, opts.TemplateStore))
-	mux.HandleFunc("POST /api/agent/v1/tasks/claim", claimHostVMTask(opts.HostTasks))
+	mux.HandleFunc("POST /api/agent/v1/tasks/claim", claimHostVMTask(opts.HostTasks, opts.TaskNotifier))
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/renew", renewHostVMTask(opts.HostTasks))
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/complete", completeHostVMTask(opts.HostTasks))
 	mux.HandleFunc("POST /api/agent/v1/tasks/{jobID}/fail", failHostVMTask(opts.HostTasks))

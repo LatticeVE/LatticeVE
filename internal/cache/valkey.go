@@ -147,6 +147,31 @@ func (v *ValkeyStore) Get(ctx context.Context, key string) ([]byte, bool, error)
 	return data, true, nil
 }
 
+func (v *ValkeyStore) MGet(ctx context.Context, keys ...string) (map[string][]byte, error) {
+	out := make(map[string][]byte)
+	if len(keys) == 0 {
+		return out, nil
+	}
+	cmds := make([]valkey.Completed, len(keys))
+	for i, k := range keys {
+		cmds[i] = v.client.B().Get().Key(v.key(k)).Build()
+	}
+	results := v.client.DoMulti(ctx, cmds...)
+	for i, res := range results {
+		data, err := res.AsBytes()
+		if err != nil {
+			if valkey.IsValkeyNil(err) {
+				continue
+			}
+			return nil, err
+		}
+		cp := make([]byte, len(data))
+		copy(cp, data)
+		out[keys[i]] = cp
+	}
+	return out, nil
+}
+
 func (v *ValkeyStore) Set(ctx context.Context, key string, value []byte, ttl time.Duration) error {
 	if ttl <= 0 {
 		return errors.New("cache TTL must be positive")
@@ -156,6 +181,30 @@ func (v *ValkeyStore) Set(ctx context.Context, key string, value []byte, ttl tim
 		ms = 1
 	}
 	return v.client.Do(ctx, v.client.B().Set().Key(v.key(key)).Value(string(value)).PxMilliseconds(ms).Build()).Error()
+}
+
+func (v *ValkeyStore) SetMulti(ctx context.Context, entries map[string][]byte, ttl time.Duration) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	if ttl <= 0 {
+		return errors.New("cache TTL must be positive")
+	}
+	ms := ttl.Milliseconds()
+	if ms < 1 {
+		ms = 1
+	}
+	cmds := make([]valkey.Completed, 0, len(entries))
+	for k, val := range entries {
+		cmds = append(cmds, v.client.B().Set().Key(v.key(k)).Value(string(val)).PxMilliseconds(ms).Build())
+	}
+	results := v.client.DoMulti(ctx, cmds...)
+	for _, res := range results {
+		if err := res.Error(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (v *ValkeyStore) Delete(ctx context.Context, keys ...string) error {

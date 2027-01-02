@@ -14,12 +14,14 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/latticeve/latticeve/internal/cache"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/jobs"
 	"github.com/latticeve/latticeve/internal/k3s"
@@ -33,8 +35,12 @@ type Catalog struct {
 	deletedVisibility time.Duration
 	failoverDelay     time.Duration
 	unreachableAfter  time.Duration
-	vmReconcileGrace  time.Duration
-	onAlert           func(catalog.Alert)
+	vmReconcileGrace   time.Duration
+	onAlert            func(catalog.Alert)
+	cache              cache.Store
+	onTaskQueued       func(hostID string)
+	vmMetricsFlushMu   sync.Mutex
+	vmMetricsLastFlush map[string]time.Time
 }
 
 func NewCatalog(pool *pgxpool.Pool) *Catalog {
@@ -301,7 +307,11 @@ func (c *Catalog) failoverSingleVM(ctx context.Context, vmID, projectID, zoneID,
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.jobs SET vm_generation = $2 WHERE id = $1`, job.ID, nextGen); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	c.notifyTaskQueued(targetHost)
+	return nil
 }
 
 func (c *Catalog) ListZones(ctx context.Context) ([]catalog.Zone, error) {
@@ -1062,34 +1072,48 @@ func (c *Catalog) RecordHostHeartbeat(ctx context.Context, hostID string, finger
 			}
 		}
 	}
+	metricsWrittenToDB := false
+	metricsObservedAt := time.Now()
 	if len(heartbeat.VMMetrics) > 0 {
-		n := len(heartbeat.VMMetrics)
-		vmIDs := make([]string, n)
-		cpuPcts := make([]float64, n)
-		memUsed := make([]int64, n)
-		memTotal := make([]int64, n)
-		for i, m := range heartbeat.VMMetrics {
-			vmIDs[i] = m.VMID
-			cpuPcts[i] = m.CPUPercent
-			memUsed[i] = m.MemoryUsedBytes
-			memTotal[i] = m.MemoryTotalBytes
+		writeMetricsToDB := true
+		if c.cache != nil && c.cache.Backend() == "valkey" {
+			if c.writeVMMetricsToCache(ctx, heartbeat.VMMetrics, metricsObservedAt) == nil {
+				writeMetricsToDB = c.shouldFlushVMMetricsToDB(host.ID, metricsObservedAt)
+			}
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO latticeve.vm_metrics (vm_id, host_id, cpu_percent, memory_used_bytes, memory_total_bytes, observed_at)
-			SELECT vm.id, $1::uuid, u.cpu_percent, u.memory_used_bytes, u.memory_total_bytes, clock_timestamp()
-			FROM unnest($2::uuid[], $3::double precision[], $4::bigint[], $5::bigint[]) AS u(vm_id, cpu_percent, memory_used_bytes, memory_total_bytes)
-			JOIN latticeve.virtual_machines vm ON vm.id = u.vm_id AND vm.host_id = $1::uuid AND vm.state <> 'deleted'
-			ON CONFLICT (vm_id) DO UPDATE SET
-				host_id=EXCLUDED.host_id,
-				cpu_percent=EXCLUDED.cpu_percent,
-				memory_used_bytes=EXCLUDED.memory_used_bytes,
-				memory_total_bytes=EXCLUDED.memory_total_bytes,
-				observed_at=clock_timestamp()`,
-			host.ID, vmIDs, cpuPcts, memUsed, memTotal); err != nil {
-			return catalog.Host{}, err
+		if writeMetricsToDB {
+			n := len(heartbeat.VMMetrics)
+			vmIDs := make([]string, n)
+			cpuPcts := make([]float64, n)
+			memUsed := make([]int64, n)
+			memTotal := make([]int64, n)
+			for i, m := range heartbeat.VMMetrics {
+				vmIDs[i] = m.VMID
+				cpuPcts[i] = m.CPUPercent
+				memUsed[i] = m.MemoryUsedBytes
+				memTotal[i] = m.MemoryTotalBytes
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO latticeve.vm_metrics (vm_id, host_id, cpu_percent, memory_used_bytes, memory_total_bytes, observed_at)
+				SELECT vm.id, $1::uuid, u.cpu_percent, u.memory_used_bytes, u.memory_total_bytes, clock_timestamp()
+				FROM unnest($2::uuid[], $3::double precision[], $4::bigint[], $5::bigint[]) AS u(vm_id, cpu_percent, memory_used_bytes, memory_total_bytes)
+				JOIN latticeve.virtual_machines vm ON vm.id = u.vm_id AND vm.host_id = $1::uuid AND vm.state <> 'deleted'
+				ON CONFLICT (vm_id) DO UPDATE SET
+					host_id=EXCLUDED.host_id,
+					cpu_percent=EXCLUDED.cpu_percent,
+					memory_used_bytes=EXCLUDED.memory_used_bytes,
+					memory_total_bytes=EXCLUDED.memory_total_bytes,
+					observed_at=clock_timestamp()`,
+				host.ID, vmIDs, cpuPcts, memUsed, memTotal); err != nil {
+				return catalog.Host{}, err
+			}
+			metricsWrittenToDB = true
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.Host{}, err
+	}
+	if metricsWrittenToDB && c.cache != nil && c.cache.Backend() == "valkey" {
+		c.markVMMetricsFlushed(host.ID, metricsObservedAt)
 	}
 	if heartbeat.RunningVMIDsReported && host.State == "enabled" {
 		if err := c.reconcileHostRunningVMs(ctx, host.ID, heartbeat.RunningVMIDs); err != nil {

@@ -272,6 +272,7 @@ func (c *Catalog) MigrateVM(ctx context.Context, actor catalog.Principal, spec c
 	if err := tx.Commit(ctx); err != nil {
 		return catalog.VM{}, catalog.VMMigration{}, err
 	}
+	c.notifyTaskQueued(vm.HostID)
 	return updatedVM, mig, nil
 }
 

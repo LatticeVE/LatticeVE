@@ -22,7 +22,9 @@ type Subscription interface {
 // OpenFromEnv returns a bounded in-process MemoryStore.
 type Store interface {
 	Get(ctx context.Context, key string) ([]byte, bool, error)
+	MGet(ctx context.Context, keys ...string) (map[string][]byte, error)
 	Set(ctx context.Context, key string, value []byte, ttl time.Duration) error
+	SetMulti(ctx context.Context, entries map[string][]byte, ttl time.Duration) error
 	Delete(ctx context.Context, keys ...string) error
 	AllowFixedWindow(ctx context.Context, key string, limit int, window time.Duration) (allowed bool, retryAfter time.Duration, err error)
 	Publish(ctx context.Context, channel string, payload string) error

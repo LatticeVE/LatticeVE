@@ -1110,6 +1110,7 @@ func (c *Catalog) provisionK3sNodeInternal(ctx context.Context, clusterID, role,
 	if err := tx.Commit(ctx); err != nil {
 		return k3s.NodeState{}, err
 	}
+	c.notifyTaskQueued("")
 	return k3s.NodeState{
 		ID: nodeID, ClusterID: clusterID, NodePoolID: poolIDParam, Role: role, Ordinal: ordinal,
 		VMID: vmID, VMState: "queued", NodeIP: nodeIP, K3sVersion: version, State: "provisioning",
@@ -1150,11 +1151,11 @@ func (c *Catalog) StartK3sNodeVM(ctx context.Context, nodeID string) error {
 	}
 	defer tx.Rollback(context.Background())
 
-	var projectID, vmID, vmState string
+	var projectID, vmID, vmState, vmHostID string
 	var desiredGen int64
-	err = tx.QueryRow(ctx, `SELECT n.project_id::text, vm.id::text, vm.state, vm.desired_generation
+	err = tx.QueryRow(ctx, `SELECT n.project_id::text, vm.id::text, vm.state, coalesce(vm.host_id::text, ''), vm.desired_generation
 		FROM latticeve.k3s_nodes n JOIN latticeve.virtual_machines vm ON vm.id = n.vm_id
-		WHERE n.id = $1 FOR UPDATE OF vm`, nodeID).Scan(&projectID, &vmID, &vmState, &desiredGen)
+		WHERE n.id = $1 FOR UPDATE OF vm`, nodeID).Scan(&projectID, &vmID, &vmState, &vmHostID, &desiredGen)
 	if err != nil || vmState != "stopped" {
 		return err
 	}
@@ -1182,7 +1183,11 @@ func (c *Catalog) StartK3sNodeVM(ctx context.Context, nodeID string) error {
 	if _, err := tx.Exec(ctx, `UPDATE latticeve.jobs SET vm_generation = $2 WHERE id = $1`, job.ID, nextGen); err != nil {
 		return err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	c.notifyTaskQueued(vmHostID)
+	return nil
 }
 
 func (c *Catalog) DeleteK3sNode(ctx context.Context, nodeID string) error {
@@ -1284,6 +1289,7 @@ func (c *Catalog) DeleteK3sNode(ctx context.Context, nodeID string) error {
 			return tx.Commit(ctx)
 		}
 	}
+	queuedDelete := false
 	if vmID != "" && (vmState == "stopped" || vmState == "running" || vmState == "error" || vmState == "queued" || vmState == "provisioning") {
 		var active bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latticeve.jobs WHERE project_id=$1 AND resource_id=$2 AND status IN ('queued','running'))`, projectID, vmID).Scan(&active); err != nil {
@@ -1310,9 +1316,16 @@ func (c *Catalog) DeleteK3sNode(ctx context.Context, nodeID string) error {
 			if _, err := tx.Exec(ctx, `UPDATE latticeve.jobs SET vm_generation = $2 WHERE id = $1`, job.ID, nextGen); err != nil {
 				return err
 			}
+			queuedDelete = true
 		}
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if queuedDelete {
+		c.notifyTaskQueued(vmHostID)
+	}
+	return nil
 }
 
 func (c *Catalog) RecordK3sReconcileError(ctx context.Context, clusterID, message string) error {

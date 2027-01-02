@@ -1,0 +1,159 @@
+package controller
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/latticeve/latticeve/internal/catalog"
+)
+
+type stubClaimHostTasks struct {
+	mu    sync.Mutex
+	calls int
+	tasks []catalog.HostVMTask
+}
+
+func (s *stubClaimHostTasks) VerifyHostCertificate(context.Context, string, []byte) error {
+	return nil
+}
+
+func (s *stubClaimHostTasks) HostCanDownloadTemplate(context.Context, string, []byte, string) error {
+	return nil
+}
+
+func (s *stubClaimHostTasks) ClaimHostVMTask(context.Context, string, []byte, time.Duration) (catalog.HostVMTask, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if len(s.tasks) == 0 {
+		return catalog.HostVMTask{}, false, nil
+	}
+	t := s.tasks[0]
+	s.tasks = s.tasks[1:]
+	return t, true, nil
+}
+
+func (s *stubClaimHostTasks) RenewHostVMTask(context.Context, string, []byte, string, int64, time.Duration) error {
+	return nil
+}
+
+func (s *stubClaimHostTasks) CompleteHostVMTask(context.Context, string, []byte, string, int64) error {
+	return nil
+}
+
+func (s *stubClaimHostTasks) FailHostVMTask(context.Context, string, []byte, string, int64, error, time.Duration) error {
+	return nil
+}
+
+func (s *stubClaimHostTasks) enqueue(task catalog.HostVMTask) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tasks = append(s.tasks, task)
+}
+
+func newTestHostClaimRequest(hostID, body string) *http.Request {
+	identity, _ := url.Parse("spiffe://latticeve/host/" + hostID)
+	leaf := &x509.Certificate{Raw: []byte("verified-certificate-" + hostID), URIs: []*url.URL{identity}}
+	req := httptest.NewRequest(http.MethodPost, "/api/agent/v1/tasks/claim", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf}}}
+	return req
+}
+
+func TestTaskNotifierHostAndWildcardAndUnregister(t *testing.T) {
+	n := NewTaskNotifier(context.Background(), nil)
+	defer n.Close()
+
+	chA, unregA := n.Register("host-A")
+	chB, unregB := n.Register("host-B")
+	defer unregB()
+
+	n.Notify("HOST-a")
+	select {
+	case <-chA:
+	case <-time.After(time.Second):
+		t.Fatal("expected host-A wakeup")
+	}
+	select {
+	case <-chB:
+		t.Fatal("did not expect host-B wakeup for host-A notify")
+	default:
+	}
+
+	n.Notify("")
+	select {
+	case <-chA:
+	case <-time.After(time.Second):
+		t.Fatal("expected wildcard wakeup for host-A")
+	}
+	select {
+	case <-chB:
+	case <-time.After(time.Second):
+		t.Fatal("expected wildcard wakeup for host-B")
+	}
+
+	unregA()
+	unregA() // idempotent
+	n.mu.Lock()
+	_, exists := n.waiters["host-a"]
+	n.mu.Unlock()
+	if exists {
+		t.Fatal("expected unregistered host-a entry to be cleaned up")
+	}
+}
+
+func TestClaimHostVMTaskLongPollWakeupTimeoutAndValidation(t *testing.T) {
+	hostID := "00000000-0000-4000-8000-000000000010"
+	notifier := NewTaskNotifier(context.Background(), nil)
+	defer notifier.Close()
+
+	// Validation: wait_seconds out of range.
+	tasks := &stubClaimHostTasks{}
+	h := claimHostVMTask(tasks, notifier)
+	for _, body := range []string{`{"lease_seconds":60,"wait_seconds":-1}`, `{"lease_seconds":60,"wait_seconds":26}`} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newTestHostClaimRequest(hostID, body))
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("body=%s status=%d want=400", body, w.Code)
+		}
+	}
+
+	// Wakeup before timer fires.
+	done := make(chan *httptest.ResponseRecorder, 1)
+	start := time.Now()
+	go func() {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, newTestHostClaimRequest(hostID, `{"lease_seconds":60,"wait_seconds":5}`))
+		done <- w
+	}()
+	time.Sleep(50 * time.Millisecond)
+	tasks.enqueue(catalog.HostVMTask{JobID: "00000000-0000-4000-8000-000000000099", Action: "start", FencingToken: 1})
+	notifier.Notify(hostID)
+	select {
+	case w := <-done:
+		elapsed := time.Since(start)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "00000000-0000-4000-8000-000000000099") {
+			t.Fatalf("wakeup claim status=%d body=%s", w.Code, w.Body.String())
+		}
+		if elapsed >= time.Second {
+			t.Fatalf("wakeup took too long: %s", elapsed)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for long-poll wakeup")
+	}
+
+	// Timeout returns 204.
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, newTestHostClaimRequest(hostID, `{"lease_seconds":60,"wait_seconds":1}`))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("timeout claim status=%d want=204", w.Code)
+	}
+}
