@@ -40,9 +40,17 @@ type RawVerifiedReplacer interface {
 	ReplaceRawVerified(ctx context.Context, templateID string, src io.Reader, maxBytes int64, expectedSHA256 string) (int64, [sha256.Size]byte, bool, error)
 }
 
+type RawValidatedReplacer interface {
+	ReplaceRawValidated(ctx context.Context, templateID string, src io.Reader, maxBytes int64, expectedSHA256 string, spec ValidationSpec) (int64, [sha256.Size]byte, bool, error)
+}
+
 type KernelStore interface {
 	HasKernel(sha256Hex string) bool
 	ImportKernelVerified(ctx context.Context, expectedSHA256 string, src io.Reader, maxBytes int64) (int64, bool, error)
+}
+
+type KernelValidatedStore interface {
+	ImportKernelValidated(ctx context.Context, expectedSHA256, arch string, src io.Reader, maxBytes int64) (int64, bool, error)
 }
 
 type ISOStore interface {
@@ -124,6 +132,17 @@ func safeRedirectPolicy(req *http.Request, via []*http.Request) error {
 // store, and verifies the optional SHA-256 digest. It never includes the
 // source URL, including presigned query credentials, in returned errors.
 func (d *Downloader) ImportURL(ctx context.Context, rawURL, expectedSHA256, templateID string, limit int64, store RawImporter) (int64, [sha256.Size]byte, bool, error) {
+	return d.importURL(ctx, rawURL, expectedSHA256, templateID, limit, store, nil)
+}
+
+// ImportURLValidated downloads a public HTTPS raw image and validates its
+// format/structure (and K3s Firecracker rootfs contract when K3sVersion is set)
+// before publishing it in the template store.
+func (d *Downloader) ImportURLValidated(ctx context.Context, rawURL, expectedSHA256, templateID string, limit int64, store RawImporter, spec ValidationSpec) (int64, [sha256.Size]byte, bool, error) {
+	return d.importURL(ctx, rawURL, expectedSHA256, templateID, limit, store, &spec)
+}
+
+func (d *Downloader) importURL(ctx context.Context, rawURL, expectedSHA256, templateID string, limit int64, store RawImporter, spec *ValidationSpec) (int64, [sha256.Size]byte, bool, error) {
 	var zero [sha256.Size]byte
 	if _, err := ValidateSourceURL(rawURL); err != nil {
 		return 0, zero, false, err
@@ -174,7 +193,19 @@ func (d *Downloader) ImportURL(ctx context.Context, rawURL, expectedSHA256, temp
 	var digest [sha256.Size]byte
 	var created bool
 	verifiedBeforePublish := false
-	if verified, ok := store.(RawVerifiedReplacer); ok {
+	if spec != nil && strings.TrimSpace(spec.Format) != "" {
+		if validated, ok := store.(RawValidatedReplacer); ok {
+			sizeBytes, digest, created, err = validated.ReplaceRawValidated(ctx, templateID, response.Body, limit, normalizedSHA, *spec)
+			verifiedBeforePublish = true
+		} else if verified, ok := store.(RawVerifiedReplacer); ok {
+			sizeBytes, digest, created, err = verified.ReplaceRawVerified(ctx, templateID, response.Body, limit, normalizedSHA)
+			verifiedBeforePublish = true
+		} else if replacer, ok := store.(RawReplacer); ok {
+			sizeBytes, digest, created, err = replacer.ReplaceRaw(ctx, templateID, response.Body, limit)
+		} else {
+			sizeBytes, digest, created, err = store.ImportRaw(ctx, templateID, response.Body, limit)
+		}
+	} else if verified, ok := store.(RawVerifiedReplacer); ok {
 		sizeBytes, digest, created, err = verified.ReplaceRawVerified(ctx, templateID, response.Body, limit, normalizedSHA)
 		verifiedBeforePublish = true
 	} else if replacer, ok := store.(RawReplacer); ok {
@@ -198,6 +229,16 @@ func (d *Downloader) ImportURL(ctx context.Context, rawURL, expectedSHA256, temp
 // its mandatory SHA-256 digest, and stores it in store. If store already holds
 // the verified kernel for expectedSHA256, no network request is made.
 func (d *Downloader) ImportKernelURL(ctx context.Context, rawURL, expectedSHA256 string, limit int64, store KernelStore) (int64, bool, error) {
+	return d.importKernelURL(ctx, rawURL, expectedSHA256, "", limit, store, false)
+}
+
+// ImportKernelURLValidated downloads a public HTTPS Firecracker guest kernel,
+// verifies its SHA-256 digest and architecture header, and stores it in store.
+func (d *Downloader) ImportKernelURLValidated(ctx context.Context, rawURL, expectedSHA256, arch string, limit int64, store KernelStore) (int64, bool, error) {
+	return d.importKernelURL(ctx, rawURL, expectedSHA256, arch, limit, store, true)
+}
+
+func (d *Downloader) importKernelURL(ctx context.Context, rawURL, expectedSHA256, arch string, limit int64, store KernelStore, validate bool) (int64, bool, error) {
 	if _, err := ValidateSourceURL(rawURL); err != nil {
 		return 0, false, err
 	}
@@ -245,6 +286,11 @@ func (d *Downloader) ImportKernelURL(ctx context.Context, rawURL, expectedSHA256
 	}
 	if response.ContentLength > limit {
 		return 0, false, fmt.Errorf("%w: kernel exceeds size limit", ErrDownloadFailed)
+	}
+	if validate {
+		if ks, ok := store.(KernelValidatedStore); ok {
+			return ks.ImportKernelValidated(ctx, normalizedSHA, arch, response.Body, limit)
+		}
 	}
 	return store.ImportKernelVerified(ctx, normalizedSHA, response.Body, limit)
 }

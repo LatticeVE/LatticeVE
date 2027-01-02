@@ -370,10 +370,19 @@ type OfficialK3sTemplateSpec struct {
 type TemplateImport struct {
 	TemplateID   string
 	ProjectID    string
+	Format       string
+	Architecture string
+	K3sVersion   string
 	SourceURL    string
 	SourceSHA256 string
 	KernelURL    string
 	KernelSHA256 string
+}
+
+type TemplateValidationMeta struct {
+	Format       string
+	Architecture string
+	K3sVersion   string
 }
 
 type K3sCatalogImage struct {

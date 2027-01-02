@@ -187,7 +187,12 @@ func TestTemplateImporterProcessedPendingImport(t *testing.T) {
 func TestTemplateImporterImportsPairedKernel(t *testing.T) {
 	rawPayload := bytes.Repeat([]byte("R"), 512)
 	rawDigest := sha256.Sum256(rawPayload)
-	kernelPayload := []byte("fake-firecracker-kernel-payload")
+	kernelPayload := make([]byte, 64)
+	copy(kernelPayload[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	kernelPayload[4] = 2 // ELFCLASS64
+	kernelPayload[5] = 1 // ELFDATA2LSB
+	kernelPayload[6] = 1
+	kernelPayload[18] = 0x3e // EM_X86_64
 	kernelDigest := sha256.Sum256(kernelPayload)
 	templateID := "00000000-0000-4000-8000-000000000905"
 	store, err := templates.OpenStore(t.TempDir())
@@ -507,5 +512,111 @@ func TestImportRawDoesNotDeleteReadyTemplateOnConflict(t *testing.T) {
 	_ = f.Close()
 	if !bytes.Equal(got, existing) {
 		t.Fatalf("existing ready template artifact was overwritten")
+	}
+}
+
+type fakeMetaImportCatalog struct {
+	fakeImportCatalog
+	meta map[string]catalog.TemplateValidationMeta
+}
+
+func (f *fakeMetaImportCatalog) TemplateValidationMeta(_ context.Context, templateID string) (catalog.TemplateValidationMeta, error) {
+	m, ok := f.meta[templateID]
+	if !ok {
+		return catalog.TemplateValidationMeta{}, catalog.ErrNotFound
+	}
+	return m, nil
+}
+
+func TestImportRawTemplateValidatesContentFormat(t *testing.T) {
+	rawID := "00000000-0000-4000-8000-000000000801"
+	fcID := "00000000-0000-4000-8000-000000000802"
+	store, err := templates.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	recStore := &fakeMetaImportCatalog{
+		fakeImportCatalog: *newFakeImportCatalog(),
+		meta: map[string]catalog.TemplateValidationMeta{
+			rawID: {Format: "raw", Architecture: "amd64"},
+			fcID:  {Format: "firecracker_ext4", Architecture: "amd64", K3sVersion: "v1.37.4+k3s1"},
+		},
+	}
+	handler := importRawTemplate(store, recStore, 1<<20)
+
+	// QCOW2 uploaded as raw template must be rejected with HTTP 400.
+	qcow2 := append([]byte{'Q', 'F', 'I', 0xfb}, make([]byte, 4092)...)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/templates/"+rawID+"/import", bytes.NewReader(qcow2))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.SetPathValue("templateID", rawID)
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "QCOW2") {
+		t.Fatalf("qcow2 raw upload = %d body=%s, want 400 mentioning QCOW2", rec.Code, rec.Body.String())
+	}
+
+	// Valid MBR raw image succeeds.
+	mbr := make([]byte, 4096)
+	mbr[446+4] = 0x83
+	mbr[510] = 0x55
+	mbr[511] = 0xAA
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/templates/"+rawID+"/import", bytes.NewReader(mbr))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.SetPathValue("templateID", rawID)
+	rec = httptest.NewRecorder()
+	handler(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid MBR raw upload = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+
+	// MBR uploaded as firecracker_ext4 must be rejected with HTTP 400.
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/templates/"+fcID+"/import", bytes.NewReader(mbr))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	req.SetPathValue("templateID", fcID)
+	rec = httptest.NewRecorder()
+	handler(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "partitioned") {
+		t.Fatalf("MBR firecracker_ext4 upload = %d body=%s, want 400 mentioning partitioned", rec.Code, rec.Body.String())
+	}
+	if _, _, err := store.OpenRaw(fcID); err == nil {
+		t.Fatal("invalid firecracker_ext4 template should not be stored")
+	}
+}
+
+func TestTemplateImporterRecordsFormatValidationError(t *testing.T) {
+	templateID := "00000000-0000-4000-8000-000000000803"
+	store, err := templates.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	bad := append([]byte{'Q', 'F', 'I', 0xfb}, make([]byte, 4092)...)
+	cat := newFakeImportCatalog(catalog.TemplateImport{
+		TemplateID:   templateID,
+		Format:       "firecracker_ext4",
+		Architecture: "amd64",
+		K3sVersion:   "v1.37.4+k3s1",
+		SourceURL:    "https://images.example.com/bad.ext4",
+	})
+	importer := &TemplateImporter{
+		Store:    store,
+		Catalog:  cat,
+		MaxBytes: 1 << 20,
+		Downloader: &templates.Downloader{Client: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return okDownloadResponse(string(bad)), nil
+		})}},
+	}
+	if err := importer.ProcessPending(context.Background()); err != nil {
+		t.Fatalf("ProcessPending: %v", err)
+	}
+	gotErr := cat.errorsByID[templateID]
+	if !strings.Contains(gotErr, "QCOW2") {
+		t.Fatalf("import_error = %q, want QCOW2 validation error", gotErr)
+	}
+	if _, _, err := store.OpenRaw(templateID); err == nil {
+		t.Fatal("invalid URL-imported template should not be published")
 	}
 }

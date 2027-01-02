@@ -27,6 +27,9 @@ func TestRenderCloudInitUserDataWithSSHKeys(t *testing.T) {
 	if !strings.Contains(s, "flannel-backend: \"none\"") || !strings.Contains(s, "disable-kube-proxy: true") || !strings.Contains(s, "cilium-1.20.6.tgz") {
 		t.Fatalf("expected default cilium configuration in cloud-config:\n%s", s)
 	}
+	if !strings.Contains(s, "/usr/local/bin/k3s kubectl") || !strings.Contains(s, "mount -t bpf bpffs /sys/fs/bpf") || !strings.Contains(s, "HELM_ARCH=") {
+		t.Fatalf("expected hardened cilium init bootstrap in cloud-config:\n%s", s)
+	}
 
 	flannelRaw, err := RenderCloudInitUserData(NodeBootstrapSpec{
 		ClusterName:  "lab",
@@ -42,8 +45,41 @@ func TestRenderCloudInitUserDataWithSSHKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(flannelRaw), "disable-kube-proxy") || strings.Contains(string(flannelRaw), "cilium") {
-		t.Fatalf("did not expect cilium config for explicit flannel:\n%s", string(flannelRaw))
+	flannel := string(flannelRaw)
+	if strings.Contains(flannel, "disable-kube-proxy") || strings.Contains(flannel, "cilium") {
+		t.Fatalf("did not expect cilium config for explicit flannel:\n%s", flannel)
+	}
+	if !strings.Contains(flannel, "path: /usr/local/libexec/latticeve/k3s-prepare-nftables.sh") ||
+		!strings.Contains(flannel, "proxy-mode=nftables") ||
+		!strings.Contains(flannel, "latticeve-k3s-nft-masq.service") ||
+		!strings.Contains(flannel, "disable-network-policy: true") {
+		t.Fatalf("expected EL10 nftables prep script on flannel server:\n%s", flannel)
+	}
+	prepIdx := strings.Index(flannel, `["/usr/local/libexec/latticeve/k3s-prepare-nftables.sh"]`)
+	installIdx := strings.Index(flannel, "get.k3s.io")
+	if prepIdx < 0 || installIdx < 0 || prepIdx > installIdx {
+		t.Fatalf("expected nftables prep script to run before get.k3s.io:\n%s", flannel)
+	}
+
+	flannelAgentRaw, err := RenderCloudInitUserData(NodeBootstrapSpec{
+		ClusterName: "lab",
+		NodeName:    "k3s-lab-agent-0",
+		Role:        "agent",
+		CNI:         "flannel",
+		K3sVersion:  "v1.31.4+k3s1",
+		ServerURL:   "https://192.168.1.201:6443",
+		JoinToken:   "super-secret-token",
+		NodeIP:      "192.168.1.202",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flannelAgent := string(flannelAgentRaw)
+	if !strings.Contains(flannelAgent, "k3s-prepare-nftables.sh") || !strings.Contains(flannelAgent, "proxy-mode=nftables") {
+		t.Fatalf("expected EL10 nftables prep script on flannel agent:\n%s", flannelAgent)
+	}
+	if strings.Contains(flannelAgent, "disable-network-policy: true") {
+		t.Fatalf("flannel agent should not set server-only disable-network-policy:\n%s", flannelAgent)
 	}
 
 	_, err = RenderCloudInitUserData(NodeBootstrapSpec{

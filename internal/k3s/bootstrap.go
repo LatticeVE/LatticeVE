@@ -156,6 +156,16 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 	for _, line := range strings.Split(strings.TrimSuffix(cfg.String(), "\n"), "\n") {
 		out.WriteString("      " + line + "\n")
 	}
+	if cni == "flannel" {
+		script := renderNFTablesPrepScript(spec.Role)
+		out.WriteString("  - path: /usr/local/libexec/latticeve/k3s-prepare-nftables.sh\n")
+		out.WriteString("    permissions: '0755'\n")
+		out.WriteString("    owner: root:root\n")
+		out.WriteString("    content: |\n")
+		for _, line := range strings.Split(strings.TrimSuffix(script, "\n"), "\n") {
+			out.WriteString("      " + line + "\n")
+		}
+	}
 	if hasCallback {
 		out.WriteString("  - path: /etc/latticeve/k3s-callback-header\n")
 		out.WriteString("    permissions: '0600'\n")
@@ -173,6 +183,9 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 		}
 	}
 	out.WriteString("runcmd:\n")
+	if cni == "flannel" {
+		out.WriteString("  - [\"/usr/local/libexec/latticeve/k3s-prepare-nftables.sh\"]\n")
+	}
 	if spec.Role == "server" {
 		fmt.Fprintf(&out, "  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=%s INSTALL_K3S_EXEC=server sh -\"]\n", spec.K3sVersion)
 		if cni == "cilium" && spec.IsInitServer {
@@ -180,7 +193,7 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 			if host == "" {
 				host = "127.0.0.1"
 			}
-			ciliumCmd := fmt.Sprintf("for i in $(seq 1 150); do k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done && curl -fsSL https://get.helm.sh/helm-v3.22.2-linux-amd64.tar.gz | tar -xz -C /usr/local/bin --strip-components=1 linux-amd64/helm && KUBECONFIG=/etc/rancher/k3s/k3s.yaml /usr/local/bin/helm upgrade --install cilium https://helm.cilium.io/cilium-1.20.6.tgz --namespace kube-system --set kubeProxyReplacement=true --set k8sServiceHost=%s --set k8sServicePort=6443 --set operator.replicas=1 --set ipam.mode=cluster-pool --set ipam.operator.clusterPoolIPv4PodCIDRList='{10.42.0.0/16}' --set ipam.operator.clusterPoolIPv4MaskSize=24", host)
+			ciliumCmd := fmt.Sprintf("mkdir -p /sys/fs/bpf && (mountpoint -q /sys/fs/bpf || mount -t bpf bpffs /sys/fs/bpf || true) && for i in $(seq 1 150); do /usr/local/bin/k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done && HELM_ARCH=$(case \"$(uname -m)\" in aarch64|arm64) echo arm64 ;; *) echo amd64 ;; esac) && curl -fsSL \"https://get.helm.sh/helm-v3.22.2-linux-${HELM_ARCH}.tar.gz\" | tar -xz -C /usr/local/bin --strip-components=1 \"linux-${HELM_ARCH}/helm\" && KUBECONFIG=/etc/rancher/k3s/k3s.yaml /usr/local/bin/helm upgrade --install cilium https://helm.cilium.io/cilium-1.20.6.tgz --namespace kube-system --set kubeProxyReplacement=true --set k8sServiceHost=%s --set k8sServicePort=6443 --set operator.replicas=1 --set ipam.mode=cluster-pool --set ipam.operator.clusterPoolIPv4PodCIDRList='{10.42.0.0/16}' --set ipam.operator.clusterPoolIPv4MaskSize=24", host)
 			fmt.Fprintf(&out, "  - [sh, -c, %q]\n", ciliumCmd)
 		}
 		if hasCallback {
@@ -195,6 +208,60 @@ func RenderCloudInitUserData(spec NodeBootstrapSpec) ([]byte, error) {
 		fmt.Fprintf(&out, "  - [sh, -c, \"curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION=%s INSTALL_K3S_EXEC=agent sh -\"]\n", spec.K3sVersion)
 	}
 	return out.Bytes(), nil
+}
+
+func renderNFTablesPrepScript(role string) string {
+	var b bytes.Buffer
+	b.WriteString(`#!/bin/sh
+set -eu
+if modprobe -n xt_comment >/dev/null 2>&1 || [ -d /sys/module/xt_comment ]; then
+  exit 0
+fi
+if ! command -v nft >/dev/null 2>&1; then
+  if command -v dnf >/dev/null 2>&1; then
+    dnf -y install nftables
+  elif command -v apt-get >/dev/null 2>&1; then
+    apt-get update && apt-get install -y nftables
+  fi
+fi
+mkdir -p /etc/sysctl.d /etc/rancher/k3s /etc/systemd/system
+printf '%s\n' 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/99-latticeve-k3s.conf
+sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+if ! grep -q 'proxy-mode=nftables' /etc/rancher/k3s/config.yaml 2>/dev/null; then
+  printf '%s\n' 'kube-proxy-arg:' '  - "proxy-mode=nftables"' >> /etc/rancher/k3s/config.yaml
+fi
+`)
+	if role == "server" {
+		b.WriteString(`if ! grep -q '^disable-network-policy:' /etc/rancher/k3s/config.yaml 2>/dev/null; then
+  printf '%s\n' 'disable-network-policy: true' >> /etc/rancher/k3s/config.yaml
+fi
+`)
+	}
+	b.WriteString(`cat > /etc/systemd/system/latticeve-k3s-nft-masq.service <<'UNIT'
+[Unit]
+Description=LatticeVE K3s nftables pod masquerade
+After=network-online.target
+Before=k3s.service k3s-agent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -ec 'nft delete table ip latticeve_k3s_masq 2>/dev/null || true; nft -f - <<EOF
+table ip latticeve_k3s_masq {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr 10.42.0.0/16 ip daddr != 10.42.0.0/16 masquerade
+  }
+}
+EOF'
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now latticeve-k3s-nft-masq.service
+`)
+	return b.String()
 }
 
 func safeYAMLAtom(v string, maxLen int) bool {
