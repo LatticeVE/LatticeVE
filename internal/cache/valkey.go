@@ -51,7 +51,6 @@ func (s *valkeySub) Close() error {
 	s.once.Do(func() {
 		s.cancel()
 		<-s.done
-		close(s.ch)
 	})
 	return nil
 }
@@ -262,6 +261,7 @@ func (v *ValkeyStore) Subscribe(ctx context.Context, channels ...string) (Subscr
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		defer close(out)
 		defer release()
 		_ = dedicate.Receive(subCtx, dedicate.B().Subscribe().Channel(prefixed...).Build(), func(msg valkey.PubSubMessage) {
 			select {

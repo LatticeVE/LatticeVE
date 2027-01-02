@@ -714,6 +714,8 @@ func run() error {
 		stopAlertWorkers()
 		return err
 	case <-ctx.Done():
+		// Drain long-polling agent claim requests immediately before HTTP shutdown.
+		taskNotifier.Close()
 		shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stop()
 		err := srv.Shutdown(shutdown)

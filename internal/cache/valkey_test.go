@@ -3,7 +3,11 @@ package cache
 import (
 	"context"
 	"crypto/tls"
+	"io"
+	"net"
+	"net/url"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -135,5 +139,116 @@ func TestValkeyStoreIntegration(t *testing.T) {
 		if !received && time.Now().After(deadline) {
 			t.Fatal("timed out waiting for Valkey Pub/Sub message")
 		}
+	}
+}
+
+func TestValkeyStoreSubscribeClosesOnDisconnectIntegration(t *testing.T) {
+	rawURL := os.Getenv("LATTICEVE_TEST_VALKEY_URL")
+	if rawURL == "" {
+		t.Skip("LATTICEVE_TEST_VALKEY_URL not set")
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Host == "" {
+		t.Fatalf("invalid LATTICEVE_TEST_VALKEY_URL %q: %v", rawURL, err)
+	}
+	upstreamAddr := parsed.Host
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen proxy: %v", err)
+	}
+	defer ln.Close()
+
+	var connsMu sync.Mutex
+	var conns []net.Conn
+	closeProxy := func() {
+		_ = ln.Close()
+		connsMu.Lock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+		conns = nil
+		connsMu.Unlock()
+	}
+	defer closeProxy()
+
+	go func() {
+		for {
+			clientConn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			upstreamConn, dialErr := net.DialTimeout("tcp", upstreamAddr, 3*time.Second)
+			if dialErr != nil {
+				_ = clientConn.Close()
+				return
+			}
+			connsMu.Lock()
+			conns = append(conns, clientConn, upstreamConn)
+			connsMu.Unlock()
+			go func() {
+				_, _ = io.Copy(upstreamConn, clientConn)
+				_ = upstreamConn.Close()
+			}()
+			go func() {
+				_, _ = io.Copy(clientConn, upstreamConn)
+				_ = clientConn.Close()
+			}()
+		}
+	}()
+
+	proxyURL := *parsed
+	proxyURL.Host = ln.Addr().String()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	store, err := NewValkeyStore(ctx, ValkeyConfig{URL: proxyURL.String(), Prefix: "lvetest-disc:"})
+	if err != nil {
+		t.Fatalf("NewValkeyStore via proxy: %v", err)
+	}
+	defer store.Close()
+
+	sub, err := store.Subscribe(ctx, "disconnect:test")
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for received := false; !received && time.Now().Before(deadline); {
+		_ = store.Publish(ctx, "disconnect:test", "hello")
+		select {
+		case msg, ok := <-sub.Channel():
+			if !ok {
+				t.Fatal("subscription closed before initial message")
+			}
+			if msg == "hello" {
+				received = true
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+		if !received && time.Now().After(deadline) {
+			t.Fatal("timed out waiting for initial message through proxy")
+		}
+	}
+
+	// Drop the TCP connection to simulate a Valkey restart.
+	closeProxy()
+
+	select {
+	case _, ok := <-sub.Channel():
+		if ok {
+			// Drain any residual buffered message, then wait for close.
+			select {
+			case _, ok2 := <-sub.Channel():
+				if ok2 {
+					t.Fatal("expected subscription channel to close after disconnect")
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for subscription channel close after disconnect")
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for subscription channel close after disconnect")
 	}
 }
