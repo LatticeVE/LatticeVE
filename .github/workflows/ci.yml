@@ -70,6 +70,7 @@ jobs:
           PGHOST=127.0.0.1 PGUSER=latticeve_test createdb latticeve_local_access_disposable_test
           PGHOST=127.0.0.1 PGUSER=latticeve_test createdb latticeve_upgrade_disposable_test
           PGHOST=127.0.0.1 PGUSER=latticeve_test createdb latticeve_backups_disposable_test
+          PGHOST=127.0.0.1 PGUSER=latticeve_test createdb latticeve_ha_disposable_test
 
       - name: Run PostgreSQL integration tests
         env:
@@ -77,8 +78,10 @@ jobs:
           LATTICEVE_TEST_LOCAL_ACCESS_DATABASE_URL: postgres://latticeve_test@127.0.0.1:5432/latticeve_local_access_disposable_test?sslmode=disable
           LATTICEVE_TEST_UPGRADE_DATABASE_URL: postgres://latticeve_test@127.0.0.1:5432/latticeve_upgrade_disposable_test?sslmode=disable
           LATTICEVE_TEST_BACKUPS_DATABASE_URL: postgres://latticeve_test@127.0.0.1:5432/latticeve_backups_disposable_test?sslmode=disable
+          LATTICEVE_TEST_HA_DATABASE_URL: postgres://latticeve_test@127.0.0.1:5432/latticeve_ha_disposable_test?sslmode=disable
         run: |
           go test -count=1 ./internal/database -run '^(TestMigrateAndReadyPostgres|TestLocalAccessPostgres|TestIncrementalMigrationUpgradesPostgres|TestBackupsAndVMClonePostgres)$'
+          go test -count=1 -race ./internal/controller -run '^TestControllerHAFailoverPostgres$'
 
   ui:
     runs-on: ubuntu-latest

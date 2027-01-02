@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { APIError, unwrap } from './api';
 import { columns, referencedName, references } from './columns';
 import { kinds, sectionOf, sections, systemOnlyKinds, teamAccessKinds, templateState, tone, type Data, type Row, type Scope } from './model';
 import { k3sNodeDisplayState, matchLiveK3sNode, orphanedLiveK3sNodes } from './k3sNodes';
@@ -390,4 +391,49 @@ test('template and ISO creation workflows expose firmware and vTPM options', () 
   const isoFields = isoPlan.steps.flatMap(s => s.fields);
   assert.equal(isoFields.find(f => f.key === 'firmware')?.label, 'Guest firmware');
   assert.equal(isoFields.find(f => f.key === 'tpm_enabled')?.label, 'Virtual TPM 2.0');
+});
+
+test('unwrap formats Problem JSON details and HTTP/2 empty statusText fallbacks', async () => {
+  await assert.rejects(
+    () => unwrap(Promise.resolve({
+      response: new Response(null, { status: 422, statusText: '' }),
+      error: { title: 'Incompatible configuration', detail: 'disk size cannot shrink' }
+    })),
+    (err: unknown) => {
+      assert.ok(err instanceof APIError);
+      assert.equal(err.status, 422);
+      assert.equal(err.message, '422 · Incompatible configuration: disk size cannot shrink');
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    () => unwrap(Promise.resolve({ response: new Response(null, { status: 429, statusText: '' }) })),
+    (err: unknown) => {
+      assert.ok(err instanceof APIError);
+      assert.equal(err.status, 429);
+      assert.equal(err.message, '429 · Too many requests');
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    () => unwrap(Promise.resolve({ response: new Response(null, { status: 504, statusText: '' }) })),
+    (err: unknown) => {
+      assert.ok(err instanceof APIError);
+      assert.equal(err.status, 504);
+      assert.equal(err.message, '504 · Gateway timeout');
+      return true;
+    }
+  );
+
+  await assert.rejects(
+    () => unwrap(Promise.resolve({ response: new Response(null, { status: 599, statusText: '' }) })),
+    (err: unknown) => {
+      assert.ok(err instanceof APIError);
+      assert.equal(err.status, 599);
+      assert.equal(err.message, '599 · Request failed');
+      return true;
+    }
+  );
 });

@@ -143,7 +143,7 @@
         </div>
 
         {#if error}
-          <div class="panel p-3 mb-3 text-xs error">{error}</div>
+          <div class="panel p-3 mb-3 text-xs error" role="alert">{error}</div>
         {/if}
 
         {#if response?.truncated}

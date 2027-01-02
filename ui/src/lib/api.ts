@@ -7,21 +7,25 @@ export type Client = FetchClient<paths>;
 export type Principal = operations['currentPrincipal']['responses'][200]['content']['application/json'];
 
 export class APIError extends Error {
-  constructor(message: string, readonly status: number) {
+  readonly status: number;
+  constructor(message: string, status: number) {
     super(message);
+    this.status = status;
   }
 }
 const messages: Record<number, string> = {
   400: 'Check the request fields', 401: 'Sign in required', 403: 'Insufficient permissions',
-  404: 'Resource not found', 409: 'Resource conflict', 415: 'Unsupported media type',
-  422: 'Incompatible configuration', 426: 'HTTPS required', 500: 'Controller error', 503: 'Service unavailable'
+  404: 'Resource not found', 409: 'Resource conflict', 413: 'Payload too large',
+  415: 'Unsupported media type', 422: 'Incompatible configuration', 426: 'HTTPS required',
+  429: 'Too many requests', 500: 'Controller error', 502: 'Bad gateway',
+  503: 'Service unavailable', 504: 'Gateway timeout'
 };
 export async function unwrap<T>(call: Promise<{ data?: T; error?: unknown; response: Response }>): Promise<T> {
   const { response, data, error } = await call;
   if (!response.ok) {
     const problem = error as Partial<components['schemas']['Problem']> | undefined;
     const status = response.status;
-    const heading = problem?.title || messages[status] || response.statusText;
+    const heading = problem?.title || messages[status] || response.statusText || 'Request failed';
     throw new APIError(`${status} · ${heading}${problem?.detail ? ': ' + problem.detail : ''}`, status);
   }
   return data as T;
@@ -68,7 +72,7 @@ export function connect(bearer: string, expired: () => void) {
         if (xhr.status >= 200 && xhr.status < 300) {
           resolve(parsed);
         } else {
-          const title = typeof parsed.title === 'string' && parsed.title ? parsed.title : messages[xhr.status] || xhr.statusText;
+          const title = typeof parsed.title === 'string' && parsed.title ? parsed.title : messages[xhr.status] || xhr.statusText || 'Upload failed';
           const detail = typeof parsed.detail === 'string' && parsed.detail ? ': ' + parsed.detail : '';
           reject(new Error(`${xhr.status} · ${title}${detail}`));
         }

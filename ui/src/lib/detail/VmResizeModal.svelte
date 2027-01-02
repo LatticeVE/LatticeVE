@@ -114,7 +114,7 @@
 
       <div class="p-5 overflow-y-auto grid gap-4">
         {#if error}
-          <div class="panel p-3 text-xs border-danger/40 bg-danger/10 text-danger">{error}</div>
+          <div class="panel p-3 text-xs border-danger/40 bg-danger/10 text-danger" role="alert">{error}</div>
         {/if}
 
         {#if vmState !== 'stopped'}

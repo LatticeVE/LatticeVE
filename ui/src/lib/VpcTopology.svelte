@@ -43,6 +43,13 @@
     onSelectTab: (tab: string) => void;
   } = $props();
 
+  function onRowKeydown(e: KeyboardEvent, select: () => void) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      select();
+    }
+  }
+
   const vpc = $derived(detail.vpc);
   const subnets = $derived(detail.subnets ?? []);
   const routes = $derived(detail.routes ?? []);
@@ -650,7 +657,7 @@
               <thead><tr><th>Name</th><th>CIDR</th><th>Ports</th><th>State</th></tr></thead>
               <tbody>
                 {#each subnets as sub (sub.id)}
-                  <tr class={['selectable-row', { selected: isSelected({ type: 'subnet', id: sub.id }) }]} onclick={() => selection = { type: 'subnet', id: sub.id }}>
+                  <tr class={['selectable-row', { selected: isSelected({ type: 'subnet', id: sub.id }) }]} tabindex="0" aria-selected={isSelected({ type: 'subnet', id: sub.id })} onclick={() => selection = { type: 'subnet', id: sub.id }} onkeydown={(e) => onRowKeydown(e, () => selection = { type: 'subnet', id: sub.id })}>
                     <td class="font-medium">{sub.name}</td>
                     <td class="mono">{sub.ipv4_cidr || sub.ipv6_prefix || '—'}</td>
                     <td class="mono">{(portsBySubnet[sub.id] ?? []).length}</td>
@@ -672,7 +679,7 @@
               <tbody>
                 {#each vpcSGs as sg (sg.id)}
                   {const counts = $derived(ruleCounts(sg))}
-                  <tr class={['selectable-row', { selected: isSelected({ type: 'sg', id: sg.id }) }]} onclick={() => selection = { type: 'sg', id: sg.id }}>
+                  <tr class={['selectable-row', { selected: isSelected({ type: 'sg', id: sg.id }) }]} tabindex="0" aria-selected={isSelected({ type: 'sg', id: sg.id })} onclick={() => selection = { type: 'sg', id: sg.id }} onkeydown={(e) => onRowKeydown(e, () => selection = { type: 'sg', id: sg.id })}>
                     <td class="font-medium">{sg.name}</td>
                     <td class="mono">{counts.ingress}</td>
                     <td class="mono">{counts.egress}</td>
@@ -694,7 +701,7 @@
               <thead><tr><th>Instance</th><th>Subnet</th><th>IP address</th><th>State</th></tr></thead>
               <tbody>
                 {#each allVMNodes as entry (entry.port.id)}
-                  <tr class={['selectable-row', { selected: isSelected({ type: 'vm', id: entry.port.owner_id, portID: entry.port.id, subnetID: entry.subnet.id }) }]} onclick={() => selection = { type: 'vm', id: entry.port.owner_id, portID: entry.port.id, subnetID: entry.subnet.id }}>
+                  <tr class={['selectable-row', { selected: isSelected({ type: 'vm', id: entry.port.owner_id, portID: entry.port.id, subnetID: entry.subnet.id }) }]} tabindex="0" aria-selected={isSelected({ type: 'vm', id: entry.port.owner_id, portID: entry.port.id, subnetID: entry.subnet.id })} onclick={() => selection = { type: 'vm', id: entry.port.owner_id, portID: entry.port.id, subnetID: entry.subnet.id }} onkeydown={(e) => onRowKeydown(e, () => selection = { type: 'vm', id: entry.port.owner_id, portID: entry.port.id, subnetID: entry.subnet.id })}>
                     <td class="font-medium">{entry.vm?.name ?? entry.port.owner_id.slice(0, 8)}</td>
                     <td>{entry.subnet.name}</td>
                     <td class="mono">{entry.port.ip_addresses?.[0] ?? '—'}</td>
@@ -718,7 +725,7 @@
               <thead><tr><th>Name</th><th>VIP</th><th>Backends</th><th>State</th></tr></thead>
               <tbody>
                 {#each loadBalancers as lb (lb.id)}
-                  <tr class={['selectable-row', { selected: isSelected({ type: 'lb', id: lb.id }) }]} onclick={() => selection = { type: 'lb', id: lb.id }}>
+                  <tr class={['selectable-row', { selected: isSelected({ type: 'lb', id: lb.id }) }]} tabindex="0" aria-selected={isSelected({ type: 'lb', id: lb.id })} onclick={() => selection = { type: 'lb', id: lb.id }} onkeydown={(e) => onRowKeydown(e, () => selection = { type: 'lb', id: lb.id })}>
                     <td class="font-medium">{lb.name}</td>
                     <td class="mono">{lb.protocol.toUpperCase()} {lb.vip}:{lb.vip_port}</td>
                     <td class="mono">{lb.backends.length}</td>
@@ -1196,6 +1203,7 @@
   .list-head h4 { margin: 0; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
   .selectable-row { cursor: pointer; }
   .selectable-row:hover { background: var(--hover); }
+  .selectable-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   .selectable-row.selected { background: color-mix(in srgb, var(--active) 70%, transparent); }
 
   .return-router { padding:12px 16px; border-bottom:1px solid var(--line); }
