@@ -879,6 +879,9 @@ type K3sNode struct {
 	K3sVersion string    `json:"k3s_version"`
 	State              string     `json:"state"`
 	VMState            string     `json:"vm_state,omitempty"`
+	HealthState        string     `json:"health_state,omitempty"`
+	HealthReason       string     `json:"health_reason,omitempty"`
+	HealthCheckedAt    *time.Time `json:"health_checked_at,omitempty"`
 	NodePoolID         string     `json:"node_pool_id,omitempty"`
 	NodePoolName       string     `json:"node_pool_name,omitempty"`
 	ReplaceRequestedAt *time.Time `json:"replace_requested_at,omitempty"`

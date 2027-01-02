@@ -18,6 +18,7 @@ import (
 	"github.com/latticeve/latticeve/internal/autoscale"
 	"github.com/latticeve/latticeve/internal/catalog"
 	"github.com/latticeve/latticeve/internal/jobs"
+	"github.com/latticeve/latticeve/internal/k3s"
 	"github.com/latticeve/latticeve/internal/networking"
 	"github.com/latticeve/latticeve/internal/ovn"
 )
@@ -2919,6 +2920,30 @@ func TestMigrateAndReadyPostgres(t *testing.T) {
 	}
 	if err := catalogStore.ReportK3sClusterHealth(ctx, cluster.ID, true, ""); err != nil {
 		t.Fatalf("ReportK3sClusterHealth healthy: %v", err)
+	}
+	healthNodes, err := catalogStore.ListK3sNodes(ctx, cluster.ProjectID, cluster.ID)
+	if err != nil || len(healthNodes) == 0 {
+		t.Fatalf("ListK3sNodes for health reporting: %#v err=%v", healthNodes, err)
+	}
+	targetNodeID := healthNodes[0].ID
+	if err := catalogStore.ReportK3sNodeHealth(ctx, cluster.ID, []k3s.NodeHealthUpdate{
+		{NodeID: targetNodeID, HealthState: "unreachable", HealthReason: "Kubernetes API server /readyz check failed"},
+	}); err != nil {
+		t.Fatalf("ReportK3sNodeHealth: %v", err)
+	}
+	healthNodes, err = catalogStore.ListK3sNodes(ctx, cluster.ProjectID, cluster.ID)
+	if err != nil {
+		t.Fatalf("ListK3sNodes after ReportK3sNodeHealth: %v", err)
+	}
+	var checkedNode *catalog.K3sNode
+	for i := range healthNodes {
+		if healthNodes[i].ID == targetNodeID {
+			checkedNode = &healthNodes[i]
+			break
+		}
+	}
+	if checkedNode == nil || checkedNode.HealthState != "unreachable" || checkedNode.HealthReason != "Kubernetes API server /readyz check failed" || checkedNode.HealthCheckedAt == nil {
+		t.Fatalf("persisted node health mismatch: %#v", checkedNode)
 	}
 
 	// Track 4 Observability & Alerting: MetricsSnapshot, AlertWebhooks, and EnsureOpenAlert deduplication.

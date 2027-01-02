@@ -126,8 +126,8 @@ export const time = (iso: string) => iso ? date.format(new Date(iso)) : '—';
 export function tone(s: string) {
   switch (s) {
     case 'ready': case 'running': case 'active': case 'enabled': case 'succeeded': case 'resolved': case 'available': case 'attached': return 'success';
-    case 'error': case 'failed': case 'unreachable': case 'critical': case 'degraded': case 'not_ready': return 'danger';
-    case 'maintenance': case 'retiring': case 'deleting': case 'open': case 'warning': case 'down': case 'awaiting_upload': case 'cordoned': case 'orphaned': case 'replacing': return 'warning';
+    case 'error': case 'failed': case 'unreachable': case 'critical': case 'degraded': case 'not_ready': case 'not_joined': case 'unhealthy': return 'danger';
+    case 'maintenance': case 'retiring': case 'deleting': case 'open': case 'warning': case 'down': case 'awaiting_upload': case 'cordoned': case 'orphaned': case 'replacing': case 'unknown': return 'warning';
     case 'importing': return 'pending';
     case 'disabled': case 'stopped': case 'deleted': case 'retired': case 'revoked': return 'neutral';
     case 'system_admin': case 'account_admin': case 'project_admin': return 'pending';

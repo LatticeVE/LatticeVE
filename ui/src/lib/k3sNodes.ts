@@ -56,7 +56,7 @@ export function matchLiveK3sNode(
 }
 
 export function k3sNodeDisplayState(
-  node: Pick<CatalogK3sNode, 'state' | 'vm_state'>,
+  node: Pick<CatalogK3sNode, 'state' | 'vm_state' | 'health_state'>,
   liveNode: LiveK3sNode | undefined,
   liveAvailable: boolean
 ): string {
@@ -65,8 +65,20 @@ export function k3sNodeDisplayState(
   if (node.vm_state === 'stopped') return 'stopped';
   if (node.vm_state === 'queued' || node.vm_state === 'provisioning') return 'provisioning';
   if (liveNode) return liveNode.ready ? 'ready' : 'not_ready';
-  if (liveAvailable) return 'joining';
+  if (liveAvailable) {
+    if (node.health_state === 'not_joined') return 'not_joined';
+    return 'joining';
+  }
+  if (node.health_state) return node.health_state;
   return node.vm_state || node.state || 'pending';
+}
+
+export function k3sNodeHealthDetail(
+  node: Pick<CatalogK3sNode, 'health_reason'>,
+  status: string
+): string {
+  if (status === 'ready') return '';
+  return node.health_reason?.trim() || '';
 }
 
 export function orphanedLiveK3sNodes(
