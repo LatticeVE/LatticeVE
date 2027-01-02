@@ -7,11 +7,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/latticeve/latticeve/internal/cache"
 	"github.com/latticeve/latticeve/internal/catalog"
 )
 
@@ -156,4 +158,42 @@ func TestClaimHostVMTaskLongPollWakeupTimeoutAndValidation(t *testing.T) {
 	if w.Code != http.StatusNoContent {
 		t.Fatalf("timeout claim status=%d want=204", w.Code)
 	}
+}
+
+func TestTaskNotifierValkeyPubSubIntegration(t *testing.T) {
+	valkeyURL := os.Getenv("LATTICEVE_TEST_VALKEY_URL")
+	if valkeyURL == "" {
+		t.Skip("LATTICEVE_TEST_VALKEY_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	s1, err := cache.NewValkeyStore(ctx, cache.ValkeyConfig{URL: valkeyURL, Prefix: "lvetest-tn:"})
+	if err != nil {
+		t.Fatalf("NewValkeyStore s1: %v", err)
+	}
+	defer s1.Close()
+	s2, err := cache.NewValkeyStore(ctx, cache.ValkeyConfig{URL: valkeyURL, Prefix: "lvetest-tn:"})
+	if err != nil {
+		t.Fatalf("NewValkeyStore s2: %v", err)
+	}
+	defer s2.Close()
+
+	n1 := NewTaskNotifier(ctx, s1)
+	defer n1.Close()
+	n2 := NewTaskNotifier(ctx, s2)
+	defer n2.Close()
+
+	ch, unreg := n2.Register("00000000-0000-4000-8000-000000000042")
+	defer unreg()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		n1.Notify("00000000-0000-4000-8000-000000000042")
+		select {
+		case <-ch:
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	t.Fatal("timed out waiting for cross-instance Valkey Pub/Sub task wakeup")
 }

@@ -6,6 +6,7 @@ LatticeVE ships as a controller binary/package (`latticeve`), a pull-based host 
 
 - **Controller nodes:** 1 for simple installs; 2+ active/passive controllers for HA, all pointing at the same PostgreSQL database.
 - **PostgreSQL:** dedicated database/role on PostgreSQL 16+ (19 recommended), private network only. Use TLS to the database in production.
+- **Valkey (optional):** Valkey 8+ / `9.2.2` (or Redis-compatible, via `LATTICEVE_VALKEY_URL`), private network only. Used strictly as an ephemeral cache and Pub/Sub wakeup tier; use `valkeys://` with `LATTICEVE_VALKEY_CA_FILE` in production.
 - **Compute hosts:** Linux `amd64`/`arm64` with `/dev/kvm`, QEMU, libvirt (`qemu:///system`), `virsh`, `qemu-img`, cloud-init ISO tooling (`xorriso`, `genisoimage`, or `mkisofs`), Open vSwitch + `ovn-controller`, `iproute2`, and systemd. Firecracker binaries/kernel are optional.
 - **Inbound controller HTTPS (8443):** admins/UI/API and host-agent enrollment, heartbeats, and task polling. Host agents require TLS 1.3 and host-agent mTLS.
 - **OVN:** northbound DB (`LATTICEVE_OVN_NB_DB`, typically `unix:/run/ovn/ovnnb_db.sock` on the controller or `ssl:...`) and OVN/OVS tunnel traffic (Geneve/UDP 6081) between compute hosts.
@@ -120,6 +121,7 @@ Run two or more controller nodes with identical configuration and the same Postg
 
 1. Install/migrate once (`latticeve init` / `latticeve migrate` on one node), then deploy the same `controller.env`, TLS cert/key, and agent CA cert/key to every controller. All nodes must share the same `LATTICEVE_SECRET_KEY` and agent CA key material.
 2. Point `LATTICEVE_TEMPLATE_STORE_DIR` at shared storage (for example NFS) so template uploads/URL imports/artifact downloads are visible to whichever controller is leader and serves host requests. Only the elected leader runs background reconcilers and the template import loop; PostgreSQL leader election (`LATTICEVE_CONTROLLER_ID`) makes this safe.
+   - **Shared cache & wakeups (optional):** Set `LATTICEVE_VALKEY_URL` (accepts `valkey://`, `valkeys://`, `redis://`, `rediss://`) to share K3s live-node inspection cache, distributed rate limiting, cross-replica long-poll agent task wakeups, and ephemeral VM telemetry across controller replicas. When unset, each controller automatically falls back to a bounded in-process memory store.
 3. Expose the controllers behind a single L4/VIP or TCP health-checked load balancer on 8443, using `/healthz` (liveness) and `/readyz` (database readiness). Host agents are configured with that single `--controller` HTTPS endpoint and retry through failover.
    - **Console WebSocket stickiness (`ConsoleHub`):** VNC/serial console tickets and host-agent console WebSocket channels are held in process-local memory on the controller instance that issued the ticket. Route all traffic to one active controller (active/passive `backup` backend) or enable source-IP stickiness so browser WebSockets and host-agent console WebSockets land on the same controller.
 
@@ -216,6 +218,7 @@ For a containerized single-node install (not an HA topology), use `packaging/com
 
 ```sh
 export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+export VALKEY_PASSWORD="$(openssl rand -hex 24)"
 export LATTICEVE_SECRET_KEY="$(openssl rand -hex 32)"
 export LATTICEVE_PUBLIC_URL="https://latticeve.example.com:8443"
 mkdir -p config pki
@@ -227,7 +230,7 @@ docker compose -f packaging/compose.yaml run --rm controller init \
 docker compose -f packaging/compose.yaml up -d
 ```
 
-The reference requires a non-empty PostgreSQL password, does not publish PostgreSQL, binds the controller HTTPS port to loopback by default (`LATTICEVE_BIND_ADDRESS`/`LATTICEVE_HTTPS_PORT`), runs the controller read-only with all capabilities dropped and `no-new-privileges`, and persists `/var/lib/latticeve` plus the generated agent CA volume. Run migrations/init before normal startup, and use `latticeve setup-token` inside the controller container for the initial administrator code. For production HA, prefer the package/systemd deployment with external PostgreSQL and shared template storage.
+The reference runs `postgres:19` and `valkey/valkey:9.2.2` (ephemeral cache with `--save "" --appendonly no`) alongside the controller container, requires non-empty PostgreSQL and Valkey passwords, does not publish PostgreSQL or Valkey ports, binds the controller HTTPS port to loopback by default (`LATTICEVE_BIND_ADDRESS`/`LATTICEVE_HTTPS_PORT`), runs the controller and Valkey read-only with all capabilities dropped and `no-new-privileges`, and persists `/var/lib/latticeve` plus the generated agent CA volume. Run migrations/init before normal startup, and use `latticeve setup-token` inside the controller container for the initial administrator code. For production HA, prefer the package/systemd deployment with external PostgreSQL and shared template storage.
 
 ## 8. Verification Checklist
 

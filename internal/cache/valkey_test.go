@@ -103,4 +103,37 @@ func TestValkeyStoreIntegration(t *testing.T) {
 		t.Fatalf("MGet = (%v, %v)", mg, err)
 	}
 	_ = store.Delete(ctx, "k", "m1", "m2")
+
+	rlKey := "rl:integration"
+	_ = store.Delete(ctx, rlKey)
+	if ok, _, err := store.AllowFixedWindow(ctx, rlKey, 2, 10*time.Second); err != nil || !ok {
+		t.Fatalf("AllowFixedWindow 1 = (%t, %v)", ok, err)
+	}
+	if ok, _, err := store.AllowFixedWindow(ctx, rlKey, 2, 10*time.Second); err != nil || !ok {
+		t.Fatalf("AllowFixedWindow 2 = (%t, %v)", ok, err)
+	}
+	if ok, retry, err := store.AllowFixedWindow(ctx, rlKey, 2, 10*time.Second); err != nil || ok || retry <= 0 {
+		t.Fatalf("AllowFixedWindow 3 = (%t, %s, %v), want reject with positive retryAfter", ok, retry, err)
+	}
+	_ = store.Delete(ctx, rlKey)
+
+	sub, err := store.Subscribe(ctx, "integration:wakeup")
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	defer sub.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for received := false; !received && time.Now().Before(deadline); {
+		_ = store.Publish(ctx, "integration:wakeup", "ping")
+		select {
+		case msg := <-sub.Channel():
+			if msg == "ping" {
+				received = true
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+		if !received && time.Now().After(deadline) {
+			t.Fatal("timed out waiting for Valkey Pub/Sub message")
+		}
+	}
 }
